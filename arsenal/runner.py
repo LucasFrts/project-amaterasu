@@ -27,10 +27,14 @@ class ToolResult:
 
 
 def build_command(tool: dict, target: str | None, extra_args=()) -> list[str]:
-    invoke = tool["invoke"]
-    if "{target}" in invoke:
-        invoke = invoke.replace("{target}", target or "")
-    return shlex.split(invoke) + list(extra_args or [])
+    # Split the template FIRST, then substitute {target} inside each token, so a
+    # target carrying spaces/dashes (e.g. "https://x/ -rf") stays a single argv
+    # element and cannot inject extra flags into the tool.
+    parts = [
+        tok.replace("{target}", target or "") if "{target}" in tok else tok
+        for tok in shlex.split(tool["invoke"])
+    ]
+    return parts + list(extra_args or [])
 
 
 # --- default (live) dependencies; unit tests inject fakes instead ---
@@ -82,10 +86,13 @@ def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
     cmd = build_command(tool, target, extra_args)
     cmd_str = " ".join(cmd)
 
-    if tool.get("scope_required", True) and target:
-        if not scope_check(target, scope_file):
+    if tool.get("scope_required", True):
+        # Fail closed: a scope_required tool needs an in-scope --target. A missing
+        # target must NOT silently skip the gate (it could be smuggled via args).
+        if not target or not scope_check(target, scope_file):
             return ToolResult(tool_name, target, cmd_str, 126,
-                              stderr=f"OUT OF SCOPE: {target}", scope_ok=False, ran=False)
+                              stderr=f"OUT OF SCOPE or missing --target: {target}",
+                              scope_ok=False, ran=False)
 
     if tool.get("requires_confirmation") and not confirm:
         return ToolResult(tool_name, target, cmd_str, 125,

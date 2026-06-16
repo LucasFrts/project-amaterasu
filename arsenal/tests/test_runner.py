@@ -42,8 +42,9 @@ def test_in_scope_passive_runs():
 
 
 def test_confirmation_gate_blocks_without_confirm():
-    res = run_tool("msfconsole", target=None, scope_file=None, confirm=False,
-                   registry=REG,
+    # in-scope target passes the scope gate, then the confirm gate blocks (125)
+    res = run_tool("msfconsole", target="https://x.in-scope.com", scope_file=None,
+                   confirm=False, registry=REG,
                    scope_check=lambda target, sf: True,
                    exec_fn=lambda parts: (0, "", ""))
     assert res.ran is False
@@ -51,12 +52,31 @@ def test_confirmation_gate_blocks_without_confirm():
 
 
 def test_confirmation_gate_allows_with_confirm():
-    res = run_tool("msfconsole", target=None, scope_file=None, confirm=True,
-                   registry=REG,
+    res = run_tool("msfconsole", target="https://x.in-scope.com", scope_file=None,
+                   confirm=True, registry=REG,
                    scope_check=lambda target, sf: True,
                    exec_fn=lambda parts: (0, "session opened", ""))
     assert res.ran is True
     assert "session opened" in res.stdout
+
+
+def test_build_command_target_is_single_token_no_arg_injection():
+    # a target carrying a space + flag must stay ONE argv element, not inject "-rf"
+    cmd = build_command(REG[0], "https://x.in-scope.com/ -rf", [])
+    assert "https://x.in-scope.com/ -rf" in cmd       # exactly one token
+    assert "-rf" not in cmd                            # not a separate injected flag
+
+
+def test_scope_required_tool_blocks_when_target_missing():
+    # fail-closed: a scope_required tool with no target must NOT skip the gate
+    calls = []
+    res = run_tool("nuclei", target=None, scope_file=None,
+                   registry=REG,
+                   scope_check=lambda t, s: True,
+                   exec_fn=lambda parts: calls.append(parts) or (0, "", ""))
+    assert res.ran is False
+    assert res.exit_code == 126
+    assert calls == []
 
 
 def test_unknown_tool_raises():
