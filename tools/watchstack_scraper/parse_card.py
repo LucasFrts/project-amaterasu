@@ -12,6 +12,9 @@ import re
 from amaterasu.tools.watchstack_scraper import config
 from amaterasu.tools.watchstack_scraper.models import CveRecord
 
+# Note: _DETAIL_RE doubles as the card-split anchor in split_cards(). A cross-reference
+# link to /intel/cve/<id> inside an exploit section would split the parent card early.
+# Acceptable for the current layout; update split_cards if watchstack adds related-CVE links.
 _DETAIL_RE = re.compile(r'href="(/intel/cve/(CVE-\d{4}-\d{4,}))"')
 _EXPLOIT_RE = re.compile(
     r'href="(https?://(?:github\.com|www\.exploit-db\.com|gitlab\.com|'
@@ -20,7 +23,7 @@ _EXPLOIT_RE = re.compile(
 
 
 def _clean(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text)).strip()
+    return html_lib.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text)).strip())
 
 
 def split_cards(page_html: str) -> list[str]:
@@ -61,7 +64,7 @@ def parse_card(card: str) -> CveRecord:
 
     # Target Stack region: from its label to the next labeled block (or end).
     ts_m = re.search(
-        r">Target Stack</span>(.*?)(?:>Impact Vector</|>Authentication</|$)",
+        r">Target Stack</span>(.*?)(?:>Impact Vector</|>Authentication</|\Z)",
         card, re.S)
     vendor = product = version_range = None
     if ts_m:
