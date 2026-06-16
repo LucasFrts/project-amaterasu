@@ -86,6 +86,42 @@ def test_parse_redteam_skill(tmp_path):
     assert "redirect_uri bypass" in a.description
 
 
+REDTEAM_SKILL_FRONTMATTER = '''---
+name: offensive-sqli
+description: "SQL injection offensive checklist: UNION-based, error-based, blind boolean/time."
+---
+
+# SQLi
+body
+'''
+
+MARKDOWN_DOC_SUBHEADING_FIRST = '''# SSRF — Hunting Methodology
+
+## High-Value SSRF Targets
+
+Cloud metadata endpoints, internal admin panels, and webhook fetchers.
+'''
+
+
+def test_parse_redteam_skill_yaml_frontmatter(tmp_path):
+    nested = tmp_path / "Skills" / "web" / "offensive-sqli"
+    nested.mkdir(parents=True)
+    p = nested / "SKILL.md"
+    p.write_text(REDTEAM_SKILL_FRONTMATTER, encoding="utf-8")
+    a = parse_redteam_skill(p, "Claude-Red", "claude-red", None, "skill")
+    assert a.name == "offensive-sqli"
+    assert "SQL injection offensive checklist" in a.description
+    assert a.vuln_class == "sqli"
+    assert a.category == "web"
+
+
+def test_parse_markdown_doc_skips_subheading(tmp_path):
+    p = _write(tmp_path, "ssrf.md", MARKDOWN_DOC_SUBHEADING_FIRST)
+    a = parse_markdown_doc(p, "bug-reaper-main", "bug-reaper", "vuln-ref", "reference")
+    assert not a.description.startswith("#")     # no leaked markdown heading
+    assert a.description.startswith("Cloud metadata endpoints")
+
+
 def test_parse_markdown_doc(tmp_path):
     p = _write(tmp_path, "request-smuggling.md", MARKDOWN_DOC)
     a = parse_markdown_doc(p, "bug-reaper-main", "bug-reaper", "vuln-ref", "reference")

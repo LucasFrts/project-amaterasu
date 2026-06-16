@@ -406,11 +406,11 @@ capabilities:
     vuln_class: null
     category: osint
     impact_tier: 3
-    members: [bughunter/offensive-osint, bughunter/osint-methodology, claude-red/offensive-osint, claude-red/osint-methodology, cbb/osint-employees]
+    members: [bughunter/offensive-osint, bughunter/osint-methodology, claude-red/offensive-osint, claude-red/osint-methodology]
     decision: merge
     canonical: bughunter/offensive-osint
-    merge_from: [bughunter/osint-methodology, claude-red/offensive-osint, claude-red/osint-methodology, cbb/osint-employees]
-    rationale: "bughunter operational probes canonical; fold methodologies + employee-enum tooling."
+    merge_from: [bughunter/osint-methodology, claude-red/offensive-osint, claude-red/osint-methodology]
+    rationale: "bughunter operational probes canonical; fold methodologies (employee-enum lives in credential-attack)."
     target: amaterasu/arsenal/skills/osint
 
   - id: supply-chain-recon

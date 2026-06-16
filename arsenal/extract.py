@@ -10,16 +10,8 @@ from amaterasu.arsenal.config import RAW_INVENTORY, SOURCES, WORKSPACE
 from amaterasu.arsenal.models import RawAsset
 from amaterasu.arsenal.parsers import (
     parse_command, parse_markdown_doc, parse_redteam_skill, parse_yaml_skill,
-    infer_vuln_class, _read,
+    infer_vuln_class, _read, _first_prose_para,
 )
-
-
-def _first_para(text: str) -> str | None:
-    import re
-    m = re.search(r"^#\s+(.+)$", text, re.M)
-    body = text[m.end():] if m else text
-    para = next((p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()), None)
-    return " ".join(para.split()) if para else None
 
 
 def parse_tool_dir(path: Path, source: str, short: str,
@@ -27,7 +19,7 @@ def parse_tool_dir(path: Path, source: str, short: str,
     desc = None
     readmes = sorted(path.glob("README*"))
     if readmes:
-        desc = _first_para(_read(readmes[0]))
+        desc = _first_prose_para(_read(readmes[0]))
     return RawAsset(
         id=f"{short}/{path.name}", source=source, path=str(path), name=path.name,
         description=desc, vuln_class=infer_vuln_class(f"{path.name} {desc or ''}"),

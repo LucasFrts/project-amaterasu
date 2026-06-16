@@ -50,20 +50,36 @@ def parse_yaml_skill(path: Path, source: str, short: str,
     return _build(source, short, path, name, fm.get("description"), category, kind)
 
 
+def _first_prose_para(text: str) -> str | None:
+    """First prose paragraph after the H1, skipping subheading-only blocks."""
+    m = re.search(r"^#\s+(.+)$", text, re.M)
+    body = text[m.end():] if m else text
+    for block in re.split(r"\n\s*\n", body):
+        b = block.strip()
+        if b and not b.startswith("#"):
+            return " ".join(b.split())
+    return None
+
+
 def parse_redteam_skill(path: Path, source: str, short: str,
                         category: str | None, kind: str) -> RawAsset:
     text = _read(path)
-    name = None
-    m = re.search(r"\*\*Skill Name\*\*:\s*(.+)", text)
-    if m:
-        name = m.group(1).strip()
+    # claude-red has two layouts: YAML frontmatter (majority) and a
+    # "## Metadata / ## Description" markdown block. Try frontmatter first.
+    fm = _extract_frontmatter(text)
+    name = fm.get("name")
+    desc = fm.get("description")
+    if not name:
+        m = re.search(r"\*\*Skill Name\*\*:\s*(.+)", text)
+        if m:
+            name = m.group(1).strip()
     if not name:
         m = re.search(r"^#\s*SKILL:\s*(.+)$", text, re.M)
         name = m.group(1).strip() if m else path.parent.name
-    desc = None
-    m = re.search(r"##\s*Description\s*\n+(.+?)(?:\n##|\Z)", text, re.S)
-    if m:
-        desc = " ".join(m.group(1).split())
+    if not desc:
+        m = re.search(r"##\s*Description\s*\n+(.+?)(?:\n##|\Z)", text, re.S)
+        if m:
+            desc = " ".join(m.group(1).split())
     if category is None and "Skills" in path.parts:
         i = path.parts.index("Skills")
         if i + 1 < len(path.parts):
@@ -74,12 +90,8 @@ def parse_redteam_skill(path: Path, source: str, short: str,
 def parse_markdown_doc(path: Path, source: str, short: str,
                        category: str | None, kind: str) -> RawAsset:
     text = _read(path)
-    name = path.stem
-    m = re.search(r"^#\s+(.+)$", text, re.M)
-    body = text[m.end():] if m else text
-    para = next((p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()), None)
-    desc = " ".join(para.split()) if para else None
-    return _build(source, short, path, name, desc, category, kind)
+    return _build(source, short, path, path.stem, _first_prose_para(text),
+                  category, kind)
 
 
 _FM_DESC_RE = re.compile(r"^description:\s*(.+)$", re.M)
