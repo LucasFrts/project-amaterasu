@@ -34,11 +34,14 @@ causes out-of-scope harm.
 
 ## 2. Tool landscape (what A3 unifies)
 
-| Group | Examples | How A3 handles it |
+The registry is **comprehensive**, not a short hand-picked list. It covers:
+
+| Group | Count / examples | How A3 handles it |
 |---|---|---|
-| Kali binaries (in `bugbounty-docker`) | nuclei, subfinder, naabu, httpx, ffuf, katana, gau, sqlmap, nmap, masscan, dnsx, dalfox | run via `docker exec` in the container |
-| cbb orchestrators (`claude-bug-bounty/tools/`) | recon_engine.sh, vuln_scanner.sh, cve_scan.sh, takeover_scanner.sh, secrets_hunter.sh, cloud_recon.sh | mounted at `/workspace`, run in container |
-| non-Kali extras | XSStrike, BugBountyToolkit | added by the A3 overlay image |
+| Kali / Go / pip binaries — the **full `external_arsenal.sh` registry** | **~70 tools** across recon, probe, crawl, fuzz, param, scan, xss, sqli, upload, cve, js, secrets, cloud, takeover, bypass, cred, jwt, scope, mobile, sast, osint, filter, oob, ai (subfinder, amass, bbot, httpx, dnsx, naabu, katana, gau, waybackurls, ffuf, feroxbuster, arjun, nuclei, dalfox, sqlmap, ghauri, trufflehog, gitleaks, s3scanner, scoutsuite, dnsreaper, kerbrute, jwt_tool, semgrep, interactsh-client, gf, qsreplace, anew, …) | run via `docker exec` in the container |
+| cbb target-runners (`claude-bug-bounty/tools/`) | **~25** scanners/orchestrators: recon_engine.sh, vuln_scanner.sh, cve_scan.sh, takeover_scanner.sh, secrets_hunter.sh, cicd_scanner.sh, cloud_recon.sh, param_discovery.sh, osint_employees.sh, spray_orchestrator.sh, h1_idor_scanner.py, h1_oauth_tester.py, h1_race.py, zero_day_fuzzer.py, multipart_mutator.py, waf_encoder.py, bypass_403.sh, … | mounted at `/workspace`, run in container |
+| root `scripts/` | recon_pipeline.py, wide_scope_recon.sh, subdomain_monitor.py, cluster_hunt.sh | mounted at `/workspace` |
+| non-Kali extras | XSStrike (also a registry entry), BugBountyToolkit | added by the A3 overlay image |
 | exploit/PoC | metasploit-framework (msfconsole, msfvenom) | added by overlay (default ON); `exploit` safety tier |
 
 The **Kali docker is already mapped** (A1 manifest `external-tool-arsenal`
@@ -58,8 +61,15 @@ All under `amaterasu/arsenal/`:
 1. **Overlay Docker** (`amaterasu/arsenal/docker/Dockerfile`) — `FROM
    bugbounty-toolkit:latest` + XSStrike + BugBountyToolkit + metasploit
    (default ON). Does not mutate the source `tooling/bugbounty-docker`.
-2. **`tools.yaml`** — unified tool registry (invoke template + target arg +
-   scope/safety metadata).
+1b. **`candidates.py`** — builds the candidate pool (`tool-candidates.json`) by
+   parsing `external_arsenal.sh` + listing cbb runners + `scripts/`. Feeds the
+   curation that produces `tools.yaml`.
+2. **`tools.yaml`** — **curated** tool registry (~30-45 tools): each entry has an
+   invoke template + scope/safety metadata **and usage context** (`when_to_use` /
+   `what_for` / `avoid_when`). Curated from a candidate pool (`external_arsenal.sh`
+   ~70 + cbb runners + `scripts/`) recorded with keep/drop rationale in
+   `tool-candidates.json`. Quality over quantity — a tool is listed only if the
+   agent can use it correctly.
 3. **`runner.py`** — scope-gate + confirmation gate + command build + `docker
    exec` dispatch + structured `ToolResult` capture; container lifecycle helpers.
 4. **`tool_cards.py`** — generate a thin `.md` card per registry tool into
@@ -75,12 +85,15 @@ amaterasu/
 ├── arsenal/
 │   ├── docker/
 │   │   └── Dockerfile          # FROM bugbounty-toolkit + extras + metasploit
-│   ├── tools.yaml              # tool registry
+│   ├── candidates.py           # build candidate pool from external_arsenal.sh + cbb + scripts
+│   ├── tool-candidates.json    # full pool + keep/drop rationale (committed, auditable)
+│   ├── tools.yaml              # CURATED registry (kept tools + usage context)
 │   ├── runner.py               # scope/confirm gate + docker exec + ToolResult + CLI
 │   ├── tool_cards.py           # registry -> tool-cards/*.md (indexed into C)
 │   ├── tool-cards/             # generated cards (committed)
 │   └── tests/
 │       ├── fixtures/
+│       ├── test_candidates.py
 │       ├── test_registry.py
 │       ├── test_runner.py
 │       └── test_tool_cards.py
@@ -113,24 +126,59 @@ must be built first (from `tooling/bugbounty-docker`). The A3 compose/run helper
 uses the extended image, mounting the workspace as `/workspace` (same as the base
 compose), host network + NET_RAW/NET_ADMIN for masscan/naabu.
 
+**Image coverage vs the registry.** The registry catalogs all ~100 tools, but
+the base image installs a *core web set* (ProjectDiscovery suite, tomnomnom,
+ffuf, sqlmap, etc.), and the overlay adds XSStrike + metasploit. Heavy/niche
+binaries (scoutsuite, mobsf, hashcat, jadx, noseyparker, …) are **not all
+pre-installed** — `doctor` probes presence and reports which registry tools are
+missing plus their `external_arsenal.sh` install hint, so the gap is visible
+rather than a silent failure. The cbb runners and `scripts/` are available via
+the `/workspace` mount with no install needed.
+
 ---
 
-## 6. Tool registry (`tools.yaml`)
+## 6. Tool registry (`tools.yaml`) — curated, not exhaustive
 
-Each entry describes how to invoke one tool and its safety posture:
+**Principle: a tool earns a registry slot only if the agent has a clear,
+correct way to use it.** Dumping ~100 tools the agent can't wield well is noise
+and a misuse risk. The registry is a **curated** set (target ~30-45 tools) where
+**every entry carries `when_to_use`, `what_for`, `avoid_when`, and `safety`** —
+enough context for the agent (and a human reviewer) to decide *whether*, *when*,
+and *why* to run it.
+
+**Curation process (build-time, then human-reviewed):**
+1. **Candidate pool** — parse the `ARSENAL_TOOLS` array in
+   `external_arsenal.sh` (~70) + list cbb target-runners (`claude-bug-bounty/
+   tools/*_scanner*`, `*_engine*`, `cve_scan`, `h1_*`, `zero_day_fuzzer`, …) +
+   `scripts/` runners. This is the *candidate pool*, written to
+   `tool-candidates.json` (not the final registry).
+2. **Curate (keep / drop), impact-first + agility.** Keep a candidate only if:
+   - it has a clear single-shot CLI invocation the agent can template (drop
+     interactive/REPL-only or expert-tuning tools the agent would misuse);
+   - it adds firepower not already covered (drop redundant overlaps — pick the
+     best per job: e.g. one subdomain enumerator + one as fallback, not nine);
+   - it fits the web bug-bounty surface (drop niche/heavy/out-of-surface:
+     wireless/mobile-heavy/SAST-IDE tools unless clearly useful).
+   Dropped candidates are recorded in `tool-candidates.json` with a `keep:false`
+   + reason (auditable, mirrors the A1 manifest discipline) — they stay
+   *available* in the image but are **not** surfaced to the agent.
+3. **Author usage context.** For each kept tool, write `when_to_use` (the trigger
+   — what situation calls for it), `what_for` (what it produces / the win),
+   `avoid_when` (preconditions / when NOT to use — e.g. "not for blind cases
+   without OOB", "noisy: confirm scope tolerance"), `safety`, and a tuned
+   `invoke` template.
+4. **User-reviewed.** The curated `tools.yaml` is the A3 review gate — the user
+   confirms the kept set + usage context before it ships.
+
+`tools.yaml` is committed. `tool-candidates.json` (the full pool + keep/drop
+rationale) is committed too, so the curation is auditable and re-runnable when
+`external_arsenal.sh` changes.
+
+Each kept entry describes how to invoke one tool, its safety posture, and its
+usage context:
 
 ```yaml
 tools:
-  - name: subfinder
-    category: recon
-    engine: kali
-    invoke: "subfinder -d {target} -silent"
-    target_arg: target
-    scope_required: true
-    safety: passive
-    output: lines
-    when_to_use: "Enumerate subdomains of an in-scope apex domain."
-
   - name: nuclei
     category: vuln-scan
     engine: kali
@@ -139,7 +187,9 @@ tools:
     scope_required: true
     safety: passive
     output: lines
-    when_to_use: "Flag known CVEs / misconfigs on an in-scope host after recon."
+    when_to_use: "After recon, to flag known CVEs / misconfigs on a live in-scope host or URL list."
+    what_for: "Fast template-based detection of known-vuln signatures → leads to context CVEs."
+    avoid_when: "Not for finding novel/business-logic bugs; templates only catch known patterns."
 
   - name: sqlmap
     category: vuln-scan
@@ -149,7 +199,9 @@ tools:
     scope_required: true
     safety: active
     output: lines
-    when_to_use: "Confirm and exploit a suspected SQL injection point."
+    when_to_use: "To confirm + exploit a SQLi point you already suspect (error/boolean/time signal seen)."
+    what_for: "Proves SQLi exploitability and dumps proof (DB banner / current_user) for the report."
+    avoid_when: "Don't fire blindly across a whole site (noisy, may trip WAF/lockouts); target one param."
 
   - name: recon-engine
     category: recon
@@ -159,17 +211,9 @@ tools:
     scope_required: true
     safety: passive
     output: dir
-    when_to_use: "Full cbb recon pipeline (subdomains + URLs + nuclei)."
-
-  - name: xsstrike
-    category: vuln-scan
-    engine: extra
-    invoke: "python3 /opt/XSStrike/xsstrike.py -u {target}"
-    target_arg: target
-    scope_required: true
-    safety: active
-    output: lines
-    when_to_use: "Deep XSS fuzzing on a specific in-scope URL/param."
+    when_to_use: "First pass on a new in-scope apex domain — one command for subdomains+URLs+nuclei."
+    what_for: "A populated recon/ dir (hosts, live URLs, nuclei hits) to seed hunting."
+    avoid_when: "Skip if you already have fresh recon output for this target."
 
   - name: msfconsole
     category: exploit
@@ -180,8 +224,14 @@ tools:
     safety: exploit
     requires_confirmation: true
     output: lines
-    when_to_use: "Run a CVE exploit module to confirm RCE on an in-scope host. Requires explicit confirmation."
+    when_to_use: "To confirm a matched context-CVE is actually exploitable (RCE) via its msf module."
+    what_for: "Demonstrable RCE proof for the highest-impact tier of the report."
+    avoid_when: "Never on scope alone — requires explicit confirmation; exploit modules can crash services."
 ```
+
+(`tool-candidates.json` holds the full pool + keep/drop reasons for the dropped
+ones — e.g. `mobsf: keep:false, reason: heavy GUI/server tool, not single-shot
+CLI the agent can template`.)
 
 - `engine` is documentation only — **everything runs via `docker exec` in the
   one extended container** (kali / cbb-script / extra coexist).
@@ -240,7 +290,9 @@ through raw `shell=True`. The container isolates execution from the host.
 
 ## 8. Tool cards → C (`tool_cards.py`)
 
-For each registry tool, emit `amaterasu/arsenal/tool-cards/<name>.md`:
+For each **kept** registry tool, emit `amaterasu/arsenal/tool-cards/<name>.md`
+carrying the curated usage context (so `rag_search` returns not just the tool
+name but *when/why/whether* to use it):
 
 ```yaml
 ---
@@ -253,9 +305,15 @@ impact_tier: 2
 tags: []
 ---
 
-nuclei — fast CVE/template vulnerability scanner. Use after recon to flag known
-CVEs and misconfigurations on in-scope hosts. Invoke: `nuclei -u <target>
--severity critical,high`.
+nuclei — fast CVE/template vulnerability scanner.
+
+**When to use:** after recon, to flag known CVEs / misconfigs on a live in-scope
+host or URL list.
+**What for:** template-based detection of known-vuln signatures → leads to
+context-applicable CVEs.
+**Avoid when:** not for novel/business-logic bugs (templates only catch known
+patterns).
+**Invoke:** `nuclei -u <target> -severity critical,high`.
 ```
 
 Indexed into C via a new `source="tool"` branch (mirrors the A2 `arsenal`
@@ -281,9 +339,14 @@ python3 -m amaterasu.rag.build ingest                            # index tool ca
 
 ## 10. Testing (TDD)
 
+- **`test_candidates`** — the `external_arsenal.sh` parser extracts
+  `tool|category|install-hint|url` rows into candidate entries; cbb runners +
+  `scripts/` are added; output shape matches `tool-candidates.json`.
 - **`test_registry`** — `tools.yaml` parses; required fields present; `safety ∈
   {passive, active, exploit}`; `invoke` has a `{target}` placeholder when
-  `target_arg` is set.
+  `target_arg` is set; **every kept tool has non-empty `when_to_use`, `what_for`,
+  and `avoid_when`** (the curation contract — a tool with no usage context fails
+  the test).
 - **`test_runner`** —
   - out-of-scope target → `scope_ok=False`, `ran=False`, exit 126, `exec_fn`
     never called (fake records zero calls);
