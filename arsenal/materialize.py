@@ -1,7 +1,17 @@
 """Materialize manifest capabilities into a unified skill corpus."""
 from __future__ import annotations
 
+import json
 import re
+import shutil
+from pathlib import Path
+
+from amaterasu.arsenal.config import MANIFEST, RAW_INVENTORY, SKILLS_DIR
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None
 
 _FM_RE = re.compile(r"^---\n.*?\n---\n(.*)$", re.S)
 
@@ -73,24 +83,16 @@ def render_source(cap: dict, member_id: str, body: str) -> str:
     return "\n".join(front) + body.rstrip() + "\n"
 
 
-import json
-import shutil
-from pathlib import Path
-
-from amaterasu.arsenal.config import MANIFEST, RAW_INVENTORY, SKILLS_DIR
-
-try:
-    import yaml
-except ImportError:  # pragma: no cover
-    yaml = None
-
-
 def _resolve_body(member_id: str, inventory: dict) -> tuple[str | None, dict | None]:
+    # A '#section' anchor (e.g. bughunter/hunt-rce#cmd-injection) is intentionally
+    # coalesced to its base doc via base_id — we materialize the whole source, not
+    # a sub-section. So two capabilities sharing a base (rce-injection /
+    # command-injection) carry the same body under distinct doc_ids + impact tiers.
     entry = inventory.get(base_id(member_id))
     if not entry:
         return None, None
     path = Path(entry["path"])
-    if not path.exists():
+    if not path.exists() or path.is_dir():
         return None, entry
     return extract_body(path.read_text(encoding="utf-8", errors="replace")), entry
 
