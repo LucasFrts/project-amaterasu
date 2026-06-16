@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 import yaml
@@ -76,13 +77,26 @@ def _iter_corpus(limit: int | None):
                 return
 
 
+def _skip(path: Path, exc: Exception) -> None:
+    """Report a doc skipped due to a malformed/incomplete frontmatter."""
+    print(f"skip {path}: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+
 def ingest_corpus(embedder, store, limit: int | None = None,
                   writeback: bool = True) -> int:
-    """Full pipeline. Returns number of chunks upserted."""
+    """Full pipeline. Returns number of chunks upserted.
+
+    One malformed doc (bad/missing frontmatter) is skipped with a warning so a
+    single bad file in the corpus never aborts the whole build.
+    """
     total = 0
     for path, source in _iter_corpus(limit):
-        fm, body = parse_md(path.read_text(encoding="utf-8"))
-        chunks = build_chunks(fm, body, source)
+        try:
+            fm, body = parse_md(path.read_text(encoding="utf-8"))
+            chunks = build_chunks(fm, body, source)
+        except (ValueError, KeyError) as exc:
+            _skip(path, exc)
+            continue
         if not chunks:
             continue
         vectors = embedder.encode([c.text for c in chunks])
@@ -94,13 +108,20 @@ def ingest_corpus(embedder, store, limit: int | None = None,
 
 
 def tag_only(limit: int | None = None) -> int:
-    """Re-run the tagger and write tags back to frontmatter. No embedding."""
+    """Re-run the tagger and write tags back to frontmatter. No embedding.
+
+    Malformed docs are skipped with a warning (see ingest_corpus).
+    """
     count = 0
     for path, source in _iter_corpus(limit):
-        fm, body = parse_md(path.read_text(encoding="utf-8"))
-        meta = meta_from_frontmatter(fm, source)
-        classes, _ = tag_document(
-            meta["title"], body, meta["severity"], meta["cvss"], meta["impact_vector"])
+        try:
+            fm, body = parse_md(path.read_text(encoding="utf-8"))
+            meta = meta_from_frontmatter(fm, source)
+            classes, _ = tag_document(
+                meta["title"], body, meta["severity"], meta["cvss"], meta["impact_vector"])
+        except (ValueError, KeyError) as exc:
+            _skip(path, exc)
+            continue
         write_tags(path, classes)
         count += 1
     return count

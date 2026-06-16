@@ -1,4 +1,8 @@
-from amaterasu.rag.ingest import parse_md, meta_from_frontmatter, build_chunks, write_tags
+from amaterasu.rag.ingest import (
+    parse_md, meta_from_frontmatter, build_chunks, write_tags,
+    ingest_corpus, tag_only,
+)
+from amaterasu.rag import ingest as ingest_mod
 
 WS_DOC = '''---
 cve_id: CVE-2025-6254
@@ -88,3 +92,48 @@ def test_write_tags_replaces_only_frontmatter_line(tmp_path):
     assert text.count("tags:") == 1       # body untouched
     # body content preserved
     assert "server-side request forgery details" in text
+
+
+class _FakeEmbedder:
+    def encode(self, texts):
+        return [[0.0, 0.0, 1.0] for _ in texts]
+
+
+class _FakeStore:
+    def __init__(self):
+        self.upserted = 0
+
+    def upsert(self, chunks, vectors):
+        self.upserted += len(chunks)
+
+
+def test_ingest_corpus_skips_malformed_doc(tmp_path, monkeypatch, capsys):
+    # one good watchstack doc + one doc with no frontmatter at all
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "good.md").write_text(WS_DOC)
+    (ws / "bad.md").write_text("no frontmatter here, just text")
+    monkeypatch.setattr(ingest_mod, "WS_POSTS", ws)
+    monkeypatch.setattr(ingest_mod, "BBD_POSTS", tmp_path / "missing")
+
+    store = _FakeStore()
+    total = ingest_corpus(_FakeEmbedder(), store, writeback=False)
+
+    assert total > 0                       # good doc ingested
+    assert store.upserted == total
+    assert "skip" in capsys.readouterr().err  # bad doc reported, run not aborted
+
+
+def test_tag_only_skips_doc_missing_required_key(tmp_path, monkeypatch, capsys):
+    # frontmatter present but missing bbd_id -> KeyError in meta_from_frontmatter
+    bbd = tmp_path / "bbd"
+    bbd.mkdir()
+    (bbd / "good.md").write_text(BBD_DOC)
+    (bbd / "bad.md").write_text("---\ntitle: \"x\"\n---\n\nbody")
+    monkeypatch.setattr(ingest_mod, "BBD_POSTS", bbd)
+    monkeypatch.setattr(ingest_mod, "WS_POSTS", tmp_path / "missing")
+
+    count = tag_only()
+
+    assert count == 1                      # only the good doc tagged
+    assert "skip" in capsys.readouterr().err
