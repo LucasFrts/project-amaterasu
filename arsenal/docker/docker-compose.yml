@@ -1,0 +1,19 @@
+services:
+  amaterasu-arsenal:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        WITH_METASPLOIT: "true"
+    image: amaterasu-arsenal:latest
+    container_name: amaterasu-arsenal
+    hostname: amaterasu-arsenal
+    stdin_open: true
+    tty: true
+    network_mode: host
+    cap_add:
+      - NET_RAW       # masscan / naabu SYN scan
+      - NET_ADMIN     # interface manipulation
+    volumes:
+      - ${BUG_BOUNTY_DIR:-/home/lucas/projects/bug-bounty}:/workspace
+    command: sleep infinity
