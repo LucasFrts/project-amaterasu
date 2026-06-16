@@ -540,6 +540,12 @@ def _default_scope_check(target: str, scope_file) -> bool:
     return _load_scope_checker_cls()(domains).is_in_scope(target)
 
 
+def scope_check_from_patterns(patterns: list[str]):
+    """Build an ad-hoc 2-arg scope_check from explicit --allow patterns."""
+    checker = _load_scope_checker_cls()([p.strip() for p in patterns if p.strip()])
+    return lambda target, _scope_file=None: checker.is_in_scope(target)
+
+
 def _default_exec(parts: list[str]) -> tuple[int, str, str]:
     full = ["docker", "exec", CONTAINER] + parts
     p = subprocess.run(full, capture_output=True, text=True)
@@ -575,10 +581,20 @@ def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
 
 # --- container lifecycle + CLI ---
 
-def ensure_container() -> bool:
+def _container_running() -> bool:
     q = subprocess.run(["docker", "ps", "--filter", f"name={CONTAINER}",
                         "--format", "{{.Names}}"], capture_output=True, text=True)
-    return CONTAINER in q.stdout
+    return CONTAINER in q.stdout.split()
+
+
+def ensure_container() -> bool:
+    """Bring the amaterasu-arsenal container up (via the A3 compose) if down."""
+    if _container_running():
+        return True
+    compose = "amaterasu/arsenal/docker/docker-compose.yml"
+    subprocess.run(["docker", "compose", "-f", compose, "up", "-d"],
+                   capture_output=True, text=True)
+    return _container_running()
 
 
 def doctor() -> int:
@@ -606,7 +622,8 @@ def main(argv: list[str] | None = None) -> int:
     pr = sub.add_parser("run")
     pr.add_argument("tool")
     pr.add_argument("--target", default=None)
-    pr.add_argument("--scope", default=None)
+    pr.add_argument("--scope", default=None, help="program dir / file with scope patterns")
+    pr.add_argument("--allow", default=None, help="ad-hoc comma-separated scope patterns")
     pr.add_argument("--confirm", action="store_true")
     pr.add_argument("args", nargs="*")
     a = p.parse_args(argv)
@@ -618,7 +635,12 @@ def main(argv: list[str] | None = None) -> int:
     if a.command == "doctor":
         return doctor()
     if a.command == "run":
-        res = run_tool(a.tool, a.target, a.args, scope_file=a.scope, confirm=a.confirm)
+        sc = scope_check_from_patterns(a.allow.split(",")) if a.allow else None
+        if not ensure_container():
+            print(f"container {CONTAINER} not available — see amaterasu/arsenal/docker/")
+            return 1
+        res = run_tool(a.tool, a.target, a.args, scope_file=a.scope,
+                       confirm=a.confirm, scope_check=sc)
         print(f"[{res.exit_code}] ran={res.ran} scope_ok={res.scope_ok}  {res.command}")
         if res.stdout:
             print(res.stdout)
@@ -666,7 +688,7 @@ git commit -m "feat(a3): scope-safe runner (scope+confirm gates, docker exec, CL
 Create `amaterasu/arsenal/tests/test_tool_cards.py`:
 
 ```python
-from amaterasu.arsenal.tool_cards import render_card, TIER_BY_SAFETY
+from amaterasu.arsenal.tool_cards import render_card, card_tier
 
 TOOL = {
     "name": "nuclei", "category": "vuln-scan", "safety": "passive",
@@ -682,17 +704,25 @@ def test_render_card_frontmatter_and_context():
     assert out.startswith("---\n")
     assert "name: nuclei" in out
     assert "doc_id: tool-nuclei" in out
-    assert "impact_tier: 2" in out                 # passive -> tier 2
+    assert "impact_tier: 2" in out                 # scanner -> tier 2
     assert "safety: passive" in out
     assert "**When to use:**" in out
     assert "after recon to flag known CVEs" in out
     assert "**Avoid when:**" in out
 
 
+def test_card_tier_by_role():
+    # spec §12: exploit -> 0, scanner -> 2, recon -> 3
+    assert card_tier({"safety": "exploit", "category": "exploit"}) == 0
+    assert card_tier({"safety": "passive", "category": "vuln-scan"}) == 2
+    assert card_tier({"safety": "active", "category": "sqli"}) == 2
+    assert card_tier({"safety": "passive", "category": "recon"}) == 3
+    assert card_tier({"safety": "passive", "category": "osint"}) == 3
+
+
 def test_exploit_tool_is_tier0():
-    out = render_card(dict(TOOL, name="msf", safety="exploit"))
+    out = render_card(dict(TOOL, name="msf", category="exploit", safety="exploit"))
     assert "impact_tier: 0" in out
-    assert TIER_BY_SAFETY["exploit"] == 0
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -711,12 +741,22 @@ from __future__ import annotations
 from amaterasu.arsenal.config import TOOL_CARDS_DIR
 from amaterasu.arsenal.registry import load_registry
 
-TIER_BY_SAFETY = {"exploit": 0, "active": 2, "passive": 2}
+# Recon/discovery roles rank lower than scanners; exploit ranks highest (tier 0).
+_RECON_CATS = {"recon", "probe", "crawl", "osint", "param", "filter", "scope", "js"}
+
+
+def card_tier(tool: dict) -> int:
+    """Impact tier for rag_search ranking (spec §12): exploit 0, scanner 2, recon 3."""
+    if tool.get("safety") == "exploit":
+        return 0
+    if tool.get("category", "") in _RECON_CATS:
+        return 3
+    return 2
 
 
 def render_card(tool: dict) -> str:
     name = tool["name"]
-    tier = TIER_BY_SAFETY.get(tool.get("safety", "passive"), 2)
+    tier = card_tier(tool)
     front = [
         "---",
         f"name: {name}",
@@ -851,6 +891,7 @@ git commit -m "feat(a3): tool cards rendered + indexed into C as 'tool' source"
 
 **Files:**
 - Create: `amaterasu/arsenal/docker/Dockerfile`
+- Create: `amaterasu/arsenal/docker/docker-compose.yml`
 - Create: `amaterasu/arsenal/RUNNER.md`
 - Test: full suites + opt-in live smoke
 
@@ -882,6 +923,34 @@ RUN if [ "$WITH_METASPLOIT" = "true" ]; then \
     fi
 ```
 
+- [ ] **Step 2b: Write the compose helper `amaterasu/arsenal/docker/docker-compose.yml`**
+
+This is what `runner.ensure_container()` brings up — it mounts the workspace (so
+the cbb-script tools at `/workspace/claude-bug-bounty/tools/...` resolve), uses
+host network + raw-socket caps (masscan/naabu), and keeps the container alive.
+
+```yaml
+services:
+  amaterasu-arsenal:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        WITH_METASPLOIT: "true"
+    image: amaterasu-arsenal:latest
+    container_name: amaterasu-arsenal
+    hostname: amaterasu-arsenal
+    stdin_open: true
+    tty: true
+    network_mode: host
+    cap_add:
+      - NET_RAW       # masscan / naabu SYN scan
+      - NET_ADMIN     # interface manipulation
+    volumes:
+      - ${BUG_BOUNTY_DIR:-/home/lucas/projects/bug-bounty}:/workspace
+    command: sleep infinity
+```
+
 - [ ] **Step 3: Generate candidates + tool cards, ingest, verify retrieval (live)**
 
 Run:
@@ -900,14 +969,16 @@ count matches the kept set.)
 
 Run (only if Docker + `bugbounty-toolkit:latest` are available; otherwise note SKIPPED):
 ```bash
-docker build -t amaterasu-arsenal:latest amaterasu/arsenal/docker/
-docker run -d --name amaterasu-arsenal --network host amaterasu-arsenal:latest sleep infinity
-python3 -m amaterasu.arsenal.runner doctor
-python3 -m amaterasu.arsenal.runner run subfinder --target example.com --scope <a-program-dir-with-program.txt>
+# build the base first if needed: docker build -t bugbounty-toolkit:latest tooling/bugbounty-docker/
+docker compose -f amaterasu/arsenal/docker/docker-compose.yml up -d   # builds + runs the overlay
+python3 -m amaterasu.arsenal.runner doctor                            # (also calls ensure_container)
+python3 -m amaterasu.arsenal.runner run subfinder --target example.com --allow "example.com,*.example.com"
+python3 -m amaterasu.arsenal.runner run subfinder --target evil.com   --allow "example.com,*.example.com"
 ```
-Expected: `doctor` reports container UP + any missing tools; an in-scope
-subfinder run returns subdomains; an out-of-scope target returns exit 126 without
-executing. If Docker is unavailable, report DONE_WITH_CONCERNS noting the smoke
+Expected: `doctor` reports container UP + any missing tools; the in-scope
+subfinder run executes (the `/workspace` mount makes the cbb scripts resolvable);
+the out-of-scope `evil.com` run returns exit 126 (`scope_ok=False`) **without
+executing**. If Docker is unavailable, report DONE_WITH_CONCERNS noting the smoke
 was skipped (unit tests already cover the gate logic with fakes).
 
 - [ ] **Step 5: Write `amaterasu/arsenal/RUNNER.md`**
@@ -920,12 +991,15 @@ Create `amaterasu/arsenal/RUNNER.md`:
 Runs the curated offensive arsenal inside an extended Kali container, behind a
 deterministic scope gate.
 
-## Build the image
+## Build + run the image
 
     # 1) base (once), from tooling/bugbounty-docker:
     docker build -t bugbounty-toolkit:latest tooling/bugbounty-docker/
-    # 2) amaterasu overlay (adds XSStrike + Metasploit):
-    docker build -t amaterasu-arsenal:latest amaterasu/arsenal/docker/
+    # 2) amaterasu overlay (XSStrike + Metasploit) + run with /workspace mount + caps:
+    docker compose -f amaterasu/arsenal/docker/docker-compose.yml up -d
+
+`runner doctor` / `runner run` call `ensure_container()` which brings this up
+automatically if it's down.
 
 ## Registry
 
@@ -959,9 +1033,9 @@ Out of scope (A4): browser-use, Burp/Caido/HackerOne MCP clients, bughunter/engi
 - [ ] **Step 6: Commit**
 
 ```bash
-git add amaterasu/arsenal/docker/Dockerfile amaterasu/arsenal/RUNNER.md \
-        amaterasu/arsenal/tool-cards
-git commit -m "feat(a3): kali overlay image + tool cards + RUNNER.md"
+git add amaterasu/arsenal/docker/Dockerfile amaterasu/arsenal/docker/docker-compose.yml \
+        amaterasu/arsenal/RUNNER.md amaterasu/arsenal/tool-cards
+git commit -m "feat(a3): kali overlay image + compose + tool cards + RUNNER.md"
 ```
 
 ---

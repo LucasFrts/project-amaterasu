@@ -269,8 +269,11 @@ def run_tool(tool_name, target, extra_args, scope_file, confirm=False, *,
    `shell=True` at the boundary.
 5. **`exec_fn`** = real `docker exec amaterasu-arsenal <cmd>`; in tests a fake
    that records the built command and returns canned output.
-6. **Capture** stdout/stderr/exit/duration; for `output ∈ {dir, file}`, list new
-   files under `/workspace`.
+6. **Capture** stdout/stderr/exit/duration. `output_files` is a reserved
+   best-effort field: because the container mounts the repo at `/workspace`, any
+   files a `dir`/`file` tool writes land directly on the host (under the program
+   dir), so the agent (A4) reads them from disk — the runner does not diff the
+   filesystem (avoids a second `docker exec` per run).
 
 ### Container lifecycle
 
@@ -381,9 +384,10 @@ python3 -m amaterasu.rag.build ingest                            # index tool ca
 - **Base image dependency.** `amaterasu-arsenal` builds `FROM
   bugbounty-toolkit:latest`; `doctor` reports a clear hint if the base image is
   missing (build `tooling/bugbounty-docker` first).
-- **Scope source.** The runner takes `--scope <program-dir>` and reads the
-  program's scope (`program.txt` / `00-scope.md`) for the cbb matcher; an
-  explicit `--allow <pattern>` is supported for ad-hoc checks.
+- **Scope source.** The runner takes `--scope <program-dir-or-file>` and reads
+  the machine-readable `program.txt` (one pattern per line) for the cbb matcher
+  (fail-closed: no patterns → denied). `00-scope.md` is human-readable and is not
+  auto-parsed; `--allow <comma-separated patterns>` is the ad-hoc escape hatch.
 - **Metasploit weight.** Default ON per decision; `--build-arg
   WITH_METASPLOIT=false` produces a lean image. Exploit modules are
   `safety: exploit` + `requires_confirmation`, so they never fire on scope alone.
