@@ -69,15 +69,47 @@ def _record_from_dict(d: dict) -> CveRecord:
 
 
 def run_index(limit: int | None = None, out_dir: Path | None = None) -> None:
+    import httpx as _httpx
+    from amaterasu.tools.watchstack_scraper.fetch_index import (
+        _build_client, parse_listing, total_pages, matches,
+    )
+    from amaterasu.tools.watchstack_scraper.parse_card import split_cards
+
     kb_dir = out_dir or config.KB_DIR
     manifest = Manifest(kb_dir / "_index.json", kb_dir / "_failures.jsonl")
     print("Scanning watchstack listing...")
-    recs = fetch_index(limit=limit,
-                       on_page=lambda p, n: print(f"  page {p}: {n} matched"))
-    for rec in recs:
-        manifest.upsert_index(rec)
-    manifest.save()
-    print(f"Indexed {len(recs)} CRITICAL/HIGH 2024-2026 CVEs -> {manifest.index_path}")
+
+    total_matched = 0
+    with _build_client() as client:
+        first = client.get(config.LISTING_PATH, params={"page": 1, "q": "", "ai": "false"})
+        first.raise_for_status()
+        last = total_pages(first.text) or config.MAX_PAGE_SAFETY
+        last = min(last, config.MAX_PAGE_SAFETY)
+        if limit is not None:
+            last = min(last, limit)
+
+        def ingest_and_save(html: str, page: int) -> int:
+            count = 0
+            for rec in parse_listing(html):
+                if matches(rec):
+                    manifest.upsert_index(rec)
+                    count += 1
+            manifest.save()  # incremental save — Ctrl-C safe
+            return count
+
+        total_matched += ingest_and_save(first.text, 1)
+        print(f"  page 1: {total_matched} matched")
+
+        for page in range(2, last + 1):
+            resp = client.get(config.LISTING_PATH,
+                              params={"page": page, "q": "", "ai": "false"})
+            resp.raise_for_status()
+            if not split_cards(resp.text):
+                break
+            total_matched += ingest_and_save(resp.text, page)
+            print(f"  page {page}: {total_matched} matched")
+
+    print(f"Indexed {total_matched} CRITICAL/HIGH 2024-2026 CVEs -> {manifest.index_path}")
 
 
 def run_enrich(limit: int | None = None, concurrency: int = config.CONCURRENCY,
