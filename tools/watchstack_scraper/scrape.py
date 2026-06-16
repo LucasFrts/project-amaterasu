@@ -101,9 +101,20 @@ def run_index(limit: int | None = None, out_dir: Path | None = None) -> None:
         print(f"  page 1: {total_matched} matched")
 
         for page in range(2, last + 1):
-            resp = client.get(config.LISTING_PATH,
-                              params={"page": page, "q": "", "ai": "false"})
-            resp.raise_for_status()
+            delay = 1.0
+            for attempt in range(5):
+                resp = client.get(config.LISTING_PATH,
+                                  params={"page": page, "q": "", "ai": "false"})
+                if resp.status_code == 429:
+                    print(f"  page {page}: 429 rate-limited, sleeping {delay:.0f}s")
+                    time.sleep(delay)
+                    delay = min(delay * 2, 60)
+                    continue
+                resp.raise_for_status()
+                break
+            else:
+                print(f"  page {page}: gave up after 5 retries, stopping")
+                break
             if not split_cards(resp.text):
                 break
             total_matched += ingest_and_save(resp.text, page)
