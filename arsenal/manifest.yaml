@@ -1,0 +1,682 @@
+# amaterasu arsenal manifest — curated capability decisions (sub-project A1).
+# decision: adopt | merge | rewrite | drop. Selection is impact-first
+# (firepower + agility): bughunter hunt-* are the deepest web-vuln sources
+# (report-count-backed), cbb brings tooling/agents/scope-safety, bug-reaper
+# brings triage/platform discipline, claude-red brings breadth. Out-of-web-
+# target-surface material (wireless/RF, IoT, internal AD, C2/implants, binary
+# pwn exploit-dev) is dropped with rationale. Members list every raw asset in
+# the cluster (provenance). Reviewed/overridable by the user.
+capabilities:
+
+  # ===================== WEB VULN HUNTING =====================
+  - id: ssrf-hunting
+    vuln_class: ssrf
+    category: web
+    impact_tier: 1
+    members: [bughunter/hunt-ssrf, claude-red/ssrf, bug-reaper/ssrf]
+    decision: merge
+    canonical: bughunter/hunt-ssrf
+    merge_from: [bug-reaper/ssrf]
+    rationale: "bughunter deepest (cloud-metadata, 15 reports); fold bug-reaper high-value targets."
+    target: amaterasu/arsenal/skills/ssrf-hunting
+
+  - id: xss-hunting
+    vuln_class: xss
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-xss, bughunter/hunt-dom, claude-red/xss, bug-reaper/xss]
+    decision: merge
+    canonical: bughunter/hunt-xss
+    merge_from: [bughunter/hunt-dom]
+    rationale: "hunt-xss (174 reports) canonical; fold hunt-dom client-side coverage."
+    target: amaterasu/arsenal/skills/xss-hunting
+
+  - id: web-cache-poisoning
+    vuln_class: xss
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-cache-poison]
+    decision: adopt
+    canonical: bughunter/hunt-cache-poison
+    rationale: "Only dedicated cache-poisoning source; distinct from XSS."
+    target: amaterasu/arsenal/skills/web-cache-poisoning
+
+  - id: sqli-hunting
+    vuln_class: sqli
+    category: web
+    impact_tier: 1
+    members: [bughunter/hunt-sqli, claude-red/offensive-sqli, bug-reaper/sqli]
+    decision: merge
+    canonical: bughunter/hunt-sqli
+    merge_from: [bug-reaper/sqli]
+    rationale: "bughunter report-backed; fold bug-reaper type taxonomy."
+    target: amaterasu/arsenal/skills/sqli-hunting
+
+  - id: nosqli-hunting
+    vuln_class: sqli
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-nosqli, bug-reaper/nosqli]
+    decision: merge
+    canonical: bughunter/hunt-nosqli
+    merge_from: [bug-reaper/nosqli]
+    rationale: "bughunter has operator-injection payloads; fold bug-reaper notes."
+    target: amaterasu/arsenal/skills/nosqli-hunting
+
+  - id: idor-hunting
+    vuln_class: idor
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-idor, claude-red/idor, bug-reaper/idor]
+    decision: merge
+    canonical: bughunter/hunt-idor
+    merge_from: [bug-reaper/idor]
+    rationale: "hunt-idor (26 reports) deepest; fold bug-reaper hunt-types."
+    target: amaterasu/arsenal/skills/idor-hunting
+
+  - id: ssti-hunting
+    vuln_class: ssti
+    category: web
+    impact_tier: 1
+    members: [bughunter/hunt-ssti, claude-red/ssti, bug-reaper/ssti]
+    decision: merge
+    canonical: bughunter/hunt-ssti
+    merge_from: [claude-red/ssti]
+    rationale: "bughunter multi-engine→RCE; fold claude-red engine-id checklist."
+    target: amaterasu/arsenal/skills/ssti-hunting
+
+  - id: lfi-path-traversal
+    vuln_class: lfi
+    category: web
+    impact_tier: 1
+    members: [bughunter/hunt-lfi, bug-reaper/lfi]
+    decision: merge
+    canonical: bughunter/hunt-lfi
+    merge_from: [bug-reaper/lfi]
+    rationale: "hunt-lfi covers filter-chain→RCE; fold bug-reaper types."
+    target: amaterasu/arsenal/skills/lfi-path-traversal
+
+  - id: xxe-hunting
+    vuln_class: xxe
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-xxe, claude-red/xxe, bug-reaper/xxe]
+    decision: merge
+    canonical: bughunter/hunt-xxe
+    merge_from: [claude-red/xxe]
+    rationale: "bughunter SVG/OOB coverage; fold claude-red blind-XXE checklist."
+    target: amaterasu/arsenal/skills/xxe-hunting
+
+  - id: rce-injection
+    vuln_class: rce
+    category: web
+    impact_tier: 0
+    members: [bughunter/hunt-rce, claude-red/rce, bug-reaper/rce]
+    decision: merge
+    canonical: bughunter/hunt-rce
+    merge_from: [claude-red/rce, bug-reaper/rce]
+    rationale: "hunt-rce (67 reports) canonical; fold claude-red cmd-injection + bug-reaper vectors. Top impact."
+    target: amaterasu/arsenal/skills/rce-injection
+
+  - id: command-injection
+    vuln_class: command-injection
+    category: web
+    impact_tier: 0
+    members: [bughunter/hunt-rce#cmd-injection, claude-red/rce#cmd-injection]
+    decision: merge
+    canonical: bughunter/hunt-rce#cmd-injection
+    merge_from: [claude-red/rce#cmd-injection]
+    rationale: "OS-command-injection slice of the RCE sources (shared with rce-injection via #section); first-class for impact tracking."
+    target: amaterasu/arsenal/skills/command-injection
+
+  - id: deserialization
+    vuln_class: deserialization
+    category: web
+    impact_tier: 0
+    members: [bughunter/hunt-deserialization, claude-red/insecure-deserialization]
+    decision: merge
+    canonical: bughunter/hunt-deserialization
+    merge_from: [claude-red/insecure-deserialization]
+    rationale: "bughunter gadget-chain tooling (ysoserial/phpggc); fold claude-red sink-id."
+    target: amaterasu/arsenal/skills/deserialization
+
+  - id: file-upload
+    vuln_class: rce
+    category: web
+    impact_tier: 1
+    members: [bughunter/hunt-file-upload, claude-red/file-upload]
+    decision: merge
+    canonical: bughunter/hunt-file-upload
+    merge_from: [claude-red/file-upload]
+    rationale: "bughunter webshell→RCE/SVG-XSS/XXE chains; fold claude-red bypass list."
+    target: amaterasu/arsenal/skills/file-upload
+
+  - id: csrf
+    vuln_class: csrf
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-csrf, bug-reaper/csrf]
+    decision: merge
+    canonical: bughunter/hunt-csrf
+    merge_from: [bug-reaper/csrf]
+    rationale: "bughunter 15-report patterns; fold bug-reaper distinction notes."
+    target: amaterasu/arsenal/skills/csrf
+
+  - id: cors-misconfig
+    vuln_class: ssrf
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-cors, bug-reaper/cors]
+    decision: merge
+    canonical: bughunter/hunt-cors
+    merge_from: [bug-reaper/cors]
+    rationale: "bughunter origin-reflection patterns; fold bug-reaper CORS primer."
+    target: amaterasu/arsenal/skills/cors-misconfig
+
+  - id: open-redirect
+    vuln_class: open-redirect
+    category: web
+    impact_tier: 3
+    members: [bughunter/hunt-open-redirect, claude-red/open-redirect, bug-reaper/open-redirect]
+    decision: merge
+    canonical: bughunter/hunt-open-redirect
+    merge_from: [bug-reaper/open-redirect]
+    rationale: "bughunter chains redirect→OAuth-token-theft→ATO; fold bug-reaper basics."
+    target: amaterasu/arsenal/skills/open-redirect
+
+  - id: request-smuggling
+    vuln_class: auth-bypass
+    category: web
+    impact_tier: 1
+    members: [bughunter/hunt-http-smuggling, claude-red/request-smuggling, bug-reaper/http-smuggling]
+    decision: merge
+    canonical: bughunter/hunt-http-smuggling
+    merge_from: [claude-red/request-smuggling, bug-reaper/http-smuggling]
+    rationale: "bughunter CL.TE/H2 variants; fold claude-red + bug-reaper detection."
+    target: amaterasu/arsenal/skills/request-smuggling
+
+  - id: prototype-pollution
+    vuln_class: rce
+    category: web
+    impact_tier: 1
+    members: [bug-reaper/prototype-pollution]
+    decision: adopt
+    canonical: bug-reaper/prototype-pollution
+    rationale: "Class reference; node-specific PP→RCE lives in framework-specific-hunting."
+    target: amaterasu/arsenal/skills/prototype-pollution
+
+  - id: host-header-injection
+    vuln_class: auth-bypass
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-host-header]
+    decision: adopt
+    canonical: bughunter/hunt-host-header
+    rationale: "Password-reset poisoning→ATO + cache poisoning; sole source."
+    target: amaterasu/arsenal/skills/host-header-injection
+
+  - id: graphql-security
+    vuln_class: idor
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-graphql, claude-red/graphql-security, bug-reaper/api-graphql]
+    decision: merge
+    canonical: bughunter/hunt-graphql
+    merge_from: [claude-red/graphql-security, bug-reaper/api-graphql]
+    rationale: "bughunter report-backed IDOR/injection; fold introspection/batching + REST-API notes."
+    target: amaterasu/arsenal/skills/graphql-security
+
+  - id: websocket-hunting
+    vuln_class: csrf
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-websocket]
+    decision: adopt
+    canonical: bughunter/hunt-websocket
+    rationale: "CSWSH + origin-validation; sole source."
+    target: amaterasu/arsenal/skills/websocket-hunting
+
+  - id: parameter-pollution
+    vuln_class: null
+    category: web
+    impact_tier: 3
+    members: [claude-red/parameter-pollution]
+    decision: adopt
+    canonical: claude-red/parameter-pollution
+    rationale: "HPP checklist; no overlapping source."
+    target: amaterasu/arsenal/skills/parameter-pollution
+
+  - id: payloads-waf-bypass
+    vuln_class: null
+    category: web
+    impact_tier: 2
+    members: [bughunter/security-arsenal, cbb/security-arsenal, claude-red/waf-bypass, cbb/bypass-403]
+    decision: merge
+    canonical: bughunter/security-arsenal
+    merge_from: [claude-red/waf-bypass, cbb/bypass-403]
+    rationale: "Unified payload/bypass library + 403 tricks; bughunter arsenal canonical."
+    target: amaterasu/arsenal/skills/payloads-waf-bypass
+
+  # ===================== AUTH / ACCESS / LOGIC =====================
+  - id: account-takeover
+    vuln_class: account-takeover
+    category: auth
+    impact_tier: 1
+    members: [bughunter/hunt-ato, bughunter/hunt-session, bughunter/hunt-brute-force]
+    decision: merge
+    canonical: bughunter/hunt-ato
+    merge_from: [bughunter/hunt-session, bughunter/hunt-brute-force]
+    rationale: "9-path ATO taxonomy canonical; fold session + rate-limit/brute-force."
+    target: amaterasu/arsenal/skills/account-takeover
+
+  - id: auth-bypass
+    vuln_class: auth-bypass
+    category: auth
+    impact_tier: 1
+    members: [bughunter/hunt-auth-bypass, bug-reaper/auth-bypass]
+    decision: merge
+    canonical: bughunter/hunt-auth-bypass
+    merge_from: [bug-reaper/auth-bypass]
+    rationale: "bughunter 12-report patterns; fold bug-reaper attack-surface coverage."
+    target: amaterasu/arsenal/skills/auth-bypass
+
+  - id: mfa-bypass
+    vuln_class: auth-bypass
+    category: auth
+    impact_tier: 1
+    members: [bughunter/hunt-mfa-bypass]
+    decision: adopt
+    canonical: bughunter/hunt-mfa-bypass
+    rationale: "7-pattern MFA/2FA bypass; sole source."
+    target: amaterasu/arsenal/skills/mfa-bypass
+
+  - id: oauth-saml-sso
+    vuln_class: auth-bypass
+    category: auth
+    impact_tier: 1
+    members: [bughunter/hunt-oauth, bughunter/hunt-saml, claude-red/oauth-attacks, claude-red/offensive-jwt]
+    decision: merge
+    canonical: bughunter/hunt-oauth
+    merge_from: [bughunter/hunt-saml, claude-red/oauth-attacks, claude-red/offensive-jwt]
+    rationale: "bughunter OAuth (19 reports) canonical; fold SAML XSW + JWT attacks."
+    target: amaterasu/arsenal/skills/oauth-saml-sso
+
+  - id: ldap-injection
+    vuln_class: auth-bypass
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-ldap]
+    decision: adopt
+    canonical: bughunter/hunt-ldap
+    rationale: "LDAP/XPath injection auth-bypass; sole source."
+    target: amaterasu/arsenal/skills/ldap-injection
+
+  - id: business-logic
+    vuln_class: null
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-business-logic, claude-red/offensive-business-logic, bug-reaper/biz-logic, data/logic-audit]
+    decision: merge
+    canonical: bughunter/hunt-business-logic
+    merge_from: [claude-red/offensive-business-logic, bug-reaper/biz-logic, data/logic-audit]
+    rationale: "bughunter 12-report patterns; fold claude-red checklist + bug-reaper + local logic methodology."
+    target: amaterasu/arsenal/skills/business-logic
+
+  - id: race-condition
+    vuln_class: race-condition
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-race-condition, claude-red/race-condition, claude-red/offensive-toctou]
+    decision: merge
+    canonical: bughunter/hunt-race-condition
+    merge_from: [claude-red/race-condition, claude-red/offensive-toctou]
+    rationale: "bughunter report-backed; fold claude-red Turbo-Intruder + TOCTOU technique."
+    target: amaterasu/arsenal/skills/race-condition
+
+  # ===================== TECH-STACK SPECIFIC =====================
+  - id: framework-specific-hunting
+    vuln_class: rce
+    category: web
+    impact_tier: 1
+    members: [bughunter/hunt-laravel, bughunter/hunt-springboot, bughunter/hunt-nextjs, bughunter/hunt-nodejs, bughunter/hunt-aspnet, bughunter/hunt-grpc, bughunter/hunt-api-misconfig]
+    decision: adopt
+    canonical: bughunter/hunt-api-misconfig
+    merge_from: [bughunter/hunt-laravel, bughunter/hunt-springboot, bughunter/hunt-nextjs, bughunter/hunt-nodejs, bughunter/hunt-aspnet, bughunter/hunt-grpc]
+    rationale: "Per-framework RCE/leak playbooks (Laravel/Spring/Next/Node/ASP.NET/gRPC/API); all bughunter, high-impact, keep all."
+    target: amaterasu/arsenal/skills/framework-specific-hunting
+
+  - id: recon-leak-hunting
+    vuln_class: info-disclosure
+    category: web
+    impact_tier: 2
+    members: [bughunter/hunt-source-leak, bughunter/hunt-tls-network, bughunter/hunt-ntlm-info, bughunter/hunt-misc]
+    decision: merge
+    canonical: bughunter/hunt-source-leak
+    merge_from: [bughunter/hunt-tls-network, bughunter/hunt-ntlm-info, bughunter/hunt-misc]
+    rationale: "Source-map/secret leakage + TLS/DNS + NTLM info-disc + 225-report misc catch-all."
+    target: amaterasu/arsenal/skills/recon-leak-hunting
+
+  # ===================== ENTERPRISE / CLOUD ATTACK =====================
+  - id: enterprise-appliance-attack
+    vuln_class: rce
+    category: infra
+    impact_tier: 0
+    members: [bughunter/enterprise-vpn-attack, bughunter/hunt-sharepoint, bughunter/vmware-vcenter-attack, bughunter/m365-entra-attack, bughunter/okta-attack]
+    decision: adopt
+    canonical: bughunter/enterprise-vpn-attack
+    merge_from: [bughunter/hunt-sharepoint, bughunter/vmware-vcenter-attack, bughunter/m365-entra-attack, bughunter/okta-attack]
+    rationale: "External CVE-chain RCE on VPN/SharePoint/vCenter + Entra/Okta IdP attacks; top-impact, keep all."
+    target: amaterasu/arsenal/skills/enterprise-appliance-attack
+
+  - id: cloud-attack
+    vuln_class: ssrf
+    category: cloud
+    impact_tier: 1
+    members: [bughunter/cloud-iam-deep, bughunter/hunt-cloud-misconfig, bughunter/hunt-cicd, bughunter/hunt-k8s, claude-red/offensive-cloud, cbb/cloud-recon, data/cloud-audit]
+    decision: merge
+    canonical: bughunter/cloud-iam-deep
+    merge_from: [bughunter/hunt-cloud-misconfig, bughunter/hunt-cicd, bughunter/hunt-k8s, cbb/cloud-recon, data/cloud-audit]
+    rationale: "External cloud IAM/misconfig/CICD/k8s attack + cbb cloud-recon tooling + local methodology."
+    target: amaterasu/arsenal/skills/cloud-attack
+
+  # ===================== RECON =====================
+  - id: web-recon-pipeline
+    vuln_class: null
+    category: recon
+    impact_tier: 2
+    members: [bughunter/web2-recon, cbb/web2-recon, bughunter/recon, cbb/recon, scripts/recon_pipeline, scripts/wide_scope_recon, cbb/recon-agent, bughunter/bb-local-toolkit, bughunter/bug-bounty, cbb/bug-bounty, data/recon-deep]
+    decision: merge
+    canonical: bughunter/web2-recon
+    merge_from: [cbb/recon, scripts/recon_pipeline, scripts/wide_scope_recon, cbb/recon-agent, data/recon-deep]
+    rationale: "Unify the duplicate recon pipelines/workflows + scripts + recon agent under one canonical."
+    target: amaterasu/arsenal/skills/web-recon-pipeline
+
+  - id: subdomain-takeover
+    vuln_class: null
+    category: recon
+    impact_tier: 2
+    members: [bughunter/hunt-subdomain, bug-reaper/subdomain-takeover, cbb/takeover, scripts/subdomain_monitor]
+    decision: merge
+    canonical: bughunter/hunt-subdomain
+    merge_from: [bug-reaper/subdomain-takeover, cbb/takeover, scripts/subdomain_monitor]
+    rationale: "bughunter provider fingerprints; fold cbb takeover scanner + monitor script + bug-reaper primer."
+    target: amaterasu/arsenal/skills/subdomain-takeover
+
+  - id: osint
+    vuln_class: null
+    category: osint
+    impact_tier: 3
+    members: [bughunter/offensive-osint, bughunter/osint-methodology, claude-red/offensive-osint, claude-red/osint-methodology, cbb/osint-employees]
+    decision: merge
+    canonical: bughunter/offensive-osint
+    merge_from: [bughunter/osint-methodology, claude-red/offensive-osint, claude-red/osint-methodology, cbb/osint-employees]
+    rationale: "bughunter operational probes canonical; fold methodologies + employee-enum tooling."
+    target: amaterasu/arsenal/skills/osint
+
+  - id: supply-chain-recon
+    vuln_class: null
+    category: recon
+    impact_tier: 2
+    members: [bughunter/supply-chain-attack-recon]
+    decision: adopt
+    canonical: bughunter/supply-chain-attack-recon
+    rationale: "Package-squatting/dependency-confusion recon; sole source."
+    target: amaterasu/arsenal/skills/supply-chain-recon
+
+  - id: attack-surface-ranking
+    vuln_class: null
+    category: recon
+    impact_tier: 3
+    members: [bughunter/surface, cbb/surface, cbb/recon-ranker]
+    decision: merge
+    canonical: cbb/recon-ranker
+    merge_from: [cbb/surface]
+    rationale: "Memory-informed surface prioritization; agent canonical, surface command folds in."
+    target: amaterasu/arsenal/skills/attack-surface-ranking
+
+  - id: target-intel
+    vuln_class: null
+    category: recon
+    impact_tier: 2
+    members: [bughunter/intel, cbb/intel, cbb/scan-cves, cbb/param-discover, cbb/secrets-hunt, scripts/learn_app]
+    decision: merge
+    canonical: bughunter/intel
+    merge_from: [cbb/scan-cves, cbb/param-discover, cbb/secrets-hunt, scripts/learn_app]
+    rationale: "On-demand CVE/report intel + nuclei sweep + param/secret discovery + app-learning."
+    target: amaterasu/arsenal/skills/target-intel
+
+  # ===================== CREDENTIAL ATTACK =====================
+  - id: credential-attack
+    vuln_class: null
+    category: auth
+    impact_tier: 2
+    members: [cbb/credential-attack, cbb/spray, cbb/wordlist-gen, cbb/breach-check, cbb/credential-hunter, cbb/osint-employees]
+    decision: merge
+    canonical: cbb/credential-attack
+    merge_from: [cbb/spray, cbb/wordlist-gen, cbb/breach-check, cbb/credential-hunter]
+    rationale: "Password-spray methodology + scoped spray/wordlist/breach tooling + pipeline agent."
+    target: amaterasu/arsenal/skills/credential-attack
+
+  # ===================== ORCHESTRATION / WORKFLOW =====================
+  - id: hunt-orchestration
+    vuln_class: null
+    category: utility
+    impact_tier: 3
+    members: [bughunter/autopilot, cbb/autopilot, bughunter/hunt, cbb/hunt, bughunter/hunt-dispatch, bughunter/chain, cbb/chain, cbb/chain-builder, scripts/cluster_hunt, scripts/multi_agent_dispatch]
+    decision: merge
+    canonical: bughunter/autopilot
+    merge_from: [bughunter/hunt, bughunter/hunt-dispatch, bughunter/chain, cbb/chain-builder, scripts/cluster_hunt, scripts/multi_agent_dispatch]
+    rationale: "Autonomous loop + two-track dispatcher + exploit-chain builder + parallel dispatch scripts."
+    target: amaterasu/arsenal/skills/hunt-orchestration
+
+  - id: methodology-mindset
+    vuln_class: null
+    category: utility
+    impact_tier: 3
+    members: [bughunter/bb-methodology, cbb/bb-methodology, bughunter/redteam-mindset, claude-red/fast-checking, data/injection-audit]
+    decision: merge
+    canonical: bughunter/bb-methodology
+    merge_from: [bughunter/redteam-mindset, claude-red/fast-checking, data/injection-audit]
+    rationale: "5-phase workflow + critical-thinking mindset; fold quick-win checklist + injection methodology."
+    target: amaterasu/arsenal/skills/methodology-mindset
+
+  - id: hunt-memory
+    vuln_class: null
+    category: utility
+    impact_tier: 3
+    members: [bughunter/memory-gc, cbb/memory-gc, bughunter/pickup, cbb/pickup, bughunter/remember, cbb/remember]
+    decision: merge
+    canonical: bughunter/memory-gc
+    merge_from: [bughunter/pickup, bughunter/remember]
+    rationale: "JSONL hunt-memory rotation + pickup/remember; dedupe the cbb/bughunter copies."
+    target: amaterasu/arsenal/skills/hunt-memory
+
+  # ===================== VALIDATION / TRIAGE / REPORTING =====================
+  - id: finding-validation
+    vuln_class: null
+    category: reporting
+    impact_tier: 3
+    members: [bughunter/triage-validation, cbb/triage-validation, bughunter/validate, cbb/validate, cbb/validator, bughunter/triage, cbb/triage]
+    decision: merge
+    canonical: bughunter/triage-validation
+    merge_from: [bughunter/validate, cbb/validator, bughunter/triage]
+    rationale: "7-Question Gate + 4-gate checklist; dedupe duplicate copies, keep validator agent."
+    target: amaterasu/arsenal/skills/finding-validation
+
+  - id: evidence-hygiene
+    vuln_class: null
+    category: reporting
+    impact_tier: 3
+    members: [bughunter/evidence-hygiene, bughunter/mid-engagement-ir-detection, data/playwright_agent_guidelines]
+    decision: merge
+    canonical: bughunter/evidence-hygiene
+    merge_from: [bughunter/mid-engagement-ir-detection, data/playwright_agent_guidelines]
+    rationale: "PoC redaction + IR-detection discipline + Playwright evidence-capture guidelines."
+    target: amaterasu/arsenal/skills/evidence-hygiene
+
+  - id: report-writing
+    vuln_class: null
+    category: reporting
+    impact_tier: 3
+    members: [bughunter/report-writing, cbb/report-writing, bughunter/report, cbb/report, cbb/report-writer, bughunter/bugcrowd-reporting, bughunter/redteam-report-template, claude-red/offensive-reporting, data/triage-communication, data/cvss-by-vuln]
+    decision: merge
+    canonical: bughunter/report-writing
+    merge_from: [bughunter/report, cbb/report-writer, bughunter/bugcrowd-reporting, bughunter/redteam-report-template, claude-red/offensive-reporting, data/triage-communication, data/cvss-by-vuln]
+    rationale: "Multi-platform report templates + redteam deliverable + triage comms + CVSS vectors."
+    target: amaterasu/arsenal/skills/report-writing
+
+  - id: platform-knowledge
+    vuln_class: null
+    category: reporting
+    impact_tier: 3
+    members: [bug-reaper/hackerone, bug-reaper/bugcrowd, bug-reaper/intigriti, bug-reaper/yeswehack, data/platforms, data/program-selection]
+    decision: merge
+    canonical: bug-reaper/hackerone
+    merge_from: [bug-reaper/bugcrowd, bug-reaper/intigriti, bug-reaper/yeswehack, data/platforms, data/program-selection]
+    rationale: "Per-platform triage/scoring rules + program-selection strategy."
+    target: amaterasu/arsenal/skills/platform-knowledge
+
+  - id: scope-management
+    vuln_class: null
+    category: utility
+    impact_tier: 3
+    members: [cbb/scope, cbb/scope-aggregate, scripts/scope_parser, scripts/new-program]
+    decision: merge
+    canonical: cbb/scope
+    merge_from: [cbb/scope-aggregate, scripts/scope_parser, scripts/new-program]
+    rationale: "Deterministic scope check + multi-platform aggregation + program scaffolding."
+    target: amaterasu/arsenal/skills/scope-management
+
+  # ===================== WEB3 / AI / MOBILE =====================
+  - id: web3-audit
+    vuln_class: null
+    category: web3
+    impact_tier: 1
+    members: [bughunter/web3-audit, cbb/web3-audit, cbb/web3-auditor, bughunter/meme-coin-audit, cbb/meme-coin-audit, cbb/token-auditor, bughunter/token-scan, cbb/token-scan]
+    decision: merge
+    canonical: bughunter/web3-audit
+    merge_from: [cbb/web3-auditor, bughunter/meme-coin-audit, cbb/token-auditor, bughunter/token-scan]
+    rationale: "Smart-contract DeFi audit + meme-coin/token rug-pull scan; dedupe cbb/bughunter copies."
+    target: amaterasu/arsenal/skills/web3-audit
+
+  - id: ai-llm-hunting
+    vuln_class: null
+    category: ai
+    impact_tier: 2
+    members: [bughunter/hunt-llm-ai, claude-red/ai-security]
+    decision: merge
+    canonical: bughunter/hunt-llm-ai
+    merge_from: [claude-red/ai-security]
+    rationale: "Prompt-injection/exfil via tool-use; fold claude-red AI offensive checklist. Growing surface."
+    target: amaterasu/arsenal/skills/ai-llm-hunting
+
+  - id: mobile-pentest
+    vuln_class: null
+    category: mobile
+    impact_tier: 2
+    members: [cbb/mobile-pentest, bughunter/apk-redteam-pipeline, claude-red/offensive-mobile]
+    decision: merge
+    canonical: cbb/mobile-pentest
+    merge_from: [bughunter/apk-redteam-pipeline, claude-red/offensive-mobile]
+    rationale: "Android+iOS runtime-first pentest; fold APK pipeline + claude-red mobile checklist."
+    target: amaterasu/arsenal/skills/mobile-pentest
+
+  # ===================== REFERENCES / TOOLING =====================
+  - id: web-vuln-reference
+    vuln_class: null
+    category: reference
+    impact_tier: 3
+    members: [cbb/web2-vuln-classes]
+    decision: adopt
+    canonical: cbb/web2-vuln-classes
+    rationale: "24-class master reference (root causes/detection/bypass); ideal C/RAG index seed."
+    target: amaterasu/arsenal/skills/web-vuln-reference
+
+  - id: external-tool-arsenal
+    vuln_class: null
+    category: utility
+    impact_tier: 2
+    members: [cbb/arsenal, tooling/XSStrike, tooling/BugBountyToolkit, tooling/bugbounty-docker]
+    decision: merge
+    canonical: cbb/arsenal
+    merge_from: [tooling/XSStrike, tooling/BugBountyToolkit, tooling/bugbounty-docker]
+    rationale: "Tool registry + XSStrike + toolkit + docker env; adopt as the executable arsenal (A3 wraps)."
+    target: amaterasu/arsenal/skills/external-tool-arsenal
+
+  - id: browser-automation
+    vuln_class: null
+    category: utility
+    impact_tier: 2
+    members: [tooling/browser-use, tooling/agent-browser]
+    decision: merge
+    canonical: tooling/browser-use
+    merge_from: [tooling/agent-browser]
+    rationale: "Multimodal-vision browser for exploratory hunting; agent-browser is the deprecated predecessor."
+    target: amaterasu/arsenal/skills/browser-automation
+
+  - id: misc-meta
+    vuln_class: null
+    category: utility
+    impact_tier: 3
+    members: [cbb/README]
+    decision: drop
+    canonical: null
+    merge_from: []
+    rationale: "Repo README, not a capability — dropped."
+    target: null
+
+  # ===================== DROP: OUT-OF-WEB-TARGET-SURFACE =====================
+  - id: wireless-rf-attacks
+    vuln_class: null
+    category: wireless
+    impact_tier: 3
+    members: [claude-red/offensive-bluetooth-ble, claude-red/offensive-bluetooth-classic, claude-red/offensive-deauth-disassoc, claude-red/offensive-evil-twin, claude-red/offensive-krack-fragattacks, claude-red/offensive-lorawan-sub-ghz, claude-red/offensive-wifi, claude-red/offensive-wifi-recon, claude-red/offensive-wpa-enterprise, claude-red/offensive-wpa2-psk, claude-red/offensive-wpa3-sae, claude-red/offensive-wps, claude-red/offensive-z-wave, claude-red/offensive-zigbee-thread-matter]
+    decision: drop
+    canonical: null
+    merge_from: []
+    rationale: "Wireless/RF (WiFi/BLE/Zigbee/LoRa/Z-Wave) requires physical proximity + radio gear; out of web bug-bounty surface."
+    target: null
+
+  - id: iot-hardware
+    vuln_class: null
+    category: iot
+    impact_tier: 3
+    members: [claude-red/offensive-iot]
+    decision: drop
+    canonical: null
+    merge_from: []
+    rationale: "IoT/hardware hacking out of web bug-bounty surface."
+    target: null
+
+  - id: internal-active-directory
+    vuln_class: null
+    category: infra
+    impact_tier: 3
+    members: [claude-red/offensive-active-directory, claude-red/windows-boundaries, claude-red/windows-mitigations]
+    decision: drop
+    canonical: null
+    merge_from: []
+    rationale: "Internal AD / Windows-boundary attacks need domain foothold; not external bug bounty."
+    target: null
+
+  - id: redteam-implants-c2
+    vuln_class: null
+    category: infra
+    impact_tier: 3
+    members: [claude-red/advanced-redteam-ops, claude-red/edr-evasion, claude-red/initial-access, claude-red/keylogger-architecture, claude-red/offensive-shellcode]
+    decision: drop
+    canonical: null
+    merge_from: []
+    rationale: "C2/EDR-evasion/implants/initial-access are engagement-implant tradecraft, not bug-bounty."
+    target: null
+
+  - id: binary-exploit-dev
+    vuln_class: null
+    category: exploit-dev
+    impact_tier: 3
+    members: [claude-red/basic-exploitation, claude-red/crash-analysis, claude-red/exploit-development, claude-red/exploit-dev-curriculum, claude-red/fuzzing-course, claude-red/offensive-fuzzing, claude-red/vulnerability-classes, claude-red/bug-identification, claude-red/security-mitigations]
+    decision: drop
+    canonical: null
+    merge_from: []
+    rationale: "Binary/pwn exploit-dev curriculum (memory-corruption, mitigations, fuzzing courses) out of web bug-bounty surface."
+    target: null
