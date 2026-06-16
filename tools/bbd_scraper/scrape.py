@@ -48,16 +48,28 @@ def process_post(post: Post, manifest: Manifest, posts_dir: Path,
 
 
 class _DomainThrottle:
-    """Ensures at least PER_DOMAIN_DELAY seconds between hits to one domain."""
+    """Ensures at least PER_DOMAIN_DELAY seconds between hits to one domain.
+
+    Uses a per-domain lock so requests to different domains never block
+    each other; only same-domain requests are serialized by the delay.
+    """
 
     def __init__(self, delay: float):
         self.delay = delay
         self._last: dict[str, float] = {}
-        self._lock = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
+        self._guard = threading.Lock()
+
+    def _domain_lock(self, domain: str) -> threading.Lock:
+        with self._guard:
+            if domain not in self._locks:
+                self._locks[domain] = threading.Lock()
+            return self._locks[domain]
 
     def wait(self, url: str) -> None:
         domain = urlparse(url).netloc
-        with self._lock:
+        lock = self._domain_lock(domain)
+        with lock:
             now = time.monotonic()
             last = self._last.get(domain, 0.0)
             sleep_for = self.delay - (now - last)
@@ -79,23 +91,16 @@ def run(limit: int | None = None, refresh: bool = False,
     print(f"{len(posts)} total posts; {len(todo)} to fetch.")
 
     throttle = _DomainThrottle(config.PER_DOMAIN_DELAY)
-    lock = threading.Lock()
 
     def extract(url: str, excerpt: str) -> ExtractResult:
+        # extract_article handles its own errors (static -> browser -> excerpt),
+        # so transient failures degrade gracefully without raising.
         throttle.wait(url)
-        last_exc = None
-        for _ in range(config.MAX_RETRIES + 1):
-            try:
-                return extract_article(url, excerpt, use_browser=use_browser)
-            except Exception as exc:  # network blips; retry then give up
-                last_exc = exc
-                time.sleep(1.0)
-        return extract_article(url, excerpt, use_browser=False)
+        return extract_article(url, excerpt, use_browser=use_browser)
 
     def work(post: Post) -> int:
         result = process_post(post, manifest, posts_dir, extract, _now_iso())
-        with lock:
-            manifest.save()  # incremental, Ctrl-C safe
+        manifest.save()  # Manifest is internally thread-safe; incremental, Ctrl-C safe
         return post.bbd_id
 
     done = 0
