@@ -1,0 +1,486 @@
+# Amaterasu A3 — Curated Tool Registry
+#
+# 35 hand-picked single-shot, target-runnable tools for black-box web bug hunting.
+# Curated down from 92 candidates (see tool-candidates.json for keep/drop rationale).
+# Each entry is impact-first: when_to_use = the trigger, what_for = the win,
+# avoid_when = the precondition / when NOT to fire.
+#
+# Engines:
+#   kali       — binary on PATH in the Kali base image
+#   extra      — binary added by the overlay image (XSStrike, Metasploit)
+#   cbb-script — orchestrator from claude-bug-bounty/tools, run via bash/python3
+#
+# Safety: passive (no traffic-altering probes) | active (sends probes) | exploit (can break things)
+# {target} is substituted at invoke time; {resource}/{...} are filled by the runner.
+
+tools:
+  # ── Recon: subdomain enumeration ────────────────────────────────────────────
+  - name: subfinder
+    category: recon
+    engine: kali
+    invoke: "subfinder -d {target} -silent"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "First step on a new apex domain — passively enumerate subdomains from cert transparency, passive DNS, and OSINT sources."
+    what_for: "A deduplicated list of live subdomains that expands attack surface and seeds httpx/dnsx probing."
+    avoid_when: "Don't run on a single host/URL or an IP — it expects an apex domain; for wide multi-apex scope, batch per apex."
+
+  - name: amass
+    category: recon
+    engine: kali
+    invoke: "amass enum -passive -d {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "After subfinder, to widen subdomain coverage with amass's larger passive source set and ASN/whois pivots."
+    what_for: "Additional subdomains subfinder missed — better recall on large orgs before probing."
+    avoid_when: "Skip active brute mode here (passive only); slower than subfinder, so don't use it as the sole first pass under time pressure."
+
+  # ── Probe: resolve / liveness / ports ───────────────────────────────────────
+  - name: httpx
+    category: probe
+    engine: kali
+    invoke: "httpx -u {target} -silent -title -tech-detect -status-code"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a subdomain/URL list from recon, to find which hosts are live HTTP(S) and grab title, tech stack, and status code in one pass."
+    what_for: "A triaged list of live web hosts with tech fingerprints — the entry point for picking what to hunt next."
+    avoid_when: "Not a vuln scanner — it only fingerprints; don't expect findings, feed its output to katana/nuclei/ffuf."
+
+  - name: dnsx
+    category: probe
+    engine: kali
+    invoke: "dnsx -d {target} -silent"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "To resolve a subdomain list to live A/AAAA/CNAME records and drop dead names before probing."
+    what_for: "Resolved hosts + CNAME chains — feeds takeover checks (dangling CNAMEs) and trims noise from httpx."
+    avoid_when: "Not for content/vuln discovery; it only does DNS resolution and record lookups."
+
+  - name: naabu
+    category: probe
+    engine: kali
+    invoke: "naabu -host {target} -silent"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a confirmed in-scope host to find open TCP ports beyond 80/443 (admin panels, dev services, databases)."
+    what_for: "Open ports that expose non-web services or forgotten apps — surface that recon-by-domain misses."
+    avoid_when: "Active port scanning is noisy — confirm the host is in scope first; don't blanket-scan whole ranges."
+
+  # ── Crawl: URL / endpoint discovery ─────────────────────────────────────────
+  - name: katana
+    category: crawl
+    engine: kali
+    invoke: "katana -u {target} -silent"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a live web host to actively crawl links, forms, and JS-referenced endpoints into a URL map."
+    what_for: "A live endpoint/parameter map for the app — feeds arjun, ffuf, dalfox, and nuclei."
+    avoid_when: "Crawls the live app (sends requests) — for purely historical URLs use gau instead; respect rate limits on fragile targets."
+
+  - name: gau
+    category: crawl
+    engine: kali
+    invoke: "gau {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "To pull historical URLs for a domain from Wayback/CommonCrawl/OTX without touching the live target."
+    what_for: "Old/forgotten endpoints, params, and files (legacy APIs, debug pages) that current crawling won't reveal."
+    avoid_when: "Output is historical and noisy — many URLs are dead; validate liveness with httpx before hunting them."
+
+  # ── Fuzz: content & parameter discovery ─────────────────────────────────────
+  - name: ffuf
+    category: fuzz
+    engine: kali
+    invoke: "ffuf -u {target}/FUZZ -w /usr/share/seclists/Discovery/Web-Content/common.txt -mc 200,301,302,401,403"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a live host to brute-force hidden directories/files (admin, backups, .git, API roots) when crawling found little."
+    what_for: "Unlinked content — admin panels, exposed configs, backup archives — that becomes the foothold for a finding."
+    avoid_when: "Active and high-volume — confirm scope and add rate limiting on fragile/WAF'd targets; tune the wordlist to the tech stack."
+
+  - name: arjun
+    category: param
+    engine: kali
+    invoke: "arjun -u {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On an endpoint that likely accepts hidden parameters, to discover unlinked params for IDOR/SSRF/injection testing."
+    what_for: "Hidden GET/POST/JSON params that unlock injection points the UI never exposes."
+    avoid_when: "Point it at one endpoint at a time; not a crawler — get URLs from katana/gau first."
+
+  # ── Vuln scan: known patterns ───────────────────────────────────────────────
+  - name: nuclei
+    category: vuln-scan
+    engine: kali
+    invoke: "nuclei -u {target} -severity critical,high -silent"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "After recon, on a live in-scope host/URL list, to flag known CVEs, default creds, and misconfigs at critical/high severity."
+    what_for: "Fast confirmation of known-pattern bugs (exposed panels, CVEs, takeovers) — quick wins before manual hunting."
+    avoid_when: "Not for novel or business-logic bugs — templates only catch known patterns; tune severity to avoid info-level noise."
+
+  # ── XSS ─────────────────────────────────────────────────────────────────────
+  - name: dalfox
+    category: xss
+    engine: kali
+    invoke: "dalfox url {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a URL with reflected/queried parameters to verify exploitable XSS with DOM-aware payloads and context analysis."
+    what_for: "Confirmed reflected/DOM XSS with a working payload — a reportable, demonstrable finding."
+    avoid_when: "Feed it real parameterized URLs (from arjun/katana), not bare hosts; active payloads — confirm scope first."
+
+  # ── SQLi ────────────────────────────────────────────────────────────────────
+  - name: sqlmap
+    category: sqli
+    engine: kali
+    invoke: "sqlmap -u {target} --batch --level 2 --risk 2"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a single suspected parameter showing SQL-error or boolean/time anomalies, to confirm and characterize the injection."
+    what_for: "Proof of SQLi (DBMS, injection type, extractable data) — high-impact, high-payout finding."
+    avoid_when: "Don't fire site-wide (noisy, WAF/lockout/DB-load risk); point at one suspected param and keep level/risk modest."
+
+  # ── File upload ─────────────────────────────────────────────────────────────
+  - name: fuxploider
+    category: upload
+    engine: kali
+    invoke: "fuxploider -u {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a file-upload endpoint to probe extension/content-type filters for unrestricted upload leading to RCE."
+    what_for: "A bypass that lands an executable/webshell — critical-severity unrestricted file upload."
+    avoid_when: "Needs a real upload form URL; it writes test files server-side, so confirm scope and clean up artifacts."
+
+  # ── Cloud ───────────────────────────────────────────────────────────────────
+  - name: s3scanner
+    category: cloud
+    engine: kali
+    invoke: "s3scanner -bucket {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "When you've guessed/harvested an S3 bucket name (from JS, DNS, or app refs) and want to test its ACL exposure."
+    what_for: "Open/listable/writable buckets — data exposure or supply-chain write access, often high impact."
+    avoid_when: "Needs a bucket name, not a domain — derive candidates from cloud_enum/JS mining first."
+
+  - name: cloud_enum
+    category: cloud
+    engine: kali
+    invoke: "cloud_enum -k {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "Early in cloud recon, with the org/brand keyword, to enumerate public AWS/Azure/GCP assets (buckets, blobs, apps)."
+    what_for: "A list of the org's exposed cloud storage and services — candidates to feed into s3scanner and manual review."
+    avoid_when: "Keyword-driven and best-effort; results need validation and it only finds publicly enumerable resources."
+
+  # ── Subdomain takeover ──────────────────────────────────────────────────────
+  - name: dnsreaper
+    category: takeover
+    engine: kali
+    invoke: "dnsreaper single --target {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a subdomain with a dangling CNAME/record to test whether it's claimable for subdomain takeover."
+    what_for: "A confirmed takeover-vulnerable host (100+ signatures) — claim it to prove control, clean high-impact finding."
+    avoid_when: "Run per-subdomain after dnsx flags dangling records; don't blind-fire across a full list without resolved CNAMEs."
+
+  # ── JWT ─────────────────────────────────────────────────────────────────────
+  - name: jwt_tool
+    category: jwt
+    engine: kali
+    invoke: "jwt_tool {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "When you've captured a JWT from the app, to test alg-confusion, none-alg, weak-secret, and claim-tampering attacks."
+    what_for: "A forged/accepted token = authentication bypass or privilege escalation — critical auth finding."
+    avoid_when: "Pass the actual token string, not a URL; cracking a strong secret is futile — focus on alg/claim flaws."
+
+  # ── 403 / WAF bypass ────────────────────────────────────────────────────────
+  - name: byp4xx
+    category: bypass
+    engine: kali
+    invoke: "byp4xx {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a 401/403/WAF-blocked URL to try header, path, method, and casing tricks that bypass the access control."
+    what_for: "Access to a protected endpoint (admin/internal) the server thought was locked — proof of broken access control."
+    avoid_when: "Only useful against an actually-restricted URL; not a discovery tool — find the 403 first via ffuf/katana."
+
+  # ── JS analysis ─────────────────────────────────────────────────────────────
+  - name: linkfinder
+    category: js
+    engine: kali
+    invoke: "linkfinder -i {target} -o cli"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a JS file/URL to extract endpoints, API paths, and routes hidden inside front-end bundles."
+    what_for: "Undocumented API endpoints and internal routes — surface the app never links, prime IDOR/auth targets."
+    avoid_when: "Point it at JS files (or a page that loads them), not arbitrary HTML; pairs with gau/katana to find the JS first."
+
+  # ── OOB interaction ─────────────────────────────────────────────────────────
+  - name: interactsh-client
+    category: oob
+    engine: kali
+    invoke: "interactsh-client"
+    target_arg: null
+    scope_required: false
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "To get an OOB callback domain for confirming BLIND SSRF/XXE/RCE/SQLi where there's no in-band response."
+    what_for: "An interaction server + unique payload domain — DNS/HTTP hits prove blind, otherwise-invisible vulns."
+    avoid_when: "Takes no target (it issues callback domains) — embed the generated domain in your payload, then watch hits here."
+
+  # ── EXTRA overlay tools ─────────────────────────────────────────────────────
+  - name: xsstrike
+    category: xss
+    engine: extra
+    invoke: "python3 /opt/XSStrike/xsstrike.py -u {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a parameterized URL when dalfox is inconclusive — XSStrike does context-aware fuzzing and WAF-aware payload generation."
+    what_for: "A working XSS payload tuned to the injection context, including filter/WAF evasion — a confirmed reflected/DOM XSS."
+    avoid_when: "Slower and chattier than dalfox; use as the second-opinion engine on a specific param, not a bulk scanner."
+
+  - name: msfconsole
+    category: exploit
+    engine: extra
+    invoke: "msfconsole -q -x {resource}"
+    target_arg: null
+    scope_required: true
+    safety: exploit
+    output: lines
+    requires_confirmation: true
+    when_to_use: "Only after a specific CVE/service is confirmed and you need a working PoC exploit to demonstrate impact."
+    what_for: "A reproducible exploit (shell/SSRF/auth-bypass) proving the vuln is real and weaponizable for the report."
+    avoid_when: "Never on scope alone (requires --confirm); exploit modules can crash services and run code — last resort, with explicit authorization."
+
+  # ── CBB orchestrators ───────────────────────────────────────────────────────
+  - name: recon-engine
+    category: recon
+    engine: cbb-script
+    invoke: "bash /workspace/claude-bug-bounty/tools/recon_engine.sh {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: dir
+    requires_confirmation: false
+    when_to_use: "As the one-shot recon kickoff on a new apex — chains subdomain enum, URL discovery, liveness, and a nuclei pass."
+    what_for: "A structured recon output directory (subdomains, live URLs, scan hits) — the full picture before manual hunting."
+    avoid_when: "Heavier and slower than single tools — use for an initial sweep, not when you already know the one host to hit."
+
+  - name: vuln-scanner
+    category: vuln-scan
+    engine: cbb-script
+    invoke: "bash /workspace/claude-bug-bounty/tools/vuln_scanner.sh {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a live in-scope target to run the bundled XSS/SQLi/SSTI/MFA/SAML probe suite in one pass."
+    what_for: "A consolidated set of vuln probe results across common classes — broad first-pass coverage."
+    avoid_when: "Active probes across multiple classes — confirm scope; for a single class/param, use the dedicated tool (dalfox/sqlmap)."
+
+  - name: cve-scan
+    category: vuln-scan
+    engine: cbb-script
+    invoke: "bash /workspace/claude-bug-bounty/tools/cve_scan.sh {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a fingerprinted host to match its detected versions/tech against known CVEs."
+    what_for: "A shortlist of applicable CVEs for the target's stack — points you at exploitable known issues."
+    avoid_when: "Version-match based — confirm exploitability before reporting; not a substitute for nuclei's live template checks."
+
+  - name: secrets-hunter
+    category: secrets
+    engine: cbb-script
+    invoke: "bash /workspace/claude-bug-bounty/tools/secrets_hunter.sh {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a target's JS/configs/repos to hunt leaked API keys, tokens, and credentials (wraps trufflehog/gitleaks-style detection)."
+    what_for: "Live leaked secrets (cloud keys, tokens) — often directly exploitable, high-impact findings."
+    avoid_when: "Verify each hit is live and in-scope — secret scanners are noisy with false positives and expired keys."
+
+  - name: cloud-recon
+    category: cloud
+    engine: cbb-script
+    invoke: "bash /workspace/claude-bug-bounty/tools/cloud_recon.sh {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "To map a target's cloud footprint (buckets, blobs, functions, metadata exposure) in one orchestrated pass."
+    what_for: "A picture of the org's exposed cloud assets — candidates for s3scanner and misconfig review."
+    avoid_when: "Discovery-oriented; validate exposure on each asset separately before claiming impact."
+
+  - name: cicd-scanner
+    category: cicd
+    engine: cbb-script
+    invoke: "bash /workspace/claude-bug-bounty/tools/cicd_scanner.sh {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "When the target exposes CI/CD surface (GitHub Actions, pipelines, build configs) to find misconfigs and injection points."
+    what_for: "CI/CD weaknesses (pipeline injection, leaked workflow secrets, poisoned artifacts) — supply-chain impact."
+    avoid_when: "Only relevant when CI/CD assets are in scope and reachable; not applicable to a plain web app surface."
+
+  - name: h1-idor-scanner
+    category: idor
+    engine: cbb-script
+    invoke: "python3 /workspace/claude-bug-bounty/tools/h1_idor_scanner.py {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On an authenticated endpoint with object identifiers (IDs, UUIDs) to test for IDOR/BOLA across user contexts."
+    what_for: "Cross-account data access proof — IDOR/BOLA is consistently high-payout and business-critical."
+    avoid_when: "Needs valid session(s) and ID-bearing endpoints; active cross-account requests — confirm scope and test accounts."
+
+  - name: h1-oauth-tester
+    category: oauth
+    engine: cbb-script
+    invoke: "python3 /workspace/claude-bug-bounty/tools/h1_oauth_tester.py {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On an OAuth/OIDC login flow to test redirect_uri validation, state/CSRF, and token leakage."
+    what_for: "Account-takeover-grade OAuth flaws (open redirect_uri, stolen code/token) — critical auth impact."
+    avoid_when: "Needs a real OAuth flow to drive; not applicable to apps without federated/OAuth login."
+
+  - name: h1-race
+    category: race
+    engine: cbb-script
+    invoke: "python3 /workspace/claude-bug-bounty/tools/h1_race.py {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a state-changing endpoint (coupon redeem, balance transfer, vote) suspected of race conditions, to fire concurrent requests."
+    what_for: "Proof of a race/TOCTOU flaw (double-spend, limit bypass) — high business impact."
+    avoid_when: "Sends bursts of concurrent requests — confirm scope and avoid irreversible state changes on production data."
+
+  - name: zero-day-fuzzer
+    category: fuzz
+    engine: cbb-script
+    invoke: "python3 /workspace/claude-bug-bounty/tools/zero_day_fuzzer.py {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On an endpoint when known-pattern scanners came up empty, to fuzz for novel/anomalous behavior and crashes."
+    what_for: "Anomalies that hint at undiscovered bugs (errors, reflections, state changes) — leads beyond template coverage."
+    avoid_when: "Noisy and exploratory — confirm scope, watch for service impact, and triage hits manually (high false-positive rate)."
+
+  - name: multipart-mutator
+    category: upload
+    engine: cbb-script
+    invoke: "python3 /workspace/claude-bug-bounty/tools/multipart_mutator.py {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "On a multipart/form-data upload endpoint to mutate boundaries, filenames, and content-types past parser/filter quirks."
+    what_for: "An upload-filter bypass (polyglot, double-extension, content-type confusion) leading to stored XSS or RCE."
+    avoid_when: "Needs a multipart upload endpoint; writes files server-side — confirm scope and remove test artifacts."
+
+  - name: scope-aggregator
+    category: scope
+    engine: cbb-script
+    invoke: "bash /workspace/claude-bug-bounty/tools/scope_aggregator.sh {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "At program kickoff, to pull and normalize the program's in-scope assets from platform scope sources."
+    what_for: "A clean canonical in-scope asset list — the boundary every later tool must respect."
+    avoid_when: "Run once up front, not per-target; output still needs a human sanity check against the program policy."
+
+  - name: spray-orchestrator
+    category: cred
+    engine: cbb-script
+    invoke: "bash /workspace/claude-bug-bounty/tools/spray_orchestrator.sh {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: true
+    when_to_use: "Only against an in-scope login with explicit authorization, to run a controlled, lockout-aware password spray."
+    what_for: "Valid credentials on a known-weak/default-policy login — direct authenticated access."
+    avoid_when: "Requires --confirm; high risk of account lockout and ToS violation — never without explicit program permission and throttling."

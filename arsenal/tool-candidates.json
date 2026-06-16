@@ -1,0 +1,922 @@
+[
+  {
+    "name": "subfinder",
+    "category": "recon",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest",
+    "upstream": "github.com/projectdiscovery/subfinder",
+    "safety": "passive",
+    "keep": true,
+    "reason": "core passive subdomain enumerator"
+  },
+  {
+    "name": "amass",
+    "category": "recon",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/owasp-amass/amass/v4/...@master",
+    "upstream": "github.com/owasp-amass/amass",
+    "safety": "passive",
+    "keep": true,
+    "reason": "core passive enum; widens subdomain recall"
+  },
+  {
+    "name": "assetfinder",
+    "category": "recon",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/tomnomnom/assetfinder@latest",
+    "upstream": "github.com/tomnomnom/assetfinder",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; subfinder+amass cover subdomain enum"
+  },
+  {
+    "name": "bbot",
+    "category": "recon",
+    "engine": "kali",
+    "install_hint": "pipx install bbot",
+    "upstream": "github.com/blacklanternsecurity/bbot",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; subfinder+amass cover subdomain enum"
+  },
+  {
+    "name": "dnsrecon",
+    "category": "recon",
+    "engine": "kali",
+    "install_hint": "pipx install dnsrecon",
+    "upstream": "github.com/darkoperator/dnsrecon",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; subfinder+amass cover subdomain enum"
+  },
+  {
+    "name": "massdns",
+    "category": "recon",
+    "engine": "kali",
+    "install_hint": "brew install massdns",
+    "upstream": "github.com/blechschmidt/massdns",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; subfinder+amass cover subdomain enum"
+  },
+  {
+    "name": "puredns",
+    "category": "recon",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/d3mondev/puredns/v2@latest",
+    "upstream": "github.com/d3mondev/puredns",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; subfinder+amass cover subdomain enum"
+  },
+  {
+    "name": "shuffledns",
+    "category": "recon",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/projectdiscovery/shuffledns/cmd/shuffledns@latest",
+    "upstream": "github.com/projectdiscovery/shuffledns",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; subfinder+amass cover subdomain enum"
+  },
+  {
+    "name": "knockpy",
+    "category": "recon",
+    "engine": "kali",
+    "install_hint": "pipx install knockpy",
+    "upstream": "github.com/guelfoweb/knockpy",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; subfinder+amass cover subdomain enum"
+  },
+  {
+    "name": "httpx",
+    "category": "probe",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/projectdiscovery/httpx/cmd/httpx@latest",
+    "upstream": "github.com/projectdiscovery/httpx",
+    "safety": "passive",
+    "keep": true,
+    "reason": "canonical liveness+tech fingerprint probe"
+  },
+  {
+    "name": "dnsx",
+    "category": "probe",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/projectdiscovery/dnsx/cmd/dnsx@latest",
+    "upstream": "github.com/projectdiscovery/dnsx",
+    "safety": "passive",
+    "keep": true,
+    "reason": "canonical DNS resolution/record probe"
+  },
+  {
+    "name": "naabu",
+    "category": "probe",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/projectdiscovery/naabu/v2/cmd/naabu@latest",
+    "upstream": "github.com/projectdiscovery/naabu",
+    "safety": "passive",
+    "keep": true,
+    "reason": "core port scanner for non-web surface"
+  },
+  {
+    "name": "smap",
+    "category": "probe",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/s0md3v/smap/cmd/smap@latest",
+    "upstream": "github.com/s0md3v/Smap",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant/niche; httpx+naabu cover probing"
+  },
+  {
+    "name": "aquatone",
+    "category": "probe",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/michenriksen/aquatone@latest",
+    "upstream": "github.com/michenriksen/aquatone",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant/niche; httpx+naabu cover probing"
+  },
+  {
+    "name": "eyewitness",
+    "category": "probe",
+    "engine": "kali",
+    "install_hint": "brew install eyewitness  # or pipx",
+    "upstream": "github.com/RedSiege/EyeWitness",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant/niche; httpx+naabu cover probing"
+  },
+  {
+    "name": "katana",
+    "category": "crawl",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/projectdiscovery/katana/cmd/katana@latest",
+    "upstream": "github.com/projectdiscovery/katana",
+    "safety": "passive",
+    "keep": true,
+    "reason": "core live crawler"
+  },
+  {
+    "name": "gau",
+    "category": "crawl",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/lc/gau/v2/cmd/gau@latest",
+    "upstream": "github.com/lc/gau",
+    "safety": "passive",
+    "keep": true,
+    "reason": "core passive historical-URL crawler"
+  },
+  {
+    "name": "waybackurls",
+    "category": "crawl",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/tomnomnom/waybackurls@latest",
+    "upstream": "github.com/tomnomnom/waybackurls",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; katana+gau cover crawling"
+  },
+  {
+    "name": "waymore",
+    "category": "crawl",
+    "engine": "kali",
+    "install_hint": "pipx install waymore",
+    "upstream": "github.com/xnl-h4ck3r/waymore",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; katana+gau cover crawling"
+  },
+  {
+    "name": "hakrawler",
+    "category": "crawl",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/hakluke/hakrawler@latest",
+    "upstream": "github.com/hakluke/hakrawler",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; katana+gau cover crawling"
+  },
+  {
+    "name": "gospider",
+    "category": "crawl",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/jaeles-project/gospider@latest",
+    "upstream": "github.com/jaeles-project/gospider",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; katana+gau cover crawling"
+  },
+  {
+    "name": "cariddi",
+    "category": "crawl",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/edoardottt/cariddi/cmd/cariddi@latest",
+    "upstream": "github.com/edoardottt/cariddi",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; katana+gau cover crawling"
+  },
+  {
+    "name": "ffuf",
+    "category": "fuzz",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/ffuf/ffuf/v2@latest",
+    "upstream": "github.com/ffuf/ffuf",
+    "safety": "active",
+    "keep": true,
+    "reason": "core content/dir fuzzer"
+  },
+  {
+    "name": "feroxbuster",
+    "category": "fuzz",
+    "engine": "kali",
+    "install_hint": "brew install feroxbuster",
+    "upstream": "github.com/epi052/feroxbuster",
+    "safety": "active",
+    "keep": false,
+    "reason": "redundant; ffuf covers content discovery"
+  },
+  {
+    "name": "gobuster",
+    "category": "fuzz",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/OJ/gobuster/v3@latest",
+    "upstream": "github.com/OJ/gobuster",
+    "safety": "active",
+    "keep": false,
+    "reason": "redundant; ffuf covers content discovery"
+  },
+  {
+    "name": "arjun",
+    "category": "param",
+    "engine": "kali",
+    "install_hint": "pipx install arjun",
+    "upstream": "github.com/s0md3v/Arjun",
+    "safety": "passive",
+    "keep": true,
+    "reason": "core hidden-param discovery"
+  },
+  {
+    "name": "x8",
+    "category": "param",
+    "engine": "kali",
+    "install_hint": "cargo install x8",
+    "upstream": "github.com/Sh1Yo/x8",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; arjun covers param discovery"
+  },
+  {
+    "name": "nuclei",
+    "category": "scan",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
+    "upstream": "github.com/projectdiscovery/nuclei",
+    "safety": "active",
+    "keep": true,
+    "reason": "canonical known-pattern vuln scanner"
+  },
+  {
+    "name": "dalfox",
+    "category": "xss",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/hahwul/dalfox/v2@latest",
+    "upstream": "github.com/hahwul/dalfox",
+    "safety": "active",
+    "keep": true,
+    "reason": "canonical XSS verifier"
+  },
+  {
+    "name": "xsstrike",
+    "category": "xss",
+    "engine": "kali",
+    "install_hint": "pipx install XSStrike  # or git clone",
+    "upstream": "github.com/s0md3v/XSStrike",
+    "safety": "active",
+    "keep": true,
+    "reason": "context-aware XSS second-opinion engine (overlay)"
+  },
+  {
+    "name": "ghauri",
+    "category": "sqli",
+    "engine": "kali",
+    "install_hint": "pipx install ghauri",
+    "upstream": "github.com/r0oth3x49/ghauri",
+    "safety": "active",
+    "keep": false,
+    "reason": "redundant; sqlmap is canonical SQLi"
+  },
+  {
+    "name": "sqlmap",
+    "category": "sqli",
+    "engine": "kali",
+    "install_hint": "brew install sqlmap",
+    "upstream": "github.com/sqlmapproject/sqlmap",
+    "safety": "active",
+    "keep": true,
+    "reason": "canonical SQLi exploiter"
+  },
+  {
+    "name": "fuxploider",
+    "category": "upload",
+    "engine": "kali",
+    "install_hint": "git clone https://github.com/almandin/fuxploider",
+    "upstream": "github.com/almandin/fuxploider",
+    "safety": "active",
+    "keep": true,
+    "reason": "core file-upload bypass tester"
+  },
+  {
+    "name": "log4j-scan",
+    "category": "cve",
+    "engine": "kali",
+    "install_hint": "git clone https://github.com/fullhunt/log4j-scan",
+    "upstream": "github.com/fullhunt/log4j-scan",
+    "safety": "active",
+    "keep": false,
+    "reason": "redundant; nuclei templates cover log4shell"
+  },
+  {
+    "name": "linkfinder",
+    "category": "js",
+    "engine": "kali",
+    "install_hint": "pipx install linkfinder",
+    "upstream": "github.com/GerbenJavado/LinkFinder",
+    "safety": "passive",
+    "keep": true,
+    "reason": "core JS endpoint extractor"
+  },
+  {
+    "name": "trufflehog",
+    "category": "secrets",
+    "engine": "kali",
+    "install_hint": "brew install trufflehog",
+    "upstream": "github.com/trufflesecurity/trufflehog",
+    "safety": "active",
+    "keep": false,
+    "reason": "covered by cbb secrets-hunter orchestrator"
+  },
+  {
+    "name": "noseyparker",
+    "category": "secrets",
+    "engine": "kali",
+    "install_hint": "brew install noseyparker",
+    "upstream": "github.com/praetorian-inc/noseyparker",
+    "safety": "active",
+    "keep": false,
+    "reason": "covered by cbb secrets-hunter orchestrator"
+  },
+  {
+    "name": "gitleaks",
+    "category": "secrets",
+    "engine": "kali",
+    "install_hint": "brew install gitleaks",
+    "upstream": "github.com/gitleaks/gitleaks",
+    "safety": "active",
+    "keep": false,
+    "reason": "covered by cbb secrets-hunter orchestrator"
+  },
+  {
+    "name": "shhgit",
+    "category": "secrets",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/eth0izzle/shhgit@latest",
+    "upstream": "github.com/eth0izzle/shhgit",
+    "safety": "active",
+    "keep": false,
+    "reason": "covered by cbb secrets-hunter orchestrator"
+  },
+  {
+    "name": "git-hound",
+    "category": "secrets",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/tillson/git-hound@latest",
+    "upstream": "github.com/tillson/git-hound",
+    "safety": "active",
+    "keep": false,
+    "reason": "covered by cbb secrets-hunter orchestrator"
+  },
+  {
+    "name": "s3scanner",
+    "category": "cloud",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/sa7mon/s3scanner@latest",
+    "upstream": "github.com/sa7mon/S3Scanner",
+    "safety": "active",
+    "keep": true,
+    "reason": "core S3 ACL exposure check"
+  },
+  {
+    "name": "cloud_enum",
+    "category": "cloud",
+    "engine": "kali",
+    "install_hint": "pipx install cloud-enum",
+    "upstream": "github.com/initstring/cloud_enum",
+    "safety": "active",
+    "keep": true,
+    "reason": "core multi-cloud asset enum"
+  },
+  {
+    "name": "cloudfail",
+    "category": "cloud",
+    "engine": "kali",
+    "install_hint": "git clone https://github.com/m0rtem/CloudFail",
+    "upstream": "github.com/m0rtem/CloudFail",
+    "safety": "active",
+    "keep": false,
+    "reason": "needs creds/heavy; not single-shot black-box"
+  },
+  {
+    "name": "scoutsuite",
+    "category": "cloud",
+    "engine": "kali",
+    "install_hint": "pipx install scoutsuite",
+    "upstream": "github.com/nccgroup/ScoutSuite",
+    "safety": "active",
+    "keep": false,
+    "reason": "needs creds/heavy; not single-shot black-box"
+  },
+  {
+    "name": "dnsreaper",
+    "category": "takeover",
+    "engine": "kali",
+    "install_hint": "pipx install dnsreaper  # or docker",
+    "upstream": "github.com/punk-security/dnsReaper",
+    "safety": "active",
+    "keep": true,
+    "reason": "canonical subdomain-takeover scanner"
+  },
+  {
+    "name": "subjack",
+    "category": "takeover",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/haccer/subjack@latest",
+    "upstream": "github.com/haccer/subjack",
+    "safety": "active",
+    "keep": false,
+    "reason": "redundant; dnsreaper covers takeover"
+  },
+  {
+    "name": "byp4xx",
+    "category": "bypass",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/lobuhi/byp4xx@latest",
+    "upstream": "github.com/lobuhi/byp4xx",
+    "safety": "active",
+    "keep": true,
+    "reason": "core 403/WAF bypass"
+  },
+  {
+    "name": "whatwaf",
+    "category": "bypass",
+    "engine": "kali",
+    "install_hint": "pipx install whatwaf",
+    "upstream": "github.com/Ekultek/WhatWaf",
+    "safety": "active",
+    "keep": false,
+    "reason": "redundant; byp4xx covers 403/WAF bypass"
+  },
+  {
+    "name": "unwaf",
+    "category": "bypass",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/mmarting/unwaf@latest",
+    "upstream": "github.com/mmarting/unwaf",
+    "safety": "active",
+    "keep": false,
+    "reason": "redundant; byp4xx covers 403/WAF bypass"
+  },
+  {
+    "name": "hashcat",
+    "category": "cred",
+    "engine": "kali",
+    "install_hint": "brew install hashcat",
+    "upstream": "hashcat.net/hashcat",
+    "safety": "active",
+    "keep": false,
+    "reason": "offline/AD cred tooling; web spray via cbb spray-orchestrator"
+  },
+  {
+    "name": "cewler",
+    "category": "cred",
+    "engine": "kali",
+    "install_hint": "pipx install cewler",
+    "upstream": "github.com/roys/cewler",
+    "safety": "active",
+    "keep": false,
+    "reason": "offline/AD cred tooling; web spray via cbb spray-orchestrator"
+  },
+  {
+    "name": "cupp",
+    "category": "cred",
+    "engine": "kali",
+    "install_hint": "pipx install cupp",
+    "upstream": "github.com/Mebus/cupp",
+    "safety": "active",
+    "keep": false,
+    "reason": "offline/AD cred tooling; web spray via cbb spray-orchestrator"
+  },
+  {
+    "name": "trevorspray",
+    "category": "cred",
+    "engine": "kali",
+    "install_hint": "pipx install trevorspray",
+    "upstream": "github.com/blacklanternsecurity/TREVORspray",
+    "safety": "active",
+    "keep": false,
+    "reason": "offline/AD cred tooling; web spray via cbb spray-orchestrator"
+  },
+  {
+    "name": "kerbrute",
+    "category": "cred",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/ropnop/kerbrute@latest",
+    "upstream": "github.com/ropnop/kerbrute",
+    "safety": "active",
+    "keep": false,
+    "reason": "offline/AD cred tooling; web spray via cbb spray-orchestrator"
+  },
+  {
+    "name": "jwt_tool",
+    "category": "jwt",
+    "engine": "kali",
+    "install_hint": "pipx install jwt-tool",
+    "upstream": "github.com/ticarpi/jwt_tool",
+    "safety": "active",
+    "keep": true,
+    "reason": "canonical JWT attack toolkit"
+  },
+  {
+    "name": "bbscope",
+    "category": "scope",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/sw33tLie/bbscope@latest",
+    "upstream": "github.com/sw33tLie/bbscope",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; cbb scope-aggregator covers"
+  },
+  {
+    "name": "mobsf",
+    "category": "mobile",
+    "engine": "kali",
+    "install_hint": "pipx install mobsf",
+    "upstream": "github.com/MobSF/Mobile-Security-Framework-MobSF",
+    "safety": "active",
+    "keep": false,
+    "reason": "mobile/heavy/interactive, out of web-core surface"
+  },
+  {
+    "name": "apkleaks",
+    "category": "mobile",
+    "engine": "kali",
+    "install_hint": "pipx install apkleaks",
+    "upstream": "github.com/dwisiswant0/apkleaks",
+    "safety": "active",
+    "keep": false,
+    "reason": "mobile/heavy/interactive, out of web-core surface"
+  },
+  {
+    "name": "objection",
+    "category": "mobile",
+    "engine": "kali",
+    "install_hint": "pipx install objection",
+    "upstream": "github.com/sensepost/objection",
+    "safety": "active",
+    "keep": false,
+    "reason": "mobile/heavy/interactive, out of web-core surface"
+  },
+  {
+    "name": "jadx",
+    "category": "mobile",
+    "engine": "kali",
+    "install_hint": "brew install jadx",
+    "upstream": "github.com/skylot/jadx",
+    "safety": "active",
+    "keep": false,
+    "reason": "mobile/heavy/interactive, out of web-core surface"
+  },
+  {
+    "name": "semgrep",
+    "category": "sast",
+    "engine": "kali",
+    "install_hint": "brew install semgrep",
+    "upstream": "github.com/semgrep/semgrep",
+    "safety": "active",
+    "keep": false,
+    "reason": "needs source code; not black-box web"
+  },
+  {
+    "name": "maigret",
+    "category": "osint",
+    "engine": "kali",
+    "install_hint": "pipx install maigret",
+    "upstream": "github.com/soxoj/maigret",
+    "safety": "passive",
+    "keep": false,
+    "reason": "niche; cbb osint-employees covers spray-prep OSINT"
+  },
+  {
+    "name": "pywhat",
+    "category": "osint",
+    "engine": "kali",
+    "install_hint": "pipx install pywhat",
+    "upstream": "github.com/bee-san/pyWhat",
+    "safety": "passive",
+    "keep": false,
+    "reason": "niche; cbb osint-employees covers spray-prep OSINT"
+  },
+  {
+    "name": "sublert",
+    "category": "recon",
+    "engine": "kali",
+    "install_hint": "pipx install sublert",
+    "upstream": "github.com/yassineaboukir/sublert",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; subfinder+amass cover subdomain enum"
+  },
+  {
+    "name": "gf",
+    "category": "filter",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/tomnomnom/gf@latest",
+    "upstream": "github.com/tomnomnom/gf",
+    "safety": "passive",
+    "keep": false,
+    "reason": "pipe filter, not a standalone target-runner"
+  },
+  {
+    "name": "qsreplace",
+    "category": "filter",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/tomnomnom/qsreplace@latest",
+    "upstream": "github.com/tomnomnom/qsreplace",
+    "safety": "passive",
+    "keep": false,
+    "reason": "pipe filter, not a standalone target-runner"
+  },
+  {
+    "name": "anew",
+    "category": "filter",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/tomnomnom/anew@latest",
+    "upstream": "github.com/tomnomnom/anew",
+    "safety": "passive",
+    "keep": false,
+    "reason": "pipe filter, not a standalone target-runner"
+  },
+  {
+    "name": "interactsh-client",
+    "category": "oob",
+    "engine": "kali",
+    "install_hint": "GOBIN=\\$HOME/go/bin go install github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest",
+    "upstream": "github.com/projectdiscovery/interactsh",
+    "safety": "passive",
+    "keep": true,
+    "reason": "core OOB callback for blind vulns"
+  },
+  {
+    "name": "kimchi",
+    "category": "ai",
+    "engine": "kali",
+    "install_hint": "curl -fsSL https://kimchi.dev/install.sh -o kimchi_install.sh && sh kimchi_install.sh",
+    "upstream": "kimchi.dev",
+    "safety": "active",
+    "keep": false,
+    "reason": "niche/unclear; no clear single-shot use"
+  },
+  {
+    "name": "freebuff",
+    "category": "ai",
+    "engine": "kali",
+    "install_hint": "npm install -g freebuff",
+    "upstream": "freebuff.com",
+    "safety": "active",
+    "keep": false,
+    "reason": "niche/unclear; no clear single-shot use"
+  },
+  {
+    "name": "recon-engine",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/recon_engine.sh",
+    "safety": "active",
+    "keep": true,
+    "reason": "one-shot recon orchestrator"
+  },
+  {
+    "name": "vuln-scanner",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/vuln_scanner.sh",
+    "safety": "active",
+    "keep": true,
+    "reason": "bundled multi-class vuln probe suite"
+  },
+  {
+    "name": "cve-scan",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/cve_scan.sh",
+    "safety": "active",
+    "keep": true,
+    "reason": "version-to-CVE matcher"
+  },
+  {
+    "name": "takeover-scanner",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/takeover_scanner.sh",
+    "safety": "active",
+    "keep": false,
+    "reason": "dnsreaper+recon-engine cover takeover"
+  },
+  {
+    "name": "secrets-hunter",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/secrets_hunter.sh",
+    "safety": "active",
+    "keep": true,
+    "reason": "orchestrated secret-leak hunter"
+  },
+  {
+    "name": "cicd-scanner",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/cicd_scanner.sh",
+    "safety": "active",
+    "keep": true,
+    "reason": "CI/CD misconfig scanner"
+  },
+  {
+    "name": "cloud-recon",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/cloud_recon.sh",
+    "safety": "active",
+    "keep": true,
+    "reason": "orchestrated cloud footprint mapper"
+  },
+  {
+    "name": "param-discovery",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/param_discovery.sh",
+    "safety": "active",
+    "keep": false,
+    "reason": "redundant; arjun covers param discovery"
+  },
+  {
+    "name": "bypass-403",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/bypass_403.sh",
+    "safety": "active",
+    "keep": false,
+    "reason": "redundant; byp4xx covers 403 bypass"
+  },
+  {
+    "name": "osint-employees",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/osint_employees.sh",
+    "safety": "active",
+    "keep": false,
+    "reason": "cred-attack prep; defer to A4 cred flow"
+  },
+  {
+    "name": "spray-orchestrator",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/spray_orchestrator.sh",
+    "safety": "active",
+    "keep": true,
+    "reason": "controlled password spray, confirm-gated"
+  },
+  {
+    "name": "scope-aggregator",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/scope_aggregator.sh",
+    "safety": "active",
+    "keep": true,
+    "reason": "in-scope asset aggregator"
+  },
+  {
+    "name": "h1-idor-scanner",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/h1_idor_scanner.py",
+    "safety": "active",
+    "keep": true,
+    "reason": "IDOR/BOLA cross-account tester"
+  },
+  {
+    "name": "h1-oauth-tester",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/h1_oauth_tester.py",
+    "safety": "active",
+    "keep": true,
+    "reason": "OAuth/OIDC flow attack tester"
+  },
+  {
+    "name": "h1-race",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/h1_race.py",
+    "safety": "active",
+    "keep": true,
+    "reason": "race-condition tester"
+  },
+  {
+    "name": "zero-day-fuzzer",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/zero_day_fuzzer.py",
+    "safety": "active",
+    "keep": true,
+    "reason": "novel-behavior fuzzer beyond templates"
+  },
+  {
+    "name": "multipart-mutator",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/multipart_mutator.py",
+    "safety": "active",
+    "keep": true,
+    "reason": "multipart upload-filter bypass"
+  },
+  {
+    "name": "waf-encoder",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "claude-bug-bounty/tools/waf_encoder.py",
+    "safety": "active",
+    "keep": false,
+    "reason": "payload helper, not a target-runner"
+  },
+  {
+    "name": "recon-pipeline",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "scripts/recon_pipeline.py",
+    "safety": "passive",
+    "keep": false,
+    "reason": "redundant; recon-engine covers"
+  },
+  {
+    "name": "wide-scope-recon",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "scripts/wide_scope_recon.sh",
+    "safety": "passive",
+    "keep": false,
+    "reason": "orchestration -> A4"
+  },
+  {
+    "name": "subdomain-monitor",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "scripts/subdomain_monitor.py",
+    "safety": "passive",
+    "keep": false,
+    "reason": "monitoring, not single-shot hunt"
+  },
+  {
+    "name": "cluster-hunt",
+    "category": "cbb",
+    "engine": "cbb-script",
+    "install_hint": "",
+    "upstream": "scripts/cluster_hunt.sh",
+    "safety": "passive",
+    "keep": false,
+    "reason": "orchestration -> A4"
+  }
+]
