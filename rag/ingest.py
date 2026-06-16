@@ -8,7 +8,7 @@ from pathlib import Path
 import yaml
 
 from amaterasu.rag.chunk import Chunk, chunk_document
-from amaterasu.rag.config import BBD_POSTS, WS_POSTS
+from amaterasu.rag.config import ARSENAL_SKILLS, BBD_POSTS, WS_POSTS
 from amaterasu.rag.tag import tag_document
 
 _FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n(.*)$", re.S)
@@ -22,6 +22,17 @@ def parse_md(text: str) -> tuple[dict, str]:
 
 
 def meta_from_frontmatter(fm: dict, source: str) -> dict:
+    if source == "arsenal":
+        return {
+            "source": "arsenal",
+            "doc_id": fm.get("doc_id") or fm.get("capability_id", ""),
+            "title": fm.get("name", ""),
+            "url": "",
+            "severity": None,
+            "cvss": None,
+            "year": None,
+            "impact_vector": None,
+        }
     if source == "watchstack":
         return {
             "source": "watchstack",
@@ -49,6 +60,8 @@ def build_chunks(fm: dict, body: str, source: str) -> list[Chunk]:
     meta = meta_from_frontmatter(fm, source)
     classes, tier = tag_document(
         meta["title"], body, meta["severity"], meta["cvss"], meta["impact_vector"])
+    if fm.get("impact_tier") is not None:
+        tier = int(fm["impact_tier"])          # arsenal skills are pre-tiered
     chunks = chunk_document(body, meta)
     for c in chunks:
         c.vuln_class = classes
@@ -65,12 +78,16 @@ def write_tags(path: Path, classes: list[str]) -> None:
 
 
 def _iter_corpus(limit: int | None):
-    """Yield (path, source) across both corpora."""
+    """Yield (path, source) across all corpora."""
     seen = 0
-    for posts, source in ((WS_POSTS, "watchstack"), (BBD_POSTS, "bbd")):
+    for posts, source, pattern in (
+        (WS_POSTS, "watchstack", "*.md"),
+        (BBD_POSTS, "bbd", "*.md"),
+        (ARSENAL_SKILLS, "arsenal", "**/*.md"),
+    ):
         if not posts.exists():
             continue
-        for path in sorted(posts.glob("*.md")):
+        for path in sorted(posts.glob(pattern)):
             yield path, source
             seen += 1
             if limit is not None and seen >= limit:

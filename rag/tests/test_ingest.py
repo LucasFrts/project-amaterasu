@@ -137,3 +137,45 @@ def test_tag_only_skips_doc_missing_required_key(tmp_path, monkeypatch, capsys):
 
     assert count == 1                      # only the good doc tagged
     assert "skip" in capsys.readouterr().err
+
+
+ARSENAL_DOC = '''---
+name: ssrf-hunting
+description: "Hunt SSRF to internal metadata and RCE."
+capability_id: ssrf-hunting
+doc_id: ssrf-hunting
+category: web
+vuln_class: ssrf
+impact_tier: 0
+decision: merge
+canonical: bughunter/hunt-ssrf
+sources:
+  - bughunter/hunt-ssrf
+tags: [ssrf]
+---
+
+## Crown Jewels
+Cloud metadata SSRF, gopher-to-Redis RCE.'''
+
+
+def test_meta_from_arsenal_frontmatter():
+    fm, _ = parse_md(ARSENAL_DOC)
+    m = meta_from_frontmatter(fm, "arsenal")
+    assert m["source"] == "arsenal"
+    assert m["doc_id"] == "ssrf-hunting"
+    assert m["title"] == "ssrf-hunting"
+    assert m["severity"] is None
+
+
+def test_arsenal_build_chunks_honors_frontmatter_impact_tier():
+    fm, body = parse_md(ARSENAL_DOC)
+    chunks = build_chunks(fm, body, "arsenal")
+    assert chunks
+    assert all(c.impact_tier == 0 for c in chunks)
+    assert chunks[0].source == "arsenal"
+
+
+def test_bbd_build_chunks_still_infers_tier():
+    fm, body = parse_md(BBD_DOC)
+    chunks = build_chunks(fm, body, "bbd")
+    assert chunks[0].impact_tier == 2   # ssrf body, no severity -> inferred tier 2
