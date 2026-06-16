@@ -1,0 +1,106 @@
+"""Parse corpus .md -> chunk -> tag -> stamp -> (embed+store). Tag writeback."""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import yaml
+
+from amaterasu.rag.chunk import Chunk, chunk_document
+from amaterasu.rag.config import BBD_POSTS, WS_POSTS
+from amaterasu.rag.tag import tag_document
+
+_FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n(.*)$", re.S)
+
+
+def parse_md(text: str) -> tuple[dict, str]:
+    m = _FRONTMATTER_RE.match(text)
+    if not m:
+        raise ValueError("no YAML frontmatter found")
+    return yaml.safe_load(m.group(1)) or {}, m.group(2)
+
+
+def meta_from_frontmatter(fm: dict, source: str) -> dict:
+    if source == "watchstack":
+        return {
+            "source": "watchstack",
+            "doc_id": fm["cve_id"],
+            "title": fm.get("title", ""),
+            "url": fm.get("detail_url", ""),
+            "severity": fm.get("severity"),
+            "cvss": fm.get("cvss"),
+            "year": fm.get("year"),
+            "impact_vector": fm.get("impact_vector"),
+        }
+    return {
+        "source": "bbd",
+        "doc_id": f"bbd_{fm['bbd_id']}",
+        "title": fm.get("title", ""),
+        "url": fm.get("source_url", ""),
+        "severity": None,
+        "cvss": None,
+        "year": None,
+        "impact_vector": None,
+    }
+
+
+def build_chunks(fm: dict, body: str, source: str) -> list[Chunk]:
+    meta = meta_from_frontmatter(fm, source)
+    classes, tier = tag_document(
+        meta["title"], body, meta["severity"], meta["cvss"], meta["impact_vector"])
+    chunks = chunk_document(body, meta)
+    for c in chunks:
+        c.vuln_class = classes
+        c.impact_tier = tier
+    return chunks
+
+
+def write_tags(path: Path, classes: list[str]) -> None:
+    """Rewrite the (first/frontmatter) `tags:` line in place. Idempotent."""
+    text = path.read_text(encoding="utf-8")
+    rendered = "[]" if not classes else "[" + ", ".join(classes) + "]"
+    new = re.sub(r"^tags:.*$", f"tags: {rendered}", text, count=1, flags=re.M)
+    path.write_text(new, encoding="utf-8")
+
+
+def _iter_corpus(limit: int | None):
+    """Yield (path, source) across both corpora."""
+    seen = 0
+    for posts, source in ((WS_POSTS, "watchstack"), (BBD_POSTS, "bbd")):
+        if not posts.exists():
+            continue
+        for path in sorted(posts.glob("*.md")):
+            yield path, source
+            seen += 1
+            if limit is not None and seen >= limit:
+                return
+
+
+def ingest_corpus(embedder, store, limit: int | None = None,
+                  writeback: bool = True) -> int:
+    """Full pipeline. Returns number of chunks upserted."""
+    total = 0
+    for path, source in _iter_corpus(limit):
+        fm, body = parse_md(path.read_text(encoding="utf-8"))
+        chunks = build_chunks(fm, body, source)
+        if not chunks:
+            continue
+        vectors = embedder.encode([c.text for c in chunks])
+        store.upsert(chunks, vectors)
+        if writeback:
+            write_tags(path, chunks[0].vuln_class)
+        total += len(chunks)
+    return total
+
+
+def tag_only(limit: int | None = None) -> int:
+    """Re-run the tagger and write tags back to frontmatter. No embedding."""
+    count = 0
+    for path, source in _iter_corpus(limit):
+        fm, body = parse_md(path.read_text(encoding="utf-8"))
+        meta = meta_from_frontmatter(fm, source)
+        classes, _ = tag_document(
+            meta["title"], body, meta["severity"], meta["cvss"], meta["impact_vector"])
+        write_tags(path, classes)
+        count += 1
+    return count
