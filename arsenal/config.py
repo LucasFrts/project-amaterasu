@@ -53,3 +53,11 @@ SOURCES = [
     {"root": "scripts", "source": "scripts", "short": "scripts",
      "parser": "script_file", "glob": "*.sh", "category": "utility", "kind": "tool"},
 ]
+
+# --- A3: tool runner ---
+EXTERNAL_ARSENAL = Path("claude-bug-bounty/tools/external_arsenal.sh")
+SCOPE_CHECKER = Path("claude-bug-bounty/tools/scope_checker.py")
+TOOL_CANDIDATES = ARSENAL_DIR / "tool-candidates.json"
+TOOLS_YAML = ARSENAL_DIR / "tools.yaml"
+TOOL_CARDS_DIR = ARSENAL_DIR / "tool-cards"
+CONTAINER = "amaterasu-arsenal"
