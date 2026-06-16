@@ -7,6 +7,7 @@ WORKSPACE = Path(".")                       # repo root (CWD at runtime)
 ARSENAL_DIR = Path("amaterasu/arsenal")
 RAW_INVENTORY = ARSENAL_DIR / "raw_inventory.json"
 MANIFEST = ARSENAL_DIR / "manifest.yaml"
+SKILLS_DIR = ARSENAL_DIR / "skills"
 
 # High-impact vuln classes the coverage audit must not leave uncovered.
 HIGH_IMPACT_CLASSES = {
