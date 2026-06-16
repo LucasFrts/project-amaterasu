@@ -5,7 +5,7 @@ category: js
 safety: passive
 scope_required: True
 impact_tier: 3
-tags: []
+tags: [idor]
 ---
 
 linkfinder — js tool.

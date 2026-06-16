@@ -5,7 +5,7 @@ category: upload
 safety: active
 scope_required: True
 impact_tier: 2
-tags: []
+tags: [rce]
 ---
 
 fuxploider — upload tool.

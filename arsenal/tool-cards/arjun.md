@@ -5,7 +5,7 @@ category: param
 safety: active
 scope_required: True
 impact_tier: 3
-tags: []
+tags: [ssrf, idor]
 ---
 
 arjun — param tool.

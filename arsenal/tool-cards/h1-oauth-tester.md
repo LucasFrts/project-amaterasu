@@ -5,7 +5,7 @@ category: oauth
 safety: active
 scope_required: True
 impact_tier: 2
-tags: []
+tags: [csrf, open-redirect]
 ---
 
 h1-oauth-tester — oauth tool.

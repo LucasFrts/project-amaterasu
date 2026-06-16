@@ -5,7 +5,7 @@ category: oob
 safety: passive
 scope_required: False
 impact_tier: 2
-tags: []
+tags: [rce, ssrf, sqli, xxe]
 ---
 
 interactsh-client — oob tool.

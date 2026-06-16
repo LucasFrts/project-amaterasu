@@ -5,7 +5,7 @@ category: exploit
 safety: exploit
 scope_required: True
 impact_tier: 0
-tags: []
+tags: [ssrf]
 ---
 
 msfconsole — exploit tool.

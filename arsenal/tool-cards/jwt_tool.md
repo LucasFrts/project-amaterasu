@@ -5,7 +5,7 @@ category: jwt
 safety: active
 scope_required: True
 impact_tier: 2
-tags: []
+tags: [auth-bypass, priv-esc]
 ---
 
 jwt_tool — jwt tool.

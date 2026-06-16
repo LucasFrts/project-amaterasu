@@ -5,7 +5,7 @@ category: idor
 safety: active
 scope_required: True
 impact_tier: 2
-tags: []
+tags: [idor]
 ---
 
 h1-idor-scanner — idor tool.

@@ -5,7 +5,7 @@ category: sqli
 safety: active
 scope_required: True
 impact_tier: 2
-tags: []
+tags: [sqli]
 ---
 
 sqlmap — sqli tool.

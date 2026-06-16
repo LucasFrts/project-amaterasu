@@ -5,7 +5,7 @@ category: race
 safety: active
 scope_required: True
 impact_tier: 2
-tags: []
+tags: [race-condition]
 ---
 
 h1-race — race tool.

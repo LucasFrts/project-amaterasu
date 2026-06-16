@@ -5,7 +5,7 @@ category: xss
 safety: active
 scope_required: True
 impact_tier: 2
-tags: []
+tags: [xss]
 ---
 
 xsstrike — xss tool.

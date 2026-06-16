@@ -5,7 +5,7 @@ category: vuln-scan
 safety: active
 scope_required: True
 impact_tier: 2
-tags: []
+tags: [sqli, xss, ssti]
 ---
 
 vuln-scanner — vuln-scan tool.
