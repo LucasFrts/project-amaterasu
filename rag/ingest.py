@@ -8,17 +8,24 @@ from pathlib import Path
 import yaml
 
 from amaterasu.rag.chunk import Chunk, chunk_document
-from amaterasu.rag.config import ARSENAL_SKILLS, BBD_POSTS, WS_POSTS
+from amaterasu.rag.config import ARSENAL_SKILLS, BBD_POSTS, TOOL_CARDS, WS_POSTS
 from amaterasu.rag.tag import tag_document
 
 _FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n(.*)$", re.S)
+
+
+# Characters rejected by PyYAML SafeLoader: C0 controls (except tab/LF/CR),
+# DEL, and C1 controls (\x80-\x9f).
+_YAML_UNSAFE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]")
 
 
 def parse_md(text: str) -> tuple[dict, str]:
     m = _FRONTMATTER_RE.match(text)
     if not m:
         raise ValueError("no YAML frontmatter found")
-    return yaml.safe_load(m.group(1)) or {}, m.group(2)
+    # Strip characters that PyYAML SafeLoader rejects.
+    fm_raw = _YAML_UNSAFE_RE.sub("", m.group(1))
+    return yaml.safe_load(fm_raw) or {}, m.group(2)
 
 
 def meta_from_frontmatter(fm: dict, source: str) -> dict:
@@ -26,6 +33,17 @@ def meta_from_frontmatter(fm: dict, source: str) -> dict:
         return {
             "source": "arsenal",
             "doc_id": fm.get("doc_id") or fm.get("capability_id", ""),
+            "title": fm.get("name", ""),
+            "url": "",
+            "severity": None,
+            "cvss": None,
+            "year": None,
+            "impact_vector": None,
+        }
+    if source == "tool":
+        return {
+            "source": "tool",
+            "doc_id": fm.get("doc_id") or f"tool-{fm.get('name', '')}",
             "title": fm.get("name", ""),
             "url": "",
             "severity": None,
@@ -84,6 +102,7 @@ def _iter_corpus(limit: int | None):
         (WS_POSTS, "watchstack", "*.md"),
         (BBD_POSTS, "bbd", "*.md"),
         (ARSENAL_SKILLS, "arsenal", "**/*.md"),
+        (TOOL_CARDS, "tool", "*.md"),
     ):
         if not posts.exists():
             continue

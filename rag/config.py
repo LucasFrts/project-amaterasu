@@ -17,6 +17,7 @@ COLLECTION = "amaterasu"
 BBD_POSTS = Path("amaterasu/knowledge-base/bugbountydaily/posts")
 WS_POSTS = Path("amaterasu/knowledge-base/watchstack-cve/posts")
 ARSENAL_SKILLS = Path("amaterasu/arsenal/skills")
+TOOL_CARDS = Path("amaterasu/arsenal/tool-cards")
 
 # --- Chunking (word-based; ~1.33 tokens/word, so 384 words ≈ 512 tokens) ---
 CHUNK_MAX_WORDS = 384

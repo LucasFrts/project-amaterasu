@@ -132,6 +132,7 @@ def test_tag_only_skips_doc_missing_required_key(tmp_path, monkeypatch, capsys):
     (bbd / "bad.md").write_text("---\ntitle: \"x\"\n---\n\nbody")
     monkeypatch.setattr(ingest_mod, "BBD_POSTS", bbd)
     monkeypatch.setattr(ingest_mod, "WS_POSTS", tmp_path / "missing")
+    monkeypatch.setattr(ingest_mod, "ARSENAL_SKILLS", tmp_path / "missing")
 
     count = tag_only()
 
@@ -179,3 +180,33 @@ def test_bbd_build_chunks_still_infers_tier():
     fm, body = parse_md(BBD_DOC)
     chunks = build_chunks(fm, body, "bbd")
     assert chunks[0].impact_tier == 2   # ssrf body, no severity -> inferred tier 2
+
+
+TOOL_DOC = '''---
+name: nuclei
+doc_id: tool-nuclei
+category: vuln-scan
+safety: passive
+scope_required: true
+impact_tier: 2
+tags: []
+---
+
+nuclei — vuln-scan tool.
+
+**When to use:** after recon to flag known CVEs.'''
+
+
+def test_meta_from_tool_frontmatter():
+    fm, _ = parse_md(TOOL_DOC)
+    m = meta_from_frontmatter(fm, "tool")
+    assert m["source"] == "tool"
+    assert m["doc_id"] == "tool-nuclei"
+    assert m["title"] == "nuclei"
+
+
+def test_tool_build_chunks_honors_impact_tier():
+    fm, body = parse_md(TOOL_DOC)
+    chunks = build_chunks(fm, body, "tool")
+    assert chunks and all(c.impact_tier == 2 for c in chunks)
+    assert chunks[0].source == "tool"
