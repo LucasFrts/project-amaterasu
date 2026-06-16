@@ -115,6 +115,8 @@ def test_ingest_corpus_skips_malformed_doc(tmp_path, monkeypatch, capsys):
     (ws / "bad.md").write_text("no frontmatter here, just text")
     monkeypatch.setattr(ingest_mod, "WS_POSTS", ws)
     monkeypatch.setattr(ingest_mod, "BBD_POSTS", tmp_path / "missing")
+    monkeypatch.setattr(ingest_mod, "ARSENAL_SKILLS", tmp_path / "missing")
+    monkeypatch.setattr(ingest_mod, "TOOL_CARDS", tmp_path / "missing")
 
     store = _FakeStore()
     total = ingest_corpus(_FakeEmbedder(), store, writeback=False)
@@ -133,6 +135,7 @@ def test_tag_only_skips_doc_missing_required_key(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(ingest_mod, "BBD_POSTS", bbd)
     monkeypatch.setattr(ingest_mod, "WS_POSTS", tmp_path / "missing")
     monkeypatch.setattr(ingest_mod, "ARSENAL_SKILLS", tmp_path / "missing")
+    monkeypatch.setattr(ingest_mod, "TOOL_CARDS", tmp_path / "missing")
 
     count = tag_only()
 
