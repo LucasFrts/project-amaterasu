@@ -81,3 +81,14 @@ def test_render_excerpt_fallback():
     assert "content_source: excerpt" in md
     assert "extracted_with: none" in md
     assert md.rstrip().endswith("I was debugging an error in Dataflow.")
+
+
+def test_slugify_empty_when_no_ascii_alnum():
+    assert slugify("日本語タイトル") == "untitled"
+    assert slugify("???") == "untitled"
+
+
+def test_filename_for_falls_back_to_untitled():
+    post = Post(bbd_id=131, url="https://x.com/a", title="日本語タイトル",
+               description="d", published=None, added=None)
+    assert filename_for(post) == "131-untitled.md"

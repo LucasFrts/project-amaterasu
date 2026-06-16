@@ -15,7 +15,7 @@ def slugify(title: str) -> str:
     s = s.strip("-")
     if len(s) > _SLUG_MAX:
         s = s[:_SLUG_MAX].rstrip("-")
-    return s
+    return s or "untitled"
 
 
 def filename_for(post: Post) -> str:
