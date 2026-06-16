@@ -1,0 +1,175 @@
+"""Scope-safe tool runner: gate -> docker exec -> structured ToolResult."""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import shlex
+import subprocess
+import time
+from dataclasses import dataclass, field
+
+from amaterasu.arsenal.config import CONTAINER, SCOPE_CHECKER
+from amaterasu.arsenal.registry import index_by_name, load_registry
+
+
+@dataclass
+class ToolResult:
+    tool: str
+    target: str | None
+    command: str
+    exit_code: int
+    stdout: str = ""
+    stderr: str = ""
+    duration_s: float = 0.0
+    output_files: list[str] = field(default_factory=list)
+    scope_ok: bool = True
+    ran: bool = False
+
+
+def build_command(tool: dict, target: str | None, extra_args=()) -> list[str]:
+    invoke = tool["invoke"]
+    if "{target}" in invoke:
+        invoke = invoke.replace("{target}", target or "")
+    return shlex.split(invoke) + list(extra_args or [])
+
+
+# --- default (live) dependencies; unit tests inject fakes instead ---
+
+def _load_scope_checker_cls():
+    spec = importlib.util.spec_from_file_location("cbb_scope_checker", SCOPE_CHECKER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.ScopeChecker
+
+
+def _read_scope_domains(scope_file) -> list[str]:
+    from pathlib import Path
+    p = Path(scope_file)
+    if p.is_dir():
+        p = p / "program.txt"
+    if not p.exists():
+        return []
+    return [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.startswith("#")]
+
+
+def _default_scope_check(target: str, scope_file) -> bool:
+    domains = _read_scope_domains(scope_file)
+    if not domains:
+        return False                       # no scope -> deny (fail closed)
+    return _load_scope_checker_cls()(domains).is_in_scope(target)
+
+
+def scope_check_from_patterns(patterns: list[str]):
+    """Build an ad-hoc 2-arg scope_check from explicit --allow patterns."""
+    checker = _load_scope_checker_cls()([p.strip() for p in patterns if p.strip()])
+    return lambda target, _scope_file=None: checker.is_in_scope(target)
+
+
+def _default_exec(parts: list[str]) -> tuple[int, str, str]:
+    full = ["docker", "exec", CONTAINER] + parts
+    p = subprocess.run(full, capture_output=True, text=True)
+    return p.returncode, p.stdout, p.stderr
+
+
+def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
+             confirm: bool = False, *, registry=None, scope_check=None,
+             exec_fn=None) -> ToolResult:
+    tools = registry if registry is not None else load_registry()
+    tool = index_by_name(tools)[tool_name]          # KeyError on unknown tool
+    scope_check = scope_check or _default_scope_check
+    exec_fn = exec_fn or _default_exec
+    cmd = build_command(tool, target, extra_args)
+    cmd_str = " ".join(cmd)
+
+    if tool.get("scope_required", True) and target:
+        if not scope_check(target, scope_file):
+            return ToolResult(tool_name, target, cmd_str, 126,
+                              stderr=f"OUT OF SCOPE: {target}", scope_ok=False, ran=False)
+
+    if tool.get("requires_confirmation") and not confirm:
+        return ToolResult(tool_name, target, cmd_str, 125,
+                          stderr="requires --confirm (aggressive/exploit tool)",
+                          scope_ok=True, ran=False)
+
+    start = time.monotonic()
+    exit_code, out, err = exec_fn(cmd)
+    return ToolResult(tool_name, target, cmd_str, exit_code, stdout=out, stderr=err,
+                      duration_s=round(time.monotonic() - start, 3),
+                      scope_ok=True, ran=True)
+
+
+# --- container lifecycle + CLI ---
+
+def _container_running() -> bool:
+    q = subprocess.run(["docker", "ps", "--filter", f"name={CONTAINER}",
+                        "--format", "{{.Names}}"], capture_output=True, text=True)
+    return CONTAINER in q.stdout.split()
+
+
+def ensure_container() -> bool:
+    """Bring the amaterasu-arsenal container up (via the A3 compose) if down."""
+    if _container_running():
+        return True
+    compose = "amaterasu/arsenal/docker/docker-compose.yml"
+    subprocess.run(["docker", "compose", "-f", compose, "up", "-d"],
+                   capture_output=True, text=True)
+    return _container_running()
+
+
+def doctor() -> int:
+    up = ensure_container()
+    print(f"container {CONTAINER}: {'UP' if up else 'DOWN'}")
+    if not up:
+        print("  -> build/run amaterasu-arsenal (see amaterasu/arsenal/docker/)")
+        return 1
+    missing = []
+    for t in load_registry():
+        if t.get("engine") in ("kali", "extra"):
+            r = subprocess.run(["docker", "exec", CONTAINER, "which", t["name"]],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                missing.append(t["name"])
+    print(f"registry tools missing in container: {missing or 'none'}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="amaterasu.arsenal.runner")
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("list")
+    sub.add_parser("doctor")
+    pr = sub.add_parser("run")
+    pr.add_argument("tool")
+    pr.add_argument("--target", default=None)
+    pr.add_argument("--scope", default=None, help="program dir / file with scope patterns")
+    pr.add_argument("--allow", default=None, help="ad-hoc comma-separated scope patterns")
+    pr.add_argument("--confirm", action="store_true")
+    pr.add_argument("args", nargs="*")
+    a = p.parse_args(argv)
+
+    if a.command == "list":
+        for t in load_registry():
+            print(f"{t['name']:22} {t.get('safety',''):8} {t.get('category','')}")
+        return 0
+    if a.command == "doctor":
+        return doctor()
+    if a.command == "run":
+        sc = scope_check_from_patterns(a.allow.split(",")) if a.allow else None
+        if not ensure_container():
+            print(f"container {CONTAINER} not available — see amaterasu/arsenal/docker/")
+            return 1
+        res = run_tool(a.tool, a.target, a.args, scope_file=a.scope,
+                       confirm=a.confirm, scope_check=sc)
+        print(f"[{res.exit_code}] ran={res.ran} scope_ok={res.scope_ok}  {res.command}")
+        if res.stdout:
+            print(res.stdout)
+        if res.stderr:
+            print(res.stderr)
+        return res.exit_code
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main())
