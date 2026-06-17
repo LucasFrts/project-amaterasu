@@ -1,0 +1,50 @@
+"""Dispatch a specialized agent through the LLM provider; parse its JSON reply."""
+from __future__ import annotations
+
+import json
+import re
+
+from amaterasu.agent.config import DEFAULT_MODEL, HUNT_TIMEOUT
+
+_ROE = (
+    "RULES OF ENGAGEMENT:\n"
+    "- SCOPE: ONLY these hosts are in scope: {hosts}. NEVER send a request to any "
+    "other host. Out-of-scope traffic invalidates the finding.\n"
+    "- NO destructive actions: no writes/updates/deletes, no spam, no account "
+    "creation, no DoS. If proof would require an out-of-scope or intrusive action, "
+    "report the finding and set proof_note and DO NOT perform it.\n"
+    "- End your reply with a single fenced ```json``` block containing your "
+    "structured result.\n"
+)
+
+
+def build_roe(in_scope: list[str]) -> str:
+    return _ROE.format(hosts=", ".join(in_scope))
+
+
+def extract_json(text: str):
+    """Pull the last valid JSON array/object out of an agent reply."""
+    if not text:
+        return None
+    blocks = re.findall(r"```json\s*(.*?)```", text, re.S)
+    blocks += re.findall(r"```\s*(\[.*?\]|\{.*?\})\s*```", text, re.S)
+    for b in reversed(blocks):
+        try:
+            return json.loads(b.strip())
+        except Exception:
+            pass
+    for b in reversed(re.findall(r"(\[.*\]|\{.*\})", text, re.S)):
+        try:
+            return json.loads(b)
+        except Exception:
+            pass
+    return None
+
+
+def run_agent(role: str, body: str, in_scope: list[str], *, provider,
+              model: str = DEFAULT_MODEL, max_turns: int = 40,
+              timeout: int = HUNT_TIMEOUT) -> dict:
+    prompt = build_roe(in_scope) + "\n# ROLE: " + role + "\n" + body
+    text = provider.complete(prompt, model=model, max_turns=max_turns,
+                             timeout=timeout, tools_on=False)
+    return {"role": role, "raw": text, "data": extract_json(text)}
