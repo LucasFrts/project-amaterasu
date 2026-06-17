@@ -13,7 +13,6 @@ from amaterasu.agent import triage as triage_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import DEFAULT_MODEL, MAX_HUNTS, PHASES, SPECIALIZED_PER_HOST, TARGETS_DIR
 from amaterasu.agent.dispatch import run_agent
-from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
 
 
