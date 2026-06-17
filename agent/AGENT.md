@@ -76,3 +76,21 @@ A missing Burp never silently degrades a run:
 
 `--phases` runs a subset (e.g. map the surface without spending LLM tokens on
 hunt/validate); it composes with automatic resume over `targets/<apex>/`.
+
+## Install as a Claude Code plugin (A4c)
+
+    ./amaterasu/install.sh            # assemble + symlink into ~/.claude/plugins/
+    ./amaterasu/install.sh --dry-run  # show what it would do
+
+This assembles the plugin layout (55 skills symlinked from `arsenal/skills/`, the
+5 role agents, 3 slash commands) and registers it. In Claude Code the skills
+auto-load by topic and `/amaterasu-hunt <apex> <scope>` / `/amaterasu-recon` /
+`/amaterasu-validate` drive the engine. The autonomous CLI is unchanged.
+
+## Visual exploration (browser-use)
+
+The `explore` agent drives `tooling/browser-use/run.sh` (vision browser) for
+JS-heavy/SPA targets and evidence screenshots. It is optional and graceful: if
+the browser-use venv / vision-LLM key isn't set up, the agent reports it and
+continues. It is a last resort (a vision-LLM call per step) — prefer the A3
+runner + rag_search first.
