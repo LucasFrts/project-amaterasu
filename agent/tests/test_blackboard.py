@@ -1,0 +1,44 @@
+from amaterasu.agent.blackboard import Apex
+
+
+def test_apex_init_and_resume(tmp_path):
+    a = Apex(tmp_path / "petiko.com")
+    a.state["scope"] = {"in": ["*.petiko.com"], "out": []}
+    a.set_phase("recon")
+    # resume: a fresh Apex on the same dir reloads state
+    b = Apex(tmp_path / "petiko.com")
+    assert b.state["phase"] == "recon"
+    assert b.state["scope"]["in"] == ["*.petiko.com"]
+
+
+def test_add_subdomain_and_intel_dedup(tmp_path):
+    a = Apex(tmp_path / "t")
+    a.add_subdomain("box.t.com", live=True, tech=["Grafana 8.3.0"])
+    a.add_subdomain("box.t.com", live=True, tech=["Grafana 8.3.0"])     # dup
+    assert len(a.state["subdomains"]) == 1
+    a.add_intel({"target": "Grafana 8.3.0", "cve": "CVE-2021-43798", "skill": "lfi"})
+    a.add_intel({"target": "Grafana 8.3.0", "cve": "CVE-2021-43798", "skill": "lfi"})  # dup
+    assert len(a.state["intel"]) == 1
+
+
+def test_subdomain_surface_tested_candidate_confirm(tmp_path):
+    a = Apex(tmp_path / "t")
+    sd = a.subdomain("box.t.com")
+    sd.add_surface([{"url": "u", "param": "id", "vuln_class": "idor", "impact_tier": 2}])
+    sd.add_surface([{"url": "u", "param": "id", "vuln_class": "idor", "impact_tier": 2}])  # dup
+    assert len(sd.state["surface"]) == 1
+    sd.mark_tested("u|id|idor")
+    assert sd.is_tested("u|id|idor")
+    sd.add_candidate({"vuln_class": "lfi", "url": "u2", "poc": "p"})
+    sd.confirm({"vuln_class": "lfi", "severity": "high", "poc": "p", "evidence": "e"})
+    assert len(sd.state["confirmed"]) == 1
+
+
+def test_rollup_aggregates_confirmed(tmp_path):
+    a = Apex(tmp_path / "t")
+    sd = a.subdomain("box.t.com")
+    sd.confirm({"vuln_class": "lfi", "severity": "high", "poc": "p"})
+    sd.save()
+    a.rollup()
+    assert len(a.state["confirmed"]) == 1
+    assert a.state["confirmed"][0]["host"] == "box.t.com"
