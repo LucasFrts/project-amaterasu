@@ -1,6 +1,7 @@
 """Constants for the amaterasu agent orchestrator."""
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 # All package paths resolve relative to this file (cwd-independent) and stay
@@ -46,3 +47,18 @@ def model_for(phase: str, *, case: str | None = None, seed: dict | None = None) 
         conf = (seed or {}).get("confidence", 0)
         return MODEL_MID if conf >= HUNT_CONF_CUT else MODEL_CHEAP
     return PHASE_MODELS.get(phase, MODEL_MID)
+
+
+# --- Senior consult layer (opus) ---------------------------------------------
+CONSULT_REASONS = frozenset({"blocked", "strong_candidate", "unknown_surface",
+                             "needs_chaining"})
+CONSULT_PER_LEAD = 1               # max consults per surface item
+CONSULT_ROUND_CAP = 2             # reserved upper bound on message rounds per consult
+# Classes important enough that a validate-rejected candidate earns one forced consult.
+IMPACT_CLASSES = frozenset({"rce", "ssrf", "auth-bypass", "mfa-bypass",
+                            "account-takeover", "ato"})
+
+
+def consult_budget(live_hosts: int) -> int:
+    """Proportional opus consult budget per run: max(1, ceil(hosts / 5))."""
+    return max(1, math.ceil((live_hosts or 0) / 5))
