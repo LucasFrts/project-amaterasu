@@ -26,6 +26,8 @@ def test_run_mock_end_to_end(tmp_path):
         return [_Hit("CVE-1", "watchstack", 0, ["lfi"])]
 
     provider = FakeProvider([
+        # triage -> suspected classes (consumed once per host before hunt)
+        '```json\n[{"vuln_class":"lfi","signal":"seeded","confidence":0.5,"evidence":""}]\n```',
         # hunt -> one candidate
         '```json\n[{"vuln_class":"lfi","url":"https://api.t.com/x","poc":"curl https://api.t.com/x"}]\n```',
         # validate -> confirm

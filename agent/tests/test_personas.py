@@ -60,3 +60,38 @@ def test_run_agent_injects_persona_and_skill_into_prompt():
     assert "# SKILL: ssrf-hunting" in sent
     assert "RULES OF ENGAGEMENT" in sent          # ROE still present
     assert "task body" in sent
+
+
+def test_tech_signals_maps_fingerprint_to_classes():
+    from amaterasu.agent.personas import tech_signals
+    fp = {"server": {"tech": ["nginx", "Envoy"], "cve": ["CVE-2023-1234"]},
+          "client": {"frameworks": [{"name": "react", "version": "18"}]},
+          "js": {"endpoints": ["https://h/graphql"]}}
+    sigs = tech_signals(fp)
+    classes = {s["vuln_class"] for s in sigs}
+    assert "request-smuggling" in classes      # nginx/envoy proxy
+    assert "graphql" in classes                # graphql endpoint in JS
+    assert "xss" in classes                    # react client
+    assert any(s["confidence"] >= 0.8 for s in sigs if "cve" in s["signal"].lower())
+    assert all(0.0 <= s["confidence"] <= 1.0 for s in sigs)
+
+
+def test_tech_signals_empty_fingerprint_is_empty():
+    from amaterasu.agent.personas import tech_signals
+    assert tech_signals({}) == []
+
+
+def test_triage_persona_loads_and_is_informative():
+    body = load_role("triage")
+    assert body and not body.lstrip().startswith("---")
+    low = body.lower()
+    # serious analyst direction + skills/burp/scope context present
+    for must in ["triage", "suspected", "confidence", "rag_search", "mcp__burp",
+                 "scope", "do not", "json"]:
+        assert must in low, must
+
+
+def test_build_context_triage_is_persona_only():
+    ctx = build_context("triage")
+    assert "AGENT PERSONA (triage)" in ctx
+    assert "# SKILL:" not in ctx                  # triage carries no heavy inline skill

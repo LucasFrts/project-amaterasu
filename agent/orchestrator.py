@@ -7,17 +7,25 @@ import sys
 from pathlib import Path
 
 from amaterasu.agent import analyst as analyst_mod
+from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
+from amaterasu.agent import triage as triage_mod
 from amaterasu.agent.blackboard import Apex
-from amaterasu.agent.config import DEFAULT_MODEL, MAX_HUNTS, PHASES, TARGETS_DIR
+from amaterasu.agent.config import DEFAULT_MODEL, MAX_HUNTS, PHASES, SPECIALIZED_PER_HOST, TARGETS_DIR
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
 
 
 def _hunt_body(item: dict, intel: list[dict]) -> str:
+    seed = item.get("seed")
+    seed_line = ""
+    if seed:
+        seed_line = (f"TRIAGE LEAD (start here): class={seed.get('vuln_class')} "
+                     f"signal={seed.get('signal')!r} evidence={seed.get('evidence')!r}. ")
     return (f"Hunt {item.get('vuln_class')} at {item.get('url')} "
-            f"(param={item.get('param')}). Intel: {intel}. "
+            f"(param={item.get('param')}). {seed_line}Intel: {intel}. "
+            "Send all requests via mcp__burp and read the full response. "
             "Return a JSON array of candidate findings, each with "
             "vuln_class, url, poc, proof_note.")
 
@@ -52,50 +60,75 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             print("orchestrator: recon found 0 in-scope hosts — nothing to rank or "
                   "hunt. (scope patterns? arsenal container down? no egress?)")
 
+    # fingerprint: deterministic tech (server + client + JS) per live host
+    if "fingerprint" in phases:
+        apex.set_phase("fingerprint")
+        for sub in apex.state["subdomains"]:
+            sd = apex.subdomain(sub["host"])
+            fp = fingerprint_mod.collect(sub["host"], runner_fn=runner_fn,
+                                         in_scope_fn=gate.allows)
+            sd.set_fingerprint(fp)
+            tech = fingerprint_mod.flat_tech(fp)
+            sub["tech"] = tech
+            apex.save()
+            print(f"fingerprint {sub['host']}: tech={tech} "
+                  f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
+
+    # triage: deterministic signals + fast analyst agent -> suspected classes
+    if "triage" in phases:
+        apex.set_phase("triage")
+        for sub in apex.state["subdomains"]:
+            sd = apex.subdomain(sub["host"])
+            suspected = triage_mod.run_triage(sub["host"], sd.state.get("fingerprint", {}),
+                                              in_scope=in_scope, provider=provider, model=model)
+            sd.set_suspected(suspected)
+            print(f"triage {sub['host']}: suspected="
+                  f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
+
     hunts = 0
     for sub in apex.state["subdomains"]:
         sd = apex.subdomain(sub["host"])
+        # Hunt worklist precedence:
+        #   1. external seed_surface (back-compat) — hunt the given URLs/params as-is
+        #   2. triage-driven suspected classes (Top-N), each seeded with its signal
+        #   3. a single generic root hunt (no triage signal) so the host isn't skipped
         if seed_surface:
             sd.add_surface([s for s in seed_surface
                             if (s.get("host") or _url_host(s["url"])) == sub["host"]])
-        # Fallback surface: with no externally-supplied URLs/params, seed one root
-        # item per host so the hunt agent has an entry point (it does its own
-        # per-host recon from there). Without this, a recon-only surface is empty
-        # and the hunt loop silently iterates nothing.
-        if not sd.state["surface"]:
-            sd.add_surface([{"url": f"https://{sub['host']}/", "host": sub["host"],
-                             "param": "", "vuln_class": "",
-                             "impact_tier": sub.get("impact_tier", 1)}])
-        # rank only reorders (impact-first); excluding it leaves surface unsorted
-        # but still hunted — it is an ordering toggle, not a gate on hunting.
-        if "rank" in phases:
-            apex.set_phase("rank")
-            items = rank_surface(sd.state["surface"])
+        seeded = sd.state.get("surface", [])
+        suspected = sd.state.get("suspected", [])[:SPECIALIZED_PER_HOST]
+        if seeded:
+            if "rank" in phases:
+                seeded = rank_surface(seeded)
+            worklist = [{**s, "seed": None} for s in seeded]
+        elif suspected:
+            worklist = [{"url": f"https://{sub['host']}/", "host": sub["host"],
+                         "param": "", "vuln_class": s["vuln_class"], "seed": s}
+                        for s in suspected]
         else:
-            items = list(sd.state["surface"])
-        for item in items:
-            key = f"{item['url']}|{item.get('param','')}|{item.get('vuln_class','')}"
+            worklist = [{"url": f"https://{sub['host']}/", "host": sub["host"],
+                         "param": "", "vuln_class": "", "seed": None}]
+
+        for item in worklist:
+            key = f"{item.get('url','')}|{item.get('param','')}|{item.get('vuln_class','')}"
             if sd.is_tested(key) or hunts >= max_hunts:
                 continue
-            # analyst (deterministic RAG)
-            if "analyst" in phases:
-                apex.set_phase("analyst")
-                for intel in analyst_mod.analyze(
-                        f"{item.get('vuln_class','')} {' '.join(sub.get('tech', []))}".strip(),
-                        query_fn=query_fn):
-                    apex.add_intel(intel)
-            # hunt (LLM)
             if "hunt" not in phases:
                 continue
+            # analyst (deterministic RAG) is now a sub-step of hunt — it runs only
+            # when we actually hunt, and with real tech from the fingerprint so the
+            # query is specific instead of empty.
+            apex.set_phase("analyst")
+            tech = " ".join(sub.get("tech", []))
+            for intel in analyst_mod.analyze(
+                    f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn):
+                apex.add_intel(intel)
             apex.set_phase("hunt")
             hunts += 1
             sd.mark_tested(key)
             hres = run_agent("hunt", _hunt_body(item, apex.state["intel"]), in_scope,
                              provider=provider, model=model,
                              vuln_class=item.get("vuln_class"))
-            # extract_json may return a dict/str/None instead of the expected list
-            # of candidates — coerce to a list of dicts so a malformed agent reply
-            # cannot crash the loop.
             cands = hres["data"]
             cands = cands if isinstance(cands, list) else ([cands] if isinstance(cands, dict) else [])
             for cand in cands:
@@ -104,12 +137,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 sd.add_candidate(cand)
                 if "validate" not in phases:
                     continue
-                # validate (LLM) + scope audit (code)
                 apex.set_phase("validate")
                 vres = run_agent("validate", _validate_body(cand), in_scope,
                                  provider=provider, model=model)
-                # validate must be a dict; a list/str/None reply is treated as
-                # "not confirmed" rather than crashing on .get().
                 vdata = vres["data"] if isinstance(vres["data"], dict) else {}
                 touched_out = scope_audit(cand.get("poc", "") + " " + str(vdata.get("poc", "")), gate)
                 if vdata.get("confirmed") and not touched_out:
@@ -166,7 +196,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-hunts", type=int, default=MAX_HUNTS)
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--provider", default="claude-code")
-    p.add_argument("--phases", default=None, help="comma list, e.g. recon,rank,analyst")
+    p.add_argument("--phases", default=None,
+                    help="comma list, e.g. recon,fingerprint,rank,triage,hunt,validate,report")
     p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
     p.add_argument("--mock", action="store_true")
     args = p.parse_args(argv)

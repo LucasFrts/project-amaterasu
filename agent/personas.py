@@ -104,3 +104,66 @@ def build_context(role: str, vuln_class=None) -> str:
                      + "\nRecon the surface, identify the likely vuln class, then pull "
                        "the matching skill with rag_search before probing.")
     return "\n\n".join(parts)
+
+
+# Deterministic tech -> candidate-class rules for triage stage 2a. Each rule:
+# (substring matched against any lowercased tech/framework token, [classes], base_confidence)
+TRIAGE_TECH_RULES = [
+    ("salesforce", ["business-logic", "idor", "info-disclosure"], 0.6),
+    ("graphql", ["graphql"], 0.7),
+    ("nginx", ["request-smuggling", "host-header", "ssrf"], 0.4),
+    ("envoy", ["request-smuggling", "host-header", "ssrf"], 0.4),
+    ("haproxy", ["request-smuggling", "host-header"], 0.4),
+    ("varnish", ["web-cache", "request-smuggling"], 0.4),
+    ("wordpress", ["sqli", "xss", "rce"], 0.5),
+    ("next.js", ["ssrf", "prototype-pollution"], 0.4),
+    ("nextjs", ["ssrf", "prototype-pollution"], 0.4),
+    ("oauth", ["oauth-saml-sso", "auth-bypass", "mfa-bypass"], 0.6),
+    ("openid", ["oauth-saml-sso", "auth-bypass"], 0.6),
+    ("saml", ["oauth-saml-sso", "auth-bypass"], 0.6),
+    ("okta", ["oauth-saml-sso", "mfa-bypass"], 0.6),
+    ("auth0", ["oauth-saml-sso", "mfa-bypass"], 0.6),
+    ("keycloak", ["oauth-saml-sso", "auth-bypass"], 0.6),
+    ("react", ["xss", "prototype-pollution"], 0.3),
+    ("angular", ["xss", "prototype-pollution"], 0.3),
+    ("vue", ["xss", "prototype-pollution"], 0.3),
+]
+
+
+def _fp_tokens(fp: dict) -> list[str]:
+    toks: list[str] = []
+    server = fp.get("server", {}) or {}
+    toks += [str(t).lower() for t in server.get("tech", [])]
+    for key in ("webserver", "cdn", "waf"):
+        if server.get(key):
+            toks.append(str(server[key]).lower())
+    toks += [str(v).lower() for v in (server.get("headers") or {}).values()]
+    client = fp.get("client", {}) or {}
+    toks += [str(f.get("name", "")).lower() for f in client.get("frameworks", [])]
+    toks += [str(lib).lower() for lib in client.get("libs", [])]
+    toks += [str(e).lower() for e in (fp.get("js", {}) or {}).get("endpoints", [])]
+    return toks
+
+
+def tech_signals(fp: dict) -> list[dict]:
+    """Stage 2a: map a fingerprint to deterministic suspected-class signals."""
+    if not fp:
+        return []
+    toks = _fp_tokens(fp)
+    blob = " ".join(toks)
+    out: dict[str, dict] = {}
+
+    def add(vc, signal, conf):
+        cur = out.get(vc)
+        if cur is None or conf > cur["confidence"]:
+            out[vc] = {"vuln_class": vc, "signal": signal,
+                       "confidence": round(conf, 2), "evidence": ""}
+
+    for needle, classes, conf in TRIAGE_TECH_RULES:
+        if needle in blob:
+            for vc in classes:
+                add(vc, f"tech/endpoint match: {needle}", conf)
+    # a CVE in the fingerprint is a high-confidence lead
+    for cve in (fp.get("server", {}) or {}).get("cve", []):
+        add("rce", f"nuclei CVE on host: {cve}", 0.8)
+    return sorted(out.values(), key=lambda s: s["confidence"], reverse=True)

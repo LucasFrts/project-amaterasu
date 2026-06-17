@@ -25,8 +25,11 @@ class Subdomain:
             self.state = json.loads(self.path.read_text())
         else:
             self.state = {"host": host, "phase": "init", "surface": [],
+                          "fingerprint": {}, "suspected": [],
                           "tested": [], "candidates": [], "confirmed": []}
             self.save()
+        for k, default in (("fingerprint", {}), ("suspected", [])):
+            self.state.setdefault(k, default)
 
     def save(self) -> None:
         _save_atomic(self.path, self.state)
@@ -39,6 +42,14 @@ class Subdomain:
             if key not in seen:
                 seen.add(key)
                 self.state["surface"].append(it)
+        self.save()
+
+    def set_fingerprint(self, fp: dict) -> None:
+        self.state["fingerprint"] = fp
+        self.save()
+
+    def set_suspected(self, items: list[dict]) -> None:
+        self.state["suspected"] = items
         self.save()
 
     def mark_tested(self, key: str) -> None:

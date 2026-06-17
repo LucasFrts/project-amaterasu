@@ -36,3 +36,12 @@ def test_target_arg_requires_placeholder():
 def test_index_by_name():
     idx = index_by_name([GOOD])
     assert idx["nuclei"]["category"] == "vuln-scan"
+
+
+def test_httpx_fp_registered_and_registry_valid():
+    from amaterasu.arsenal.registry import load_registry
+    tools = load_registry()
+    assert "httpx-fp" in index_by_name(tools)
+    fp = index_by_name(tools)["httpx-fp"]
+    assert "-json" in fp["invoke"] and "{target}" in fp["invoke"]
+    assert validate_registry(tools) == []        # whole registry still valid

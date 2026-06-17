@@ -51,3 +51,17 @@ def test_rollup_aggregates_confirmed(tmp_path):
     a.rollup()
     assert len(a.state["confirmed"]) == 1
     assert a.state["confirmed"][0]["host"] == "box.t.com"
+
+
+def test_set_fingerprint_and_suspected_and_tech(tmp_path):
+    from amaterasu.agent.blackboard import Apex
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("api.t.com", live=True, tech=["nginx", "react"])
+    sd = apex.subdomain("api.t.com")
+    sd.set_fingerprint({"server": {"tech": ["nginx"]}, "client": {}, "js": {}})
+    sd.set_suspected([{"vuln_class": "ssrf", "signal": "url param", "confidence": 0.8}])
+    # reload from disk to prove persistence
+    sd2 = apex.subdomain("api.t.com")
+    assert sd2.state["fingerprint"]["server"]["tech"] == ["nginx"]
+    assert sd2.state["suspected"][0]["vuln_class"] == "ssrf"
+    assert [s for s in apex.state["subdomains"] if s["host"] == "api.t.com"][0]["tech"] == ["nginx", "react"]
