@@ -111,3 +111,22 @@ def test_specialized_dispatch_uses_suspected_topn_and_seed(tmp_path):
     assert "# SKILL: ssrf-hunting" in hunt_prompt
     assert "url param" in hunt_prompt                 # triage signal seeded into body
     assert (tmp_path / "t.com" / "report.md").exists()
+
+
+def test_full_pipeline_no_crash_with_fakes(tmp_path):
+    from amaterasu.agent.provider import FakeProvider
+    def runner_fn(tool, target):
+        import json
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx", "react"]})),
+                "nuclei": _Res("[CVE-2023-1234] [http] [high] https://api.t.com"),
+                "katana": _Res("https://api.t.com/graphql\n")}.get(tool, _Res(""))
+    provider = FakeProvider([])   # exhausted -> safe empty-json default for every call
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               max_hunts=4)        # default PHASES = full pipeline
+    sd = apex.subdomain("api.t.com")
+    assert sd.state["fingerprint"]["server"]["tech"]        # fingerprint ran
+    assert sd.state["suspected"]                            # triage ran (deterministic at least)
+    assert (tmp_path / "t.com" / "report.md").exists()      # report written
+    assert apex.state["confirmed"] == []                    # empty replies -> nothing confirmed

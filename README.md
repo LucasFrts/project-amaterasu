@@ -52,6 +52,18 @@ scope ─▶ recon ─▶ rank ─▶ analyst ─▶ hunt ─▶ validate ─▶
 
 ---
 
+## Hunt pipeline (engine)
+
+`recon → fingerprint → rank → triage → hunt → validate → report`
+
+- **fingerprint** (deterministic): per-host via httpx-fp(JSON)+nuclei+katana+linkfinder+secrets-hunter → `subdomain.fingerprint` (server: tech/versions/waf/cdn/headers/cve · client: frameworks/libs · js: endpoints/sourcemaps/secrets) + flat `tech`.
+- **triage**: deterministic tech→class signals + a fast `roles/triage.md` analyst (low turns, via Burp) → `subdomain.suspected` (ranked vuln classes with evidence). Does not confirm.
+- **hunt**: Top-N (`--specialized-per-host`) suspected classes per host, each a specialized `run_agent("hunt", …, vuln_class=…)` (persona + matching skill) seeded with the triage signal, via Burp.
+
+Burp is the agents' request/response lens throughout (default `--burp auto`).
+
+---
+
 ## Install
 
 ```bash
