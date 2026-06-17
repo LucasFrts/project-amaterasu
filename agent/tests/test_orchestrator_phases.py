@@ -20,6 +20,19 @@ def test_phases_subset_skips_llm_phases(tmp_path):
     assert not (tmp_path / "t.com" / "report.md").exists()   # report phase skipped
 
 
+def test_phases_excluding_rank_still_no_llm(tmp_path):
+    # rank is an ordering toggle — excluding it must not crash or dispatch LLM
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+    provider = FakeProvider([])
+    seed = [{"url": "https://api.t.com/x", "param": "f", "vuln_class": "lfi", "impact_tier": 0}]
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               seed_surface=seed, phases=["recon", "analyst"])      # no rank, no hunt
+    assert provider.calls == []
+    assert "api.t.com" in [s["host"] for s in apex.state["subdomains"]]
+
+
 def test_make_provider_claude_code(tmp_path):
     p = _make_provider("claude-code", mcp_config=tmp_path / "b.json",
                        allowed_tools=["mcp__rag__rag_search"])

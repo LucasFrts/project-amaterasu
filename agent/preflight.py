@@ -16,7 +16,8 @@ class PreflightAbort(Exception):
 def probe_burp(url: str, timeout: float = 1.0) -> bool:
     """Cheap TCP reachability check on the Burp MCP endpoint."""
     u = urlparse(url if "://" in url else "http://" + url)
-    host, port = u.hostname or "localhost", u.port or 80
+    host = u.hostname or "localhost"
+    port = u.port or (443 if u.scheme == "https" else 80)
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True
@@ -40,7 +41,10 @@ def preflight(*, burp_mode: str, burp_url: str, interactive: bool,
     # auto + down: warn, never silently continue.
     log_fn(f"WARNING: Burp MCP not reachable at {burp_url}. {_SETUP_HINT}")
     if interactive:
-        ans = (input_fn("Continue without Burp? [y/N] ") or "").strip().lower()
+        try:
+            ans = (input_fn("Continue without Burp? [y/N] ") or "").strip().lower()
+        except EOFError:
+            raise PreflightAbort("Aborted: Burp not available and no input to confirm.")
         if ans == "y":
             return {"burp": "off"}
         raise PreflightAbort("Aborted: Burp not available and user declined to continue.")

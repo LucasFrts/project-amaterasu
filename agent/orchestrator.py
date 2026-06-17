@@ -54,8 +54,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         if seed_surface:
             sd.add_surface([s for s in seed_surface
                             if (s.get("host") or _url_host(s["url"])) == sub["host"]])
-        apex.set_phase("rank")
-        for item in rank_surface(sd.state["surface"]):
+        # rank only reorders (impact-first); excluding it leaves surface unsorted
+        # but still hunted — it is an ordering toggle, not a gate on hunting.
+        if "rank" in phases:
+            apex.set_phase("rank")
+            items = rank_surface(sd.state["surface"])
+        else:
+            items = list(sd.state["surface"])
+        for item in items:
             key = f"{item['url']}|{item.get('param','')}|{item.get('vuln_class','')}"
             if sd.is_tested(key) or hunts >= max_hunts:
                 continue
