@@ -16,6 +16,7 @@
 - `--model` unset → per-phase policy; `--model X` set → forces X on EVERY phase including senior (blunt override).
 - Senior (opus) is advise-only: read-only RAG + Burp + evidence; never sends attack traffic, never drives the loop, never confirms a finding.
 - Consult budget is proportional: `OPUS_CONSULT_BUDGET = max(1, ceil(live_hosts / 5))` per run. Per-lead cap = 1 consult. Reason-code whitelist: `blocked`, `strong_candidate`, `unknown_surface`, `needs_chaining`. A consult request without a concrete `signal` AND non-empty `tried` is rejected.
+- The spec's "cooldown" rule (≥1 real attempt between consults on a lead) is **subsumed by the per-lead cap of 1**: with at most one consult per lead, a second consult on the same lead can never happen, so no separate cooldown state is implemented.
 - **v1 simplification (deliberate, deviates from spec's round-cap=2):** one senior engagement per consult (request → advice → one continued hunt). `CONSULT_ROUND_CAP = 2` is reserved as a constant; multi-round opus follow-up is deferred. Flag this to the human if it matters.
 - Keep `vuln_class` strings aligned with `personas.skill_dir_for` (emit `"ssrf"`, not `"server-side request forgery"`).
 
@@ -31,6 +32,7 @@ Run all tests with: `cd /home/lucas/projects/bug-bounty && PYTHONPATH=. python3 
 - Create `amaterasu/agent/consult.py` — `is_consult`, `validate_request`, `situation_key`, `ConsultLedger`.
 - Create `amaterasu/agent/roles/senior.md` — opus consult persona (read-only, advise-only).
 - Modify `amaterasu/agent/personas.py` — register `senior` role's fixed skill.
+- Modify `amaterasu/agent/roles/hunt.md` — teach the hunter when/how to emit a consult request instead of candidates.
 - Modify `amaterasu/agent/roles/*.md` — sync `model:` frontmatter to the policy (honesty).
 - Modify `amaterasu/README.md` — document the two layers.
 - Tests: `test_config.py`, `test_provider.py`, `test_orchestrator_phases.py`, `test_consult.py`, `test_personas.py`.
@@ -740,6 +742,113 @@ git commit -m "feat(amaterasu): senior opus consult persona (read-only, advise-o
 
 ---
 
+## Task 7b: hunt persona — ask the senior for help
+
+**Files:**
+- Modify: `amaterasu/agent/roles/hunt.md`
+- Modify: `amaterasu/agent/orchestrator.py` (`_hunt_body`)
+- Test: `amaterasu/agent/tests/test_personas.py`, `amaterasu/agent/tests/test_orchestrator_phases.py`
+
+Without this, the orchestrator can *receive* a consult (Task 8) but the sonnet hunter
+is never told it *may emit one* — so the four agent-initiated triggers never fire in a
+real run (only the controller-side impact-class safety net would). This task teaches the
+hunter when and how to return a consult request instead of candidates, and adds an
+in-context hint to the hunt body.
+
+**Interfaces:**
+- Consumes: `personas.load_role`; `orchestrator._hunt_body`.
+- Produces: `roles/hunt.md` carries the consult-request contract + reason codes; `_hunt_body` mentions the consult option.
+
+- [ ] **Step 1: Write the failing test**
+
+```python
+# append to amaterasu/agent/tests/test_personas.py
+def test_hunt_persona_can_emit_consult():
+    body = load_role("hunt").lower()
+    for must in ["reason", "blocked", "strong_candidate", "unknown_surface",
+                 "needs_chaining", "signal", "tried", "senior"]:
+        assert must in body, must
+```
+
+```python
+# append to amaterasu/agent/tests/test_orchestrator_phases.py
+def test_hunt_body_mentions_consult_option():
+    from amaterasu.agent.orchestrator import _hunt_body
+    body = _hunt_body({"vuln_class": "ssrf", "url": "https://h/", "param": ""}, [])
+    assert "consult" in body.lower()
+```
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `PYTHONPATH=. python3 -m pytest amaterasu/agent/tests/test_personas.py::test_hunt_persona_can_emit_consult amaterasu/agent/tests/test_orchestrator_phases.py::test_hunt_body_mentions_consult_option -v`
+Expected: FAIL (hunt.md has no consult section; `_hunt_body` does not mention consult)
+
+- [ ] **Step 3: Add the consult section to hunt.md**
+
+In `amaterasu/agent/roles/hunt.md`, after the final candidates line (line 19-20, the
+`End with a fenced ...json... array of candidates:` bullet and its example), append:
+
+```markdown
+
+## When to ask the senior instead
+
+If you hit a key moment where you cannot make progress alone, DO NOT return an empty
+candidate list — ask the senior specialist. Instead of the candidates array, return a
+single fenced ```json``` object:
+
+{
+  "reason": "blocked | strong_candidate | unknown_surface | needs_chaining",
+  "host": "the host", "vuln_class": "the class",
+  "goal": "what you are trying to prove",
+  "tried": ["short req/resp summaries of what you already attempted"],
+  "signal": "the concrete tell you saw (reflection, timing diff, error leak)",
+  "blockers": "what is stopping you (WAF, encoding, auth wall)",
+  "question": "your specific question for the senior"
+}
+
+Ask ONLY with real evidence: a concrete `signal` AND a non-empty `tried` list (an
+empty request is rejected). Reason codes: `blocked` (hit a wall), `strong_candidate`
+(smells exploitable but the PoC won't land), `unknown_surface` (tech/response you do
+not understand), `needs_chaining` (weak signals that might chain). The senior returns a
+concrete plan; you then execute it and return candidates as usual.
+```
+
+- [ ] **Step 4: Add the in-context hint to `_hunt_body`**
+
+In `amaterasu/agent/orchestrator.py`, update `_hunt_body` (lines 20-30) to mention the
+consult option. Change the final returned string so it ends with the consult hint:
+
+```python
+def _hunt_body(item: dict, intel: list[dict]) -> str:
+    seed = item.get("seed")
+    seed_line = ""
+    if seed:
+        seed_line = (f"TRIAGE LEAD (start here): class={seed.get('vuln_class')} "
+                     f"signal={seed.get('signal')!r} evidence={seed.get('evidence')!r}. ")
+    return (f"Hunt {item.get('vuln_class')} at {item.get('url')} "
+            f"(param={item.get('param')}). {seed_line}Intel: {intel}. "
+            "Send all requests via mcp__burp and read the full response. "
+            "Return a JSON array of candidate findings, each with "
+            "vuln_class, url, poc, proof_note. "
+            "If you get stuck WITH real evidence (a concrete signal + what you tried), "
+            "you may instead return a consult request object (see your persona) to ask "
+            "the senior specialist for help.")
+```
+
+- [ ] **Step 5: Run tests to verify they pass**
+
+Run: `PYTHONPATH=. python3 -m pytest amaterasu/agent/tests/test_personas.py amaterasu/agent/tests/test_orchestrator_phases.py -v`
+Expected: PASS
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add amaterasu/agent/roles/hunt.md amaterasu/agent/orchestrator.py amaterasu/agent/tests/test_personas.py amaterasu/agent/tests/test_orchestrator_phases.py
+git commit -m "feat(amaterasu): hunt persona can emit a senior consult request"
+```
+
+---
+
 ## Task 8: orchestrator — consult loop + senior dispatch + safety-net
 
 **Files:**
@@ -815,6 +924,28 @@ def test_consult_budget_blocks_second_lead(tmp_path):
                max_hunts=5)
     senior_calls = [c for c in provider.calls if "# ROLE: senior" in c]
     assert len(senior_calls) == 1            # budget 1 -> only one senior dispatch
+
+
+def test_non_impact_reject_does_not_consult(tmp_path):
+    from amaterasu.agent.provider import FakeProvider
+    def runner_fn(tool, target):
+        import json
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
+    # triage -> open-redirect (NOT an impact class); hunt -> candidate; validate rejects.
+    # A non-impact rejection must NOT trigger the safety-net consult.
+    provider = FakeProvider([
+        't ```json\n[{"vuln_class":"open-redirect","signal":"redir param","confidence":0.9,"evidence":"e"}]\n```',
+        'h ```json\n[{"vuln_class":"open-redirect","url":"https://api.t.com/r","poc":"p","proof_note":"n"}]\n```',
+        'v ```json\n{"confirmed": false, "severity": "low", "poc": "p"}\n```',
+        'r ```json\n{}\n```',
+    ])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               max_hunts=5)
+    assert not any("# ROLE: senior" in c for c in provider.calls)   # no consult for non-impact
+    assert apex.state["confirmed"] == []
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
