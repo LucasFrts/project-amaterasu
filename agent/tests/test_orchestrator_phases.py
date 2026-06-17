@@ -130,3 +130,42 @@ def test_full_pipeline_no_crash_with_fakes(tmp_path):
     assert sd.state["suspected"]                            # triage ran (deterministic at least)
     assert (tmp_path / "t.com" / "report.md").exists()      # report written
     assert apex.state["confirmed"] == []                    # empty replies -> nothing confirmed
+
+
+def test_per_phase_models_selected(tmp_path):
+    from amaterasu.agent.provider import FakeProvider
+    from amaterasu.agent.config import MODEL_MID, MODEL_CHEAP
+    def runner_fn(tool, target):
+        import json
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
+    # triage -> suspected ssrf@0.9 (high -> MID hunt); hunt -> 1 cand; validate; report
+    provider = FakeProvider([
+        't ```json\n[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]\n```',
+        'h ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p"}]\n```',
+        'v ```json\n{"confirmed": false, "severity": "low", "poc": "p"}\n```',
+        'r ```json\n{}\n```',
+    ])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               max_hunts=5)        # model=None -> policy
+    # call order: triage, hunt, validate, report
+    assert provider.models[0] == MODEL_MID        # triage
+    assert provider.models[1] == MODEL_MID        # hunt: suspected conf 0.9 >= 0.6
+    assert provider.models[2] == MODEL_MID        # validate
+    assert provider.models[3] == MODEL_CHEAP      # report
+
+
+def test_model_override_forces_uniform(tmp_path):
+    from amaterasu.agent.provider import FakeProvider
+    def runner_fn(tool, target):
+        import json
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
+    provider = FakeProvider([])   # exhausted -> empty json everywhere
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               model="claude-opus-4-8", max_hunts=3)
+    assert provider.models and all(m == "claude-opus-4-8" for m in provider.models)
