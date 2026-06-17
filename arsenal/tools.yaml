@@ -55,6 +55,19 @@ tools:
     what_for: "A triaged list of live web hosts with tech fingerprints — the entry point for picking what to hunt next."
     avoid_when: "Not a vuln scanner — it only fingerprints; don't expect findings, feed its output to katana/nuclei/ffuf."
 
+  - name: httpx-fp
+    category: probe
+    engine: kali
+    invoke: "httpx -u {target} -json -silent -title -tech-detect -status-code -server -cdn -irh"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: json
+    requires_confirmation: false
+    when_to_use: "Fingerprint phase: one rich JSON probe per live host — tech, server+version, CDN, response headers, status."
+    what_for: "Structured per-host fingerprint feeding triage class-mapping and the analyst RAG query (WAF/CDN/version-aware)."
+    avoid_when: "Not a crawler or vuln scanner; pair with katana/linkfinder for endpoints and nuclei for CVEs."
+
   - name: dnsx
     category: probe
     engine: kali
