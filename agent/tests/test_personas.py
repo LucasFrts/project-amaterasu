@@ -108,3 +108,18 @@ def test_role_frontmatter_matches_policy():
         text = (Path(ROLES_DIR) / f"{role}.md").read_text(encoding="utf-8")
         m = re.search(r"^model:\s*(\S+)\s*$", text, re.M)
         assert m and m.group(1) == model, (role, m and m.group(1))
+
+
+def test_senior_persona_loads_and_is_informative():
+    body = load_role("senior")
+    assert body and not body.lstrip().startswith("---")
+    low = body.lower()
+    for must in ["senior", "advise", "do not", "read-only", "rag_search",
+                 "mcp__burp", "next_steps", "json", "scope"]:
+        assert must in low, must
+
+
+def test_build_context_senior_inlines_a_skill():
+    ctx = build_context("senior")
+    assert "AGENT PERSONA (senior)" in ctx
+    assert "# SKILL: methodology-mindset" in ctx     # fixed skill for the role
