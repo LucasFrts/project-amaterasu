@@ -5,6 +5,7 @@ import json
 import re
 
 from amaterasu.agent.config import DEFAULT_MODEL, HUNT_TIMEOUT
+from amaterasu.agent.personas import build_context
 
 _ROE = (
     "RULES OF ENGAGEMENT:\n"
@@ -43,8 +44,12 @@ def extract_json(text: str):
 
 def run_agent(role: str, body: str, in_scope: list[str], *, provider,
               model: str = DEFAULT_MODEL, max_turns: int = 40,
-              timeout: int = HUNT_TIMEOUT) -> dict:
-    prompt = build_roe(in_scope) + "\n# ROLE: " + role + "\n" + body
+              timeout: int = HUNT_TIMEOUT, vuln_class=None) -> dict:
+    # Inject the specialized persona + matching A2 skill so the agent hunts with
+    # its full role context, not just a one-word label.
+    context = build_context(role, vuln_class)
+    prompt = ((context + "\n\n") if context else "") + \
+        build_roe(in_scope) + "\n# ROLE: " + role + "\n" + body
     text = provider.complete(prompt, model=model, max_turns=max_turns,
                              timeout=timeout, tools_on=False)
     return {"role": role, "raw": text, "data": extract_json(text)}

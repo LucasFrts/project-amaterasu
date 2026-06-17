@@ -91,7 +91,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             hunts += 1
             sd.mark_tested(key)
             hres = run_agent("hunt", _hunt_body(item, apex.state["intel"]), in_scope,
-                             provider=provider, model=model)
+                             provider=provider, model=model,
+                             vuln_class=item.get("vuln_class"))
             for cand in (hres["data"] or []):
                 sd.add_candidate(cand)
                 if "validate" not in phases:

@@ -8,6 +8,11 @@ from pathlib import Path
 _PKG = Path(__file__).resolve().parent.parent          # amaterasu/
 
 TARGETS_DIR = _PKG / "targets"
+# Specialized agent personas (role .md) + A2 hunting skills, injected into the
+# prompt so each dispatched agent gets its persona + the matching skill context.
+ROLES_DIR = _PKG / "agent" / "roles"
+SKILLS_DIR = _PKG / "arsenal" / "skills"
+SKILL_BUDGET_CHARS = 6000          # cap inline skill text to bound prompt size
 PHASES = ["recon", "rank", "analyst", "hunt", "validate", "report"]
 DEFAULT_MODEL = "claude-sonnet-4-6"
 DEFAULT_PROVIDER = "claude-code"
