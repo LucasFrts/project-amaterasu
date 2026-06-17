@@ -12,7 +12,8 @@
 
 ## File Structure
 
-- Create `amaterasu/agent/fingerprint.py` — deterministic tech collection (parses httpx/nuclei/katana via `runner_fn`).
+- Create `amaterasu/agent/fingerprint.py` — deterministic tech collection (parses httpx-fp JSON / nuclei / katana / linkfinder / secrets-hunter via `runner_fn`).
+- Modify `amaterasu/arsenal/tools.yaml` — add the rich `httpx-fp` (JSON) tool used by fingerprint.
 - Create `amaterasu/agent/triage.py` — deterministic signals + fast agent merge → suspected classes.
 - Create `amaterasu/agent/roles/triage.md` — the serious-analyst triage persona.
 - Modify `amaterasu/agent/personas.py` — add `TRIAGE_TECH_RULES` + `tech_signals(fp)`.
@@ -167,8 +168,13 @@ def _fp_tokens(fp: dict) -> list[str]:
     toks: list[str] = []
     server = fp.get("server", {}) or {}
     toks += [str(t).lower() for t in server.get("tech", [])]
+    for key in ("webserver", "cdn", "waf"):
+        if server.get(key):
+            toks.append(str(server[key]).lower())
+    toks += [str(v).lower() for v in (server.get("headers") or {}).values()]
     client = fp.get("client", {}) or {}
     toks += [str(f.get("name", "")).lower() for f in client.get("frameworks", [])]
+    toks += [str(lib).lower() for lib in client.get("libs", [])]
     toks += [str(e).lower() for e in (fp.get("js", {}) or {}).get("endpoints", [])]
     return toks
 
@@ -235,35 +241,52 @@ def _runner(outputs):
     return run
 
 
-def test_collect_parses_server_client_js():
+def test_collect_full_server_client_js():
+    import json as _j
+    hx = {"url": "https://h", "status_code": 200, "title": "Home",
+          "tech": ["nginx/1.21", "React", "jQuery"], "webserver": "nginx/1.21",
+          "cdn_name": "cloudflare",
+          "header": {"Server": "nginx", "X-Powered-By": "Express", "Set-Cookie": "a=b"}}
     outputs = {
-        # httpx default line (ANSI stripped already): url [status] [title] [tech,...]
-        "httpx": "https://h [200] [Home] [nginx,React,Google Cloud]",
+        "httpx-fp": _j.dumps(hx),
         "nuclei": "[CVE-2023-1234] [http] [high] https://h",
-        "katana": "https://h/app.js\nhttps://h/graphql\nhttps://h/main.js.map\nhttps://evil.com/x",
+        "katana": "https://h/graphql\nhttps://h/main.js.map\nhttps://evil.com/x",
+        "linkfinder": "https://h/api/v1/users\nhttps://h/graphql",
+        "secrets-hunter": "AKIAITOKEN123\n",
     }
     fp = collect("h", runner_fn=_runner(outputs), in_scope_fn=lambda u: "evil.com" not in u)
-    assert "nginx" in fp["server"]["tech"]
-    assert fp["server"]["status"] == "200"
+    s = fp["server"]
+    assert "nginx/1.21" in s["tech"]
+    assert s["versions"].get("nginx") == "1.21"      # version parsed
+    assert s["waf"] == "cloudflare"                  # WAF/CDN-name heuristic
+    assert s["cdn"] == "cloudflare"
+    assert s["headers"]["Server"] == "nginx" and "X-Powered-By" in s["headers"]
+    assert s["status"] == "200"
+    assert "CVE-2023-1234" in s["cve"]
     assert {"name": "react", "version": ""} in fp["client"]["frameworks"]
-    assert "CVE-2023-1234" in fp["server"]["cve"]
-    assert "https://h/graphql" in fp["js"]["endpoints"]
-    assert "https://evil.com/x" not in fp["js"]["endpoints"]      # scope-filtered
+    assert "jquery" in [f["name"] for f in fp["client"]["frameworks"]]
+    eps = fp["js"]["endpoints"]
+    assert "https://h/graphql" in eps and "https://h/api/v1/users" in eps   # katana ∪ linkfinder
+    assert "https://evil.com/x" not in eps                                  # scope-filtered
     assert "https://h/main.js.map" in fp["js"]["sourcemaps"]
+    assert fp["js"]["secrets"] == ["AKIAITOKEN123"]
 
 
 def test_collect_skips_deep_js_on_locked_status():
-    # status parsed from httpx itself (403) -> deep JS (katana) must not run
-    outputs = {"httpx": "https://h [403] [] [Envoy]", "nuclei": "", "katana": "https://h/should-not-appear"}
+    import json as _j
+    hx = {"status_code": 403, "tech": ["Envoy"], "webserver": "envoy"}
+    outputs = {"httpx-fp": _j.dumps(hx), "nuclei": "",
+               "katana": "https://h/x", "linkfinder": "https://h/y", "secrets-hunter": "sek"}
     fp = collect("h", runner_fn=_runner(outputs), in_scope_fn=lambda u: True)
     assert fp["server"]["status"] == "403"
-    assert fp["js"]["endpoints"] == []                            # deep JS skipped on 403
+    assert fp["js"]["endpoints"] == [] and fp["js"]["secrets"] == []   # deep JS skipped on 403
 
 
-def test_flat_tech_merges_server_and_client():
-    fp = {"server": {"tech": ["nginx", "react"]},
-          "client": {"frameworks": [{"name": "react", "version": "18"}]}, "js": {}}
-    assert flat_tech(fp) == ["nginx", "react"]                    # deduped, lowercased
+def test_flat_tech_merges_all():
+    fp = {"server": {"tech": ["nginx"], "webserver": "nginx"},
+          "client": {"frameworks": [{"name": "react", "version": "18"}], "libs": ["lodash"]},
+          "js": {}}
+    assert flat_tech(fp) == ["nginx", "react", "lodash"]              # deduped, lowercased
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -277,86 +300,135 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'amaterasu.agent.finge
 # amaterasu/agent/fingerprint.py
 """Deterministic per-host tech fingerprint (server + client + JS). No LLM.
 
-Parses the arsenal runner's httpx / nuclei / katana text output. Deep-JS tools
-(katana) only run on reachable status (200/3xx) to avoid wasting time on locked
-internal hosts (403/401).
+Parses the arsenal runner's httpx-fp (JSON), nuclei, katana, linkfinder and
+secrets-hunter output. Deep-JS tools only run on reachable status (200/3xx) to
+avoid wasting time on locked internal hosts (403/401).
 """
 from __future__ import annotations
 
+import json
 import re
 
-_ANSI = re.compile(r"\x1b\[[0-9;]*m")
-_BRACKET = re.compile(r"\[([^\]]*)\]")
 _CVE = re.compile(r"(CVE-\d{4}-\d{3,7})", re.I)
+_VER = re.compile(r"[/:]\s*v?(\d+(?:\.\d+){1,3})")
 _CLIENT_FRAMEWORKS = {"react", "angular", "vue", "next.js", "nextjs", "nuxt",
                       "svelte", "ember", "backbone", "jquery", "alpine.js"}
+_WAF_NAMES = {"cloudflare", "akamai", "imperva", "incapsula", "f5", "big-ip",
+              "sucuri", "barracuda", "fortiweb", "modsecurity", "aws waf",
+              "arkose", "datadome", "wallarm", "edgecast"}
+_WANT_HEADERS = ("server", "x-powered-by", "via", "set-cookie", "x-aspnet-version")
 DEEP_JS_OK = ("200", "301", "302", "303", "307", "308")
 
 
-def _strip(s: str) -> str:
-    return _ANSI.sub("", s or "")
+def _httpx_json(text: str) -> dict:
+    """Parse the last JSON record from httpx-fp output. Empty dict if none."""
+    for ln in reversed((text or "").splitlines()):
+        ln = ln.strip()
+        if ln.startswith("{"):
+            try:
+                return json.loads(ln)
+            except Exception:
+                continue
+    return {}
 
 
-def _parse_httpx(text: str) -> tuple[str, list[str], list[dict]]:
-    """Return (status, server_tech, client_frameworks) from one httpx line.
-
-    httpx default line shape: `url [status] [title] [tech,...]` — status is the
-    first bracket group, tech the last (only when >=3 groups are present).
-    """
-    line = _strip(text).strip().splitlines()[0] if text.strip() else ""
-    groups = _BRACKET.findall(line)
-    status = groups[0].strip() if groups else ""
-    tech = [t.strip() for t in groups[-1].split(",") if t.strip()] if len(groups) >= 3 else []
-    frameworks = [{"name": t.lower(), "version": ""}
-                  for t in tech if t.lower() in _CLIENT_FRAMEWORKS]
-    return status, tech, frameworks
+def _versions(tech: list[str], webserver: str) -> dict:
+    out: dict[str, str] = {}
+    for t in [webserver] + list(tech):
+        if not t:
+            continue
+        m = _VER.search(t)
+        if m:
+            name = re.split(r"[/:]", t)[0].strip().lower()
+            if name:
+                out[name] = m.group(1)
+    return out
 
 
-def _parse_nuclei(text: str) -> list[str]:
-    return sorted(set(_CVE.findall(_strip(text))))
+def _waf(tokens: list[str]) -> str:
+    blob = " ".join(t for t in tokens if t).lower()
+    for w in _WAF_NAMES:
+        if w in blob:
+            return w
+    return ""
 
 
-def _parse_katana(text: str, in_scope_fn) -> tuple[list[str], list[str]]:
-    eps, maps = [], []
-    for ln in _strip(text).splitlines():
+def _scope_lines(text: str, in_scope_fn) -> list[str]:
+    out: list[str] = []
+    for ln in (text or "").splitlines():
         u = ln.strip()
-        if u.startswith("http") and in_scope_fn(u):
-            if u not in eps:
-                eps.append(u)
-            if u.endswith(".map"):
-                maps.append(u)
-    return eps, maps
+        if u.startswith("http") and in_scope_fn(u) and u not in out:
+            out.append(u)
+    return out
 
 
 def collect(host: str, *, runner_fn, in_scope_fn) -> dict:
     """Build the fingerprint dict for one host using runner_fn(tool, target).
 
-    Status is parsed from httpx and used to gate deep-JS (katana) so locked hosts
-    (403/401) don't burn crawl time.
+    httpx-fp returns JSON (tech/webserver/cdn/headers/status). Status gates the
+    deep-JS tools (katana/linkfinder/secrets-hunter) so locked hosts don't burn
+    crawl time. All field reads are defensive (.get) — a missing field yields an
+    empty value, never a crash.
     """
     target = "https://" + host
-    status, server_tech, frameworks = _parse_httpx(getattr(runner_fn("httpx", target), "stdout", ""))
-    cve = _parse_nuclei(getattr(runner_fn("nuclei", target), "stdout", ""))
-    eps, maps = [], []
+    hx = _httpx_json(getattr(runner_fn("httpx-fp", target), "stdout", ""))
+    status = str(hx.get("status_code", "") or "")
+    tech = [str(t) for t in (hx.get("tech") or [])]
+    webserver = str(hx.get("webserver", "") or "")
+    cdn = str(hx.get("cdn_name", "") or "")
+    headers_all = hx.get("header") or hx.get("response_header") or {}
+    headers = ({k: headers_all[k] for k in headers_all if k.lower() in _WANT_HEADERS}
+               if isinstance(headers_all, dict) else {})
+    cve = sorted(set(_CVE.findall(getattr(runner_fn("nuclei", target), "stdout", ""))))
+
+    ws_base = re.split(r"[/:]", webserver.lower())[0].strip()
+    frameworks, libs = [], []
+    for t in tech:
+        base = re.split(r"[/:]", t.lower())[0].strip()
+        if base in _CLIENT_FRAMEWORKS:
+            m = _VER.search(t)
+            frameworks.append({"name": base, "version": m.group(1) if m else ""})
+        elif base and base != ws_base:        # don't duplicate the server tech as a client lib
+            libs.append(base)
+
+    server = {"tech": tech, "versions": _versions(tech, webserver), "cve": cve,
+              "waf": _waf(tech + [webserver, cdn] + [str(v) for v in headers.values()]),
+              "cdn": cdn, "webserver": webserver, "headers": headers, "status": status}
+
+    eps, maps, secrets = [], [], []
     if status in DEEP_JS_OK:
-        eps, maps = _parse_katana(getattr(runner_fn("katana", target), "stdout", ""), in_scope_fn)
+        eps = _scope_lines(getattr(runner_fn("katana", target), "stdout", ""), in_scope_fn)
+        for u in _scope_lines(getattr(runner_fn("linkfinder", target), "stdout", ""), in_scope_fn):
+            if u not in eps:
+                eps.append(u)
+        maps = [u for u in eps if u.endswith(".map")]
+        secrets = [ln.strip() for ln in
+                   getattr(runner_fn("secrets-hunter", target), "stdout", "").splitlines()
+                   if ln.strip()]
     return {
-        "server": {"tech": server_tech, "cve": cve, "status": status},
-        "client": {"frameworks": frameworks},
-        "js": {"endpoints": eps, "sourcemaps": maps, "secrets": []},
+        "server": server,
+        "client": {"frameworks": frameworks, "libs": sorted(set(libs))},
+        "js": {"endpoints": eps, "sourcemaps": maps, "secrets": secrets},
     }
 
 
 def flat_tech(fp: dict) -> list[str]:
     """Flat, deduped, lowercased tech list for the analyst RAG query."""
     out: list[str] = []
-    for t in (fp.get("server", {}) or {}).get("tech", []):
+    server = fp.get("server", {}) or {}
+    for t in server.get("tech", []):
         if t.lower() not in out:
             out.append(t.lower())
-    for f in (fp.get("client", {}) or {}).get("frameworks", []):
+    if server.get("webserver") and server["webserver"].lower() not in out:
+        out.append(server["webserver"].lower())
+    client = fp.get("client", {}) or {}
+    for f in client.get("frameworks", []):
         n = str(f.get("name", "")).lower()
         if n and n not in out:
             out.append(n)
+    for lib in client.get("libs", []):
+        if lib not in out:
+            out.append(lib)
     return out
 ```
 
@@ -370,6 +442,69 @@ Expected: PASS
 ```bash
 git add amaterasu/agent/fingerprint.py amaterasu/agent/tests/test_fingerprint.py
 git commit -m "feat(amaterasu): deterministic server/client/JS fingerprint phase"
+```
+
+---
+
+## Task 3b: register the rich `httpx-fp` arsenal tool
+
+**Files:**
+- Modify: `amaterasu/arsenal/tools.yaml`
+- Test: `amaterasu/arsenal/tests/test_registry.py`
+
+The fingerprint phase calls `runner_fn("httpx-fp", …)` for a JSON probe (tech +
+webserver/versions + cdn + response headers + status). The existing `httpx` tool
+emits plain text; add a JSON-mode sibling.
+
+- [ ] **Step 1: Write the failing test**
+
+```python
+# amaterasu/arsenal/tests/test_registry.py  (append; create file if absent with the import)
+from amaterasu.arsenal.registry import load_registry, index_by_name, validate_registry
+
+
+def test_httpx_fp_registered_and_registry_valid():
+    tools = load_registry()
+    assert "httpx-fp" in index_by_name(tools)
+    fp = index_by_name(tools)["httpx-fp"]
+    assert "-json" in fp["invoke"] and "{target}" in fp["invoke"]
+    assert validate_registry(tools) == []        # whole registry still valid
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `PYTHONPATH=. python3 -m pytest amaterasu/arsenal/tests/test_registry.py::test_httpx_fp_registered_and_registry_valid -v`
+Expected: FAIL (`'httpx-fp'` not in registry)
+
+- [ ] **Step 3: Add the tool to tools.yaml**
+
+In `amaterasu/arsenal/tools.yaml`, directly after the existing `- name: httpx` block (ends at its `avoid_when:` line), add:
+
+```yaml
+  - name: httpx-fp
+    category: probe
+    engine: kali
+    invoke: "httpx -u {target} -json -silent -title -tech-detect -status-code -server -cdn -irh"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: json
+    requires_confirmation: false
+    when_to_use: "Fingerprint phase: one rich JSON probe per live host — tech, server+version, CDN, response headers, status."
+    what_for: "Structured per-host fingerprint feeding triage class-mapping and the analyst RAG query (WAF/CDN/version-aware)."
+    avoid_when: "Not a crawler or vuln scanner; pair with katana/linkfinder for endpoints and nuclei for CVEs."
+```
+
+- [ ] **Step 4: Run test to verify it passes**
+
+Run: `PYTHONPATH=. python3 -m pytest amaterasu/arsenal/tests/test_registry.py -v`
+Expected: PASS
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add amaterasu/arsenal/tools.yaml amaterasu/arsenal/tests/test_registry.py
+git commit -m "feat(amaterasu): add rich httpx-fp (JSON) arsenal tool for fingerprint"
 ```
 
 ---
@@ -633,7 +768,6 @@ def test_phases_include_fingerprint_and_triage():
 def test_new_knobs_present():
     assert config.SPECIALIZED_PER_HOST >= 1
     assert isinstance(config.TRIAGE_MAX_TURNS, int) and config.TRIAGE_MAX_TURNS > 0
-    assert isinstance(config.DEEP_JS_STATUS, (list, tuple)) and "200" in config.DEEP_JS_STATUS
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -649,8 +783,9 @@ In `amaterasu/agent/config.py`, replace the `PHASES = [...]` line with:
 PHASES = ["recon", "fingerprint", "rank", "triage", "hunt", "validate", "report"]
 SPECIALIZED_PER_HOST = 3        # Top-N suspected classes hunted per host
 TRIAGE_MAX_TURNS = 8            # fast triage agent — low turn budget
-DEEP_JS_STATUS = ["200", "301", "302", "303", "307", "308"]
 ```
+
+(The deep-JS status allowlist lives in `fingerprint.DEEP_JS_OK`, the single source of truth used by `collect`. It is not a CLI knob in this iteration.)
 
 - [ ] **Step 4: Run test to verify it passes**
 
@@ -679,8 +814,9 @@ git commit -m "feat(amaterasu): add fingerprint/triage phases + tuning knobs"
 def test_fingerprint_and_triage_populate_state(tmp_path):
     from amaterasu.agent.provider import FakeProvider
     def runner_fn(tool, target):
+        import json
         return {"subfinder": _Res("api.t.com\n"),
-                "httpx": _Res("https://api.t.com [200] [Home] [nginx]"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
                 "nuclei": _Res(""),
                 "katana": _Res("https://api.t.com/graphql\n")}.get(tool, _Res(""))
     # triage agent reply (one call per host)
@@ -770,8 +906,9 @@ git commit -m "feat(amaterasu): orchestrator fingerprint + triage phases"
 def test_specialized_dispatch_uses_suspected_topn_and_seed(tmp_path):
     from amaterasu.agent.provider import FakeProvider
     def runner_fn(tool, target):
+        import json
         return {"subfinder": _Res("api.t.com\n"),
-                "httpx": _Res("https://api.t.com [200] [H] [nginx]"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
                 "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
     # calls in order: triage(host) -> hunt(class1) -> validate -> hunt(class2) -> validate -> report
     provider = FakeProvider([
@@ -800,23 +937,30 @@ Expected: FAIL (hunt still iterates surface, not suspected; no seed in body)
 
 - [ ] **Step 3: Replace the hunt loop body**
 
-In `amaterasu/agent/orchestrator.py`, locate the per-subdomain loop (`for sub in apex.state["subdomains"]:` that contains `hunts = 0` above it). Replace the inner surface-iteration block — from `if "rank" in phases:` through the end of the `for item in items:` loop (the block ending at `sd.save()`) — with this suspected-driven version:
+In `amaterasu/agent/orchestrator.py`, locate the per-subdomain loop (`for sub in apex.state["subdomains"]:` with `hunts = 0` above it). Replace the **entire body after** `sd = apex.subdomain(sub["host"])` — i.e. from the `if seed_surface:` line (and the shipped empty-surface root-fallback that follows it) through the inner `for item in items:` loop, ending at `sd.save()` — with this seed-aware, suspected-driven version. The worklist now subsumes both the old seed_surface injection and the root fallback, so remove those shipped lines as part of the replacement:
 
 ```python
-        # Build the hunt worklist: one entry per suspected class (Top-N), seeded
-        # with the triage signal. Fallback to the root surface item if triage
-        # produced nothing (keeps the host from being skipped).
+        # Hunt worklist precedence:
+        #   1. external seed_surface (back-compat) — hunt the given URLs/params as-is
+        #   2. triage-driven suspected classes (Top-N), each seeded with its signal
+        #   3. a single generic root hunt (no triage signal) so the host isn't skipped
+        if seed_surface:
+            sd.add_surface([s for s in seed_surface
+                            if (s.get("host") or _url_host(s["url"])) == sub["host"]])
+        seeded = sd.state.get("surface", [])
         suspected = sd.state.get("suspected", [])[:SPECIALIZED_PER_HOST]
-        if suspected:
+        if seeded:
+            worklist = [{**s, "seed": None} for s in seeded]
+        elif suspected:
             worklist = [{"url": f"https://{sub['host']}/", "host": sub["host"],
-                         "param": "", "vuln_class": s["vuln_class"],
-                         "seed": s} for s in suspected]
+                         "param": "", "vuln_class": s["vuln_class"], "seed": s}
+                        for s in suspected]
         else:
             worklist = [{"url": f"https://{sub['host']}/", "host": sub["host"],
                          "param": "", "vuln_class": "", "seed": None}]
 
         for item in worklist:
-            key = f"{item['host']}|{item.get('vuln_class','')}"
+            key = f"{item.get('url','')}|{item.get('param','')}|{item.get('vuln_class','')}"
             if sd.is_tested(key) or hunts >= max_hunts:
                 continue
             if "hunt" not in phases:
@@ -872,7 +1016,7 @@ def _hunt_body(item: dict, intel: list[dict]) -> str:
             "vuln_class, url, poc, proof_note.")
 ```
 
-Note: `seed_surface` injection (the old `if seed_surface: sd.add_surface(...)` lines) can stay above this block for backward-compat; the new worklist does not depend on it.
+Note: `seed_surface` is honored as case 1 of the worklist (highest precedence), so the existing `test_phases_subset_skips_llm_phases` / `test_phases_excluding_rank_still_no_llm` tests (which pass `seed_surface` with no hunt phase) keep working — the worklist is built but `if "hunt" not in phases: continue` skips dispatch.
 
 - [ ] **Step 4: Run test to verify it passes**
 
@@ -958,14 +1102,59 @@ Edit `amaterasu/agent/mcp/amaterasu-mcp.json` — change the `hackerone` and `ca
 Run: `PYTHONPATH=. python3 -m pytest amaterasu/agent/tests/test_mcp_bundle.py -v`
 Expected: PASS
 
-- [ ] **Step 5: Add the burp jar doctor hint (preflight)**
+- [ ] **Step 5: Add a real burp-readiness check (preflight)**
 
-In `amaterasu/agent/preflight.py`, extend `_SETUP_HINT` to mention the jar env var explicitly (it already references it; ensure the message names both): confirm the string contains `BURP_MCP_JAR` and `BURP_MCP_URL` (it does). No code change required if both are present; otherwise update the string to include both. The default `--burp auto` is already the orchestrator default (`p.add_argument("--burp", default="auto", ...)`).
+The default `--burp auto` already exists. Add a concrete helper so "Burp on" means both the SSE endpoint is reachable AND the bridge jar is configured (otherwise the `java -jar ${BURP_MCP_JAR}` MCP server silently fails to start).
 
-Verify default:
+Write the failing test first:
 
-Run: `PYTHONPATH=. python3 -m amaterasu.agent.orchestrator --help 2>&1 | grep -A1 burp`
-Expected: shows `--burp {auto,require,off}` with auto as default.
+```python
+# amaterasu/agent/tests/test_preflight.py  (append)
+import os
+from amaterasu.agent.preflight import burp_ready
+
+
+def test_burp_ready_needs_reachable_and_jar(monkeypatch):
+    monkeypatch.setenv("BURP_MCP_JAR", "/x/burp-mcp.jar")
+    assert burp_ready("http://localhost:9876", probe=lambda u, timeout=1.0: True) is True
+    # reachable but no jar -> not ready
+    monkeypatch.delenv("BURP_MCP_JAR", raising=False)
+    assert burp_ready("http://localhost:9876", probe=lambda u, timeout=1.0: True) is False
+    # jar set but unreachable -> not ready
+    monkeypatch.setenv("BURP_MCP_JAR", "/x/burp-mcp.jar")
+    assert burp_ready("http://localhost:9876", probe=lambda u, timeout=1.0: False) is False
+```
+
+Run: `PYTHONPATH=. python3 -m pytest amaterasu/agent/tests/test_preflight.py::test_burp_ready_needs_reachable_and_jar -v`
+Expected: FAIL with `ImportError: cannot import name 'burp_ready'`
+
+Add to `amaterasu/agent/preflight.py`:
+
+```python
+import os
+
+def burp_ready(url: str, *, probe=probe_burp) -> bool:
+    """Burp MCP usable only if the SSE endpoint is reachable AND the bridge jar
+    is configured (the `java -jar ${BURP_MCP_JAR}` server cannot start without it)."""
+    return bool(os.environ.get("BURP_MCP_JAR")) and probe(url)
+```
+
+Wire it into `preflight()`: in the `burp_mode != "off"` paths, replace the bare `probe(burp_url)` reachability check with `burp_ready(burp_url, probe=probe)`, and when it returns False because only the jar is missing, the existing `_SETUP_HINT` (which names `BURP_MCP_JAR`) is printed. Keep the `require` → abort and `auto` → warn/continue behavior unchanged.
+
+One existing test breaks by design: `test_auto_up_uses_burp` expects `{"burp": "on"}` with `probe` True, but "on" now also requires the jar. Update it to set the jar first:
+
+```python
+def test_auto_up_uses_burp(monkeypatch):
+    monkeypatch.setenv("BURP_MCP_JAR", "/x/burp-mcp.jar")
+    out = preflight(burp_mode="auto", burp_url="http://localhost:9876", interactive=False,
+                    probe=lambda u, timeout=1.0: True)
+    assert out == {"burp": "on"}
+```
+
+(The other preflight tests use `probe` False or `burp_mode="off"`, so they are unaffected.)
+
+Run: `PYTHONPATH=. python3 -m pytest amaterasu/agent/tests/test_preflight.py -v`
+Expected: PASS
 
 - [ ] **Step 6: Commit**
 
@@ -989,8 +1178,9 @@ git commit -m "fix(amaterasu): bug #8 — vendor hackerone/caido MCP into depend
 def test_full_pipeline_no_crash_with_fakes(tmp_path):
     from amaterasu.agent.provider import FakeProvider
     def runner_fn(tool, target):
+        import json
         return {"subfinder": _Res("api.t.com\n"),
-                "httpx": _Res("https://api.t.com [200] [H] [nginx,react]"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx", "react"]})),
                 "nuclei": _Res("[CVE-2023-1234] [http] [high] https://api.t.com"),
                 "katana": _Res("https://api.t.com/graphql\n")}.get(tool, _Res(""))
     provider = FakeProvider([])   # exhausted -> safe empty-json default for every call
@@ -1018,7 +1208,7 @@ In `amaterasu/README.md`, add a short section:
 
 `recon → fingerprint → rank → triage → hunt → validate → report`
 
-- **fingerprint** (deterministic): per-host server/client/JS tech via httpx+nuclei+katana → `subdomain.fingerprint` + `tech`.
+- **fingerprint** (deterministic): per-host via httpx-fp(JSON)+nuclei+katana+linkfinder+secrets-hunter → `subdomain.fingerprint` (server: tech/versions/waf/cdn/headers/cve · client: frameworks/libs · js: endpoints/sourcemaps/secrets) + flat `tech`.
 - **triage**: deterministic tech→class signals + a fast `roles/triage.md` analyst (low turns, via Burp) → `subdomain.suspected` (ranked vuln classes with evidence). Does not confirm.
 - **hunt**: Top-N (`--specialized-per-host`) suspected classes per host, each a specialized `run_agent("hunt", …, vuln_class=…)` (persona + matching skill) seeded with the triage signal, via Burp.
 
