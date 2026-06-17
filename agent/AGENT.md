@@ -39,5 +39,40 @@ tools stay `--confirm`-gated by A3.
 to a local LLM / DeepSeek / OpenAI is a new provider class — zero orchestrator
 changes.
 
-Out of scope here (A4b): MCP Burp/Caido/HackerOne, browser-use, Claude Code
+Out of scope here (A4a): MCP Burp/Caido/HackerOne, browser-use, Claude Code
 plugin packaging, fine prompt-tuning.
+
+## MCP hands (A4b)
+
+hunt/validate agents get MCP tools via `amaterasu/agent/mcp/amaterasu-mcp.json`:
+
+- `rag` — ad-hoc `rag_search` mid-hunt (always available; local python).
+- `hackerone` — program policy + disclosed-report intel (always; public API).
+- `burp` — proxy hands: send/replay requests through Burp (auditable). Optional.
+- `caido` — alternative proxy. Optional.
+
+### Burp MCP setup (one-time)
+
+Burp MCP is not "just open Burp":
+
+1. Run Burp Suite.
+2. Install the **"MCP Server"** extension from the BApp Store and enable it
+   (it listens on an SSE endpoint, default `http://localhost:9876`).
+3. Export `BURP_MCP_URL` (and `BURP_MCP_JAR` if your setup uses the proxy jar).
+
+### Burp gate
+
+A missing Burp never silently degrades a run:
+
+    --burp auto      # default: if Burp is down, warn + ask (interactive) or
+                     #          abort (headless). Never runs silently without it.
+    --burp require   # abort if Burp is not reachable
+    --burp off       # run without Burp on purpose (agent uses Bash curl)
+
+### CLI
+
+    python3 -m amaterasu.agent.orchestrator <apex> --scope <dir> \
+        [--phases recon,rank,analyst] [--provider claude-code] [--burp auto] [--mock]
+
+`--phases` runs a subset (e.g. map the surface without spending LLM tokens on
+hunt/validate); it composes with automatic resume over `targets/<apex>/`.
