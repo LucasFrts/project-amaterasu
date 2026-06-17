@@ -1,16 +1,6 @@
 {
   "name": "amaterasu",
-  "owner": {"name": "lucas"},
-  "metadata": {
-    "description": "Impact-first bug-bounty agent — 55 curated skills, scope-safe tool runner, RAG-grounded hunt/validate/report.",
-    "version": "1.0.0"
-  },
-  "plugins": [
-    {
-      "name": "amaterasu",
-      "source": "./",
-      "version": "1.0.0",
-      "description": "Autonomous + interactive bug-bounty: skills auto-load by topic, /amaterasu-hunt|recon|validate slash commands, MCP hands (Burp/HackerOne/rag_search), scope-safe tool runner."
-    }
-  ]
+  "description": "Impact-first bug-bounty agent — 55 curated skills, scope-safe tool runner, RAG-grounded hunt/validate/report. /amaterasu-hunt|recon|validate + MCP hands (Burp/HackerOne/rag_search).",
+  "author": {"name": "lucas"},
+  "version": "1.0.0"
 }

@@ -64,9 +64,11 @@ python3 -m amaterasu.rag.build ingest
 # (optional) build the Kali tool-runner image
 docker compose -f amaterasu/arsenal/docker/docker-compose.yml up -d
 
-# (optional) install as a Claude Code plugin
-./amaterasu/install.sh                # assemble + symlink into ~/.claude/plugins/
-./amaterasu/install.sh --dry-run      # preview, side-effect-free
+# (optional) install as a Claude Code plugin: assemble the layout, then register
+./amaterasu/install.sh                # assembles + prints the /plugin commands
+# in Claude Code:
+#   /plugin marketplace add /abs/path/to/amaterasu
+#   /plugin install amaterasu@amaterasu
 ```
 
 ---
@@ -96,7 +98,9 @@ python3 -m amaterasu.arsenal.runner doctor         # container + tool health
 
 ### Interactive (Claude Code)
 
-After `./amaterasu/install.sh`, the 55 skills auto-load by topic and:
+Run `./amaterasu/install.sh`, then in Claude Code `/plugin marketplace add
+<amaterasu-path>` + `/plugin install amaterasu@amaterasu`. The 55 skills then
+auto-load by topic and:
 
 ```
 /amaterasu-hunt <apex> <scope-dir>      # full autonomous hunt

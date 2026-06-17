@@ -79,13 +79,17 @@ hunt/validate); it composes with automatic resume over `targets/<apex>/`.
 
 ## Install as a Claude Code plugin (A4c)
 
-    ./amaterasu/install.sh            # assemble + symlink into ~/.claude/plugins/
-    ./amaterasu/install.sh --dry-run  # show what it would do
+    ./amaterasu/install.sh            # assemble the layout + print the /plugin commands
+
+Then, inside Claude Code (the marketplace registry, not a raw symlink):
+
+    /plugin marketplace add <abs-path>/amaterasu
+    /plugin install amaterasu@amaterasu
 
 This assembles the plugin layout (55 skills symlinked from `arsenal/skills/`, the
-5 role agents, 3 slash commands) and registers it. In Claude Code the skills
-auto-load by topic and `/amaterasu-hunt <apex> <scope>` / `/amaterasu-recon` /
-`/amaterasu-validate` drive the engine. The autonomous CLI is unchanged.
+5 role agents, 3 slash commands) and registers it. The skills auto-load by topic
+and `/amaterasu-hunt <apex> <scope>` / `/amaterasu-recon` / `/amaterasu-validate`
+drive the engine. The autonomous CLI is unchanged.
 
 ## Visual exploration (browser-use)
 
