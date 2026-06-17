@@ -1,0 +1,132 @@
+"""Deterministic per-host tech fingerprint (server + client + JS). No LLM.
+
+Parses the arsenal runner's httpx-fp (JSON), nuclei, katana, linkfinder and
+secrets-hunter output. Deep-JS tools only run on reachable status (200/3xx) to
+avoid wasting time on locked internal hosts (403/401).
+"""
+from __future__ import annotations
+
+import json
+import re
+
+_CVE = re.compile(r"(CVE-\d{4}-\d{3,7})", re.I)
+_VER = re.compile(r"[/:]\s*v?(\d+(?:\.\d+){1,3})")
+_CLIENT_FRAMEWORKS = {"react", "angular", "vue", "next.js", "nextjs", "nuxt",
+                      "svelte", "ember", "backbone", "jquery", "alpine.js"}
+_WAF_NAMES = {"cloudflare", "akamai", "imperva", "incapsula", "f5", "big-ip",
+              "sucuri", "barracuda", "fortiweb", "modsecurity", "aws waf",
+              "arkose", "datadome", "wallarm", "edgecast"}
+_WANT_HEADERS = ("server", "x-powered-by", "via", "set-cookie", "x-aspnet-version")
+DEEP_JS_OK = ("200", "301", "302", "303", "307", "308")
+
+
+def _httpx_json(text: str) -> dict:
+    """Parse the last JSON record from httpx-fp output. Empty dict if none."""
+    for ln in reversed((text or "").splitlines()):
+        ln = ln.strip()
+        if ln.startswith("{"):
+            try:
+                return json.loads(ln)
+            except Exception:
+                continue
+    return {}
+
+
+def _versions(tech: list[str], webserver: str) -> dict:
+    out: dict[str, str] = {}
+    for t in [webserver] + list(tech):
+        if not t:
+            continue
+        m = _VER.search(t)
+        if m:
+            name = re.split(r"[/:]", t)[0].strip().lower()
+            if name:
+                out[name] = m.group(1)
+    return out
+
+
+def _waf(tokens: list[str]) -> str:
+    blob = " ".join(t for t in tokens if t).lower()
+    for w in _WAF_NAMES:
+        if w in blob:
+            return w
+    return ""
+
+
+def _scope_lines(text: str, in_scope_fn) -> list[str]:
+    out: list[str] = []
+    for ln in (text or "").splitlines():
+        u = ln.strip()
+        if u.startswith("http") and in_scope_fn(u) and u not in out:
+            out.append(u)
+    return out
+
+
+def collect(host: str, *, runner_fn, in_scope_fn) -> dict:
+    """Build the fingerprint dict for one host using runner_fn(tool, target).
+
+    httpx-fp returns JSON (tech/webserver/cdn/headers/status). Status gates the
+    deep-JS tools (katana/linkfinder/secrets-hunter) so locked hosts don't burn
+    crawl time. All field reads are defensive (.get) — a missing field yields an
+    empty value, never a crash.
+    """
+    target = "https://" + host
+    hx = _httpx_json(getattr(runner_fn("httpx-fp", target), "stdout", ""))
+    status = str(hx.get("status_code", "") or "")
+    tech = [str(t) for t in (hx.get("tech") or [])]
+    webserver = str(hx.get("webserver", "") or "")
+    cdn = str(hx.get("cdn_name", "") or "")
+    headers_all = hx.get("header") or hx.get("response_header") or {}
+    headers = ({k: headers_all[k] for k in headers_all if k.lower() in _WANT_HEADERS}
+               if isinstance(headers_all, dict) else {})
+    cve = sorted(set(_CVE.findall(getattr(runner_fn("nuclei", target), "stdout", ""))))
+
+    ws_base = re.split(r"[/:]", webserver.lower())[0].strip()
+    frameworks, libs = [], []
+    for t in tech:
+        base = re.split(r"[/:]", t.lower())[0].strip()
+        if base in _CLIENT_FRAMEWORKS:
+            m = _VER.search(t)
+            frameworks.append({"name": base, "version": m.group(1) if m else ""})
+        elif base and base != ws_base:        # don't duplicate the server tech as a client lib
+            libs.append(base)
+
+    server = {"tech": tech, "versions": _versions(tech, webserver), "cve": cve,
+              "waf": _waf(tech + [webserver, cdn] + [str(v) for v in headers.values()]),
+              "cdn": cdn, "webserver": webserver, "headers": headers, "status": status}
+
+    eps, maps, secrets = [], [], []
+    if status in DEEP_JS_OK:
+        eps = _scope_lines(getattr(runner_fn("katana", target), "stdout", ""), in_scope_fn)
+        for u in _scope_lines(getattr(runner_fn("linkfinder", target), "stdout", ""), in_scope_fn):
+            if u not in eps:
+                eps.append(u)
+        maps = [u for u in eps if u.endswith(".map")]
+        secrets = [ln.strip() for ln in
+                   getattr(runner_fn("secrets-hunter", target), "stdout", "").splitlines()
+                   if ln.strip()]
+    return {
+        "server": server,
+        "client": {"frameworks": frameworks, "libs": sorted(set(libs))},
+        "js": {"endpoints": eps, "sourcemaps": maps, "secrets": secrets},
+    }
+
+
+def flat_tech(fp: dict) -> list[str]:
+    """Flat, deduped, lowercased tech list for the analyst RAG query."""
+    out: list[str] = []
+    server = fp.get("server", {}) or {}
+    for t in server.get("tech", []):
+        if t.lower() not in out:
+            out.append(t.lower())
+    if server.get("webserver") and server["webserver"].lower() not in out:
+        out.append(server["webserver"].lower())
+    client = fp.get("client", {}) or {}
+    for f in client.get("frameworks", []):
+        n = str(f.get("name", "")).lower()
+        if n and n not in out:
+            out.append(n)
+    for lib in client.get("libs", []):
+        if lib not in out:
+            out.append(lib)
+    return out
