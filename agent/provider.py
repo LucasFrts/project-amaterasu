@@ -11,8 +11,22 @@ class LLMProvider(Protocol):
                  timeout: int, tools_on: bool) -> str: ...
 
 
+# Hands granted to tool-using agents (hunt/validate). Burp is the preferred
+# request path (auditable); rag_search is ad-hoc retrieval; hackerone is intel.
+DEFAULT_ALLOWED = ["Bash(curl:*)", "Bash(python3:*)", "Bash(jq:*)",
+                   "mcp__rag__rag_search", "mcp__hackerone__*", "mcp__burp__*"]
+
+
 class ClaudeCodeProvider:
-    """Default provider — headless `claude -p`. Returns the agent's result text."""
+    """Default provider — headless `claude -p`. Returns the agent's result text.
+
+    With an `mcp_config`, the dispatched agent gets MCP hands (Burp proxy,
+    rag_search, HackerOne) via `--mcp-config` + `--allowedTools`.
+    """
+
+    def __init__(self, mcp_config=None, allowed_tools: list[str] | None = None):
+        self.mcp_config = mcp_config
+        self.allowed_tools = allowed_tools if allowed_tools is not None else DEFAULT_ALLOWED
 
     def complete(self, prompt: str, *, model: str = "claude-sonnet-4-6",
                  max_turns: int = 40, timeout: int = 600, tools_on: bool = False) -> str:
@@ -20,6 +34,9 @@ class ClaudeCodeProvider:
                "--permission-mode", "bypassPermissions",
                "--max-turns", str(max_turns), "--model", model,
                "--output-format", "json"]
+        if self.mcp_config:
+            cmd += ["--mcp-config", str(self.mcp_config), "--strict-mcp-config",
+                    "--allowedTools", ",".join(self.allowed_tools)]
         if not tools_on:
             cmd.append("--disable-slash-commands")
         try:
