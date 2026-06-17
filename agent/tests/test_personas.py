@@ -79,3 +79,19 @@ def test_tech_signals_maps_fingerprint_to_classes():
 def test_tech_signals_empty_fingerprint_is_empty():
     from amaterasu.agent.personas import tech_signals
     assert tech_signals({}) == []
+
+
+def test_triage_persona_loads_and_is_informative():
+    body = load_role("triage")
+    assert body and not body.lstrip().startswith("---")
+    low = body.lower()
+    # serious analyst direction + skills/burp/scope context present
+    for must in ["triage", "suspected", "confidence", "rag_search", "mcp__burp",
+                 "scope", "do not", "json"]:
+        assert must in low, must
+
+
+def test_build_context_triage_is_persona_only():
+    ctx = build_context("triage")
+    assert "AGENT PERSONA (triage)" in ctx
+    assert "# SKILL:" not in ctx                  # triage carries no heavy inline skill
