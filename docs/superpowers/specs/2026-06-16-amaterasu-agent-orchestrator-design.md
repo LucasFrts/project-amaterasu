@@ -219,15 +219,17 @@ deterministic code, so no agent loop can run away.
 
 ```bash
 amaterasu hunt <apex> --scope <program-dir>                  # full flow over targets/<apex>/
-       [--phases recon,rank,analyst,hunt,validate,report] [--max-hunts 8]
-       [--model sonnet] [--provider claude-code] [--mock] [--resume]
-amaterasu recon <apex> --scope <dir>                         # recon+rank+analyst only (cheap surface map)
+       [--max-hunts 8] [--model sonnet] [--mock]
 ```
 
 - `--mock` — deterministic dry-run with `FakeProvider` + fake runner + fake
   `C.query`; runs the whole flow, no external effects (for flow testing).
-- `--resume` — continue from the on-disk blackboard.
-- `--provider` — select the LLM provider (default `claude-code`).
+- **Resume is automatic:** re-running over an existing `targets/<apex>/` reloads
+  the blackboard, and the `tested[]` set + `confirmed[]` dedup mean already-done
+  surface items are skipped — the run continues where it left off.
+- `--phases` (run a subset) and `--provider` (pick a non-default LLM) are
+  deferred to A4b; A4a ships `ClaudeCodeProvider` (default) + `FakeProvider`
+  (`--mock`).
 
 ---
 
