@@ -1,0 +1,49 @@
+"""Preflight reachability check + Burp decision gate (never silently degrade)."""
+from __future__ import annotations
+
+import socket
+from urllib.parse import urlparse
+
+_SETUP_HINT = ("Setup: in Burp, install the 'MCP Server' extension (BApp Store) "
+               "and enable it; set BURP_MCP_URL / BURP_MCP_JAR. See "
+               "amaterasu/agent/AGENT.md.")
+
+
+class PreflightAbort(Exception):
+    """Raised when the run must not proceed (Burp required/declined)."""
+
+
+def probe_burp(url: str, timeout: float = 1.0) -> bool:
+    """Cheap TCP reachability check on the Burp MCP endpoint."""
+    u = urlparse(url if "://" in url else "http://" + url)
+    host, port = u.hostname or "localhost", u.port or 80
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def preflight(*, burp_mode: str, burp_url: str, interactive: bool,
+              probe=probe_burp, input_fn=input, log_fn=print) -> dict:
+    """Decide whether to run with Burp. Returns {"burp": "on"|"off"} or aborts."""
+    if burp_mode == "off":
+        return {"burp": "off"}
+
+    if probe(burp_url):
+        return {"burp": "on"}
+
+    # Burp not reachable.
+    if burp_mode == "require":
+        raise PreflightAbort(f"Burp MCP required but not reachable at {burp_url}. {_SETUP_HINT}")
+
+    # auto + down: warn, never silently continue.
+    log_fn(f"WARNING: Burp MCP not reachable at {burp_url}. {_SETUP_HINT}")
+    if interactive:
+        ans = (input_fn("Continue without Burp? [y/N] ") or "").strip().lower()
+        if ans == "y":
+            return {"burp": "off"}
+        raise PreflightAbort("Aborted: Burp not available and user declined to continue.")
+    raise PreflightAbort(
+        "Burp MCP not reachable — pass --burp off to run without it, "
+        "or --burp require to enforce it.")
