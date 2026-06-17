@@ -1,0 +1,11 @@
+{
+  "name": "amaterasu",
+  "owner": {"name": "lucas"},
+  "plugins": [
+    {
+      "name": "amaterasu",
+      "source": "./",
+      "description": "Impact-first bug-bounty agent (skills + tool runner + autonomous agent)."
+    }
+  ]
+}
