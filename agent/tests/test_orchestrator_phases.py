@@ -84,3 +84,30 @@ def test_fingerprint_and_triage_populate_state(tmp_path):
     classes = {s["vuln_class"] for s in sd.state["suspected"]}
     assert "graphql" in classes                 # from JS endpoint + agent
     assert "request-smuggling" in classes        # deterministic from nginx
+
+
+def test_specialized_dispatch_uses_suspected_topn_and_seed(tmp_path):
+    from amaterasu.agent.provider import FakeProvider
+    def runner_fn(tool, target):
+        import json
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
+    # calls in order: triage(host) -> hunt(class1) -> validate -> hunt(class2) -> validate -> report
+    provider = FakeProvider([
+        't ```json\n[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e1"},{"vuln_class":"idor","signal":"/api/u/1","confidence":0.6,"evidence":"e2"}]\n```',
+        'h ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p"}]\n```',
+        'v ```json\n{"confirmed": false, "severity": "low", "poc": "p"}\n```',
+        'h ```json\n[]\n```',
+        'v-unused',
+        'r ```json\n{}\n```',
+    ])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "fingerprint", "rank", "triage", "hunt", "validate", "report"],
+               max_hunts=5)
+    # the ssrf hunt prompt carried the persona, the ssrf skill, and the triage seed
+    hunt_prompt = next(c for c in provider.calls if "# ROLE: hunt" in c)
+    assert "# SKILL: ssrf-hunting" in hunt_prompt
+    assert "url param" in hunt_prompt                 # triage signal seeded into body
+    assert (tmp_path / "t.com" / "report.md").exists()
