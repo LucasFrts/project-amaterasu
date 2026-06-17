@@ -169,3 +169,9 @@ def test_model_override_forces_uniform(tmp_path):
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
                model="claude-opus-4-8", max_hunts=3)
     assert provider.models and all(m == "claude-opus-4-8" for m in provider.models)
+
+
+def test_hunt_body_mentions_consult_option():
+    from amaterasu.agent.orchestrator import _hunt_body
+    body = _hunt_body({"vuln_class": "ssrf", "url": "https://h/", "param": ""}, [])
+    assert "consult" in body.lower()

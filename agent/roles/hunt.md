@@ -18,3 +18,25 @@ whether the vuln is exploitable RIGHT NOW.
 - Do not spray unrelated payloads. Stay strictly in scope. Read-only proof.
 - End with a fenced ```json``` array of candidates:
   `[{"vuln_class": "...", "url": "...", "poc": "...", "proof_note": "..."}]`
+
+## When to ask the senior instead
+
+If you hit a key moment where you cannot make progress alone, DO NOT return an empty
+candidate list — ask the senior specialist. Instead of the candidates array, return a
+single fenced ```json``` object:
+
+{
+  "reason": "blocked | strong_candidate | unknown_surface | needs_chaining",
+  "host": "the host", "vuln_class": "the class",
+  "goal": "what you are trying to prove",
+  "tried": ["short req/resp summaries of what you already attempted"],
+  "signal": "the concrete tell you saw (reflection, timing diff, error leak)",
+  "blockers": "what is stopping you (WAF, encoding, auth wall)",
+  "question": "your specific question for the senior"
+}
+
+Ask ONLY with real evidence: a concrete `signal` AND a non-empty `tried` list (an
+empty request is rejected). Reason codes: `blocked` (hit a wall), `strong_candidate`
+(smells exploitable but the PoC won't land), `unknown_surface` (tech/response you do
+not understand), `needs_chaining` (weak signals that might chain). The senior returns a
+concrete plan; you then execute it and return candidates as usual.

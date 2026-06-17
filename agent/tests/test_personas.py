@@ -123,3 +123,10 @@ def test_build_context_senior_inlines_a_skill():
     ctx = build_context("senior")
     assert "AGENT PERSONA (senior)" in ctx
     assert "# SKILL: methodology-mindset" in ctx     # fixed skill for the role
+
+
+def test_hunt_persona_can_emit_consult():
+    body = load_role("hunt").lower()
+    for must in ["reason", "blocked", "strong_candidate", "unknown_surface",
+                 "needs_chaining", "signal", "tried", "senior"]:
+        assert must in body, must

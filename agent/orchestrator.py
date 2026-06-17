@@ -28,7 +28,10 @@ def _hunt_body(item: dict, intel: list[dict]) -> str:
             f"(param={item.get('param')}). {seed_line}Intel: {intel}. "
             "Send all requests via mcp__burp and read the full response. "
             "Return a JSON array of candidate findings, each with "
-            "vuln_class, url, poc, proof_note.")
+            "vuln_class, url, poc, proof_note. "
+            "If you get stuck WITH real evidence (a concrete signal + what you tried), "
+            "you may instead return a consult request object (see your persona) to ask "
+            "the senior specialist for help.")
 
 
 def _validate_body(cand: dict) -> str:
