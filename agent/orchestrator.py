@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 from pathlib import Path
 
 from amaterasu.agent import analyst as analyst_mod
 from amaterasu.agent import recon as recon_mod
 from amaterasu.agent.blackboard import Apex
-from amaterasu.agent.config import DEFAULT_MODEL, MAX_HUNTS, TARGETS_DIR
+from amaterasu.agent.config import DEFAULT_MODEL, MAX_HUNTS, PHASES, TARGETS_DIR
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
@@ -34,15 +36,17 @@ def _url_host(url: str) -> str:
 def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = None,
         base: Path = TARGETS_DIR, provider, runner_fn, query_fn,
         seed_surface: list[dict] | None = None, model: str = DEFAULT_MODEL,
-        max_hunts: int = MAX_HUNTS) -> Apex:
+        max_hunts: int = MAX_HUNTS, phases: list[str] | None = None) -> Apex:
+    phases = phases or PHASES
     gate = ScopeGate(in_scope, out_scope or [])
     apex = Apex(Path(base) / apex_host)
     apex.state["scope"] = {"in": in_scope, "out": out_scope or []}
     apex.set_phase("recon")
 
     # recon: discover in-scope subdomains
-    for host in recon_mod.discover(apex_host, gate, runner_fn=runner_fn):
-        apex.add_subdomain(host, live=True, tech=[])
+    if "recon" in phases:
+        for host in recon_mod.discover(apex_host, gate, runner_fn=runner_fn):
+            apex.add_subdomain(host, live=True, tech=[])
 
     hunts = 0
     for sub in apex.state["subdomains"]:
@@ -56,12 +60,15 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             if sd.is_tested(key) or hunts >= max_hunts:
                 continue
             # analyst (deterministic RAG)
-            apex.set_phase("analyst")
-            for intel in analyst_mod.analyze(
-                    f"{item.get('vuln_class','')} {' '.join(sub.get('tech', []))}".strip(),
-                    query_fn=query_fn):
-                apex.add_intel(intel)
+            if "analyst" in phases:
+                apex.set_phase("analyst")
+                for intel in analyst_mod.analyze(
+                        f"{item.get('vuln_class','')} {' '.join(sub.get('tech', []))}".strip(),
+                        query_fn=query_fn):
+                    apex.add_intel(intel)
             # hunt (LLM)
+            if "hunt" not in phases:
+                continue
             apex.set_phase("hunt")
             hunts += 1
             sd.mark_tested(key)
@@ -69,6 +76,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                              provider=provider, model=model)
             for cand in (hres["data"] or []):
                 sd.add_candidate(cand)
+                if "validate" not in phases:
+                    continue
                 # validate (LLM) + scope audit (code)
                 apex.set_phase("validate")
                 vres = run_agent("validate", _validate_body(cand), in_scope,
@@ -83,13 +92,21 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         sd.save()
 
     apex.rollup()
-    apex.set_phase("report")
-    rres = run_agent("report", f"Write a report for: {apex.state['confirmed']}", in_scope,
-                     provider=provider, model=model)
-    (apex.dir / "report.md").write_text(
-        (rres["raw"] or "# amaterasu report\n\nNo confirmed findings.\n"), encoding="utf-8")
+    if "report" in phases:
+        apex.set_phase("report")
+        rres = run_agent("report", f"Write a report for: {apex.state['confirmed']}", in_scope,
+                         provider=provider, model=model)
+        (apex.dir / "report.md").write_text(
+            (rres["raw"] or "# amaterasu report\n\nNo confirmed findings.\n"), encoding="utf-8")
     apex.save()
     return apex
+
+
+def _make_provider(name: str, *, mcp_config, allowed_tools):
+    if name == "claude-code":
+        from amaterasu.agent.provider import ClaudeCodeProvider
+        return ClaudeCodeProvider(mcp_config=mcp_config, allowed_tools=allowed_tools)
+    raise ValueError(f"unknown provider '{name}' (A4b ships only 'claude-code')")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -99,27 +116,44 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--scope", required=True, help="program dir / file with in-scope patterns")
     p.add_argument("--max-hunts", type=int, default=MAX_HUNTS)
     p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--provider", default="claude-code")
+    p.add_argument("--phases", default=None, help="comma list, e.g. recon,rank,analyst")
+    p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
     p.add_argument("--mock", action="store_true")
     args = p.parse_args(argv)
 
     in_scope = _read_scope(args.scope)
+    phases = args.phases.split(",") if args.phases else None
+
     if args.mock:
         from amaterasu.agent.provider import FakeProvider
         provider, runner_fn, query_fn = FakeProvider([]), (lambda t, x: _Empty()), (lambda t: [])
     else:
-        from amaterasu.agent.provider import ClaudeCodeProvider
+        from amaterasu.agent.preflight import PreflightAbort, preflight
+        from amaterasu.agent.provider import DEFAULT_ALLOWED
         from amaterasu.arsenal.runner import run_tool
         from amaterasu.rag.embed import Embedder
         from amaterasu.rag.query import query as rag_query
         from amaterasu.rag.store import Store
-        provider = ClaudeCodeProvider()
+
+        bundle = Path(__file__).parent / "mcp" / "amaterasu-mcp.json"
+        burp_url = os.environ.get("BURP_MCP_URL", "http://localhost:9876")
+        try:
+            pf = preflight(burp_mode=args.burp, burp_url=burp_url,
+                           interactive=sys.stdin.isatty())
+        except PreflightAbort as exc:
+            print(exc)
+            return 2
+        allowed = [t for t in DEFAULT_ALLOWED
+                   if pf["burp"] == "on" or not t.startswith("mcp__burp")]
+        provider = _make_provider(args.provider, mcp_config=bundle, allowed_tools=allowed)
         emb, store = Embedder(), Store()
         runner_fn = lambda tool, target: run_tool(tool, target, scope_file=args.scope)
         query_fn = lambda text: rag_query(text, embedder=emb, store=store)
 
     apex = run(args.apex, in_scope=in_scope, base=TARGETS_DIR, provider=provider,
                runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
-               model=args.model)
+               model=args.model, phases=phases)
     print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
           f"-> {apex.dir}")
     return 0
