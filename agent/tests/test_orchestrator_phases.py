@@ -44,3 +44,22 @@ def test_make_provider_unknown_raises():
     import pytest
     with pytest.raises(ValueError):
         _make_provider("deepseek", mcp_config=None, allowed_tools=None)
+
+
+def test_malformed_agent_replies_do_not_crash(tmp_path):
+    # hunt returns a bare JSON object (not a list); validate returns a bare JSON
+    # string (not an object). Both used to crash run() — now coerced safely.
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+    provider = FakeProvider([
+        'hunt ```json\n{"vuln_class":"lfi","url":"https://api.t.com/x","poc":"p"}\n```',
+        'validate ```json\n"yes it is confirmed"\n```',
+        'report ```json\n{}\n```',
+    ])
+    seed = [{"url": "https://api.t.com/x", "param": "f", "vuln_class": "lfi", "impact_tier": 0}]
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               seed_surface=seed, phases=["recon", "rank", "hunt", "validate", "report"])
+    # dict hunt reply coerced to one candidate; str validate reply -> not confirmed
+    assert apex.state["confirmed"] == []
+    assert (tmp_path / "t.com" / "report.md").exists()

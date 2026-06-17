@@ -93,7 +93,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             hres = run_agent("hunt", _hunt_body(item, apex.state["intel"]), in_scope,
                              provider=provider, model=model,
                              vuln_class=item.get("vuln_class"))
-            for cand in (hres["data"] or []):
+            # extract_json may return a dict/str/None instead of the expected list
+            # of candidates — coerce to a list of dicts so a malformed agent reply
+            # cannot crash the loop.
+            cands = hres["data"]
+            cands = cands if isinstance(cands, list) else ([cands] if isinstance(cands, dict) else [])
+            for cand in cands:
+                if not isinstance(cand, dict):
+                    continue
                 sd.add_candidate(cand)
                 if "validate" not in phases:
                     continue
@@ -101,7 +108,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 apex.set_phase("validate")
                 vres = run_agent("validate", _validate_body(cand), in_scope,
                                  provider=provider, model=model)
-                vdata = vres["data"] or {}
+                # validate must be a dict; a list/str/None reply is treated as
+                # "not confirmed" rather than crashing on .get().
+                vdata = vres["data"] if isinstance(vres["data"], dict) else {}
                 touched_out = scope_audit(cand.get("poc", "") + " " + str(vdata.get("poc", "")), gate)
                 if vdata.get("confirmed") and not touched_out:
                     sd.confirm({"vuln_class": cand.get("vuln_class"),
