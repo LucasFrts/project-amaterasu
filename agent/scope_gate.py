@@ -25,13 +25,17 @@ class ScopeGate:
 
 
 _HOST_RE = re.compile(r"https?://([^/\s\"')]+)")
+# Also catch hosts smuggled via a Host: header (SSRF / host-header pivots that
+# never appear as a scheme'd URL), e.g. `curl -H "Host: evil.com" https://api/`.
+_HOSTHDR_RE = re.compile(r"[Hh]ost:\s*([A-Za-z0-9._-]+)")
 
 
 def scope_audit(text: str, gate: ScopeGate) -> list[str]:
     """Return the out-of-scope hostnames a PoC text touched (defense in depth)."""
+    raw = list(_HOST_RE.findall(text or "")) + list(_HOSTHDR_RE.findall(text or ""))
     bad = []
-    for m in _HOST_RE.findall(text or ""):
+    for m in raw:
         host = urlparse("https://" + m if "://" not in m else m).hostname or m
-        if not gate.allows("https://" + host) and host not in bad:
+        if host and not gate.allows("https://" + host) and host not in bad:
             bad.append(host)
     return bad

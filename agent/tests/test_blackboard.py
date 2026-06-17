@@ -21,6 +21,15 @@ def test_add_subdomain_and_intel_dedup(tmp_path):
     assert len(a.state["intel"]) == 1
 
 
+def test_add_intel_keeps_distinct_analyst_hits(tmp_path):
+    # analyst hits share a target but differ by ref/source — must NOT collapse to one
+    a = Apex(tmp_path / "t2")
+    a.add_intel({"target": "Grafana lfi", "ref": "CVE-1", "source": "watchstack"})
+    a.add_intel({"target": "Grafana lfi", "ref": "lfi-skill", "source": "arsenal"})
+    a.add_intel({"target": "Grafana lfi", "ref": "CVE-1", "source": "watchstack"})  # dup
+    assert len(a.state["intel"]) == 2
+
+
 def test_subdomain_surface_tested_candidate_confirm(tmp_path):
     a = Apex(tmp_path / "t")
     sd = a.subdomain("box.t.com")

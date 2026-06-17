@@ -26,7 +26,12 @@ Atomic saves → Ctrl-C safe + resumable.
 
 Three layers: pre-dispatch scope gate (no agent at an out-of-scope host) + ROE in
 every prompt + deterministic post-PoC scope audit (a PoC touching an out-of-scope
-host is NOT promoted to confirmed). Aggressive tools stay `--confirm`-gated by A3.
+host — including via a `Host:` header — is NOT promoted to confirmed). Aggressive
+tools stay `--confirm`-gated by A3.
+
+> Scope note: the cbb matcher treats `*.t.com` as subdomains only — the bare apex
+> `t.com` is NOT in scope under a wildcard. If a program lists the apex itself,
+> add `t.com` explicitly to `program.txt`.
 
 ## LLM decoupling
 

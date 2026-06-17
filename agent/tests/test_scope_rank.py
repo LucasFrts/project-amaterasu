@@ -18,6 +18,15 @@ def test_scope_audit_flags_out_of_scope_hosts_in_poc():
     assert "api.t.com" not in bad
 
 
+def test_scope_audit_catches_host_header_pivot():
+    # an out-of-scope host smuggled via a Host: header (no scheme'd URL) is caught
+    g = ScopeGate(["*.t.com"], [])
+    poc = 'curl -H "Host: evil.com" https://api.t.com/ssrf'
+    bad = scope_audit(poc, g)
+    assert "evil.com" in bad
+    assert "api.t.com" not in bad
+
+
 def test_rank_surface_impact_first():
     surface = [
         {"url": "a", "vuln_class": "open-redirect", "impact_tier": 3},
