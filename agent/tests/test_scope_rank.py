@@ -1,0 +1,28 @@
+from amaterasu.agent.scope_gate import ScopeGate, scope_audit
+from amaterasu.agent.rank import rank_surface
+
+
+def test_scope_gate_allows_in_blocks_out():
+    g = ScopeGate(["*.t.com", "api.t.com"], ["blog.t.com"])
+    assert g.allows("https://api.t.com/x") is True
+    assert g.allows("https://sub.t.com/x") is True
+    assert g.allows("https://blog.t.com/x") is False     # excluded
+    assert g.allows("https://evil.com/x") is False
+
+
+def test_scope_audit_flags_out_of_scope_hosts_in_poc():
+    g = ScopeGate(["*.t.com"], [])
+    poc = "curl https://api.t.com/a && curl https://evil.com/collect"
+    bad = scope_audit(poc, g)
+    assert "evil.com" in bad
+    assert "api.t.com" not in bad
+
+
+def test_rank_surface_impact_first():
+    surface = [
+        {"url": "a", "vuln_class": "open-redirect", "impact_tier": 3},
+        {"url": "b", "vuln_class": "rce", "impact_tier": 0},
+        {"url": "c", "vuln_class": "idor", "impact_tier": 2},
+    ]
+    ranked = rank_surface(surface)
+    assert [s["url"] for s in ranked] == ["b", "c", "a"]   # tier 0,2,3
