@@ -13,6 +13,7 @@ from amaterasu.agent import triage as triage_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import DEFAULT_MODEL, MAX_HUNTS, PHASES, SPECIALIZED_PER_HOST, TARGETS_DIR
 from amaterasu.agent.dispatch import run_agent
+from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
 
 
@@ -97,6 +98,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         seeded = sd.state.get("surface", [])
         suspected = sd.state.get("suspected", [])[:SPECIALIZED_PER_HOST]
         if seeded:
+            if "rank" in phases:
+                seeded = rank_surface(seeded)
             worklist = [{**s, "seed": None} for s in seeded]
         elif suspected:
             worklist = [{"url": f"https://{sub['host']}/", "host": sub["host"],
@@ -193,7 +196,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-hunts", type=int, default=MAX_HUNTS)
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--provider", default="claude-code")
-    p.add_argument("--phases", default=None, help="comma list, e.g. recon,rank,analyst")
+    p.add_argument("--phases", default=None,
+                    help="comma list, e.g. recon,fingerprint,rank,triage,hunt,validate,report")
     p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
     p.add_argument("--mock", action="store_true")
     args = p.parse_args(argv)
