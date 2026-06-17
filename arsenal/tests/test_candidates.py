@@ -36,6 +36,6 @@ def test_build_candidates_adds_cbb_and_scripts():
     assert "recon-pipeline" in names                 # scripts runner
     cbb = next(c for c in cands if c["name"] == "recon-engine")
     assert cbb["engine"] == "cbb-script"
-    assert cbb["upstream"] == "claude-bug-bounty/tools/recon_engine.sh"
+    assert cbb["upstream"] == "amaterasu/dependencies/recon_engine.sh"
     # every candidate has an undecided keep flag for the curation pass
     assert all(c["keep"] is None for c in cands)

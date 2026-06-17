@@ -8,7 +8,7 @@
 # Engines:
 #   kali       — binary on PATH in the Kali base image
 #   extra      — binary added by the overlay image (XSStrike, Metasploit)
-#   cbb-script — orchestrator from claude-bug-bounty/tools, run via bash/python3
+#   cbb-script — orchestrator from amaterasu/dependencies, run via bash/python3
 #
 # Safety: passive (no traffic-altering probes) | active (sends probes) | exploit (can break things)
 # {target} is substituted at invoke time; {resource}/{...} are filled by the runner.
@@ -319,7 +319,7 @@ tools:
   - name: recon-engine
     category: recon
     engine: cbb-script
-    invoke: "bash /workspace/claude-bug-bounty/tools/recon_engine.sh {target}"
+    invoke: "bash /workspace/amaterasu/dependencies/recon_engine.sh {target}"
     target_arg: target
     scope_required: true
     safety: passive
@@ -332,7 +332,7 @@ tools:
   - name: vuln-scanner
     category: vuln-scan
     engine: cbb-script
-    invoke: "bash /workspace/claude-bug-bounty/tools/vuln_scanner.sh {target}"
+    invoke: "bash /workspace/amaterasu/dependencies/vuln_scanner.sh {target}"
     target_arg: target
     scope_required: true
     safety: active
@@ -345,7 +345,7 @@ tools:
   - name: cve-scan
     category: vuln-scan
     engine: cbb-script
-    invoke: "bash /workspace/claude-bug-bounty/tools/cve_scan.sh {target}"
+    invoke: "bash /workspace/amaterasu/dependencies/cve_scan.sh {target}"
     target_arg: target
     scope_required: true
     safety: passive
@@ -358,7 +358,7 @@ tools:
   - name: secrets-hunter
     category: secrets
     engine: cbb-script
-    invoke: "bash /workspace/claude-bug-bounty/tools/secrets_hunter.sh {target}"
+    invoke: "bash /workspace/amaterasu/dependencies/secrets_hunter.sh {target}"
     target_arg: target
     scope_required: true
     safety: passive
@@ -371,7 +371,7 @@ tools:
   - name: cloud-recon
     category: cloud
     engine: cbb-script
-    invoke: "bash /workspace/claude-bug-bounty/tools/cloud_recon.sh {target}"
+    invoke: "bash /workspace/amaterasu/dependencies/cloud_recon.sh {target}"
     target_arg: target
     scope_required: true
     safety: passive
@@ -384,7 +384,7 @@ tools:
   - name: cicd-scanner
     category: cicd
     engine: cbb-script
-    invoke: "bash /workspace/claude-bug-bounty/tools/cicd_scanner.sh {target}"
+    invoke: "bash /workspace/amaterasu/dependencies/cicd_scanner.sh {target}"
     target_arg: target
     scope_required: true
     safety: passive
@@ -397,7 +397,7 @@ tools:
   - name: h1-idor-scanner
     category: idor
     engine: cbb-script
-    invoke: "python3 /workspace/claude-bug-bounty/tools/h1_idor_scanner.py {target}"
+    invoke: "python3 /workspace/amaterasu/dependencies/h1_idor_scanner.py {target}"
     target_arg: target
     scope_required: true
     safety: active
@@ -410,7 +410,7 @@ tools:
   - name: h1-oauth-tester
     category: oauth
     engine: cbb-script
-    invoke: "python3 /workspace/claude-bug-bounty/tools/h1_oauth_tester.py {target}"
+    invoke: "python3 /workspace/amaterasu/dependencies/h1_oauth_tester.py {target}"
     target_arg: target
     scope_required: true
     safety: active
@@ -423,7 +423,7 @@ tools:
   - name: h1-race
     category: race
     engine: cbb-script
-    invoke: "python3 /workspace/claude-bug-bounty/tools/h1_race.py {target}"
+    invoke: "python3 /workspace/amaterasu/dependencies/h1_race.py {target}"
     target_arg: target
     scope_required: true
     safety: active
@@ -436,7 +436,7 @@ tools:
   - name: zero-day-fuzzer
     category: fuzz
     engine: cbb-script
-    invoke: "python3 /workspace/claude-bug-bounty/tools/zero_day_fuzzer.py {target}"
+    invoke: "python3 /workspace/amaterasu/dependencies/zero_day_fuzzer.py {target}"
     target_arg: target
     scope_required: true
     safety: active
@@ -449,7 +449,7 @@ tools:
   - name: multipart-mutator
     category: upload
     engine: cbb-script
-    invoke: "python3 /workspace/claude-bug-bounty/tools/multipart_mutator.py {target}"
+    invoke: "python3 /workspace/amaterasu/dependencies/multipart_mutator.py {target}"
     target_arg: target
     scope_required: true
     safety: active
@@ -462,7 +462,7 @@ tools:
   - name: scope-aggregator
     category: scope
     engine: cbb-script
-    invoke: "bash /workspace/claude-bug-bounty/tools/scope_aggregator.sh {target}"
+    invoke: "bash /workspace/amaterasu/dependencies/scope_aggregator.sh {target}"
     target_arg: target
     scope_required: true
     safety: passive
@@ -475,7 +475,7 @@ tools:
   - name: spray-orchestrator
     category: cred
     engine: cbb-script
-    invoke: "bash /workspace/claude-bug-bounty/tools/spray_orchestrator.sh {target}"
+    invoke: "bash /workspace/amaterasu/dependencies/spray_orchestrator.sh {target}"
     target_arg: target
     scope_required: true
     safety: active

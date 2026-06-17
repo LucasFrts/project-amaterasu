@@ -704,7 +704,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/recon_engine.sh",
+    "upstream": "amaterasu/dependencies/recon_engine.sh",
     "safety": "active",
     "keep": true,
     "reason": "one-shot recon orchestrator"
@@ -714,7 +714,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/vuln_scanner.sh",
+    "upstream": "amaterasu/dependencies/vuln_scanner.sh",
     "safety": "active",
     "keep": true,
     "reason": "bundled multi-class vuln probe suite"
@@ -724,7 +724,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/cve_scan.sh",
+    "upstream": "amaterasu/dependencies/cve_scan.sh",
     "safety": "active",
     "keep": true,
     "reason": "version-to-CVE matcher"
@@ -734,7 +734,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/takeover_scanner.sh",
+    "upstream": "amaterasu/dependencies/takeover_scanner.sh",
     "safety": "active",
     "keep": false,
     "reason": "dnsreaper+recon-engine cover takeover"
@@ -744,7 +744,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/secrets_hunter.sh",
+    "upstream": "amaterasu/dependencies/secrets_hunter.sh",
     "safety": "active",
     "keep": true,
     "reason": "orchestrated secret-leak hunter"
@@ -754,7 +754,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/cicd_scanner.sh",
+    "upstream": "amaterasu/dependencies/cicd_scanner.sh",
     "safety": "active",
     "keep": true,
     "reason": "CI/CD misconfig scanner"
@@ -764,7 +764,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/cloud_recon.sh",
+    "upstream": "amaterasu/dependencies/cloud_recon.sh",
     "safety": "active",
     "keep": true,
     "reason": "orchestrated cloud footprint mapper"
@@ -774,7 +774,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/param_discovery.sh",
+    "upstream": "amaterasu/dependencies/param_discovery.sh",
     "safety": "active",
     "keep": false,
     "reason": "redundant; arjun covers param discovery"
@@ -784,7 +784,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/bypass_403.sh",
+    "upstream": "amaterasu/dependencies/bypass_403.sh",
     "safety": "active",
     "keep": false,
     "reason": "redundant; byp4xx covers 403 bypass"
@@ -794,7 +794,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/osint_employees.sh",
+    "upstream": "amaterasu/dependencies/osint_employees.sh",
     "safety": "active",
     "keep": false,
     "reason": "cred-attack prep; defer to A4 cred flow"
@@ -804,7 +804,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/spray_orchestrator.sh",
+    "upstream": "amaterasu/dependencies/spray_orchestrator.sh",
     "safety": "active",
     "keep": true,
     "reason": "controlled password spray, confirm-gated"
@@ -814,7 +814,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/scope_aggregator.sh",
+    "upstream": "amaterasu/dependencies/scope_aggregator.sh",
     "safety": "active",
     "keep": true,
     "reason": "in-scope asset aggregator"
@@ -824,7 +824,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/h1_idor_scanner.py",
+    "upstream": "amaterasu/dependencies/h1_idor_scanner.py",
     "safety": "active",
     "keep": true,
     "reason": "IDOR/BOLA cross-account tester"
@@ -834,7 +834,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/h1_oauth_tester.py",
+    "upstream": "amaterasu/dependencies/h1_oauth_tester.py",
     "safety": "active",
     "keep": true,
     "reason": "OAuth/OIDC flow attack tester"
@@ -844,7 +844,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/h1_race.py",
+    "upstream": "amaterasu/dependencies/h1_race.py",
     "safety": "active",
     "keep": true,
     "reason": "race-condition tester"
@@ -854,7 +854,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/zero_day_fuzzer.py",
+    "upstream": "amaterasu/dependencies/zero_day_fuzzer.py",
     "safety": "active",
     "keep": true,
     "reason": "novel-behavior fuzzer beyond templates"
@@ -864,7 +864,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/multipart_mutator.py",
+    "upstream": "amaterasu/dependencies/multipart_mutator.py",
     "safety": "active",
     "keep": true,
     "reason": "multipart upload-filter bypass"
@@ -874,7 +874,7 @@
     "category": "cbb",
     "engine": "cbb-script",
     "install_hint": "",
-    "upstream": "claude-bug-bounty/tools/waf_encoder.py",
+    "upstream": "amaterasu/dependencies/waf_encoder.py",
     "safety": "active",
     "keep": false,
     "reason": "payload helper, not a target-runner"

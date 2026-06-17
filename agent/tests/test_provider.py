@@ -41,3 +41,41 @@ def test_claude_provider_timeout_returns_empty(monkeypatch):
         raise prov.subprocess.TimeoutExpired(cmd="claude", timeout=1)
     monkeypatch.setattr(prov.subprocess, "run", boom)
     assert ClaudeCodeProvider().complete("x", model="m", max_turns=1, timeout=1, tools_on=False) == ""
+
+
+class _CP:
+    def __init__(self, rc, out):
+        self.returncode, self.stdout, self.stderr = rc, out, ""
+
+
+def _run_returning(out):
+    def fake_run(cmd, capture_output, text, timeout):
+        return _CP(0, out)
+    return fake_run
+
+
+def test_is_limit_text_detects_usage_notices():
+    assert prov._is_limit_text("You've hit your session limit · resets 1:10pm")
+    assert prov._is_limit_text("Claude usage limit reached")
+    assert not prov._is_limit_text("legit agent finding with a session cookie")
+    assert not prov._is_limit_text("")
+
+
+def test_claude_provider_collapses_is_error_to_empty(monkeypatch):
+    import json
+    monkeypatch.setattr(prov.subprocess, "run",
+                        _run_returning(json.dumps({"is_error": True, "result": "boom"})))
+    assert ClaudeCodeProvider().complete("x", model="m", max_turns=1, timeout=1, tools_on=False) == ""
+
+
+def test_claude_provider_collapses_limit_result_to_empty(monkeypatch):
+    import json
+    monkeypatch.setattr(prov.subprocess, "run",
+                        _run_returning(json.dumps({"result": "You've hit your session limit · resets 1pm"})))
+    assert ClaudeCodeProvider().complete("x", model="m", max_turns=1, timeout=1, tools_on=False) == ""
+
+
+def test_claude_provider_non_json_limit_returns_empty(monkeypatch):
+    monkeypatch.setattr(prov.subprocess, "run",
+                        _run_returning("You've hit your session limit · resets 1:10pm"))
+    assert ClaudeCodeProvider().complete("x", model="m", max_turns=1, timeout=1, tools_on=False) == ""

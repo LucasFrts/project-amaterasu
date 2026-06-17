@@ -54,7 +54,7 @@ def _runner_entry(filename: str, root: str, safety: str) -> dict:
 
 def build_candidates(arsenal_text: str) -> list[dict]:
     cands = parse_external_arsenal(arsenal_text)
-    cands += [_runner_entry(f, "claude-bug-bounty/tools", "active") for f in _CBB_RUNNERS]
+    cands += [_runner_entry(f, "amaterasu/dependencies", "active") for f in _CBB_RUNNERS]
     cands += [_runner_entry(f, "scripts", "passive") for f in _SCRIPT_RUNNERS]
     return cands
 

@@ -76,6 +76,25 @@ def _default_exec(parts: list[str]) -> tuple[int, str, str]:
     return p.returncode, p.stdout, p.stderr
 
 
+def exec_with_timeout(seconds: float):
+    """Return an exec_fn that runs `docker exec <arsenal> ...` with a timeout.
+
+    Without this a passive tool (amass, gau) can hang forever and stall the whole
+    run. On timeout we return code 124 plus whatever partial stdout was captured,
+    so recon keeps the hosts found before the deadline.
+    """
+    def _exec(parts: list[str]) -> tuple[int, str, str]:
+        full = ["docker", "exec", CONTAINER] + parts
+        try:
+            p = subprocess.run(full, capture_output=True, text=True, timeout=seconds)
+            return p.returncode, p.stdout, p.stderr
+        except subprocess.TimeoutExpired as exc:
+            out = exc.stdout if isinstance(exc.stdout, str) else (
+                exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
+            return 124, out, f"timeout after {seconds}s"
+    return _exec
+
+
 def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
              confirm: bool = False, *, registry=None, scope_check=None,
              exec_fn=None) -> ToolResult:

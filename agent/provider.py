@@ -11,6 +11,18 @@ class LLMProvider(Protocol):
                  timeout: int, tools_on: bool) -> str: ...
 
 
+# Usage/auth notices claude -p may emit instead of doing work. They must never be
+# parsed as agent output (would corrupt reports / fabricate findings).
+_LIMIT_MARKERS = ("session limit", "usage limit", "rate limit",
+                  "resets ", "please run /login", "invalid api key",
+                  "credit balance is too low")
+
+
+def _is_limit_text(text: str) -> bool:
+    t = (text or "").strip().lower()
+    return bool(t) and any(m in t for m in _LIMIT_MARKERS)
+
+
 # Hands granted to tool-using agents (hunt/validate). Burp is the preferred
 # request path (auditable); rag_search is ad-hoc retrieval; hackerone is intel.
 DEFAULT_ALLOWED = ["Bash(curl:*)", "Bash(python3:*)", "Bash(jq:*)",
@@ -45,9 +57,18 @@ class ClaudeCodeProvider:
         except subprocess.TimeoutExpired:
             return ""
         try:
-            return json.loads(p.stdout).get("result") or ""
+            obj = json.loads(p.stdout)
         except Exception:
-            return p.stdout[:500]
+            # Non-JSON stdout (e.g. a bare session-limit notice) — treat usage/auth
+            # limit notices as no-result so they never leak into a report or finding.
+            return "" if _is_limit_text(p.stdout) else p.stdout[:500]
+        # claude -p signals failures (max-turns, exec error, usage limit) with
+        # is_error. Returning the error text as a "result" would corrupt reports
+        # and risk spurious findings, so collapse any error to empty.
+        if obj.get("is_error") or str(obj.get("subtype", "")).startswith("error"):
+            return ""
+        result = obj.get("result") or ""
+        return "" if _is_limit_text(result) else result
 
 
 class FakeProvider:

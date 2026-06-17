@@ -45,8 +45,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
     # recon: discover in-scope subdomains
     if "recon" in phases:
-        for host in recon_mod.discover(apex_host, gate, runner_fn=runner_fn):
+        hosts = recon_mod.discover(apex_host, gate, runner_fn=runner_fn, log=print)
+        for host in hosts:
             apex.add_subdomain(host, live=True, tech=[])
+        if not hosts:
+            print("orchestrator: recon found 0 in-scope hosts — nothing to rank or "
+                  "hunt. (scope patterns? arsenal container down? no egress?)")
 
     hunts = 0
     for sub in apex.state["subdomains"]:
@@ -54,6 +58,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         if seed_surface:
             sd.add_surface([s for s in seed_surface
                             if (s.get("host") or _url_host(s["url"])) == sub["host"]])
+        # Fallback surface: with no externally-supplied URLs/params, seed one root
+        # item per host so the hunt agent has an entry point (it does its own
+        # per-host recon from there). Without this, a recon-only surface is empty
+        # and the hunt loop silently iterates nothing.
+        if not sd.state["surface"]:
+            sd.add_surface([{"url": f"https://{sub['host']}/", "host": sub["host"],
+                             "param": "", "vuln_class": "",
+                             "impact_tier": sub.get("impact_tier", 1)}])
         # rank only reorders (impact-first); excluding it leaves surface unsorted
         # but still hunted — it is an ordering toggle, not a gate on hunting.
         if "rank" in phases:
@@ -102,10 +114,31 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         apex.set_phase("report")
         rres = run_agent("report", f"Write a report for: {apex.state['confirmed']}", in_scope,
                          provider=provider, model=model)
+        # When the LLM report is unavailable (empty / usage limit / error), fall back
+        # to a deterministic report built from the confirmed findings — never lose
+        # them and never write an error notice as the report body.
         (apex.dir / "report.md").write_text(
-            (rres["raw"] or "# amaterasu report\n\nNo confirmed findings.\n"), encoding="utf-8")
+            rres["raw"] or _fallback_report(apex.state), encoding="utf-8")
     apex.save()
     return apex
+
+
+def _fallback_report(state: dict) -> str:
+    confirmed = state.get("confirmed", [])
+    lines = [f"# amaterasu report — {state.get('name', '')}", ""]
+    if not confirmed:
+        lines.append("No confirmed findings.")
+        return "\n".join(lines) + "\n"
+    lines.append(f"{len(confirmed)} confirmed finding(s). "
+                 "(Deterministic fallback — LLM report unavailable; review/expand before submission.)")
+    for i, f in enumerate(confirmed, 1):
+        vc = f.get("vuln_class")
+        vc = ", ".join(vc) if isinstance(vc, list) else (vc or "unknown")
+        lines += ["", f"## {i}. {vc} — severity: {f.get('severity', 'unknown')}",
+                  "", "**PoC:**", "```", str(f.get("poc", "")).strip(), "```"]
+        if f.get("evidence"):
+            lines += ["", f"**Evidence:** {f['evidence']}"]
+    return "\n".join(lines) + "\n"
 
 
 def _make_provider(name: str, *, mcp_config, allowed_tools):
@@ -137,10 +170,18 @@ def main(argv: list[str] | None = None) -> int:
     else:
         from amaterasu.agent.preflight import PreflightAbort, preflight
         from amaterasu.agent.provider import DEFAULT_ALLOWED
-        from amaterasu.arsenal.runner import run_tool
+        from amaterasu.arsenal.runner import (ensure_container, exec_with_timeout,
+                                              run_tool, scope_check_from_patterns)
         from amaterasu.rag.embed import Embedder
         from amaterasu.rag.query import query as rag_query
         from amaterasu.rag.store import Store
+
+        # Bug #2: the runner execs tools via `docker exec <arsenal>`; bring the
+        # container up first so a missing container is not silently empty output.
+        if not ensure_container():
+            print("orchestrator: arsenal container is DOWN and could not be started. "
+                  "Build/run it (see amaterasu/arsenal/docker/) then retry.")
+            return 3
 
         bundle = Path(__file__).parent / "mcp" / "amaterasu-mcp.json"
         burp_url = os.environ.get("BURP_MCP_URL", "http://localhost:9876")
@@ -154,7 +195,16 @@ def main(argv: list[str] | None = None) -> int:
                    if pf["burp"] == "on" or not t.startswith("mcp__burp")]
         provider = _make_provider(args.provider, mcp_config=bundle, allowed_tools=allowed)
         emb, store = Embedder(), Store()
-        runner_fn = lambda tool, target: run_tool(tool, target, scope_file=args.scope)
+        # Bug #3: recon must be able to enumerate a wildcard zone ("*.x.net") by
+        # querying its apex ("x.net"). The strict hunt gate (scope_file) denies the
+        # bare apex as a target, so give the recon runner an enum-only allowlist =
+        # strict scope + each wildcard-zone apex. Discovered hosts are still filtered
+        # by the strict gate in recon.discover(), so a zone apex never enters surface.
+        enum_allow = list(in_scope) + [p[2:] for p in in_scope if p.startswith("*.")]
+        enum_check = scope_check_from_patterns(enum_allow)
+        _timeout_exec = exec_with_timeout(180)
+        runner_fn = lambda tool, target: run_tool(
+            tool, target, scope_check=enum_check, exec_fn=_timeout_exec)
         query_fn = lambda text: rag_query(text, embedder=emb, store=store)
 
     apex = run(args.apex, in_scope=in_scope, base=TARGETS_DIR, provider=provider,
