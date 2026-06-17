@@ -63,3 +63,24 @@ def test_malformed_agent_replies_do_not_crash(tmp_path):
     # dict hunt reply coerced to one candidate; str validate reply -> not confirmed
     assert apex.state["confirmed"] == []
     assert (tmp_path / "t.com" / "report.md").exists()
+
+
+def test_fingerprint_and_triage_populate_state(tmp_path):
+    from amaterasu.agent.provider import FakeProvider
+    def runner_fn(tool, target):
+        import json
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""),
+                "katana": _Res("https://api.t.com/graphql\n")}.get(tool, _Res(""))
+    # triage agent reply (one call per host)
+    provider = FakeProvider(['t ```json\n[{"vuln_class":"graphql","signal":"/graphql","confidence":0.7,"evidence":"x"}]\n```'])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "fingerprint", "rank", "triage"])
+    sd = apex.subdomain("api.t.com")
+    assert "nginx" in sd.state["fingerprint"]["server"]["tech"]
+    assert [s for s in apex.state["subdomains"] if s["host"] == "api.t.com"][0]["tech"] == ["nginx"]
+    classes = {s["vuln_class"] for s in sd.state["suspected"]}
+    assert "graphql" in classes                 # from JS endpoint + agent
+    assert "request-smuggling" in classes        # deterministic from nginx
