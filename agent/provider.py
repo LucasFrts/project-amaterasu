@@ -14,6 +14,7 @@ class LLMProvider(Protocol):
 # Hands granted to tool-using agents (hunt/validate). Burp is the preferred
 # request path (auditable); rag_search is ad-hoc retrieval; hackerone is intel.
 DEFAULT_ALLOWED = ["Bash(curl:*)", "Bash(python3:*)", "Bash(jq:*)",
+                   "Bash(tooling/browser-use/run.sh:*)",
                    "mcp__rag__rag_search", "mcp__hackerone__*", "mcp__burp__*"]
 
 
