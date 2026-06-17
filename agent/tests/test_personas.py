@@ -95,3 +95,16 @@ def test_build_context_triage_is_persona_only():
     ctx = build_context("triage")
     assert "AGENT PERSONA (triage)" in ctx
     assert "# SKILL:" not in ctx                  # triage carries no heavy inline skill
+
+
+def test_role_frontmatter_matches_policy():
+    import re
+    from pathlib import Path
+    from amaterasu.agent.config import ROLES_DIR
+    want = {"triage": "claude-sonnet-4-6", "hunt": "claude-sonnet-4-6",
+            "validate": "claude-sonnet-4-6", "report": "claude-haiku-4-5-20251001",
+            "recon": "claude-haiku-4-5-20251001"}
+    for role, model in want.items():
+        text = (Path(ROLES_DIR) / f"{role}.md").read_text(encoding="utf-8")
+        m = re.search(r"^model:\s*(\S+)\s*$", text, re.M)
+        assert m and m.group(1) == model, (role, m and m.group(1))
