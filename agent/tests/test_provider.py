@@ -1,0 +1,43 @@
+from amaterasu.agent import provider as prov
+from amaterasu.agent.provider import ClaudeCodeProvider, FakeProvider
+
+
+def test_fake_provider_returns_canned_and_records_calls():
+    p = FakeProvider(["resp-1", "resp-2"])
+    assert p.complete("prompt-a", model="m", max_turns=1, timeout=1, tools_on=False) == "resp-1"
+    assert p.complete("prompt-b", model="m", max_turns=1, timeout=1, tools_on=False) == "resp-2"
+    assert p.calls == ["prompt-a", "prompt-b"]
+
+
+def test_fake_provider_default_when_exhausted():
+    p = FakeProvider([])
+    out = p.complete("x", model="m", max_turns=1, timeout=1, tools_on=False)
+    assert "```json" in out                       # safe empty json default
+
+
+def test_claude_provider_builds_argv_and_parses_result(monkeypatch):
+    captured = {}
+
+    class _CP:
+        def __init__(self, rc, out):
+            self.returncode, self.stdout, self.stderr = rc, out, ""
+
+    def fake_run(cmd, capture_output, text, timeout):
+        captured["cmd"] = cmd
+        import json
+        return _CP(0, json.dumps({"result": "AGENT OUTPUT", "num_turns": 3}))
+
+    monkeypatch.setattr(prov.subprocess, "run", fake_run)
+    out = ClaudeCodeProvider().complete("do it", model="claude-sonnet-4-6",
+                                        max_turns=5, timeout=30, tools_on=False)
+    assert out == "AGENT OUTPUT"
+    assert captured["cmd"][0] == "claude" and "-p" in captured["cmd"]
+    assert "--model" in captured["cmd"] and "claude-sonnet-4-6" in captured["cmd"]
+    assert "--disable-slash-commands" in captured["cmd"]   # tools_on False
+
+
+def test_claude_provider_timeout_returns_empty(monkeypatch):
+    def boom(*a, **k):
+        raise prov.subprocess.TimeoutExpired(cmd="claude", timeout=1)
+    monkeypatch.setattr(prov.subprocess, "run", boom)
+    assert ClaudeCodeProvider().complete("x", model="m", max_turns=1, timeout=1, tools_on=False) == ""
