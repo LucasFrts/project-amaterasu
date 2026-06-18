@@ -21,6 +21,7 @@ from amaterasu.agent.config import (IMPACT_CLASSES, MAX_HUNTS, MODEL_CHEAP,
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
+from amaterasu.agent.telemetry import EventLog
 
 
 def _hunt_body(item: dict, intel: list[dict]) -> str:
@@ -66,7 +67,7 @@ def _is_impact(vuln_class) -> bool:
 
 
 def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provider, pick,
-                 intel):
+                 intel, set_phase, elog):
     """One senior engagement: gate -> (cached or opus dispatch) -> continued hunt.
     Returns the continued hunt's parsed reply (list of candidates) or [] if blocked.
     `intel` is the calling hunt's fresh RAG hits, not the run's full history."""
@@ -74,7 +75,7 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
         return []
     advice = ledger.cache_get(req)
     if advice is None:
-        apex.set_phase("senior")
+        set_phase("senior")
         sres = run_agent("senior", _senior_body(item, req, intel,
                                                 sd.state.get("fingerprint", {})),
                          in_scope, provider=provider, model=heavy,
@@ -82,7 +83,10 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
         advice = sres["data"] if isinstance(sres["data"], dict) else {}
         ledger.record(key)
         ledger.cache_put(req, advice)
-    apex.set_phase("hunt")
+    elog.emit("decision", host=sub["host"], phase="senior",
+              detail={"action": "consult_opus", "reason": req.get("reason"),
+                      "vuln_class": item.get("vuln_class")})
+    set_phase("hunt")
     hres = run_agent("hunt", _hunt_body_with_advice(item, intel, advice),
                      in_scope, provider=provider,
                      model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
@@ -99,7 +103,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         base: Path = TARGETS_DIR, provider, runner_fn, query_fn,
         seed_surface: list[dict] | None = None, model: str | None = None,
         max_hunts: int = MAX_HUNTS, phases: list[str] | None = None,
-        tier: str = "core", fingerprint_workers: int = 8) -> Apex:
+        tier: str = "core", fingerprint_workers: int = 8,
+        event_log: EventLog | None = None) -> Apex:
     phases = phases or PHASES
 
     def pick(phase, **kw):
@@ -107,7 +112,20 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     gate = ScopeGate(in_scope, out_scope or [])
     apex = Apex(Path(base) / apex_host)
     apex.state["scope"] = {"in": in_scope, "out": out_scope or []}
-    apex.set_phase("recon")
+
+    elog = event_log or EventLog(apex.dir)
+    elog.emit("session_start", detail={"apex": apex_host, "phases": phases, "tier": tier})
+    elog.start_heartbeat()
+    if hasattr(provider, "event_log") and provider.event_log is None:
+        provider.event_log = elog
+
+    def _set_phase(phase: str) -> None:
+        old = apex.state.get("phase")
+        apex.set_phase(phase)
+        elog.note_position(phase=phase)
+        elog.emit("phase_change", phase=phase, detail={"old": old, "new": phase})
+
+    _set_phase("recon")
 
     # recon: discover in-scope subdomains
     if "recon" in phases:
@@ -121,7 +139,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     # fingerprint: deterministic tech (server + client + JS) per live host, parallel,
     # tier-filtered, skip hosts already fingerprinted (cheap, idempotent re-runs)
     if "fingerprint" in phases:
-        apex.set_phase("fingerprint")
+        _set_phase("fingerprint")
         wanted_tiers = {"core", "internal"} if tier == "all" else {tier}
         targets = [s["host"] for s in apex.state["subdomains"]
                    if s.get("tier", "core") in wanted_tiers
@@ -160,7 +178,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     # signal confidence get the sonnet agent; the rest get haiku, so triage
     # can't burn the whole phase budget on a wide-scope program.
     if "triage" in phases:
-        apex.set_phase("triage")
+        _set_phase("triage")
         eligible = [sub for sub in apex.state["subdomains"]
                     if apex.subdomain(sub["host"]).state.get("fingerprint")]
 
@@ -223,13 +241,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # analyst (deterministic RAG) is now a sub-step of hunt — it runs only
             # when we actually hunt, and with real tech from the fingerprint so the
             # query is specific instead of empty.
-            apex.set_phase("analyst")
+            _set_phase("analyst")
             tech = " ".join(sub.get("tech", []))
             fresh_intel = analyst_mod.analyze(
                 f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
             for intel in fresh_intel:
                 apex.add_intel(intel)
-            apex.set_phase("hunt")
+            _set_phase("hunt")
             hunts += 1
             hres = run_agent("hunt", _hunt_body(item, fresh_intel), in_scope,
                              provider=provider,
@@ -240,7 +258,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             if consult_mod.is_consult(data):
                 # Hunter hit a key moment and asked the senior for help.
                 data = _run_consult(item, data, key, apex, sub, sd, ledger, heavy,
-                                    in_scope, provider, pick, fresh_intel)
+                                    in_scope, provider, pick, fresh_intel, _set_phase, elog)
             cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
             cands = [c for c in cands if not consult_mod.is_consult(c)]
             for cand in cands:
@@ -249,7 +267,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 sd.add_candidate(cand)
                 if "validate" not in phases:
                     continue
-                apex.set_phase("validate")
+                _set_phase("validate")
                 vres = run_agent("validate", _validate_body(cand), in_scope,
                                  provider=provider, model=pick("validate"))
                 vdata = vres["data"] if isinstance(vres["data"], dict) else {}
@@ -271,7 +289,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                              "question": "is this real and how do I prove it?"}
                     if ledger.admit(key, synth):
                         redata = _run_consult(item, synth, key, apex, sub, sd, ledger,
-                                              heavy, in_scope, provider, pick, fresh_intel)
+                                              heavy, in_scope, provider, pick, fresh_intel,
+                                              _set_phase, elog)
                         for rc in (redata if isinstance(redata, list) else []):
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
                                 sd.add_candidate(rc)
@@ -288,7 +307,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
     apex.rollup()
     if "report" in phases:
-        apex.set_phase("report")
+        _set_phase("report")
         rres = run_agent("report", f"Write a report for: {apex.state['confirmed']}", in_scope,
                          provider=provider, model=pick("report"))
         # When the LLM report is unavailable (empty / usage limit / error), fall back
@@ -297,6 +316,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         (apex.dir / "report.md").write_text(
             rres["raw"] or _fallback_report(apex.state), encoding="utf-8")
     apex.save()
+    elog.stop_heartbeat()
+    elog.emit("session_end", detail={"reason": "done"})
     return apex
 
 

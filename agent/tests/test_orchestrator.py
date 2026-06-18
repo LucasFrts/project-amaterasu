@@ -58,6 +58,35 @@ def test_run_mock_end_to_end(tmp_path):
     assert (tmp_path / "t.com" / "report.md").exists()
 
 
+def test_run_emits_session_and_phase_events(tmp_path):
+    from amaterasu.agent.orchestrator import run
+    from amaterasu.agent.provider import FakeProvider
+
+    def runner_fn(tool, target):
+        class _R:
+            stdout = "api.t.com\n" if tool == "subfinder" else ""
+        return _R()
+
+    def query_fn(text):
+        return []
+
+    provider = FakeProvider([
+        '```json\n[]\n```',  # triage -> no suspected classes
+        '```json\n[]\n```',  # report
+    ])
+
+    apex = run("t.com", in_scope=["t.com", "*.t.com"], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=query_fn,
+               phases=["recon", "fingerprint", "triage", "report"])
+
+    events_path = apex.dir / "events.jsonl"
+    assert events_path.exists()
+    types = [json.loads(l)["type"] for l in events_path.read_text().splitlines()]
+    assert types[0] == "session_start"
+    assert "phase_change" in types
+    assert types[-1] == "session_end"
+
+
 def test_run_mock_blocks_out_of_scope_poc(tmp_path):
     # hunt returns a candidate whose PoC touches an out-of-scope host -> NOT confirmed
     def runner_fn(tool, target):
