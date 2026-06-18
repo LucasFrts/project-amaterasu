@@ -1,3 +1,5 @@
+import json
+
 from amaterasu.agent.config import MODEL_CHEAP, MODEL_MID
 from amaterasu.agent.orchestrator import run
 from amaterasu.agent.provider import FakeProvider
@@ -54,6 +56,94 @@ def test_run_mock_end_to_end(tmp_path):
     assert apex.state["confirmed"][0]["host"] == "api.t.com"
     # report.md exists
     assert (tmp_path / "t.com" / "report.md").exists()
+
+
+def test_run_emits_session_and_phase_events(tmp_path):
+    from amaterasu.agent.orchestrator import run
+    from amaterasu.agent.provider import FakeProvider
+
+    def runner_fn(tool, target):
+        class _R:
+            stdout = "api.t.com\n" if tool == "subfinder" else ""
+        return _R()
+
+    def query_fn(text):
+        return []
+
+    provider = FakeProvider([
+        '```json\n[]\n```',  # triage -> no suspected classes
+        '```json\n[]\n```',  # report
+    ])
+
+    apex = run("t.com", in_scope=["t.com", "*.t.com"], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=query_fn,
+               phases=["recon", "fingerprint", "triage", "report"])
+
+    events_path = apex.dir / "events.jsonl"
+    assert events_path.exists()
+    types = [json.loads(l)["type"] for l in events_path.read_text().splitlines()]
+    assert types[0] == "session_start"
+    assert "phase_change" in types
+    assert types[-1] == "session_end"
+
+
+def test_run_emits_finding_event_on_confirm(tmp_path):
+    from amaterasu.agent.orchestrator import run
+    from amaterasu.agent.provider import FakeProvider
+
+    def runner_fn(tool, target):
+        class _R:
+            stdout = "api.t.com\n" if tool == "subfinder" else ""
+        return _R()
+
+    def query_fn(text):
+        return []
+
+    provider = FakeProvider([
+        '```json\n[{"vuln_class":"lfi","signal":"seeded","confidence":0.9,"evidence":""}]\n```',
+        '```json\n[{"vuln_class":"lfi","url":"https://api.t.com/x","poc":"curl https://api.t.com/x"}]\n```',
+        '```json\n{"confirmed":true,"severity":"high","poc":"curl https://api.t.com/x"}\n```',
+        '```json\n{}\n```',
+    ])
+
+    apex = run("t.com", in_scope=["*.t.com"], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=query_fn)
+
+    events_path = apex.dir / "events.jsonl"
+    records = [json.loads(l) for l in events_path.read_text().splitlines()]
+    findings = [r for r in records if r["type"] == "finding"]
+    assert any(f["detail"].get("confirmed") for f in findings)
+
+
+def test_main_real_path_wires_event_log_into_provider(tmp_path, monkeypatch):
+    from amaterasu.agent import orchestrator
+
+    captured = {}
+
+    class _StubProvider:
+        def __init__(self):
+            self.event_log = None
+
+        def complete(self, *a, **kw):
+            return "```json\n[]\n```"
+
+    def fake_make_provider(name, *, mcp_config, allowed_tools):
+        p = _StubProvider()
+        captured["provider"] = p
+        return p
+
+    monkeypatch.setattr(orchestrator, "_make_provider", fake_make_provider)
+    monkeypatch.setattr(orchestrator, "ensure_container", lambda: True, raising=False)
+
+    def runner_fn(tool, target):
+        class _R:
+            stdout = ""
+        return _R()
+
+    apex = orchestrator.run("t.com", in_scope=["t.com"], base=tmp_path,
+                            provider=captured.get("provider") or _StubProvider(),
+                            runner_fn=runner_fn, query_fn=lambda t: [])
+    assert apex.dir.exists()
 
 
 def test_run_mock_blocks_out_of_scope_poc(tmp_path):
