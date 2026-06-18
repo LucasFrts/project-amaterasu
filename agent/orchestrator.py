@@ -65,15 +65,17 @@ def _is_impact(vuln_class) -> bool:
     return any(str(v).strip().lower() in IMPACT_CLASSES for v in classes if v)
 
 
-def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provider, pick):
+def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provider, pick,
+                 intel):
     """One senior engagement: gate -> (cached or opus dispatch) -> continued hunt.
-    Returns the continued hunt's parsed reply (list of candidates) or [] if blocked."""
+    Returns the continued hunt's parsed reply (list of candidates) or [] if blocked.
+    `intel` is the calling hunt's fresh RAG hits, not the run's full history."""
     if not ledger.admit(key, req):
         return []
     advice = ledger.cache_get(req)
     if advice is None:
         apex.set_phase("senior")
-        sres = run_agent("senior", _senior_body(item, req, apex.state["intel"],
+        sres = run_agent("senior", _senior_body(item, req, intel,
                                                 sd.state.get("fingerprint", {})),
                          in_scope, provider=provider, model=heavy,
                          vuln_class=item.get("vuln_class"))
@@ -81,7 +83,7 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
         ledger.record(key)
         ledger.cache_put(req, advice)
     apex.set_phase("hunt")
-    hres = run_agent("hunt", _hunt_body_with_advice(item, apex.state["intel"], advice),
+    hres = run_agent("hunt", _hunt_body_with_advice(item, intel, advice),
                      in_scope, provider=provider,
                      model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                      vuln_class=item.get("vuln_class"))
@@ -223,12 +225,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # query is specific instead of empty.
             apex.set_phase("analyst")
             tech = " ".join(sub.get("tech", []))
-            for intel in analyst_mod.analyze(
-                    f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn):
+            fresh_intel = analyst_mod.analyze(
+                f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
+            for intel in fresh_intel:
                 apex.add_intel(intel)
             apex.set_phase("hunt")
             hunts += 1
-            hres = run_agent("hunt", _hunt_body(item, apex.state["intel"]), in_scope,
+            hres = run_agent("hunt", _hunt_body(item, fresh_intel), in_scope,
                              provider=provider,
                              model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                              vuln_class=item.get("vuln_class"))
@@ -237,7 +240,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             if consult_mod.is_consult(data):
                 # Hunter hit a key moment and asked the senior for help.
                 data = _run_consult(item, data, key, apex, sub, sd, ledger, heavy,
-                                    in_scope, provider, pick)
+                                    in_scope, provider, pick, fresh_intel)
             cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
             cands = [c for c in cands if not consult_mod.is_consult(c)]
             for cand in cands:
@@ -268,7 +271,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                              "question": "is this real and how do I prove it?"}
                     if ledger.admit(key, synth):
                         redata = _run_consult(item, synth, key, apex, sub, sd, ledger,
-                                              heavy, in_scope, provider, pick)
+                                              heavy, in_scope, provider, pick, fresh_intel)
                         for rc in (redata if isinstance(redata, list) else []):
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
                                 sd.add_candidate(rc)

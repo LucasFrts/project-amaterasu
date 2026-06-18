@@ -211,6 +211,43 @@ def test_hunt_not_marked_tested_when_agent_raises(tmp_path):
     assert sd.state["tested"] == []
 
 
+def test_hunt_prompt_carries_only_current_query_intel_not_full_run_history(tmp_path):
+    # Two hosts, two hunts. The analyst returns one CVE hit per host (different
+    # refs). The second hunt's prompt must contain only its own hit, not the
+    # first host's accumulated intel — otherwise prompt size grows O(n) with
+    # how many hosts have been hunted so far in the run.
+    def runner_fn(tool, target):
+        if tool == "subfinder":
+            return _Res("a.t.com\nb.t.com\n")
+        return _Res("")
+
+    hits_by_call = [
+        [_Hit("CVE-A", "watchstack", 0, ["lfi"])],
+        [_Hit("CVE-B", "watchstack", 0, ["lfi"])],
+    ]
+
+    def query_fn(text):
+        return hits_by_call.pop(0) if hits_by_call else []
+
+    provider = FakeProvider([])  # default empty-JSON reply for every call
+
+    seed_surface = [
+        {"url": "https://a.t.com/x", "param": "f", "vuln_class": "lfi", "impact_tier": 0},
+        {"url": "https://b.t.com/x", "param": "f", "vuln_class": "lfi", "impact_tier": 0},
+    ]
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=runner_fn, query_fn=query_fn,
+        seed_surface=seed_surface, max_hunts=4, phases=["recon", "hunt"])
+
+    hunt_prompts = [c for c in provider.calls if "# ROLE: hunt\nHunt " in c]
+    assert len(hunt_prompts) == 2
+    # first hunt prompt: only CVE-A
+    assert "CVE-A" in hunt_prompts[0] and "CVE-B" not in hunt_prompts[0]
+    # second hunt prompt: only CVE-B, NOT CVE-A (the bug: today this also
+    # contains CVE-A because apex.state["intel"] accumulates across hosts)
+    assert "CVE-B" in hunt_prompts[1] and "CVE-A" not in hunt_prompts[1]
+
+
 def test_compute_status_core_done_no_gaps(tmp_path):
     from amaterasu.agent.orchestrator import compute_status
     from amaterasu.agent.blackboard import Apex
