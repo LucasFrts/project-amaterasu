@@ -369,3 +369,28 @@ def test_fingerprint_workers_param_accepted(tmp_path):
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
                phases=["recon", "fingerprint"], fingerprint_workers=2)
     assert apex.subdomain("api.t.com").state["fingerprint"]
+
+
+def test_fingerprint_one_host_error_does_not_abort_others(tmp_path):
+    # one host's runner_fn raises (e.g. subprocess timeout/IO error) -- this must
+    # not abort the ex.map loop / crash run(); the other host must still be
+    # fingerprinted, and the failing host must end up with an empty fingerprint
+    # (so it's naturally retried by the skip-if-already-fingerprinted logic).
+    import json
+    def runner_fn(tool, target):
+        if tool == "subfinder" and target == "t.com":
+            return _Res("good.t.com\nbad.t.com\n")
+        if tool == "httpx-fp":
+            if target == "https://bad.t.com":
+                raise RuntimeError("simulated subprocess failure")
+            return _Res(json.dumps({"status_code": 200, "tech": ["nginx"]}))
+        return _Res("")
+    provider = FakeProvider([])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "fingerprint"])
+    good = apex.subdomain("good.t.com")
+    bad = apex.subdomain("bad.t.com")
+    assert good.state["fingerprint"]                  # unaffected host still fingerprinted
+    assert "nginx" in good.state["fingerprint"]["server"]["tech"]
+    assert bad.state["fingerprint"] == {}              # failing host left empty, not crashed

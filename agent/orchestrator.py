@@ -124,12 +124,24 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                    and not apex.subdomain(s["host"]).state.get("fingerprint")]
 
         def _job(host: str):
-            return host, fingerprint_mod.collect(host, runner_fn=runner_fn,
-                                                 in_scope_fn=gate.allows)
+            # _job must never raise: ex.map() propagates the first exception it
+            # hits when the consuming loop reaches that item, which would abort
+            # fingerprinting for every host ordered after it. runner_fn is an
+            # injected callable (real subprocess calls in production) that can
+            # raise on timeout/IO errors, so catch here and return a sentinel —
+            # the host is left unfingerprinted and naturally retried on a later run.
+            try:
+                return host, fingerprint_mod.collect(host, runner_fn=runner_fn,
+                                                      in_scope_fn=gate.allows)
+            except Exception as exc:
+                return host, exc
 
         if targets:
             with ThreadPoolExecutor(max_workers=fingerprint_workers) as ex:
                 for host, fp in ex.map(_job, targets):
+                    if isinstance(fp, Exception):
+                        print(f"fingerprint {host}: ERROR {fp}")
+                        continue
                     sd = apex.subdomain(host)
                     sd.set_fingerprint(fp)
                     tech = fingerprint_mod.flat_tech(fp)
