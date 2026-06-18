@@ -65,3 +65,37 @@ def test_set_fingerprint_and_suspected_and_tech(tmp_path):
     assert sd2.state["fingerprint"]["server"]["tech"] == ["nginx"]
     assert sd2.state["suspected"][0]["vuln_class"] == "ssrf"
     assert [s for s in apex.state["subdomains"] if s["host"] == "api.t.com"][0]["tech"] == ["nginx", "react"]
+
+
+def test_add_subdomain_persists_tier(tmp_path):
+    a = Apex(tmp_path / "t")
+    a.add_subdomain("internal.zone.net", live=True, tech=[], tier="internal")
+    a.add_subdomain("core.t.com", live=True, tech=[])     # default tier
+    by_host = {s["host"]: s["tier"] for s in a.state["subdomains"]}
+    assert by_host["internal.zone.net"] == "internal"
+    assert by_host["core.t.com"] == "core"
+
+
+def test_apex_save_is_thread_safe(tmp_path):
+    import json
+    import threading
+    a = Apex(tmp_path / "t")
+    for i in range(20):
+        a.add_subdomain(f"h{i}.t.com", live=True, tech=[])
+
+    def worker(i):
+        sub = next(s for s in a.state["subdomains"] if s["host"] == f"h{i}.t.com")
+        sub["tech"] = [f"tech{i}"]
+        a.save()
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    # file must still be valid JSON containing every thread's update
+    on_disk = json.loads(a.path.read_text())
+    by_host = {s["host"]: s["tech"] for s in on_disk["subdomains"]}
+    for i in range(20):
+        assert by_host[f"h{i}.t.com"] == [f"tech{i}"]

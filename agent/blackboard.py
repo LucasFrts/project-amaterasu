@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -73,6 +74,7 @@ class Apex:
     def __init__(self, target_dir: Path):
         self.dir = Path(target_dir)
         self.path = self.dir / "state.json"
+        self._lock = threading.Lock()
         if self.path.exists():
             self.state = json.loads(self.path.read_text())
         else:
@@ -82,17 +84,18 @@ class Apex:
             self.save()
 
     def save(self) -> None:
-        _save_atomic(self.path, self.state)
+        with self._lock:
+            _save_atomic(self.path, self.state)
 
     def set_phase(self, phase: str) -> None:
         self.state["phase"] = phase
         self.save()
 
-    def add_subdomain(self, host: str, live: bool, tech: list[str]) -> None:
+    def add_subdomain(self, host: str, live: bool, tech: list[str], tier: str = "core") -> None:
         if any(s["host"] == host for s in self.state["subdomains"]):
             return
         self.state["subdomains"].append(
-            {"host": host, "live": live, "tech": tech, "status": "new"})
+            {"host": host, "live": live, "tech": tech, "status": "new", "tier": tier})
         self.save()
 
     def add_intel(self, item: dict) -> None:
