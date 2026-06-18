@@ -2,7 +2,7 @@
 
 ## Problem
 
-Three related issues surfaced while resuming a wide-scope run (snapchat.com,
+Four related issues surfaced while resuming a wide-scope run (snapchat.com,
 3259 subdomains, 31 core hosts fingerprinted/triaged/hunted, 0 confirmed):
 
 1. **Resume-safety bug.** In the hunt loop (`orchestrator.py:216-221`),
@@ -43,6 +43,19 @@ Three related issues surfaced while resuming a wide-scope run (snapchat.com,
    senior-consult prompt embedded all of them. This is unbounded growth:
    token cost per hunt call rises with how far into the run you are,
    independent of that call's actual relevance.
+
+4. **No default-target continuity across sessions.** The workspace can hold
+   multiple apexes in progress at once (this session alone had both
+   `targets/snapchat/` and `targets/snapchat.com/` directories). When the
+   user comes back later and says "continue the hunt" with no apex named,
+   nothing today says which one to resume. Left unaddressed, the interactive
+   flow either has to ask every time (friction) or guess by eyeballing
+   directory listings (what this session did manually). The requirement:
+   default to **continuing the apex that still has pending work and was
+   touched most recently** — never silently re-fingerprint everything from
+   scratch, and never kick off hunts across multiple apexes at once. Only
+   move on to a different apex when the user explicitly says to abandon the
+   current one.
 
 ## Design
 
@@ -169,6 +182,58 @@ the final report / audit trail), it just stops being the thing injected
 into every prompt. Per-call token cost becomes O(k) (the RAG `k` hits for
 this query) instead of O(n) (total intel gathered so far in the run).
 
+### 5. `find_last_active_apex` — default-target continuity
+
+New pure function, same file (`orchestrator.py`), scoped to apex/program
+granularity only (not host-within-apex — that's already what `tested[]` +
+`compute_status`'s `cap_gaps` handle inside a single `run()` call):
+
+```python
+def find_last_active_apex(base: Path = TARGETS_DIR) -> str | None:
+    """Most recently touched apex dir under `base` that still has pending
+    work per compute_status. None if every apex is done (or none exist) —
+    the interactive caller should then ask which apex to start/resume."""
+    candidates = []
+    for state_file in base.glob("*/state.json"):
+        apex_name = state_file.parent.name
+        apex = Apex(state_file.parent)
+        status = compute_status(apex)
+        is_done = (status["core_done"] and not status["cap_gaps"]
+                   and status["internal_pending"] == 0
+                   and status["unvalidated_candidates"] == 0)
+        if not is_done:
+            candidates.append((state_file.stat().st_mtime, apex_name))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    return candidates[0][1]
+```
+
+"Touched most recently" = `state.json` mtime, which already updates on
+every `apex.save()` call inside `run()` — no new timestamp field needed.
+"Still has pending work" reuses `compute_status`'s own done-ness check, so
+the two functions can't disagree about what "done" means.
+
+This function answers one question — which apex to default to — and makes
+no decision about *what to do* with that apex once picked. The interactive
+flow is expected to:
+1. Call `find_last_active_apex()` when the user asks to continue without
+   naming a target.
+2. If it returns an apex name, default to resuming that one — re-running
+   `orchestrator.run(apex_name, ...)` with the same `--tier` it was last
+   run with reuses the existing fingerprint/tested state automatically
+   (both are idempotent — fingerprint skips already-fingerprinted hosts,
+   hunt skips already-tested keys), so this never re-fingerprints or
+   re-hunts work that's already done.
+3. Surface which apex was picked and why (e.g. "continuing snapchat.com —
+   last touched 2026-06-18, cap_gaps: business.snapchat.com/idor") and let
+   the user say "no, move to a different target" before dispatching.
+4. Never invoke `orchestrator.run()` for more than one apex concurrently in
+   the same interactive session — one apex hunted at a time, by design,
+   not because of a missing feature.
+5. If `find_last_active_apex()` returns `None` (everything done or no prior
+   runs), ask the user which apex to start fresh.
+
 ## Implementation sketch — call sites touched
 
 - `orchestrator.py` hunt loop (~lines 199-235): reorder `mark_tested`,
@@ -182,6 +247,8 @@ this query) instead of O(n) (total intel gathered so far in the run).
 - New function `compute_status` near the other module-level helpers
   (`_pending_internal_notice` is the closest precedent — same shape, lives
   beside it).
+- New function `find_last_active_apex`, same file, next to `compute_status`
+  (depends on it for the done-ness check).
 
 ## Testing
 
@@ -197,6 +264,12 @@ this query) instead of O(n) (total intel gathered so far in the run).
   current query's hit count (`k`, default 5), not the cumulative
   `apex.state["intel"]` length, after several hunt iterations in a fake
   multi-host run.
+- Unit tests for `find_last_active_apex`: (a) two apex dirs, one done
+  (per the same done-ness check as `compute_status`) and one with a
+  `cap_gaps` entry → returns the one with pending work regardless of mtime
+  order; (b) two apex dirs both with pending work → returns the one with
+  the newer `state.json` mtime; (c) no apex dirs under `base` → returns
+  `None`; (d) every apex dir done → returns `None`.
 
 ## Out of scope
 
@@ -213,3 +286,12 @@ this query) instead of O(n) (total intel gathered so far in the run).
   existing cap/budget constant — `cap_gaps` only *reports* what those caps
   excluded, closing a gap is a targeted re-run decision made interactively,
   not a default-behavior change.
+- `find_last_active_apex` operates at apex/program granularity only. It
+  does not pick which *host* within an apex to resume — that's already
+  handled inside a single `run()` call by `tested[]`/`suspected` ordering;
+  no separate host-level cursor is added (user confirmed apex-level
+  granularity is what's needed, not host-level, in the brainstorm
+  follow-up).
+- Does not auto-dispatch the resumed apex — the interactive flow still
+  surfaces the pick and lets the user override before calling
+  `orchestrator.run()`.
