@@ -310,3 +310,51 @@ def test_compute_status_counts_unvalidated_candidates(tmp_path):
 
     status = compute_status(apex)
     assert status["unvalidated_candidates"] == 1
+
+
+def _make_done_apex(base, name):
+    from amaterasu.agent.blackboard import Apex
+    apex = Apex(base / name)
+    apex.add_subdomain("api." + name, live=True, tech=["nginx"], tier="core")
+    apex.subdomain("api." + name).set_fingerprint({"server": {"tech": ["nginx"], "cve": []}})
+    apex.save()
+    return apex
+
+
+def _make_pending_apex(base, name):
+    from amaterasu.agent.blackboard import Apex
+    apex = Apex(base / name)
+    apex.add_subdomain("api." + name, live=True, tech=[], tier="internal")
+    apex.save()
+    # tier=internal, never fingerprinted -> internal_pending > 0 -> not done
+    return apex
+
+
+def test_find_last_active_apex_skips_done_picks_pending(tmp_path):
+    from amaterasu.agent.orchestrator import find_last_active_apex
+    _make_done_apex(tmp_path, "done.com")
+    _make_pending_apex(tmp_path, "pending.com")
+    # done.com's state.json was written most recently (created second in
+    # _make_done_apex's two .save() calls), but it's done — must be skipped.
+    assert find_last_active_apex(tmp_path) == "pending.com"
+
+
+def test_find_last_active_apex_picks_newer_mtime_among_pending(tmp_path):
+    import time
+    from amaterasu.agent.orchestrator import find_last_active_apex
+    _make_pending_apex(tmp_path, "older.com")
+    time.sleep(0.01)
+    _make_pending_apex(tmp_path, "newer.com")
+    assert find_last_active_apex(tmp_path) == "newer.com"
+
+
+def test_find_last_active_apex_none_when_no_apexes(tmp_path):
+    from amaterasu.agent.orchestrator import find_last_active_apex
+    assert find_last_active_apex(tmp_path) is None
+
+
+def test_find_last_active_apex_none_when_all_done(tmp_path):
+    from amaterasu.agent.orchestrator import find_last_active_apex
+    _make_done_apex(tmp_path, "done1.com")
+    _make_done_apex(tmp_path, "done2.com")
+    assert find_last_active_apex(tmp_path) is None

@@ -466,6 +466,29 @@ def compute_status(apex: Apex) -> dict:
     }
 
 
+def find_last_active_apex(base: Path = TARGETS_DIR) -> str | None:
+    """Most recently touched apex dir under `base` that still has pending
+    work per compute_status. None if every apex is done (or none exist) —
+    the interactive caller should then ask which apex to start/resume.
+
+    Apex/program granularity only — picking which host within an apex to
+    resume is already handled inside a single run() by tested[]/suspected
+    ordering, so no separate host-level cursor is needed here."""
+    candidates = []
+    for state_file in base.glob("*/state.json"):
+        apex = Apex(state_file.parent)
+        status = compute_status(apex)
+        is_done = (status["core_done"] and not status["cap_gaps"]
+                   and status["internal_pending"] == 0
+                   and status["unvalidated_candidates"] == 0)
+        if not is_done:
+            candidates.append((state_file.stat().st_mtime, state_file.parent.name))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    return candidates[0][1]
+
+
 def _read_scope(scope) -> list[str]:
     p = Path(scope)
     if p.is_dir():
