@@ -29,6 +29,35 @@ def test_discover_scope_filters_subdomains():
         return _Res("api.t.com\nblog.t.com\nevil.com\n")
     g = ScopeGate(["*.t.com"], ["blog.t.com"])
     subs = discover("t.com", g, runner_fn=fake_runner)
-    assert "api.t.com" in subs
-    assert "blog.t.com" not in subs        # excluded
-    assert "evil.com" not in subs          # out of scope
+    hosts = [h for h, _ in subs]
+    assert "api.t.com" in hosts
+    assert "blog.t.com" not in hosts       # excluded
+    assert "evil.com" not in hosts         # out of scope
+    assert dict(subs)["api.t.com"] == "core"   # enumerating apex_host itself -> core
+
+
+def test_discover_tags_other_wildcard_zones_internal():
+    class _Res:
+        def __init__(self, out): self.stdout = out
+    def fake_runner(tool, target):
+        # apex_host ("t.com") enumeration -> empty; the *other* wildcard zone
+        # ("zone.net") enumeration -> one host
+        if target == "t.com":
+            return _Res("")
+        if target == "zone.net":
+            return _Res("box.zone.net\n")
+        return _Res("")
+    g = ScopeGate(["*.zone.net"], [])
+    subs = discover("t.com", g, runner_fn=fake_runner)
+    by_host = dict(subs)
+    assert by_host["box.zone.net"] == "internal"
+
+
+def test_discover_explicit_hosts_are_core():
+    class _Res:
+        def __init__(self, out): self.stdout = out
+    def fake_runner(tool, target):
+        return _Res("")    # no enumeration results — explicit host is seeded directly
+    g = ScopeGate(["explicit.t.com"], [])
+    subs = discover("t.com", g, runner_fn=fake_runner)
+    assert dict(subs)["explicit.t.com"] == "core"
