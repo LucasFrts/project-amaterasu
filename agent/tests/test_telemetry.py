@@ -2,6 +2,8 @@ import json
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from io import StringIO
+from unittest.mock import patch
 
 from amaterasu.agent.telemetry import EventLog, compute_health
 
@@ -118,3 +120,20 @@ def test_health_tolerates_null_detail_in_session_end(tmp_path):
     ])
     # detail is null, so reason is not "done" → should return "idle", not raise
     assert compute_health(events) == "idle"
+
+
+def test_emit_does_not_raise_on_oserror(tmp_path, capsys):
+    """emit() must never raise OSError (disk full, permission, etc.) — only warn to stdout."""
+    log = EventLog(tmp_path)
+
+    # Make the file itself a directory so a write attempt will fail with OSError.
+    log.path.unlink(missing_ok=True)
+    log.path.mkdir(parents=True, exist_ok=True)
+
+    # Attempt to emit. Should NOT raise, should print warning to stdout.
+    log.emit("test_event", host="x.t.com")
+
+    # Verify it returned normally and printed a warning.
+    captured = capsys.readouterr()
+    assert "telemetry: failed to write event" in captured.out
+    assert "continuing" in captured.out

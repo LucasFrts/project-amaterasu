@@ -32,8 +32,13 @@ class EventLog:
                "detail": detail or {}}
         line = json.dumps(rec) + "\n"
         with self._lock:
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(line)
+            try:
+                with self.path.open("a", encoding="utf-8") as f:
+                    f.write(line)
+            except OSError as exc:
+                # Telemetry must never be a single point of failure for the hunt
+                # pipeline. Log the error to stdout and continue.
+                print(f"telemetry: failed to write event ({exc}) — continuing")
 
     def note_position(self, *, phase: str | None = None,
                         host: str | None = None) -> None:
