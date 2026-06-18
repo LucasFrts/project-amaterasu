@@ -1,0 +1,36 @@
+import { useEffect, useState } from 'react'
+import { fetchTarget, fetchEvents, openEventStream } from '../api'
+import StatusPill from '../components/StatusPill'
+import Tabs from '../components/Tabs'
+import HostsTable from '../components/HostsTable'
+import Timeline from '../components/Timeline'
+import Findings from '../components/Findings'
+
+export default function TargetDetail({ apex, onBack }) {
+  const [target, setTarget] = useState(null)
+  const [events, setEvents] = useState([])
+  const [tab, setTab] = useState('Hosts')
+
+  useEffect(() => {
+    fetchTarget(apex).then(setTarget)
+    fetchEvents(apex).then(setEvents)
+    const ws = openEventStream(apex, (ev) => setEvents((prev) => [ev, ...prev]))
+    return () => ws.close()
+  }, [apex])
+
+  if (!target) return <p className="p-6 text-slate-400">Loading…</p>
+
+  return (
+    <div className="p-6">
+      <button onClick={onBack} className="text-cyan-400 text-sm mb-4">&larr; Overview</button>
+      <div className="flex items-center gap-3 mb-6">
+        <h2 className="text-2xl font-semibold">{target.name}</h2>
+        <StatusPill status={target.status} />
+      </div>
+      <Tabs tabs={['Hosts', 'Timeline', 'Findings']} active={tab} onChange={setTab} />
+      {tab === 'Hosts' && <HostsTable subdomains={target.subdomains || []} />}
+      {tab === 'Timeline' && <Timeline events={events} />}
+      {tab === 'Findings' && <Findings subdomains={target.subdomains || []} />}
+    </div>
+  )
+}
