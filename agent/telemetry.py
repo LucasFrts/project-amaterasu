@@ -1,0 +1,64 @@
+"""Append-only JSONL event log per apex — decisions, phase changes, findings,
+crash/limit detection. Never rewrites lines; safe to tail with `tail -f`."""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+HEARTBEAT_INTERVAL = 15.0
+CRASH_MULTIPLIER = 2  # crash if last heartbeat is older than this * interval
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class EventLog:
+    def __init__(self, apex_dir: Path):
+        self.path = Path(apex_dir) / "events.jsonl"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._heartbeat_thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._current_phase: str | None = None
+        self._current_host: str | None = None
+
+    def emit(self, type: str, *, host: str | None = None,
+              phase: str | None = None, detail: dict | None = None) -> None:
+        rec = {"ts": _now(), "host": host, "phase": phase, "type": type,
+               "detail": detail or {}}
+        line = json.dumps(rec) + "\n"
+        with self._lock:
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write(line)
+
+    def note_position(self, *, phase: str | None = None,
+                        host: str | None = None) -> None:
+        """Track current phase/host so heartbeats carry live context."""
+        if phase is not None:
+            self._current_phase = phase
+        if host is not None:
+            self._current_host = host
+
+    def start_heartbeat(self, interval: float = HEARTBEAT_INTERVAL) -> None:
+        if self._heartbeat_thread is not None:
+            return
+        self._stop.clear()
+
+        def _loop():
+            while not self._stop.wait(interval):
+                self.emit("heartbeat", host=self._current_host,
+                           phase=self._current_phase)
+
+        self._heartbeat_thread = threading.Thread(target=_loop, daemon=True)
+        self._heartbeat_thread.start()
+
+    def stop_heartbeat(self) -> None:
+        if self._heartbeat_thread is None:
+            return
+        self._stop.set()
+        self._heartbeat_thread.join(timeout=1.0)
+        self._heartbeat_thread = None
