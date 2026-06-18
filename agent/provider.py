@@ -18,9 +18,16 @@ _LIMIT_MARKERS = ("session limit", "usage limit", "rate limit",
                   "credit balance is too low")
 
 
-def _is_limit_text(text: str) -> bool:
+def _matched_marker(text: str) -> str | None:
     t = (text or "").strip().lower()
-    return bool(t) and any(m in t for m in _LIMIT_MARKERS)
+    for m in _LIMIT_MARKERS:
+        if m in t:
+            return m
+    return None
+
+
+def _is_limit_text(text: str) -> bool:
+    return _matched_marker(text) is not None
 
 
 # Hands granted to tool-using agents (hunt/validate). Burp is the preferred
@@ -37,9 +44,15 @@ class ClaudeCodeProvider:
     rag_search, HackerOne) via `--mcp-config` + `--allowedTools`.
     """
 
-    def __init__(self, mcp_config=None, allowed_tools: list[str] | None = None):
+    def __init__(self, mcp_config=None, allowed_tools: list[str] | None = None,
+                 event_log=None):
         self.mcp_config = mcp_config
         self.allowed_tools = allowed_tools if allowed_tools is not None else DEFAULT_ALLOWED
+        self.event_log = event_log
+
+    def _emit_limit(self, marker: str) -> None:
+        if self.event_log is not None:
+            self.event_log.emit("limit_hit", detail={"marker": marker})
 
     def complete(self, prompt: str, *, model: str = "claude-sonnet-4-6",
                  max_turns: int = 40, timeout: int = 600, tools_on: bool = False) -> str:
@@ -61,14 +74,22 @@ class ClaudeCodeProvider:
         except Exception:
             # Non-JSON stdout (e.g. a bare session-limit notice) — treat usage/auth
             # limit notices as no-result so they never leak into a report or finding.
-            return "" if _is_limit_text(p.stdout) else p.stdout[:500]
+            marker = _matched_marker(p.stdout)
+            if marker:
+                self._emit_limit(marker)
+                return ""
+            return p.stdout[:500]
         # claude -p signals failures (max-turns, exec error, usage limit) with
         # is_error. Returning the error text as a "result" would corrupt reports
         # and risk spurious findings, so collapse any error to empty.
         if obj.get("is_error") or str(obj.get("subtype", "")).startswith("error"):
             return ""
         result = obj.get("result") or ""
-        return "" if _is_limit_text(result) else result
+        marker = _matched_marker(result)
+        if marker:
+            self._emit_limit(marker)
+            return ""
+        return result
 
 
 class FakeProvider:

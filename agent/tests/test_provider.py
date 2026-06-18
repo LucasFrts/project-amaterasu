@@ -1,5 +1,10 @@
+import json
+import subprocess
+from unittest.mock import patch
+
 from amaterasu.agent import provider as prov
 from amaterasu.agent.provider import ClaudeCodeProvider, FakeProvider
+from amaterasu.agent.telemetry import EventLog
 
 
 def test_fake_provider_returns_canned_and_records_calls():
@@ -87,3 +92,22 @@ def test_fakeprovider_records_models():
     p.complete("p2", model="m2", max_turns=1, timeout=1)
     assert p.models == ["m1", "m2"]
     assert len(p.calls) == 2
+
+
+def test_limit_hit_emits_event(tmp_path):
+    log = EventLog(tmp_path)
+    provider = ClaudeCodeProvider(event_log=log)
+
+    fake_result = subprocess.CompletedProcess(
+        args=[], returncode=0,
+        stdout=json.dumps({"result": "usage limit reached, resets at 5pm"}),
+        stderr="")
+    with patch("subprocess.run", return_value=fake_result):
+        out = provider.complete("hunt this", model="claude-sonnet-4-6")
+
+    assert out == ""
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    assert rec["type"] == "limit_hit"
+    assert "usage limit" in rec["detail"]["marker"]
