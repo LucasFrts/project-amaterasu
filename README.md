@@ -62,6 +62,30 @@ scope ─▶ recon ─▶ rank ─▶ analyst ─▶ hunt ─▶ validate ─▶
 
 Burp is the agents' request/response lens throughout (default `--burp auto`).
 
+### Model selection (cost-optimized)
+
+Each LLM phase runs on its own model (no flags):
+
+- triage / hunt(real leads) / validate → **sonnet 4.6**
+- report → **haiku 4.5**
+- hunt(no-signal root, or suspected with triage confidence < 0.6) → **haiku 4.5**
+- opus 4.8 → never an auto phase model; only via the senior consult layer
+
+`--model X` forces X on every phase (blunt override / escape hatch).
+
+### Senior consult (opus)
+
+The sonnet hunt agent can consult an opus **senior specialist** at key moments —
+when `blocked`, on a `strong_candidate` it can't close, on an `unknown_surface`, or
+when signals `needs_chaining`. The senior is read-only (RAG + Burp read + evidence),
+**advises only** (never sends attack traffic, never confirms), and returns a concrete
+next-step plan that the hunter executes and the validator confirms.
+
+Bounded so it never undoes the savings: proportional budget
+(`max(1, ceil(hosts/5))` consults/run), 1 consult per lead, an evidence bar
+(no concrete signal+attempts → rejected), and a situation cache. An impact-class
+candidate the validator rejects earns one forced consult before it's discarded.
+
 ---
 
 ## Install

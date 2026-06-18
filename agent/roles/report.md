@@ -2,7 +2,7 @@
 name: amaterasu-report
 description: Write a submission-ready report from the confirmed findings. Use at the end of a hunt.
 tools: Read, Write
-model: claude-sonnet-4-6
+model: claude-haiku-4-5-20251001
 ---
 
 # Report agent

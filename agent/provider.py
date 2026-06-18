@@ -77,9 +77,11 @@ class FakeProvider:
     def __init__(self, responses: list[str] | None = None):
         self._responses = list(responses or [])
         self.calls: list[str] = []
+        self.models: list[str] = []
 
     def complete(self, prompt: str, *, model="", max_turns=0, timeout=0, tools_on=False) -> str:
         self.calls.append(prompt)
+        self.models.append(model)
         if self._responses:
             return self._responses.pop(0)
         return "```json\n{}\n```"

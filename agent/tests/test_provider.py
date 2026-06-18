@@ -79,3 +79,11 @@ def test_claude_provider_non_json_limit_returns_empty(monkeypatch):
     monkeypatch.setattr(prov.subprocess, "run",
                         _run_returning("You've hit your session limit · resets 1:10pm"))
     assert ClaudeCodeProvider().complete("x", model="m", max_turns=1, timeout=1, tools_on=False) == ""
+
+
+def test_fakeprovider_records_models():
+    p = FakeProvider(["a", "b"])
+    p.complete("p1", model="m1", max_turns=1, timeout=1)
+    p.complete("p2", model="m2", max_turns=1, timeout=1)
+    assert p.models == ["m1", "m2"]
+    assert len(p.calls) == 2
