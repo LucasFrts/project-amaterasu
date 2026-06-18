@@ -185,3 +185,27 @@ def test_triage_global_model_override_skips_the_cap(tmp_path):
         phases=["triage"], max_hunts=0, model="claude-opus-4-8")
 
     assert provider.models == ["claude-opus-4-8"] * 12
+
+
+def test_hunt_not_marked_tested_when_agent_raises(tmp_path):
+    # run_agent raising mid-hunt must NOT leave the item in tested[] —
+    # otherwise a crash/VPN-drop resume silently skips it forever.
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+
+    class _RaisingProvider:
+        def complete(self, prompt, **kw):
+            raise RuntimeError("simulated crash mid-hunt")
+
+    seed = [{"url": "https://api.t.com/x", "param": "u", "vuln_class": "ssrf", "impact_tier": 1}]
+    try:
+        run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+            provider=_RaisingProvider(), runner_fn=runner_fn, query_fn=lambda t: [],
+            seed_surface=seed, max_hunts=4, phases=["recon", "hunt"])
+    except RuntimeError:
+        pass
+
+    from amaterasu.agent.blackboard import Apex
+    apex = Apex(tmp_path / "t.com")
+    sd = apex.subdomain("api.t.com")
+    assert sd.state["tested"] == []

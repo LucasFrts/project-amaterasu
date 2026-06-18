@@ -227,11 +227,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 apex.add_intel(intel)
             apex.set_phase("hunt")
             hunts += 1
-            sd.mark_tested(key)
             hres = run_agent("hunt", _hunt_body(item, apex.state["intel"]), in_scope,
                              provider=provider,
                              model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                              vuln_class=item.get("vuln_class"))
+            sd.mark_tested(key)
             data = hres["data"]
             if consult_mod.is_consult(data):
                 # Hunter hit a key moment and asked the senior for help.
