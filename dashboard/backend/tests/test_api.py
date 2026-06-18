@@ -41,3 +41,19 @@ def test_get_target_and_events_roundtrip(tmp_path):
     events = resp.json()
     assert len(events) == 1
     assert events[0]["type"] == "session_start"
+
+
+def test_websocket_streams_new_events(tmp_path):
+    from .test_reader import _make_apex
+    apex_dir = _make_apex(tmp_path, "snapchat.com")
+    events_path = apex_dir / "events.jsonl"
+    events_path.write_text("")
+
+    app = _build_app(tmp_path)
+    client = TestClient(app)
+
+    with client.websocket_connect("/api/targets/snapchat.com/stream") as ws:
+        with events_path.open("a") as f:
+            f.write('{"ts": "2026-06-18T10:00:00Z", "host": null, "phase": "hunt", "type": "decision", "detail": {}}\n')
+        msg = ws.receive_json()
+        assert msg["type"] == "decision"
