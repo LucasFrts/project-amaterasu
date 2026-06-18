@@ -1,4 +1,6 @@
 import json
+import re
+from datetime import datetime
 from pathlib import Path
 
 from amaterasu.dashboard.backend.reader import list_targets
@@ -36,6 +38,11 @@ def test_list_targets_returns_one_row_per_apex(tmp_path):
     assert by_name["snapchat.com"]["core_hosts_fingerprinted"] == 1
     assert by_name["other.com"]["core_hosts_fingerprinted"] == 0
     assert by_name["snapchat.com"]["status"] == "idle"  # no events.jsonl written
+    # Verify last_run is ISO 8601 UTC string, not a float
+    assert isinstance(by_name["snapchat.com"]["last_run"], str)
+    assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", by_name["snapchat.com"]["last_run"])
+    # Verify it's parseable as a datetime
+    datetime.strptime(by_name["snapchat.com"]["last_run"], "%Y-%m-%dT%H:%M:%SZ")
 
 
 def test_get_target_and_events(tmp_path):
@@ -58,3 +65,50 @@ def test_get_target_and_events(tmp_path):
     assert len(filtered) == 1
 
     assert get_target(tmp_path, "no-such-apex") is None
+
+
+def test_list_targets_skips_malformed_state_json(tmp_path):
+    """Malformed state.json should be skipped, not crash list_targets."""
+    from amaterasu.dashboard.backend.reader import list_targets
+    _make_apex(tmp_path, "good.com")
+    # Create a malformed state.json for a different apex
+    bad_apex = tmp_path / "bad.com"
+    bad_apex.mkdir()
+    (bad_apex / "state.json").write_text("{invalid json")
+    _make_apex(tmp_path, "also-good.com")
+
+    rows = list_targets(tmp_path)
+
+    names = {r["name"] for r in rows}
+    assert "good.com" in names
+    assert "also-good.com" in names
+    assert "bad.com" not in names  # malformed apex skipped
+
+
+def test_get_target_returns_none_for_malformed_state_json(tmp_path):
+    """get_target should return None for malformed state.json."""
+    from amaterasu.dashboard.backend.reader import get_target
+    bad_apex = tmp_path / "bad.com"
+    bad_apex.mkdir()
+    (bad_apex / "state.json").write_text("{invalid json")
+
+    result = get_target(tmp_path, "bad.com")
+    assert result is None
+
+
+def test_get_events_skips_malformed_lines(tmp_path):
+    """get_events should skip malformed lines gracefully."""
+    from amaterasu.dashboard.backend.reader import get_events
+    apex_dir = _make_apex(tmp_path, "snapchat.com")
+    # Write some events, with one malformed line in the middle
+    (apex_dir / "events.jsonl").write_text(
+        '{"ts": "2026-06-18T10:00:00Z", "host": null, "phase": "recon", "type": "session_start", "detail": {}}\n'
+        '{invalid json line\n'
+        '{"ts": "2026-06-18T10:01:00Z", "host": "a.t.com", "phase": "hunt", "type": "decision", "detail": {}}\n'
+    )
+
+    events = get_events(tmp_path, "snapchat.com")
+    # Should have 2 valid events, malformed line skipped
+    assert len(events) == 2
+    assert events[0]["type"] == "decision"  # newest first
+    assert events[1]["type"] == "session_start"
