@@ -62,3 +62,44 @@ class EventLog:
         self._stop.set()
         self._heartbeat_thread.join(timeout=1.0)
         self._heartbeat_thread = None
+
+
+def _parse_ts(ts: str) -> datetime:
+    return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def compute_health(events_path: Path, *, now: datetime | None = None) -> str:
+    """Deterministic status from an apex's events.jsonl. Never LLM judgment.
+
+    Priority: last session_end wins if it's truly the last line; otherwise a
+    recent limit_hit means token-exhausted; otherwise a stale heartbeat (no
+    session_end after it) means crashed; a fresh heartbeat means running;
+    no file / empty file means idle."""
+    now = now or datetime.now(timezone.utc)
+    if not events_path.exists():
+        return "idle"
+    lines = [l for l in events_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if not lines:
+        return "idle"
+    records = [json.loads(l) for l in lines]
+    last = records[-1]
+
+    if last["type"] == "session_end":
+        return "done" if last["detail"].get("reason") == "done" else "idle"
+
+    if last["type"] == "limit_hit":
+        return "token-exhausted"
+
+    if last["type"] == "heartbeat":
+        age = (now - _parse_ts(last["ts"])).total_seconds()
+        if age > HEARTBEAT_INTERVAL * CRASH_MULTIPLIER:
+            return "crashed"
+        return "running"
+
+    # Any other trailing event type (phase_change, decision, finding, error,
+    # session_start) with no later heartbeat/session_end is treated like a
+    # fresh heartbeat would be — recent activity, still running.
+    age = (now - _parse_ts(last["ts"])).total_seconds()
+    if age > HEARTBEAT_INTERVAL * CRASH_MULTIPLIER:
+        return "crashed"
+    return "running"

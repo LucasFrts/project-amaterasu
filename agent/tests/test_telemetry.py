@@ -1,8 +1,13 @@
 import json
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
-from amaterasu.agent.telemetry import EventLog
+from amaterasu.agent.telemetry import EventLog, compute_health
+
+
+def _write_lines(path, lines):
+    path.write_text("\n".join(json.dumps(l) for l in lines) + "\n")
 
 
 def test_emit_writes_one_jsonl_line(tmp_path):
@@ -34,3 +39,51 @@ def test_concurrent_emit_never_interleaves(tmp_path):
     for line in lines:
         rec = json.loads(line)  # raises if a line is corrupt/interleaved
         assert rec["type"] in {"decision", "heartbeat"}
+
+
+def test_health_done_when_session_end_reason_done(tmp_path):
+    events = tmp_path / "events.jsonl"
+    _write_lines(events, [
+        {"ts": "2026-06-18T10:00:00Z", "type": "session_start", "host": None, "phase": None, "detail": {}},
+        {"ts": "2026-06-18T10:05:00Z", "type": "session_end", "host": None, "phase": None, "detail": {"reason": "done"}},
+    ])
+    assert compute_health(events) == "done"
+
+
+def test_health_crashed_when_heartbeat_stale(tmp_path):
+    events = tmp_path / "events.jsonl"
+    stale_ts = (datetime.now(timezone.utc) - timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _write_lines(events, [
+        {"ts": stale_ts, "type": "heartbeat", "host": "x.t.com", "phase": "hunt", "detail": {}},
+    ])
+    assert compute_health(events) == "crashed"
+
+
+def test_health_running_when_heartbeat_fresh(tmp_path):
+    events = tmp_path / "events.jsonl"
+    fresh_ts = (datetime.now(timezone.utc) - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _write_lines(events, [
+        {"ts": fresh_ts, "type": "heartbeat", "host": "x.t.com", "phase": "hunt", "detail": {}},
+    ])
+    assert compute_health(events) == "running"
+
+
+def test_health_token_exhausted_on_recent_limit_hit(tmp_path):
+    events = tmp_path / "events.jsonl"
+    fresh_ts = (datetime.now(timezone.utc) - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _write_lines(events, [
+        {"ts": fresh_ts, "type": "limit_hit", "host": None, "phase": "hunt", "detail": {"marker": "usage limit"}},
+    ])
+    assert compute_health(events) == "token-exhausted"
+
+
+def test_health_idle_when_no_events_file(tmp_path):
+    assert compute_health(tmp_path / "missing-events.jsonl") == "idle"
+
+
+def test_health_error_session_end_treated_as_idle(tmp_path):
+    events = tmp_path / "events.jsonl"
+    _write_lines(events, [
+        {"ts": "2026-06-18T10:00:00Z", "type": "session_end", "host": None, "phase": None, "detail": {"reason": "error"}},
+    ])
+    assert compute_health(events) == "idle"
