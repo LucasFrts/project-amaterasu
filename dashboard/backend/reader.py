@@ -6,6 +6,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from amaterasu.agent.blackboard import Apex
+from amaterasu.agent.orchestrator import compute_status
 from amaterasu.agent.telemetry import compute_health
 
 
@@ -63,6 +65,7 @@ def get_target(targets_dir: Path, apex: str) -> dict | None:
         entry["phase"] = host_state.get("phase", "init")
         entry["candidates"] = host_state.get("candidates", [])
         entry["confirmed"] = host_state.get("confirmed", [])
+    state.update(compute_status(Apex(apex_dir)))
     return state
 
 

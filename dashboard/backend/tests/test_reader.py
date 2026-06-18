@@ -130,6 +130,16 @@ def test_get_target_returns_none_for_malformed_state_json(tmp_path):
     assert result is None
 
 
+def test_get_target_includes_compute_status_fields(tmp_path):
+    from amaterasu.dashboard.backend.reader import get_target
+    _make_apex(tmp_path, "snapchat.com")
+    target = get_target(tmp_path, "snapchat.com")
+    assert "cap_gaps" in target
+    assert "internal_pending" in target
+    assert "unvalidated_candidates" in target
+    assert "core_done" in target
+
+
 def test_get_events_skips_malformed_lines(tmp_path):
     """get_events should skip malformed lines gracefully."""
     from amaterasu.dashboard.backend.reader import get_events
