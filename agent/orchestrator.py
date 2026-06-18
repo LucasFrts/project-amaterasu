@@ -265,18 +265,25 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 if not isinstance(cand, dict):
                     continue
                 sd.add_candidate(cand)
+                elog.emit("finding", host=sub["host"], phase="hunt",
+                          detail={"vuln_class": cand.get("vuln_class"), "confirmed": False})
                 if "validate" not in phases:
                     continue
                 _set_phase("validate")
                 vres = run_agent("validate", _validate_body(cand), in_scope,
                                  provider=provider, model=pick("validate"))
                 vdata = vres["data"] if isinstance(vres["data"], dict) else {}
+                elog.emit("decision", host=sub["host"], phase="validate",
+                          detail={"action": "validate", "confirmed": vdata.get("confirmed", False)})
                 touched_out = scope_audit(cand.get("poc", "") + " " + str(vdata.get("poc", "")), gate)
                 if vdata.get("confirmed") and not touched_out:
                     sd.confirm({"vuln_class": cand.get("vuln_class"),
                                 "severity": vdata.get("severity", "unknown"),
                                 "poc": vdata.get("poc") or cand.get("poc"),
                                 "evidence": ""})
+                    elog.emit("finding", host=sub["host"], phase="validate",
+                              detail={"vuln_class": cand.get("vuln_class"), "confirmed": True,
+                                      "severity": vdata.get("severity", "unknown")})
                 elif _is_impact(cand.get("vuln_class")):
                     # Safety net: an impact-class candidate the validator rejected earns
                     # one forced senior consult before we discard it.
@@ -297,12 +304,19 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                 vr = run_agent("validate", _validate_body(rc), in_scope,
                                                provider=provider, model=pick("validate"))
                                 vd = vr["data"] if isinstance(vr["data"], dict) else {}
+                                elog.emit("decision", host=sub["host"], phase="validate",
+                                          detail={"action": "validate",
+                                                  "confirmed": vd.get("confirmed", False)})
                                 if vd.get("confirmed") and not scope_audit(
                                         str(rc.get("poc", "")) + " " + str(vd.get("poc", "")), gate):
                                     sd.confirm({"vuln_class": rc.get("vuln_class"),
                                                 "severity": vd.get("severity", "unknown"),
                                                 "poc": vd.get("poc") or rc.get("poc"),
                                                 "evidence": ""})
+                                    elog.emit("finding", host=sub["host"], phase="validate",
+                                              detail={"vuln_class": rc.get("vuln_class"),
+                                                      "confirmed": True,
+                                                      "severity": vd.get("severity", "unknown")})
         sd.save()
 
     apex.rollup()

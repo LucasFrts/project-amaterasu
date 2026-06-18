@@ -87,6 +87,34 @@ def test_run_emits_session_and_phase_events(tmp_path):
     assert types[-1] == "session_end"
 
 
+def test_run_emits_finding_event_on_confirm(tmp_path):
+    from amaterasu.agent.orchestrator import run
+    from amaterasu.agent.provider import FakeProvider
+
+    def runner_fn(tool, target):
+        class _R:
+            stdout = "api.t.com\n" if tool == "subfinder" else ""
+        return _R()
+
+    def query_fn(text):
+        return []
+
+    provider = FakeProvider([
+        '```json\n[{"vuln_class":"lfi","signal":"seeded","confidence":0.9,"evidence":""}]\n```',
+        '```json\n[{"vuln_class":"lfi","url":"https://api.t.com/x","poc":"curl https://api.t.com/x"}]\n```',
+        '```json\n{"confirmed":true,"severity":"high","poc":"curl https://api.t.com/x"}\n```',
+        '```json\n{}\n```',
+    ])
+
+    apex = run("t.com", in_scope=["*.t.com"], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=query_fn)
+
+    events_path = apex.dir / "events.jsonl"
+    records = [json.loads(l) for l in events_path.read_text().splitlines()]
+    findings = [r for r in records if r["type"] == "finding"]
+    assert any(f["detail"].get("confirmed") for f in findings)
+
+
 def test_run_mock_blocks_out_of_scope_poc(tmp_path):
     # hunt returns a candidate whose PoC touches an out-of-scope host -> NOT confirmed
     def runner_fn(tool, target):
