@@ -49,9 +49,16 @@ clear next step for the rest.
 ### 1. Tier tagging — `agent/recon.py`
 
 `discover()` currently returns `list[str]`. Change to return `list[tuple[str, str]]`
-(`(host, tier)`), tagging hosts added from `explicit` as `"core"` and hosts added during
-`enum_apexes` enumeration as `"internal"`. The `add()` closure already distinguishes the
-two call sites (loop 1 vs loop 2) — just thread the tier value through.
+(`(host, tier)`). Tier rule (note: `_enum_plan` always seeds `apexes = {apex_host}`, so
+the primary target's own subdomains must stay `"core"` — only *other* wildcard zones,
+e.g. `*.sc-core.net`, are internal infra):
+
+- hosts from `explicit` (literal scope-file lines) → `"core"`
+- hosts from enumerating `enum_apexes == apex_host` → `"core"` (it's the target itself)
+- hosts from enumerating any other `enum_apexes` entry → `"internal"`
+
+The `add()` closure already distinguishes the two call sites (loop 1 vs loop 2) — just
+thread the tier value through, comparing `ap == apex_host` in loop 2.
 
 `Apex.add_subdomain()` gains a `tier: str` parameter and persists it in the subdomain
 dict: `{"host": ..., "live": ..., "tech": ..., "status": ..., "tier": ...}`.
