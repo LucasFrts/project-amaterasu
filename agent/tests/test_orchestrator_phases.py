@@ -283,3 +283,89 @@ def test_full_pipeline_with_models_and_consult_no_crash(tmp_path):
     # report dispatched on the cheap model under the policy
     from amaterasu.agent.config import MODEL_CHEAP
     assert provider.models[-1] == MODEL_CHEAP
+
+
+def test_recon_persists_tier_per_subdomain(tmp_path):
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+    provider = FakeProvider([])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon"])
+    sub = next(s for s in apex.state["subdomains"] if s["host"] == "api.t.com")
+    assert sub["tier"] == "core"      # enumerating apex_host itself
+
+
+def test_fingerprint_default_tier_skips_internal(tmp_path):
+    import json
+    def runner_fn(tool, target):
+        if tool == "subfinder" and target == "t.com":
+            return _Res("api.t.com\n")
+        if tool == "subfinder" and target == "zone.net":
+            return _Res("box.zone.net\n")
+        if tool == "httpx-fp":
+            return _Res(json.dumps({"status_code": 200, "tech": ["nginx"]}))
+        return _Res("")
+    provider = FakeProvider([])
+    apex = run("t.com", in_scope=["*.t.com", "*.zone.net"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "fingerprint"])      # default tier="core"
+    core = apex.subdomain("api.t.com")
+    internal = apex.subdomain("box.zone.net")
+    assert core.state["fingerprint"]                  # core host fingerprinted
+    assert internal.state["fingerprint"] == {}         # internal host skipped by default
+
+
+def test_fingerprint_tier_all_processes_both(tmp_path):
+    import json
+    def runner_fn(tool, target):
+        if tool == "subfinder" and target == "t.com":
+            return _Res("api.t.com\n")
+        if tool == "subfinder" and target == "zone.net":
+            return _Res("box.zone.net\n")
+        if tool == "httpx-fp":
+            return _Res(json.dumps({"status_code": 200, "tech": ["nginx"]}))
+        return _Res("")
+    provider = FakeProvider([])
+    apex = run("t.com", in_scope=["*.t.com", "*.zone.net"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "fingerprint"], tier="all")
+    assert apex.subdomain("api.t.com").state["fingerprint"]
+    assert apex.subdomain("box.zone.net").state["fingerprint"]
+
+
+def test_fingerprint_skips_already_done_hosts(tmp_path):
+    import json
+    calls = []
+    def runner_fn(tool, target):
+        if tool == "subfinder":
+            return _Res("api.t.com\n")
+        if tool == "httpx-fp":
+            calls.append(target)
+            return _Res(json.dumps({"status_code": 200, "tech": ["nginx"]}))
+        return _Res("")
+    provider = FakeProvider([])
+    base = tmp_path
+    # first run fingerprints api.t.com
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=base, provider=provider,
+        runner_fn=runner_fn, query_fn=lambda t: [], phases=["recon", "fingerprint"])
+    assert len(calls) == 1
+    # second run on the same state dir must not re-fingerprint it
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=base, provider=provider,
+        runner_fn=runner_fn, query_fn=lambda t: [], phases=["recon", "fingerprint"])
+    assert len(calls) == 1     # still 1 — skipped on the second pass
+
+
+def test_fingerprint_workers_param_accepted(tmp_path):
+    import json
+    def runner_fn(tool, target):
+        if tool == "subfinder":
+            return _Res("api.t.com\n")
+        if tool == "httpx-fp":
+            return _Res(json.dumps({"status_code": 200, "tech": ["nginx"]}))
+        return _Res("")
+    provider = FakeProvider([])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "fingerprint"], fingerprint_workers=2)
+    assert apex.subdomain("api.t.com").state["fingerprint"]

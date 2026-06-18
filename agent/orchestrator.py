@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from amaterasu.agent import analyst as analyst_mod
@@ -93,7 +94,8 @@ def _url_host(url: str) -> str:
 def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = None,
         base: Path = TARGETS_DIR, provider, runner_fn, query_fn,
         seed_surface: list[dict] | None = None, model: str | None = None,
-        max_hunts: int = MAX_HUNTS, phases: list[str] | None = None) -> Apex:
+        max_hunts: int = MAX_HUNTS, phases: list[str] | None = None,
+        tier: str = "core", fingerprint_workers: int = 8) -> Apex:
     phases = phases or PHASES
 
     def pick(phase, **kw):
@@ -106,25 +108,36 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     # recon: discover in-scope subdomains
     if "recon" in phases:
         hosts = recon_mod.discover(apex_host, gate, runner_fn=runner_fn, log=print)
-        for host in hosts:
-            apex.add_subdomain(host, live=True, tech=[])
+        for host, host_tier in hosts:
+            apex.add_subdomain(host, live=True, tech=[], tier=host_tier)
         if not hosts:
             print("orchestrator: recon found 0 in-scope hosts — nothing to rank or "
                   "hunt. (scope patterns? arsenal container down? no egress?)")
 
-    # fingerprint: deterministic tech (server + client + JS) per live host
+    # fingerprint: deterministic tech (server + client + JS) per live host, parallel,
+    # tier-filtered, skip hosts already fingerprinted (cheap, idempotent re-runs)
     if "fingerprint" in phases:
         apex.set_phase("fingerprint")
-        for sub in apex.state["subdomains"]:
-            sd = apex.subdomain(sub["host"])
-            fp = fingerprint_mod.collect(sub["host"], runner_fn=runner_fn,
-                                         in_scope_fn=gate.allows)
-            sd.set_fingerprint(fp)
-            tech = fingerprint_mod.flat_tech(fp)
-            sub["tech"] = tech
-            apex.save()
-            print(f"fingerprint {sub['host']}: tech={tech} "
-                  f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
+        wanted_tiers = {"core", "internal"} if tier == "all" else {tier}
+        targets = [s["host"] for s in apex.state["subdomains"]
+                   if s.get("tier", "core") in wanted_tiers
+                   and not apex.subdomain(s["host"]).state.get("fingerprint")]
+
+        def _job(host: str):
+            return host, fingerprint_mod.collect(host, runner_fn=runner_fn,
+                                                 in_scope_fn=gate.allows)
+
+        if targets:
+            with ThreadPoolExecutor(max_workers=fingerprint_workers) as ex:
+                for host, fp in ex.map(_job, targets):
+                    sd = apex.subdomain(host)
+                    sd.set_fingerprint(fp)
+                    tech = fingerprint_mod.flat_tech(fp)
+                    sub = next(s for s in apex.state["subdomains"] if s["host"] == host)
+                    sub["tech"] = tech
+                    apex.save()
+                    print(f"fingerprint {host}: tech={tech} "
+                          f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
 
     # triage: deterministic signals + fast analyst agent -> suspected classes
     if "triage" in phases:
@@ -288,6 +301,17 @@ def main(argv: list[str] | None = None) -> int:
                     help="comma list, e.g. recon,fingerprint,rank,triage,hunt,validate,report")
     p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
     p.add_argument("--mock", action="store_true")
+    p.add_argument("--out-dir", default=None,
+                   help="parent dir for engagement state (default: targets/). "
+                        "Nest under a program folder, e.g. --out-dir targets/snapchat "
+                        "writes targets/snapchat/<apex>/.")
+    p.add_argument("--tier", default="core", choices=["core", "internal", "all"],
+                   help="which scope tier the fingerprint phase processes this run "
+                        "(default: core — explicit/primary-target assets). Internal "
+                        "infra (other wildcard-zone hosts) is skipped by default; "
+                        "re-run with --tier internal (or all) to map the rest.")
+    p.add_argument("--fingerprint-workers", type=int, default=8,
+                   help="max concurrent hosts during the fingerprint phase (default: 8)")
     args = p.parse_args(argv)
 
     in_scope = _read_scope(args.scope)
@@ -336,9 +360,11 @@ def main(argv: list[str] | None = None) -> int:
             tool, target, scope_check=enum_check, exec_fn=_timeout_exec)
         query_fn = lambda text: rag_query(text, embedder=emb, store=store)
 
-    apex = run(args.apex, in_scope=in_scope, base=TARGETS_DIR, provider=provider,
+    out_base = Path(args.out_dir) if args.out_dir else TARGETS_DIR
+    apex = run(args.apex, in_scope=in_scope, base=out_base, provider=provider,
                runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
-               model=args.model, phases=phases)
+               model=args.model, phases=phases, tier=args.tier,
+               fingerprint_workers=args.fingerprint_workers)
     print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
           f"-> {apex.dir}")
     return 0
