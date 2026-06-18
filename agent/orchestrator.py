@@ -7,12 +7,14 @@ import sys
 from pathlib import Path
 
 from amaterasu.agent import analyst as analyst_mod
+from amaterasu.agent import consult as consult_mod
 from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import triage as triage_mod
 from amaterasu.agent.blackboard import Apex
-from amaterasu.agent.config import (MAX_HUNTS, PHASES, SPECIALIZED_PER_HOST,
-                                     TARGETS_DIR, model_for)
+from amaterasu.agent.config import (IMPACT_CLASSES, MAX_HUNTS, MODEL_HEAVY,
+                                     PHASES, SPECIALIZED_PER_HOST, TARGETS_DIR,
+                                     model_for)
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
@@ -38,6 +40,49 @@ def _validate_body(cand: dict) -> str:
     return (f"Validate this candidate against the 7-Question Gate: {cand}. "
             "Re-test flaky signals. Return JSON "
             '{"confirmed": bool, "severity": str, "poc": str}.')
+
+
+def _senior_body(item: dict, req: dict, intel: list[dict], fp: dict) -> str:
+    return (f"A hunter consulted you on {item.get('url')} (class={item.get('vuln_class')}).\n"
+            f"CONSULT REQUEST: {req}\n"
+            f"FINGERPRINT: {fp}\n"
+            f"TRIAGE SEED: {item.get('seed')}\n"
+            f"RAG INTEL: {intel}\n"
+            "Investigate read-only (rag_search + mcp__burp read + evidence), then return "
+            "the advice JSON object described in your persona.")
+
+
+def _hunt_body_with_advice(item: dict, intel: list[dict], advice: dict) -> str:
+    return (f"SENIOR ADVICE (follow this): {advice}. "
+            + _hunt_body(item, intel))
+
+
+def _is_impact(vuln_class) -> bool:
+    classes = vuln_class if isinstance(vuln_class, (list, tuple)) else [vuln_class]
+    return any(str(v).strip().lower() in IMPACT_CLASSES for v in classes if v)
+
+
+def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provider, pick):
+    """One senior engagement: gate -> (cached or opus dispatch) -> continued hunt.
+    Returns the continued hunt's parsed reply (list of candidates) or [] if blocked."""
+    if not ledger.admit(key, req):
+        return []
+    advice = ledger.cache_get(req)
+    if advice is None:
+        apex.set_phase("senior")
+        sres = run_agent("senior", _senior_body(item, req, apex.state["intel"],
+                                                sd.state.get("fingerprint", {})),
+                         in_scope, provider=provider, model=heavy,
+                         vuln_class=item.get("vuln_class"))
+        advice = sres["data"] if isinstance(sres["data"], dict) else {}
+        ledger.record(key)
+        ledger.cache_put(req, advice)
+    apex.set_phase("hunt")
+    hres = run_agent("hunt", _hunt_body_with_advice(item, apex.state["intel"], advice),
+                     in_scope, provider=provider,
+                     model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
+                     vuln_class=item.get("vuln_class"))
+    return hres["data"] if isinstance(hres["data"], list) else []
 
 
 def _url_host(url: str) -> str:
@@ -94,6 +139,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                   f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
 
     hunts = 0
+    ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]))
+    heavy = model if model else MODEL_HEAVY      # --model override forces senior too
     for sub in apex.state["subdomains"]:
         sd = apex.subdomain(sub["host"])
         # Hunt worklist precedence:
@@ -139,8 +186,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                              provider=provider,
                              model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                              vuln_class=item.get("vuln_class"))
-            cands = hres["data"]
-            cands = cands if isinstance(cands, list) else ([cands] if isinstance(cands, dict) else [])
+            data = hres["data"]
+            if consult_mod.is_consult(data):
+                # Hunter hit a key moment and asked the senior for help.
+                data = _run_consult(item, data, key, apex, sub, sd, ledger, heavy,
+                                    in_scope, provider, pick)
+            cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+            cands = [c for c in cands if not consult_mod.is_consult(c)]
             for cand in cands:
                 if not isinstance(cand, dict):
                     continue
@@ -157,6 +209,31 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                 "severity": vdata.get("severity", "unknown"),
                                 "poc": vdata.get("poc") or cand.get("poc"),
                                 "evidence": ""})
+                elif _is_impact(cand.get("vuln_class")):
+                    # Safety net: an impact-class candidate the validator rejected earns
+                    # one forced senior consult before we discard it.
+                    synth = {"reason": "strong_candidate", "host": sub["host"],
+                             "vuln_class": cand.get("vuln_class"),
+                             "goal": "confirm or kill this rejected impact-class candidate",
+                             "tried": [str(cand.get("poc", ""))],
+                             "signal": cand.get("proof_note") or "validator rejected candidate",
+                             "blockers": "validator could not confirm",
+                             "question": "is this real and how do I prove it?"}
+                    if ledger.admit(key, synth):
+                        redata = _run_consult(item, synth, key, apex, sub, sd, ledger,
+                                              heavy, in_scope, provider, pick)
+                        for rc in (redata if isinstance(redata, list) else []):
+                            if isinstance(rc, dict) and not consult_mod.is_consult(rc):
+                                sd.add_candidate(rc)
+                                vr = run_agent("validate", _validate_body(rc), in_scope,
+                                               provider=provider, model=pick("validate"))
+                                vd = vr["data"] if isinstance(vr["data"], dict) else {}
+                                if vd.get("confirmed") and not scope_audit(
+                                        str(rc.get("poc", "")) + " " + str(vd.get("poc", "")), gate):
+                                    sd.confirm({"vuln_class": rc.get("vuln_class"),
+                                                "severity": vd.get("severity", "unknown"),
+                                                "poc": vd.get("poc") or rc.get("poc"),
+                                                "evidence": ""})
         sd.save()
 
     apex.rollup()

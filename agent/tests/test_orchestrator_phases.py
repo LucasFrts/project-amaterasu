@@ -154,7 +154,7 @@ def test_per_phase_models_selected(tmp_path):
     assert provider.models[0] == MODEL_MID        # triage
     assert provider.models[1] == MODEL_MID        # hunt: suspected conf 0.9 >= 0.6
     assert provider.models[2] == MODEL_MID        # validate
-    assert provider.models[3] == MODEL_CHEAP      # report
+    assert provider.models[-1] == MODEL_CHEAP     # report (last phase)
 
 
 def test_model_override_forces_uniform(tmp_path):
@@ -175,3 +175,89 @@ def test_hunt_body_mentions_consult_option():
     from amaterasu.agent.orchestrator import _hunt_body
     body = _hunt_body({"vuln_class": "ssrf", "url": "https://h/", "param": ""}, [])
     assert "consult" in body.lower()
+
+
+def test_hunt_consult_dispatches_senior_and_rehunts(tmp_path):
+    from amaterasu.agent.provider import FakeProvider
+    from amaterasu.agent.config import MODEL_HEAVY
+    def runner_fn(tool, target):
+        import json
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
+    # triage -> ssrf@0.9 ; hunt -> CONSULT ; senior -> advice ; continued hunt -> cand ;
+    # validate -> confirm ; report
+    provider = FakeProvider([
+        't ```json\n[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]\n```',
+        'h ```json\n{"reason":"strong_candidate","host":"api.t.com","vuln_class":"ssrf",'
+        '"goal":"prove ssrf","tried":["GET /fetch?url=http://127.0.0.1 -> 200"],'
+        '"signal":"timing diff on internal host","blockers":"WAF on raw IP",'
+        '"question":"how do I reach metadata?"}\n```',
+        's ```json\n{"assessment":"likely ssrf","next_steps":[{"action":"GET /fetch?url=http://169.254.169.254/","why":"metadata","expect":"creds body"}],"tool":"burp","stop_if":"403","confidence":0.7}\n```',
+        'h2 ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/fetch","poc":"GET ...169.254..."}]\n```',
+        'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET ...169.254..."}\n```',
+        'r ```json\n{}\n```',
+    ])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               max_hunts=5)
+    # the senior was dispatched on opus, with the enriched packet
+    senior_prompt = next(c for c in provider.calls if "# ROLE: senior" in c)
+    assert "timing diff on internal host" in senior_prompt     # consult signal carried
+    assert provider.models[provider.calls.index(senior_prompt)] == MODEL_HEAVY
+    # the continued hunt carried the senior's advice (select by the advice marker —
+    # the ssrf skill context itself mentions 169.254.169.254, so filter on advice)
+    rehunt = next(c for c in provider.calls if "SENIOR ADVICE" in c and "# ROLE: hunt" in c)
+    assert "169.254.169.254" in rehunt     # the senior's recommended payload reached the hunter
+    # the rehunt candidate got confirmed
+    assert len(apex.state["confirmed"]) == 1
+
+
+def test_consult_budget_blocks_second_lead(tmp_path):
+    from amaterasu.agent.provider import FakeProvider
+    def runner_fn(tool, target):
+        import json
+        return {"subfinder": _Res("a.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
+    # 1 host -> budget 1. Two suspected classes both emit a consult; only the first
+    # gets a senior. Provider: triage(2 classes), hunt1->consult, senior, hunt1b->[],
+    # hunt2->consult (no budget -> no senior, treated as no candidates), report.
+    provider = FakeProvider([
+        't ```json\n[{"vuln_class":"ssrf","signal":"s1","confidence":0.9,"evidence":"e"},'
+        '{"vuln_class":"idor","signal":"s2","confidence":0.8,"evidence":"e"}]\n```',
+        'h ```json\n{"reason":"blocked","host":"a.t.com","vuln_class":"ssrf",'
+        '"goal":"g","tried":["t"],"signal":"sig1","blockers":"b","question":"q"}\n```',
+        's ```json\n{"assessment":"a","next_steps":[],"tool":"t","stop_if":"x","confidence":0.3}\n```',
+        'h1b ```json\n[]\n```',
+        'h2 ```json\n{"reason":"blocked","host":"a.t.com","vuln_class":"idor",'
+        '"goal":"g","tried":["t"],"signal":"sig2","blockers":"b","question":"q"}\n```',
+        'r ```json\n{}\n```',
+    ])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               max_hunts=5)
+    senior_calls = [c for c in provider.calls if "# ROLE: senior" in c]
+    assert len(senior_calls) == 1            # budget 1 -> only one senior dispatch
+
+
+def test_non_impact_reject_does_not_consult(tmp_path):
+    from amaterasu.agent.provider import FakeProvider
+    def runner_fn(tool, target):
+        import json
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
+    # triage -> open-redirect (NOT an impact class); hunt -> candidate; validate rejects.
+    # A non-impact rejection must NOT trigger the safety-net consult.
+    provider = FakeProvider([
+        't ```json\n[{"vuln_class":"open-redirect","signal":"redir param","confidence":0.9,"evidence":"e"}]\n```',
+        'h ```json\n[{"vuln_class":"open-redirect","url":"https://api.t.com/r","poc":"p","proof_note":"n"}]\n```',
+        'v ```json\n{"confirmed": false, "severity": "low", "poc": "p"}\n```',
+        'r ```json\n{}\n```',
+    ])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               max_hunts=5)
+    assert not any("# ROLE: senior" in c for c in provider.calls)   # no consult for non-impact
+    assert apex.state["confirmed"] == []
