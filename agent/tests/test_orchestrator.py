@@ -209,3 +209,67 @@ def test_hunt_not_marked_tested_when_agent_raises(tmp_path):
     apex = Apex(tmp_path / "t.com")
     sd = apex.subdomain("api.t.com")
     assert sd.state["tested"] == []
+
+
+def test_compute_status_core_done_no_gaps(tmp_path):
+    from amaterasu.agent.orchestrator import compute_status
+    from amaterasu.agent.blackboard import Apex
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("api.t.com", live=True, tech=["nginx"], tier="core")
+    apex.subdomain("api.t.com").set_fingerprint({"server": {"tech": ["nginx"], "cve": []}})
+
+    status = compute_status(apex)
+    assert status["core_done"] is True
+    assert status["core_hosts"] == 1
+    assert status["cap_gaps"] == []
+    assert status["internal_pending"] == 0
+    assert status["unvalidated_candidates"] == 0
+
+
+def test_compute_status_reports_cap_gap(tmp_path):
+    from amaterasu.agent.orchestrator import compute_status
+    from amaterasu.agent.blackboard import Apex
+    from amaterasu.agent.config import SPECIALIZED_PER_HOST
+
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("biz.t.com", live=True, tech=[], tier="core")
+    sd = apex.subdomain("biz.t.com")
+    sd.set_fingerprint({"server": {"tech": ["nginx"], "cve": []}})
+    # SPECIALIZED_PER_HOST + 1 suspected classes, only the top N tested
+    suspected = [{"vuln_class": f"class{i}", "confidence": 1.0 - i * 0.1, "signal": "", "evidence": ""}
+                 for i in range(SPECIALIZED_PER_HOST + 1)]
+    sd.set_suspected(suspected)
+    for s in suspected[:SPECIALIZED_PER_HOST]:
+        sd.mark_tested(f"https://biz.t.com/||{s['vuln_class']}")
+
+    status = compute_status(apex)
+    assert len(status["cap_gaps"]) == 1
+    assert status["cap_gaps"][0]["host"] == "biz.t.com"
+    missed_classes = [m["vuln_class"] for m in status["cap_gaps"][0]["missed"]]
+    assert missed_classes == [f"class{SPECIALIZED_PER_HOST}"]
+
+
+def test_compute_status_counts_internal_pending(tmp_path):
+    from amaterasu.agent.orchestrator import compute_status
+    from amaterasu.agent.blackboard import Apex
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("api.t.com", live=True, tech=["nginx"], tier="core")
+    apex.subdomain("api.t.com").set_fingerprint({"server": {"tech": ["nginx"], "cve": []}})
+    apex.add_subdomain("box.zone.net", live=True, tech=[], tier="internal")
+    apex.add_subdomain("box2.zone.net", live=True, tech=[], tier="internal")
+
+    status = compute_status(apex)
+    assert status["internal_pending"] == 2
+
+
+def test_compute_status_counts_unvalidated_candidates(tmp_path):
+    from amaterasu.agent.orchestrator import compute_status
+    from amaterasu.agent.blackboard import Apex
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("api.t.com", live=True, tech=["nginx"], tier="core")
+    sd = apex.subdomain("api.t.com")
+    sd.set_fingerprint({"server": {"tech": ["nginx"], "cve": []}})
+    sd.add_candidate({"vuln_class": "ssrf", "poc": "curl https://api.t.com/x"})
+
+    status = compute_status(apex)
+    assert status["unvalidated_candidates"] == 1

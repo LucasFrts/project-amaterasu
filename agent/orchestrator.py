@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -403,6 +404,7 @@ def main(argv: list[str] | None = None) -> int:
     notice = _pending_internal_notice(apex)
     if notice:
         print(notice)
+    print(f"STATUS: {json.dumps(compute_status(apex))}")
     return 0
 
 
@@ -420,6 +422,45 @@ def _pending_internal_notice(apex: Apex) -> str:
     plural = "s" if pending != 1 else ""
     return (f"{pending} internal-tier host{plural} not yet mapped. "
             f"Re-run with --tier internal (or --tier all) to finish the sweep.")
+
+
+def compute_status(apex: Apex) -> dict:
+    """Structured end-of-run snapshot for the interactive flow to act on.
+
+    Reports facts only — no decision. core_done + cap_gaps + internal_pending
+    are the three signals the interactive consumer uses to ask the user
+    "triage the rest, or dig deeper into core hosts?"."""
+    subs = apex.state["subdomains"]
+    core_hosts = {s["host"] for s in subs if s.get("tier", "core") == "core"}
+    fingerprinted_core = [h for h in core_hosts
+                           if apex.subdomain(h).state.get("fingerprint")]
+    core_done = bool(core_hosts) and len(fingerprinted_core) == len(core_hosts)
+
+    cap_gaps = []
+    for h in fingerprinted_core:
+        sd = apex.subdomain(h).state
+        susp = sorted(sd.get("suspected", []),
+                       key=lambda s: s.get("confidence", 0), reverse=True)
+        tested = sd.get("tested", [])
+        missed = [s for s in susp[SPECIALIZED_PER_HOST:]
+                  if not any(s["vuln_class"] in t for t in tested)]
+        if missed:
+            cap_gaps.append({"host": h, "missed": missed})
+
+    internal_pending = sum(
+        1 for s in subs if s.get("tier") == "internal"
+        and not apex.subdomain(s["host"]).state.get("fingerprint"))
+
+    unvalidated = sum(len(apex.subdomain(h).state.get("candidates", []))
+                       for h in core_hosts) - len(apex.state.get("confirmed", []))
+
+    return {
+        "core_done": core_done,
+        "core_hosts": len(core_hosts),
+        "cap_gaps": cap_gaps,
+        "internal_pending": internal_pending,
+        "unvalidated_candidates": max(unvalidated, 0),
+    }
 
 
 def _read_scope(scope) -> list[str]:
