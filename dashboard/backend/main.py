@@ -48,11 +48,28 @@ def create_app(targets_dir: Path = TARGETS_DIR) -> FastAPI:
                     continue
                 with events_path.open("r", encoding="utf-8") as f:
                     f.seek(last_size)
-                    new_lines = f.read()
-                last_size = size
-                for line in new_lines.splitlines():
-                    if line.strip():
-                        await websocket.send_json(_json.loads(line))
+                    chunk = f.read()
+                # Only advance past complete (newline-terminated) lines. A
+                # partial trailing line (the writer is mid-append) is left
+                # for the next poll, once the write completes, so no event
+                # is silently lost.
+                if chunk.endswith("\n"):
+                    complete_chunk = chunk
+                else:
+                    last_newline = chunk.rfind("\n")
+                    if last_newline == -1:
+                        # No complete line yet at all.
+                        continue
+                    complete_chunk = chunk[: last_newline + 1]
+                last_size += len(complete_chunk.encode("utf-8"))
+                for line in complete_chunk.splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        event = _json.loads(line)
+                    except _json.JSONDecodeError:
+                        continue
+                    await websocket.send_json(event)
         except WebSocketDisconnect:
             return
 

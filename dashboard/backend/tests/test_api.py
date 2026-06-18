@@ -57,3 +57,37 @@ def test_websocket_streams_new_events(tmp_path):
             f.write('{"ts": "2026-06-18T10:00:00Z", "host": null, "phase": "hunt", "type": "decision", "detail": {}}\n')
         msg = ws.receive_json()
         assert msg["type"] == "decision"
+
+
+def test_websocket_survives_partial_line_write(tmp_path):
+    """A reader poll can land mid-append from the orchestrator process: the
+    chunk read ends without a trailing newline. The stream must not crash or
+    disconnect, and once the line is completed on a later write, the full
+    event must still be delivered (not silently dropped)."""
+    from .test_reader import _make_apex
+    apex_dir = _make_apex(tmp_path, "snapchat.com")
+    events_path = apex_dir / "events.jsonl"
+    events_path.write_text("")
+
+    app = _build_app(tmp_path)
+    client = TestClient(app)
+
+    partial = '{"ts": "2026-06-18T10:00:00Z", "host": null, "phase": "hunt"'
+    rest = ', "type": "decision", "detail": {}}\n'
+
+    with client.websocket_connect("/api/targets/snapchat.com/stream") as ws:
+        # Simulate a write caught mid-append: no trailing newline yet.
+        with events_path.open("a") as f:
+            f.write(partial)
+
+        # Give the poll loop a beat to read the partial chunk without
+        # raising/disconnecting.
+        import time
+        time.sleep(1.2)
+
+        # Now complete the line.
+        with events_path.open("a") as f:
+            f.write(rest)
+
+        msg = ws.receive_json()
+        assert msg["type"] == "decision"
