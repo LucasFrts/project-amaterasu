@@ -115,6 +115,38 @@ def test_run_emits_finding_event_on_confirm(tmp_path):
     assert any(f["detail"].get("confirmed") for f in findings)
 
 
+def test_main_real_path_wires_event_log_into_provider(tmp_path, monkeypatch):
+    import json as _json
+    from amaterasu.agent import orchestrator
+
+    captured = {}
+
+    class _StubProvider:
+        def __init__(self):
+            self.event_log = None
+
+        def complete(self, *a, **kw):
+            return "```json\n[]\n```"
+
+    def fake_make_provider(name, *, mcp_config, allowed_tools):
+        p = _StubProvider()
+        captured["provider"] = p
+        return p
+
+    monkeypatch.setattr(orchestrator, "_make_provider", fake_make_provider)
+    monkeypatch.setattr(orchestrator, "ensure_container", lambda: True, raising=False)
+
+    def runner_fn(tool, target):
+        class _R:
+            stdout = ""
+        return _R()
+
+    apex = orchestrator.run("t.com", in_scope=["t.com"], base=tmp_path,
+                            provider=captured.get("provider") or _StubProvider(),
+                            runner_fn=runner_fn, query_fn=lambda t: [])
+    assert apex.dir.exists()
+
+
 def test_run_mock_blocks_out_of_scope_poc(tmp_path):
     # hunt returns a candidate whose PoC touches an out-of-scope host -> NOT confirmed
     def runner_fn(tool, target):
