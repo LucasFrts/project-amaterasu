@@ -1,5 +1,6 @@
 import json
 
+from amaterasu.agent.config import MODEL_CHEAP, MODEL_MID
 from amaterasu.agent.orchestrator import run
 from amaterasu.agent.provider import FakeProvider
 
@@ -101,3 +102,86 @@ def test_pending_internal_notice_pluralizes_correctly(tmp_path):
     apex.add_subdomain("a.zone.net", live=True, tech=[], tier="internal")
     apex.add_subdomain("b.zone.net", live=True, tech=[], tier="internal")
     assert "2 internal-tier hosts" in _pending_internal_notice(apex)
+
+
+def test_triage_caps_sonnet_to_top_n_by_deterministic_confidence(tmp_path):
+    from amaterasu.agent.blackboard import Apex
+
+    def _fp(tech=None, cve=None, client_tech=None):
+        return {"server": {"tech": tech or ["none"], "cve": cve or []},
+                "client": {"frameworks": [{"name": t} for t in (client_tech or [])]},
+                "js": {}}
+
+    # 12 hosts, interleaved so original list order != confidence order — this
+    # proves the cap is confidence-ranked, not just "first 10 in the list".
+    hosts_fp = [
+        ("h0", _fp()),                            # confidence 0
+        ("h1", _fp(cve=["CVE-2024-1"])),          # confidence 0.8
+        ("h2", _fp()),                             # 0
+        ("h3", _fp(tech=["graphql"])),             # 0.7
+        ("h4", _fp()),                             # 0
+        ("h5", _fp(tech=["oauth"])),               # 0.6
+        ("h6", _fp()),                             # 0
+        ("h7", _fp(tech=["wordpress"])),           # 0.5
+        ("h8", _fp()),                             # 0
+        ("h9", _fp(tech=["nginx"])),                # 0.4
+        ("h10", _fp(client_tech=["react"])),        # 0.3
+        ("h11", _fp()),                              # 0
+    ]
+    apex = Apex(tmp_path / "t.com")
+    for host, fp in hosts_fp:
+        apex.add_subdomain(host, live=True, tech=[], tier="core")
+        apex.subdomain(host).set_fingerprint(fp)
+
+    provider = FakeProvider([])
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=lambda *_: None, query_fn=lambda t: [],
+        phases=["triage"], max_hunts=0)
+
+    # the 6 nonzero-confidence hosts always make the cut (cap=10); the
+    # remaining 4 slots go to the zero-confidence hosts in original order
+    # (h0, h2, h4, h6) — h8 and h11 are excluded even though h8 comes before
+    # h9/h10 in the list, proving the split is confidence-ranked.
+    sonnet_hosts = {"h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7", "h9", "h10"}
+    haiku_hosts = {"h8", "h11"}
+    by_host = dict(zip([h for h, _ in hosts_fp], provider.models))
+    for host in sonnet_hosts:
+        assert by_host[host] == MODEL_MID, f"{host}: {by_host[host]}"
+    for host in haiku_hosts:
+        assert by_host[host] == MODEL_CHEAP, f"{host}: {by_host[host]}"
+
+
+def test_triage_all_sonnet_when_host_count_at_or_below_cap(tmp_path):
+    from amaterasu.agent.blackboard import Apex
+
+    apex = Apex(tmp_path / "t.com")
+    for i in range(10):
+        host = f"h{i}"
+        apex.add_subdomain(host, live=True, tech=[], tier="core")
+        apex.subdomain(host).set_fingerprint(
+            {"server": {"tech": ["none"], "cve": []}, "client": {}, "js": {}})
+
+    provider = FakeProvider([])
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=lambda *_: None, query_fn=lambda t: [],
+        phases=["triage"], max_hunts=0)
+
+    assert provider.models == [MODEL_MID] * 10
+
+
+def test_triage_global_model_override_skips_the_cap(tmp_path):
+    from amaterasu.agent.blackboard import Apex
+
+    apex = Apex(tmp_path / "t.com")
+    for i in range(12):
+        host = f"h{i}"
+        apex.add_subdomain(host, live=True, tech=[], tier="core")
+        apex.subdomain(host).set_fingerprint(
+            {"server": {"tech": ["none"], "cve": []}, "client": {}, "js": {}})
+
+    provider = FakeProvider([])
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=lambda *_: None, query_fn=lambda t: [],
+        phases=["triage"], max_hunts=0, model="claude-opus-4-8")
+
+    assert provider.models == ["claude-opus-4-8"] * 12

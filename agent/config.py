@@ -31,6 +31,8 @@ MODEL_MID   = "claude-sonnet-4-6"
 MODEL_HEAVY = "claude-opus-4-8"
 
 PHASE_MODELS  = {"triage": MODEL_MID, "validate": MODEL_MID, "report": MODEL_CHEAP}
+TRIAGE_SONNET_CAP = 10           # triage: only the top-N hosts by deterministic-
+                                  # signal confidence get sonnet; the rest get haiku
 HUNT_CONF_CUT = 0.6                       # suspected hunt: conf >= CUT -> MID else CHEAP
 HUNT_MODEL_SEED  = MODEL_MID              # case 1: external seed_surface
 HUNT_MODEL_NOSIG = MODEL_CHEAP            # case 3: root fallback, no signal

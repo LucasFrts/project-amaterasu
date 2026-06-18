@@ -13,9 +13,10 @@ from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import triage as triage_mod
 from amaterasu.agent.blackboard import Apex
-from amaterasu.agent.config import (IMPACT_CLASSES, MAX_HUNTS, MODEL_HEAVY,
-                                     PHASES, SPECIALIZED_PER_HOST, TARGETS_DIR,
-                                     model_for)
+from amaterasu.agent.config import (IMPACT_CLASSES, MAX_HUNTS, MODEL_CHEAP,
+                                     MODEL_HEAVY, MODEL_MID, PHASES,
+                                     SPECIALIZED_PER_HOST, TARGETS_DIR,
+                                     TRIAGE_SONNET_CAP, model_for)
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
@@ -151,18 +152,34 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     print(f"fingerprint {host}: tech={tech} "
                           f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
 
-    # triage: deterministic signals + fast analyst agent -> suspected classes
+    # triage: deterministic signals + fast analyst agent -> suspected classes.
+    # On runs with many hosts, only the top TRIAGE_SONNET_CAP by deterministic
+    # signal confidence get the sonnet agent; the rest get haiku, so triage
+    # can't burn the whole phase budget on a wide-scope program.
     if "triage" in phases:
         apex.set_phase("triage")
+        eligible = [sub for sub in apex.state["subdomains"]
+                    if apex.subdomain(sub["host"]).state.get("fingerprint")]
+
+        def _triage_score(sub):
+            fp = apex.subdomain(sub["host"]).state.get("fingerprint", {})
+            det = triage_mod.deterministic_signals(fp)
+            return max((s.get("confidence", 0) for s in det), default=0)
+
+        ranked = sorted(eligible, key=_triage_score, reverse=True)
+        sonnet_hosts = {s["host"] for s in ranked[:TRIAGE_SONNET_CAP]}
+
         for sub in apex.state["subdomains"]:
             sd = apex.subdomain(sub["host"])
             if not sd.state.get("fingerprint"):
                 continue   # no signal yet — host not fingerprinted this run (tier filter)
+            triage_model = pick("triage") if model else (
+                MODEL_MID if sub["host"] in sonnet_hosts else MODEL_CHEAP)
             suspected = triage_mod.run_triage(sub["host"], sd.state.get("fingerprint", {}),
                                               in_scope=in_scope, provider=provider,
-                                              model=pick("triage"))
+                                              model=triage_model)
             sd.set_suspected(suspected)
-            print(f"triage {sub['host']}: suspected="
+            print(f"triage {sub['host']}: model={triage_model} suspected="
                   f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
 
     hunts = 0
