@@ -72,3 +72,32 @@ def test_run_mock_blocks_out_of_scope_poc(tmp_path):
                seed_surface=seed, max_hunts=4)
     # PoC touched evil.com -> scope audit blocks promotion to confirmed
     assert len(apex.state["confirmed"]) == 0
+
+
+def test_pending_internal_notice_reports_unmapped_hosts(tmp_path):
+    from amaterasu.agent.orchestrator import _pending_internal_notice
+    from amaterasu.agent.blackboard import Apex
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("api.t.com", live=True, tech=["nginx"], tier="core")
+    apex.add_subdomain("box.zone.net", live=True, tech=[], tier="internal")
+    # box.zone.net has no fingerprint set -> still pending
+    msg = _pending_internal_notice(apex)
+    assert "1 internal-tier host" in msg
+    assert "--tier internal" in msg
+
+
+def test_pending_internal_notice_empty_when_none_pending(tmp_path):
+    from amaterasu.agent.orchestrator import _pending_internal_notice
+    from amaterasu.agent.blackboard import Apex
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("api.t.com", live=True, tech=["nginx"], tier="core")
+    assert _pending_internal_notice(apex) == ""
+
+
+def test_pending_internal_notice_pluralizes_correctly(tmp_path):
+    from amaterasu.agent.orchestrator import _pending_internal_notice
+    from amaterasu.agent.blackboard import Apex
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("a.zone.net", live=True, tech=[], tier="internal")
+    apex.add_subdomain("b.zone.net", live=True, tech=[], tier="internal")
+    assert "2 internal-tier hosts" in _pending_internal_notice(apex)

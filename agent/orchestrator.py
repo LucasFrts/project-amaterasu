@@ -381,11 +381,26 @@ def main(argv: list[str] | None = None) -> int:
                fingerprint_workers=args.fingerprint_workers)
     print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
           f"-> {apex.dir}")
+    notice = _pending_internal_notice(apex)
+    if notice:
+        print(notice)
     return 0
 
 
 class _Empty:
     stdout = ""
+
+
+def _pending_internal_notice(apex: Apex) -> str:
+    """Return a notice string if internal-tier hosts remain unfingerprinted, else ''."""
+    pending = sum(1 for s in apex.state["subdomains"]
+                  if s.get("tier") == "internal"
+                  and not apex.subdomain(s["host"]).state.get("fingerprint"))
+    if not pending:
+        return ""
+    plural = "s" if pending != 1 else ""
+    return (f"{pending} internal-tier host{plural} not yet mapped. "
+            f"Re-run with --tier internal (or --tier all) to finish the sweep.")
 
 
 def _read_scope(scope) -> list[str]:
