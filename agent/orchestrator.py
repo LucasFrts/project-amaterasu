@@ -156,6 +156,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         apex.set_phase("triage")
         for sub in apex.state["subdomains"]:
             sd = apex.subdomain(sub["host"])
+            if not sd.state.get("fingerprint"):
+                continue   # no signal yet — host not fingerprinted this run (tier filter)
             suspected = triage_mod.run_triage(sub["host"], sd.state.get("fingerprint", {}),
                                               in_scope=in_scope, provider=provider,
                                               model=pick("triage"))

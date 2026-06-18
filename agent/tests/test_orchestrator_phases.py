@@ -132,6 +132,31 @@ def test_full_pipeline_no_crash_with_fakes(tmp_path):
     assert apex.state["confirmed"] == []                    # empty replies -> nothing confirmed
 
 
+def test_triage_skips_hosts_with_no_fingerprint(tmp_path):
+    import json
+    def runner_fn(tool, target):
+        if tool == "subfinder" and target == "t.com":
+            return _Res("api.t.com\n")
+        if tool == "subfinder" and target == "zone.net":
+            return _Res("box.zone.net\n")
+        if tool == "httpx-fp":
+            return _Res(json.dumps({"status_code": 200, "tech": ["nginx"]}))
+        return _Res("")
+    # FakeProvider.complete() returns a safe '{}' default once its canned-response
+    # queue is exhausted (see agent/provider.py) rather than raising, so an empty
+    # `suspected` list for box.zone.net would hold true either way — the real
+    # discriminator is the call count: only api.t.com (core, fingerprinted) must
+    # reach run_triage at all.
+    provider = FakeProvider(
+        ['t ```json\n[{"vuln_class":"ssrf","signal":"s","confidence":0.9,"evidence":"e"}]\n```'])
+    apex = run("t.com", in_scope=["*.t.com", "*.zone.net"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "fingerprint", "triage"])
+    assert apex.subdomain("api.t.com").state["suspected"]
+    triage_calls = [c for c in provider.calls if "# ROLE: triage" in c]
+    assert len(triage_calls) == 1     # box.zone.net (internal, no fingerprint) skipped
+
+
 def test_per_phase_models_selected(tmp_path):
     from amaterasu.agent.provider import FakeProvider
     from amaterasu.agent.config import MODEL_MID, MODEL_CHEAP
