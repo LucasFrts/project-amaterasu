@@ -67,6 +67,40 @@ def test_get_target_and_events(tmp_path):
     assert get_target(tmp_path, "no-such-apex") is None
 
 
+def test_get_target_merges_per_host_state_into_subdomains(tmp_path):
+    """get_target should merge per-host phase/candidates/confirmed into each
+    subdomains[] entry, since those fields never exist on the apex state.json."""
+    from amaterasu.dashboard.backend.reader import get_target
+    apex_dir = _make_apex(tmp_path, "snapchat.com", core_hosts=("a.t.com", "b.t.com"))
+
+    host_state = json.loads((apex_dir / "a.t.com" / "state.json").read_text())
+    host_state["phase"] = "validate"
+    host_state["candidates"] = [{"vuln_class": "idor"}]
+    host_state["confirmed"] = [{"vuln_class": "idor", "severity": "high"}]
+    (apex_dir / "a.t.com" / "state.json").write_text(json.dumps(host_state))
+
+    # b.t.com per-host state.json is missing entirely
+    (apex_dir / "b.t.com" / "state.json").unlink()
+
+    target = get_target(tmp_path, "snapchat.com")
+
+    by_host = {s["host"]: s for s in target["subdomains"]}
+    a = by_host["a.t.com"]
+    assert a["phase"] == "validate"
+    assert a["candidates"] == [{"vuln_class": "idor"}]
+    assert a["confirmed"] == [{"vuln_class": "idor", "severity": "high"}]
+    # apex-level fields untouched
+    assert a["tier"] == "core"
+
+    b = by_host["b.t.com"]
+    assert b["phase"] == "init"
+    assert b["candidates"] == []
+    assert b["confirmed"] == []
+
+    # top-level target.confirmed rollup remains untouched
+    assert target["confirmed"] == []
+
+
 def test_list_targets_skips_malformed_state_json(tmp_path):
     """Malformed state.json should be skipped, not crash list_targets."""
     from amaterasu.dashboard.backend.reader import list_targets

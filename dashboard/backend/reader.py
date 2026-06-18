@@ -58,6 +58,11 @@ def get_target(targets_dir: Path, apex: str) -> dict | None:
         # Return None for malformed state.json (same as not-found case)
         return None
     state["status"] = compute_health(apex_dir / "events.jsonl")
+    for entry in state.get("subdomains", []):
+        host_state = _host_state(apex_dir, entry["host"])
+        entry["phase"] = host_state.get("phase", "init")
+        entry["candidates"] = host_state.get("candidates", [])
+        entry["confirmed"] = host_state.get("confirmed", [])
     return state
 
 
