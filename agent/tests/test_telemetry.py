@@ -87,3 +87,34 @@ def test_health_error_session_end_treated_as_idle(tmp_path):
         {"ts": "2026-06-18T10:00:00Z", "type": "session_end", "host": None, "phase": None, "detail": {"reason": "error"}},
     ])
     assert compute_health(events) == "idle"
+
+
+def test_health_crashed_on_malformed_json_last_line(tmp_path):
+    """Truncated/malformed JSON on the last line should return 'crashed', not raise."""
+    events = tmp_path / "events.jsonl"
+    # Write a well-formed line, then a truncated one
+    events.write_text('{"ts": "2026-06-18T10:00:00Z", "type": "heartbeat", "host": "x.t.com", "phase": "hunt", "detail": {}}\n'
+                      '{"ts": "2026-06-18T10:01:00Z", "type": "phase_change"')
+    # Should not raise JSONDecodeError; should return "crashed"
+    assert compute_health(events) == "crashed"
+
+
+def test_health_crashed_on_missing_type_field(tmp_path):
+    """A record missing the 'type' field should return 'crashed', not raise KeyError."""
+    events = tmp_path / "events.jsonl"
+    _write_lines(events, [
+        {"ts": "2026-06-18T10:00:00Z", "type": "heartbeat", "host": "x.t.com", "phase": "hunt", "detail": {}},
+        {"ts": "2026-06-18T10:01:00Z", "host": "x.t.com", "phase": "hunt", "detail": {}},  # missing "type"
+    ])
+    assert compute_health(events) == "crashed"
+
+
+def test_health_tolerates_null_detail_in_session_end(tmp_path):
+    """A session_end with detail=null should not raise KeyError on .get('reason')."""
+    events = tmp_path / "events.jsonl"
+    _write_lines(events, [
+        {"ts": "2026-06-18T10:00:00Z", "type": "session_start", "host": None, "phase": None, "detail": {}},
+        {"ts": "2026-06-18T10:05:00Z", "type": "session_end", "host": None, "phase": None, "detail": None},
+    ])
+    # detail is null, so reason is not "done" → should return "idle", not raise
+    assert compute_health(events) == "idle"

@@ -81,25 +81,39 @@ def compute_health(events_path: Path, *, now: datetime | None = None) -> str:
     lines = [l for l in events_path.read_text(encoding="utf-8").splitlines() if l.strip()]
     if not lines:
         return "idle"
-    records = [json.loads(l) for l in lines]
+
+    # Parse records, treating malformed/incomplete last line as crash.
+    records = []
+    for i, l in enumerate(lines):
+        try:
+            records.append(json.loads(l))
+        except json.JSONDecodeError:
+            # Malformed JSON line (likely truncated from a crash)
+            if i == len(lines) - 1:
+                return "crashed"
+            raise
+
     last = records[-1]
 
-    if last["type"] == "session_end":
-        return "done" if last["detail"].get("reason") == "done" else "idle"
+    # Guard against missing fields in the record.
+    last_type = last.get("type")
 
-    if last["type"] == "limit_hit":
+    if last_type == "session_end":
+        # Guard against null/missing detail field.
+        detail = last.get("detail") or {}
+        return "done" if detail.get("reason") == "done" else "idle"
+
+    if last_type == "limit_hit":
         return "token-exhausted"
 
-    if last["type"] == "heartbeat":
+    # For heartbeat and all other event types, check age.
+    # Only proceed if we can parse the timestamp.
+    try:
         age = (now - _parse_ts(last["ts"])).total_seconds()
-        if age > HEARTBEAT_INTERVAL * CRASH_MULTIPLIER:
-            return "crashed"
-        return "running"
+    except (KeyError, ValueError):
+        # Missing or unparseable timestamp → treat as crash
+        return "crashed"
 
-    # Any other trailing event type (phase_change, decision, finding, error,
-    # session_start) with no later heartbeat/session_end is treated like a
-    # fresh heartbeat would be — recent activity, still running.
-    age = (now - _parse_ts(last["ts"])).total_seconds()
     if age > HEARTBEAT_INTERVAL * CRASH_MULTIPLIER:
         return "crashed"
     return "running"
