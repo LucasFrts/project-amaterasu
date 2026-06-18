@@ -157,6 +157,36 @@ def test_triage_skips_hosts_with_no_fingerprint(tmp_path):
     assert len(triage_calls) == 1     # box.zone.net (internal, no fingerprint) skipped
 
 
+def test_default_tier_cascade_excludes_internal_from_hunt(tmp_path):
+    import json
+    def runner_fn(tool, target):
+        if tool == "subfinder" and target == "t.com":
+            return _Res("api.t.com\n")
+        if tool == "subfinder" and target == "zone.net":
+            return _Res("box.zone.net\n")
+        if tool == "httpx-fp":
+            return _Res(json.dumps({"status_code": 200, "tech": ["nginx"]}))
+        return _Res("")
+    # default tier="core" and phases=None (full default pipeline). Only api.t.com
+    # (core) should ever reach triage/hunt/validate; box.zone.net (internal) has no
+    # fingerprint and must be skipped entirely — proving the cascade actually holds
+    # for the hunt loop, not just for triage.
+    provider = FakeProvider([
+        't ```json\n[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]\n```',
+        'h ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p"}]\n```',
+        'v ```json\n{"confirmed": false, "severity": "low", "poc": "p"}\n```',
+        'r ```json\n{}\n```',
+    ])
+    apex = run("t.com", in_scope=["*.t.com", "*.zone.net"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               max_hunts=5)        # phases=None -> full default pipeline, tier="core" default
+    # internal host never appears in any provider call (triage/hunt/validate/report)
+    assert not any("box.zone.net" in c for c in provider.calls)
+    # core host DOES get hunted — proves the assertion above isn't vacuous
+    hunt_calls = [c for c in provider.calls if "# ROLE: hunt" in c]
+    assert hunt_calls and any("api.t.com" in c for c in hunt_calls)
+
+
 def test_per_phase_models_selected(tmp_path):
     from amaterasu.agent.provider import FakeProvider
     from amaterasu.agent.config import MODEL_MID, MODEL_CHEAP
