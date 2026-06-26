@@ -1,0 +1,7 @@
+*vpn_servers
+#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64
+relayA,1.1.1.1,5000000,10,100,United States,US,3,7200000,9,9,2weeks,vol,msg,T1ZQTl9B
+relayB,2.2.2.2,500,10,100,Netherlands,NL,3,7200000,9,9,2weeks,vol,msg,T1ZQTl9C
+relayC,3.3.3.3,4000000,10,100,France,FR,3,7200000,9,9,2weeks,vol,msg,T1ZQTl9D
+relayD,4.4.4.4,9000000,10,100,Japan,JP,3,500,9,9,2weeks,vol,msg,T1ZQTl9E
+*
