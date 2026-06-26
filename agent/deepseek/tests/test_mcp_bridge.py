@@ -1,0 +1,68 @@
+from amaterasu.agent.deepseek.mcp_bridge import McpBridge, _resolve
+
+
+class _FakeSession:
+    """Stands in for a spawned MCP stdio server."""
+    def __init__(self, argv):
+        self.argv = argv
+    def list_tools(self):
+        return [{"name": "rag_search",
+                 "description": "search",
+                 "inputSchema": {"type": "object",
+                                 "properties": {"q": {"type": "string"}},
+                                 "required": ["q"]}}]
+    def call_tool(self, tool, args):
+        return f"CALLED {tool} {args.get('q')}"
+
+
+def _registry():
+    return {"mcpServers": {
+        "rag": {"command": "python3", "args": ["-m", "amaterasu.rag.mcp_server"]},
+        "burp": {"command": "java", "args": ["-jar", "${BURP_MCP_JAR}"]},
+    }}
+
+
+def test_namespaced_schema_from_stdio_server():
+    b = McpBridge(_registry(), env={}, spawn=lambda argv: _FakeSession(argv))
+    names = [s["function"]["name"] for s in b.schemas()]
+    assert "mcp__rag__rag_search" in names
+
+
+def test_missing_env_server_is_skipped_not_fatal():
+    # BURP_MCP_JAR unset -> burp argv has an unresolved ${...} -> skipped.
+    b = McpBridge(_registry(), env={}, spawn=lambda argv: _FakeSession(argv))
+    assert all("burp" not in s["function"]["name"] for s in b.schemas())
+    assert b.has("mcp__rag__rag_search")
+    assert not b.has("mcp__burp__anything")
+
+
+def test_call_dispatches_to_session():
+    b = McpBridge(_registry(), env={}, spawn=lambda argv: _FakeSession(argv))
+    assert b.call("mcp__rag__rag_search", {"q": "ssrf"}) == "CALLED rag_search ssrf"
+
+
+def test_call_unknown_returns_error_string():
+    b = McpBridge(_registry(), env={}, spawn=lambda argv: _FakeSession(argv))
+    assert b.call("mcp__nope__x", {}).startswith("ERROR")
+
+
+def test_spawn_failure_skips_server_not_fatal():
+    """A spawn failure on one server must not be fatal; healthy servers still bridged."""
+    def spawn(argv):
+        # Fail if argv contains "hackerone" (via server.py pattern)
+        if any("hackerone" in str(arg) or "server.py" in str(arg) for arg in argv):
+            raise ConnectionRefusedError("boom")
+        return _FakeSession(argv)
+
+    reg = {"mcpServers": {
+        "rag": {"command": "python3", "args": ["-m", "amaterasu.rag.mcp_server"]},
+        "hackerone": {"command": "python3", "args": ["amaterasu/dependencies/mcp/hackerone-mcp/server.py"]},
+    }}
+    b = McpBridge(reg, env={}, spawn=spawn)
+    assert b.has("mcp__rag__rag_search")        # healthy server bridged
+    assert not any("hackerone" in s["function"]["name"] for s in b.schemas())  # failed one skipped
+
+
+def test_resolve_default_substitution():
+    """${X:-fallback} should use fallback when X is not in env."""
+    assert _resolve("${X:-fallback}", {}) == "fallback"

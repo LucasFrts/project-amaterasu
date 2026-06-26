@@ -13,7 +13,7 @@ def test_new_knobs_present():
 
 def test_model_for_phase_policy():
     from amaterasu.agent.config import (model_for, MODEL_MID, MODEL_CHEAP)
-    assert model_for("triage") == MODEL_MID
+    assert model_for("triage") == MODEL_CHEAP
     assert model_for("validate") == MODEL_MID
     assert model_for("report") == MODEL_CHEAP
 
@@ -27,9 +27,44 @@ def test_model_for_hunt_cases():
     assert model_for("hunt", case="suspected", seed=None) == MODEL_CHEAP   # no score -> cheap
 
 
-def test_model_heavy_never_a_phase_default():
-    from amaterasu.agent.config import PHASE_MODELS, MODEL_HEAVY
-    assert MODEL_HEAVY not in PHASE_MODELS.values()
+def test_no_auto_phase_uses_max_thinking():
+    from amaterasu.agent.config import thinking_for
+    # No auto phase uses max-effort thinking — that is consult-only.
+    for phase in ("triage", "validate", "report"):
+        _enabled, effort = thinking_for(phase)
+        assert effort != "max"
+    # validate still gets thinking, just at "high" — not max.
+    assert thinking_for("validate") == (True, "high")
+    assert thinking_for("consult") == (True, "max")
+
+
+def test_default_provider_is_deepseek():
+    assert config.DEFAULT_PROVIDER == "deepseek"
+
+
+def test_model_for_maps_to_deepseek_ids():
+    from amaterasu.agent.config import (model_for, DS_FLASH, DS_PRO)
+    assert model_for("report") == DS_FLASH
+    assert model_for("triage") == DS_FLASH
+    assert model_for("validate") == DS_PRO
+    assert model_for("hunt", case="seed") == DS_PRO
+    assert model_for("hunt", case="root") == DS_FLASH
+    assert model_for("hunt", seed={"confidence": 0.9}) == DS_PRO
+    assert model_for("hunt", seed={"confidence": 0.2}) == DS_FLASH
+
+
+def test_thinking_for_cheap_phases_disabled():
+    from amaterasu.agent.config import thinking_for
+    assert thinking_for("report") == (False, "")
+    assert thinking_for("triage") == (False, "")
+    assert thinking_for("hunt", case="root") == (False, "")
+
+
+def test_thinking_for_judgment_phases_enabled():
+    from amaterasu.agent.config import thinking_for
+    assert thinking_for("validate") == (True, "high")
+    assert thinking_for("consult") == (True, "max")
+    assert thinking_for("hunt", case="impact") == (True, "high")
 
 
 def test_consult_budget_is_proportional():

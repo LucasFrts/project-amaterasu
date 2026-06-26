@@ -28,3 +28,40 @@ def test_run_agent_handles_no_json():
     p = FakeProvider(["the agent rambled with no json block"])
     out = run_agent("hunt", "task", ["*.t.com"], provider=p)
     assert out["data"] is None                    # soft failure, no crash
+
+
+class _RecordThinking:
+    def __init__(self): self.thinking = "unset"
+    def complete(self, prompt, *, model, max_turns, timeout, tools_on=False, thinking=None):
+        self.thinking = thinking
+        return "```json\n{}\n```"
+
+
+def test_run_agent_passes_thinking_to_provider():
+    prov = _RecordThinking()
+    run_agent("hunt", "body", ["api.t.com"], provider=prov,
+              model="deepseek-v4-pro", thinking=(True, "high"))
+    assert prov.thinking == (True, "high")
+
+
+def test_run_agent_injects_persona_and_skill_into_prompt():
+    # Capability-parity guard: the skill/persona context must reach the provider
+    # prompt regardless of provider (DeepSeek gets the same context claude did).
+    seen = {}
+
+    class _Cap:
+        def complete(self, prompt, *, model, max_turns, timeout, tools_on=False, thinking=None):
+            seen["prompt"] = prompt
+            return "```json\n{}\n```"
+
+    run_agent("hunt", "TASK-BODY", ["api.t.com"], provider=_Cap(),
+              model="deepseek-v4-pro", vuln_class="ssrf")
+    assert "RULES OF ENGAGEMENT" in seen["prompt"]   # ROE present
+    assert "TASK-BODY" in seen["prompt"]              # task body present
+    # build_context output (persona/skill) precedes the task body (cache-friendly order)
+    assert seen["prompt"].index("RULES OF ENGAGEMENT") < seen["prompt"].index("TASK-BODY")
+
+
+def test_fake_provider_accepts_thinking_kwarg():
+    p = FakeProvider(["ok"])
+    assert p.complete("x", model="m", max_turns=1, timeout=1, thinking=(True, "max")) == "ok"

@@ -34,7 +34,8 @@ def test_phases_excluding_rank_still_no_llm(tmp_path):
 
 
 def test_make_provider_claude_code(tmp_path):
-    p = _make_provider("claude-code", mcp_config=tmp_path / "b.json",
+    p = _make_provider("claude-code", in_scope=["api.t.com"],
+                       mcp_config=tmp_path / "b.json",
                        allowed_tools=["mcp__rag__rag_search"])
     assert isinstance(p, ClaudeCodeProvider)
     assert p.allowed_tools == ["mcp__rag__rag_search"]
@@ -43,7 +44,7 @@ def test_make_provider_claude_code(tmp_path):
 def test_make_provider_unknown_raises():
     import pytest
     with pytest.raises(ValueError):
-        _make_provider("deepseek", mcp_config=None, allowed_tools=None)
+        _make_provider("nope", in_scope=[], mcp_config=None, allowed_tools=None)
 
 
 def test_malformed_agent_replies_do_not_crash(tmp_path):

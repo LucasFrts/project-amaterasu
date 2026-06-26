@@ -17,7 +17,7 @@ from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (IMPACT_CLASSES, MAX_HUNTS, MODEL_CHEAP,
                                      MODEL_HEAVY, MODEL_MID, PHASES,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
-                                     TRIAGE_SONNET_CAP, model_for)
+                                     TRIAGE_SONNET_CAP, model_for, thinking_for)
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
@@ -66,6 +66,11 @@ def _is_impact(vuln_class) -> bool:
     return any(str(v).strip().lower() in IMPACT_CLASSES for v in classes if v)
 
 
+def think(phase, *, case=None, seed=None):
+    """(enabled, effort) tuple for a phase — mirrors the `pick` model helper."""
+    return thinking_for(phase, case=case, seed=seed)
+
+
 def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provider, pick,
                  intel, set_phase, elog):
     """One senior engagement: gate -> (cached or opus dispatch) -> continued hunt.
@@ -79,7 +84,8 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
         sres = run_agent("senior", _senior_body(item, req, intel,
                                                 sd.state.get("fingerprint", {})),
                          in_scope, provider=provider, model=heavy,
-                         vuln_class=item.get("vuln_class"))
+                         vuln_class=item.get("vuln_class"),
+                         thinking=think("consult"))
         advice = sres["data"] if isinstance(sres["data"], dict) else {}
         ledger.record(key)
         ledger.cache_put(req, advice)
@@ -90,7 +96,8 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
     hres = run_agent("hunt", _hunt_body_with_advice(item, intel, advice),
                      in_scope, provider=provider,
                      model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
-                     vuln_class=item.get("vuln_class"))
+                     vuln_class=item.get("vuln_class"),
+                     thinking=think("hunt", case=item.get("case"), seed=item.get("seed")))
     return hres["data"] if isinstance(hres["data"], list) else []
 
 
@@ -275,7 +282,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             hres = run_agent("hunt", _hunt_body(item, fresh_intel), in_scope,
                              provider=provider,
                              model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
-                             vuln_class=item.get("vuln_class"))
+                             vuln_class=item.get("vuln_class"),
+                             thinking=think("hunt", case=item.get("case"), seed=item.get("seed")))
             sd.mark_tested(key)
             data = hres["data"]
             if consult_mod.is_consult(data):
@@ -294,7 +302,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     continue
                 _set_phase("validate")
                 vres = run_agent("validate", _validate_body(cand), in_scope,
-                                 provider=provider, model=pick("validate"))
+                                 provider=provider, model=pick("validate"),
+                                 thinking=think("validate"))
                 vdata = vres["data"] if isinstance(vres["data"], dict) else {}
                 elog.emit("decision", host=sub["host"], phase="validate",
                           detail={"action": "validate", "confirmed": vdata.get("confirmed", False)})
@@ -325,7 +334,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
                                 sd.add_candidate(rc)
                                 vr = run_agent("validate", _validate_body(rc), in_scope,
-                                               provider=provider, model=pick("validate"))
+                                               provider=provider, model=pick("validate"),
+                                               thinking=think("validate"))
                                 vd = vr["data"] if isinstance(vr["data"], dict) else {}
                                 elog.emit("decision", host=sub["host"], phase="validate",
                                           detail={"action": "validate",
@@ -346,7 +356,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     if "report" in phases:
         _set_phase("report")
         rres = run_agent("report", f"Write a report for: {apex.state['confirmed']}", in_scope,
-                         provider=provider, model=pick("report"))
+                         provider=provider, model=pick("report"),
+                         thinking=think("report"))
         # When the LLM report is unavailable (empty / usage limit / error), fall back
         # to a deterministic report built from the confirmed findings — never lose
         # them and never write an error notice as the report body.
@@ -376,11 +387,15 @@ def _fallback_report(state: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _make_provider(name: str, *, mcp_config, allowed_tools):
+def _make_provider(name: str, *, in_scope, mcp_config, allowed_tools):
+    if name == "deepseek":
+        from amaterasu.agent.deepseek.provider import DeepSeekProvider
+        return DeepSeekProvider(in_scope, mcp_config=mcp_config,
+                                allowed_tools=allowed_tools)
     if name == "claude-code":
         from amaterasu.agent.provider import ClaudeCodeProvider
         return ClaudeCodeProvider(mcp_config=mcp_config, allowed_tools=allowed_tools)
-    raise ValueError(f"unknown provider '{name}' (A4b ships only 'claude-code')")
+    raise ValueError(f"unknown provider '{name}' (have: deepseek, claude-code)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -391,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-hunts", type=int, default=MAX_HUNTS)
     p.add_argument("--model", default=None,
                    help="override: force one model on every phase. Unset = per-phase policy.")
-    p.add_argument("--provider", default="claude-code")
+    p.add_argument("--provider", default="deepseek", choices=["deepseek", "claude-code"])
     p.add_argument("--phases", default=None,
                     help="comma list, e.g. recon,fingerprint,rank,triage,hunt,validate,report")
     p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
@@ -441,7 +456,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         allowed = [t for t in DEFAULT_ALLOWED
                    if pf["burp"] == "on" or not t.startswith("mcp__burp")]
-        provider = _make_provider(args.provider, mcp_config=bundle, allowed_tools=allowed)
+        provider = _make_provider(args.provider, in_scope=in_scope,
+                                  mcp_config=bundle, allowed_tools=allowed)
         emb, store = Embedder(), Store()
         # Bug #3: recon must be able to enumerate a wildcard zone ("*.x.net") by
         # querying its apex ("x.net"). The strict hunt gate (scope_file) denies the
@@ -456,17 +472,22 @@ def main(argv: list[str] | None = None) -> int:
         query_fn = lambda text: rag_query(text, embedder=emb, store=store)
 
     out_base = Path(args.out_dir) if args.out_dir else TARGETS_DIR
-    apex = run(args.apex, in_scope=in_scope, base=out_base, provider=provider,
-               runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
-               model=args.model, phases=phases, tier=args.tier,
-               fingerprint_workers=args.fingerprint_workers)
-    print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
-          f"-> {apex.dir}")
-    notice = _pending_internal_notice(apex)
-    if notice:
-        print(notice)
-    print(f"STATUS: {json.dumps(compute_status(apex))}")
-    return 0
+    try:
+        apex = run(args.apex, in_scope=in_scope, base=out_base, provider=provider,
+                   runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
+                   model=args.model, phases=phases, tier=args.tier,
+                   fingerprint_workers=args.fingerprint_workers)
+        print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
+              f"-> {apex.dir}")
+        notice = _pending_internal_notice(apex)
+        if notice:
+            print(notice)
+        print(f"STATUS: {json.dumps(compute_status(apex))}")
+        return 0
+    finally:
+        _close = getattr(provider, "close", None)
+        if callable(_close):
+            _close()
 
 
 class _Empty:
