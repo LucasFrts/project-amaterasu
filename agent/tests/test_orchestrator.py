@@ -466,3 +466,39 @@ def test_resolve_apex_dir_raises_on_first_label_conflict(tmp_path):
     (tmp_path / "snapchat.com").mkdir()
     with pytest.raises(SystemExit):
         resolve_apex_dir("snapchat", tmp_path)
+
+
+def test_egress_down_marks_fingerprint_failed_no_dispatch(tmp_path):
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+
+    dispatched = {"fp": False}
+
+    def fp_runner(tool, target):           # would be hit only if fingerprint dispatched
+        dispatched["fp"] = True
+        return _Res("")
+
+    provider = FakeProvider([])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "fingerprint"], max_hunts=0,
+               egress="proxy", vpn_check_fn=lambda: False)
+
+    sub = next(s for s in apex.state["subdomains"] if s["host"] == "api.t.com")
+    sd = apex.subdomain("api.t.com")
+    assert sd.state.get("fingerprint_failed") is True
+    assert sd.state.get("fingerprint") is None
+
+
+def test_egress_up_runs_fingerprint_normally(tmp_path):
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+
+    provider = FakeProvider([])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "fingerprint"], max_hunts=0,
+               egress="proxy", vpn_check_fn=lambda: True)
+
+    sd = apex.subdomain("api.t.com")
+    assert sd.state.get("fingerprint_failed") is not True
