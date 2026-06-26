@@ -4,10 +4,13 @@ break a run."""
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
 from typing import Callable
+
+_log = logging.getLogger(__name__)
 
 _UNRESOLVED = re.compile(r"\$\{[^}]+\}")
 
@@ -63,6 +66,14 @@ class McpStdioSession:
         self._proc.stdin.write(json.dumps(msg) + "\n")
         self._proc.stdin.flush()
 
+    def close(self) -> None:
+        """Terminate the subprocess and wait for it to exit."""
+        try:
+            self._proc.terminate()
+            self._proc.wait(timeout=5)
+        except Exception:
+            pass
+
     def list_tools(self) -> list[dict]:
         return self._rpc("tools/list", {}).get("tools", [])
 
@@ -88,13 +99,13 @@ class McpBridge:
             argv = [cfg.get("command", "")] + list(cfg.get("args", []))
             resolved = [_resolve(t, self._env) for t in argv]
             if any(r is None for r in resolved) or not resolved[0]:
-                print(f"mcp_bridge: skipping '{name}' (unresolved env/command)")
+                _log.warning(f"mcp_bridge: skipping '{name}' (unresolved env/command)")
                 continue
             try:
                 session = self._spawn(resolved)
                 tools = session.list_tools()
             except Exception as exc:                  # spawn/list failed -> skip
-                print(f"mcp_bridge: skipping '{name}' ({exc})")
+                _log.warning(f"mcp_bridge: skipping '{name}' ({exc})")
                 continue
             self._sessions[name] = session
             for t in tools:
@@ -109,6 +120,13 @@ class McpBridge:
                                             {"type": "object", "properties": {}}),
                     },
                 })
+
+    def close(self) -> None:
+        """Close all active sessions and clear the sessions dict."""
+        for session in self._sessions.values():
+            if getattr(session, "close", None) is not None:
+                session.close()
+        self._sessions.clear()
 
     def schemas(self) -> list[dict]:
         return list(self._schemas)

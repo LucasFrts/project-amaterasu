@@ -1,4 +1,4 @@
-from amaterasu.agent.deepseek.mcp_bridge import McpBridge
+from amaterasu.agent.deepseek.mcp_bridge import McpBridge, _resolve
 
 
 class _FakeSession:
@@ -44,3 +44,25 @@ def test_call_dispatches_to_session():
 def test_call_unknown_returns_error_string():
     b = McpBridge(_registry(), env={}, spawn=lambda argv: _FakeSession(argv))
     assert b.call("mcp__nope__x", {}).startswith("ERROR")
+
+
+def test_spawn_failure_skips_server_not_fatal():
+    """A spawn failure on one server must not be fatal; healthy servers still bridged."""
+    def spawn(argv):
+        # Fail if argv contains "hackerone" (via server.py pattern)
+        if any("hackerone" in str(arg) or "server.py" in str(arg) for arg in argv):
+            raise ConnectionRefusedError("boom")
+        return _FakeSession(argv)
+
+    reg = {"mcpServers": {
+        "rag": {"command": "python3", "args": ["-m", "amaterasu.rag.mcp_server"]},
+        "hackerone": {"command": "python3", "args": ["amaterasu/dependencies/mcp/hackerone-mcp/server.py"]},
+    }}
+    b = McpBridge(reg, env={}, spawn=spawn)
+    assert b.has("mcp__rag__rag_search")        # healthy server bridged
+    assert not any("hackerone" in s["function"]["name"] for s in b.schemas())  # failed one skipped
+
+
+def test_resolve_default_substitution():
+    """${X:-fallback} should use fallback when X is not in env."""
+    assert _resolve("${X:-fallback}", {}) == "fallback"
