@@ -44,12 +44,12 @@ def extract_json(text: str):
 
 def run_agent(role: str, body: str, in_scope: list[str], *, provider,
               model: str = DEFAULT_MODEL, max_turns: int = 40,
-              timeout: int = HUNT_TIMEOUT, vuln_class=None) -> dict:
+              timeout: int = HUNT_TIMEOUT, vuln_class=None, thinking=None) -> dict:
     # Inject the specialized persona + matching A2 skill so the agent hunts with
     # its full role context, not just a one-word label.
     context = build_context(role, vuln_class)
     prompt = ((context + "\n\n") if context else "") + \
         build_roe(in_scope) + "\n# ROLE: " + role + "\n" + body
     text = provider.complete(prompt, model=model, max_turns=max_turns,
-                             timeout=timeout, tools_on=False)
+                             timeout=timeout, tools_on=False, thinking=thinking)
     return {"role": role, "raw": text, "data": extract_json(text)}

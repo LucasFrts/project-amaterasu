@@ -8,7 +8,7 @@ from typing import Protocol
 
 class LLMProvider(Protocol):
     def complete(self, prompt: str, *, model: str, max_turns: int,
-                 timeout: int, tools_on: bool) -> str: ...
+                 timeout: int, tools_on: bool, thinking=None) -> str: ...
 
 
 # Usage/auth notices claude -p may emit instead of doing work. They must never be
@@ -55,7 +55,8 @@ class ClaudeCodeProvider:
             self.event_log.emit("limit_hit", detail={"marker": marker})
 
     def complete(self, prompt: str, *, model: str = "claude-sonnet-4-6",
-                 max_turns: int = 40, timeout: int = 600, tools_on: bool = False) -> str:
+                 max_turns: int = 40, timeout: int = 600, tools_on: bool = False,
+                 thinking=None) -> str:   # claude has no thinking flag — ignored
         cmd = ["claude", "-p", prompt,
                "--permission-mode", "bypassPermissions",
                "--max-turns", str(max_turns), "--model", model,
@@ -100,7 +101,8 @@ class FakeProvider:
         self.calls: list[str] = []
         self.models: list[str] = []
 
-    def complete(self, prompt: str, *, model="", max_turns=0, timeout=0, tools_on=False) -> str:
+    def complete(self, prompt: str, *, model="", max_turns=0, timeout=0,
+                 tools_on=False, thinking=None) -> str:
         self.calls.append(prompt)
         self.models.append(model)
         if self._responses:
