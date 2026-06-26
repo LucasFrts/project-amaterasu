@@ -55,12 +55,14 @@ python3 -m amaterasu.rag.build ingest              # rebuild vector index
 python3 -m amaterasu.arsenal.runner list           # curated tool catalog
 python3 -m amaterasu.arsenal.runner doctor         # container + tool health
 
-# egress (host runs NO VPN — egress layer is the only IP cover; see docs/egress-bringup.md)
-python3 -m amaterasu.arsenal.egress.build_pool        # refresh VPNGate pool + haproxy.cfg
-docker compose -f arsenal/docker/docker-compose.yml up -d
+# egress (REQUIRED before hunting — host runs NO VPN; egress layer is the only IP
+# cover. Needs .env PROTONVPN_WIREGUARD_PRIVATE_KEY for the direct tier. Full
+# prereqs + leak test: docs/egress-bringup.md)
+./arsenal/docker/egress-up.sh                         # refresh VPNGate pool + bring up mesh (wired to repo-root .env)
 python3 -m amaterasu.arsenal.runner run httpx --target https://x --egress proxy   # rotated recon
-python3 -m amaterasu.arsenal.runner run sqlmap --target https://x --egress direct # trusted PoC
+python3 -m amaterasu.arsenal.runner run sqlmap --target https://x --egress direct # trusted PoC (needs Proton key)
 # --egress off = BARE real IP (debug only; refuses a real target without --i-know-this-leaks)
+# POOL_SIZE in arsenal/egress/config.py MUST equal the egress-N service count in docker-compose.yml
 
 # plugin install (run from inside repo; assembles layout, prints /plugin commands)
 ./install.sh [--dry-run]                           # python3 -m amaterasu.plugin.assemble

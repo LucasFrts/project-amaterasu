@@ -45,6 +45,23 @@ Inspect the external tool inventory used by this plugin.
 - **OSINT** — maigret, pywhat, sublert
 - **Misc** — gf, qsreplace, anew, interactsh-client
 
+## REQUIRED: egress/VPN layer before running any tool
+
+The host runs **no VPN**. Every arsenal tool routes through the containerized
+egress layer, which is the only thing hiding the real IP. Set this up before
+hunting (full prereqs + leak test in `docs/egress-bringup.md`):
+
+- `.env` (repo root) with `PROTONVPN_WIREGUARD_PRIVATE_KEY` (~44-char WireGuard
+  key) — powers `--egress direct` (trusted PoC) + the raw-SYN scanner. Optional:
+  omit it and only the `proxy` tier works (fail-closed, never a bare-IP leak).
+- Bring up the mesh with `./arsenal/docker/egress-up.sh` (NOT a bare
+  `docker compose up` — it wires the repo-root `.env` and refreshes the relay pool).
+- Run the leak test (`docs/egress-bringup.md` §4) before every engagement; the
+  bypass check MUST fail-closed.
+
+Egress tiers per run: `--egress proxy` (rotated VPNGate, recon), `--egress direct`
+(ProtonVPN, trusted PoC), `--egress off` (bare real IP — debug only, confirm-gated).
+
 ## Sourcing the helper
 
 Other scripts source `external_arsenal.sh` to gate optional code paths:
