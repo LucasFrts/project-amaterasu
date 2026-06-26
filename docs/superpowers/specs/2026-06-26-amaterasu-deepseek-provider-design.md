@@ -55,7 +55,7 @@ New package `agent/deepseek/` (sibling of `agent/mcp/`):
 |---|---|
 | `provider.py` (`DeepSeekProvider`) | Implements `LLMProvider.complete()`. Holds the OpenAI client (`base_url=https://api.deepseek.com`, key from `DEEPSEEK_API_KEY`). Maps errors to empty-result. Delegates the loop to `agent_loop`. |
 | `agent_loop.py` | The think→tool→observe→repeat loop (~200 lines). Honors `max_turns` and `timeout`. Terminates on a final fenced ```json``` block (same contract `dispatch.extract_json` already parses). Carries `reasoning_content` across tool-call turns (required by DeepSeek thinking mode). |
-| `mcp_bridge.py` | Generic MCP client. Spawns servers from `amaterasu-mcp.json` (stdio + SSE), lists their tools, converts each to a DeepSeek function-call schema namespaced `mcp__<server>__<tool>`. Skips any server whose command/env is missing (e.g. `BURP_MCP_JAR` unset) and logs a degraded notice rather than failing the run. |
+| `mcp_bridge.py` | Generic MCP client. Spawns servers from `amaterasu-mcp.json` over **stdio** (all four — rag/hackerone via python3, burp via `java -jar`, caido via npx; burp's `--sse-url` is the jar's own upstream to Burp, not our transport), lists their tools, converts each to a DeepSeek function-call schema namespaced `mcp__<server>__<tool>`. Skips any server whose command/env is missing (e.g. `BURP_MCP_JAR` unset) and logs a degraded notice rather than failing the run. |
 | `tools.py` | The scope-gated `shell` tool (curl / python3 / jq) and browser-use runner. **Every** tool call routes through `scope_gate` before exec — fail-closed. Dispatches `mcp__*` calls to `mcp_bridge`. |
 
 `ClaudeCodeProvider` is untouched. `provider.py:DEFAULT_ALLOWED` and the `tools_on`
@@ -203,8 +203,9 @@ per-call `timeout` remains the wall-clock bound the loop enforces.
 
 ## 10. Open questions / future work
 
-- Burp/Caido MCP require their own env (`BURP_MCP_JAR`, npx). v1 degrades gracefully
-  when absent; a preflight notice (see memory `project_burp_mcp_jar_env`) is a separate
-  follow-up.
+- All four MCP servers (rag/hackerone/burp/caido) are stdio-bridged in v1 — full
+  parity. Burp/Caido need their own env (`BURP_MCP_JAR`, npx); v1 degrades gracefully
+  when absent. A clearer preflight notice for the unset-jar case (see memory
+  `project_burp_mcp_jar_env`) is a separate follow-up.
 - Streaming + a live token-cost meter in the dashboard — future.
 - Optional `user_id` isolation if we run concurrent engagements under one account.

@@ -298,7 +298,7 @@ git commit -m "feat(amaterasu): scope-gated tool executor for DeepSeek loop"
 
 **Interfaces:**
 - Consumes: the server registry dict shape from `agent/mcp/amaterasu-mcp.json` (`{"mcpServers": {name: {"command","args"}}}`).
-- Produces: `McpBridge(registry: dict, *, env=None, spawn=None)` with `.schemas() -> list[dict]` (function-call schemas, names namespaced `mcp__<server>__<tool>`), `.has(name: str) -> bool`, `.call(name: str, args: dict) -> str`. A server whose `command`/env is unresolved (e.g. `${BURP_MCP_JAR}` unset, or a non-stdio SSE server) is **skipped** with a logged notice, never raising. `spawn` is an injectable factory `Callable[[list[str]], McpSession]`; a real session speaks newline-delimited JSON-RPC over stdio.
+- Produces: `McpBridge(registry: dict, *, env=None, spawn=None)` with `.schemas() -> list[dict]` (function-call schemas, names namespaced `mcp__<server>__<tool>`), `.has(name: str) -> bool`, `.call(name: str, args: dict) -> str`. **All four registry servers are stdio-launched** (`rag`=python3, `hackerone`=python3, `burp`=java -jar, `caido`=npx) — burp's `--sse-url` is the jar's *own* upstream to Burp, not our transport, so one stdio client covers everything (full MCP parity). A server whose `command`/env is unresolved (e.g. `${BURP_MCP_JAR}` unset) is **skipped** with a logged notice, never raising. `spawn` is an injectable factory `Callable[[list[str]], McpSession]`; a real session speaks newline-delimited JSON-RPC over stdio.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1132,10 +1132,8 @@ git add -A && git commit -m "test(amaterasu): confirm DeepSeek provider wiring, 
 - **Contexts** (triage signal / blackboard / intel): preserved — assembled upstream, passed as `body`.
 - **Tool use:** `shell` + MCP tools as function-calls (Tasks 2, 4).
 - **RAG:** `mcp__rag__rag_search` via the stdio bridge (Task 3).
-- **MCPs:** rag / hackerone / caido (stdio) bridged. **Burp (SSE + `${BURP_MCP_JAR}`) is the one v1 gap** — graceful-skipped, follow-up per spec §10.
+- **MCPs:** all four (rag / hackerone / **burp** / caido) are stdio-launched and bridged — **full parity in v1**. Burp is included whenever `BURP_MCP_JAR` resolves; only an unset jar env triggers the graceful skip.
 - **Prompt caching:** stable prefix ordering in `run_agent` (persona+skill+ROE first, variable body last) makes DeepSeek prefix-cache hits free.
-
-**Known v1 narrowing (flag to user):** §3 said "full MCP parity". Task 3 bridges **stdio** servers (rag, hackerone, caido). Burp's **SSE** transport + `${BURP_MCP_JAR}` is graceful-skipped (logged), matching today's common state where the jar is unset. SSE bridging is a follow-up — see spec §10 open questions.
 
 **Placeholder scan:** none — every code/test step is complete.
 
