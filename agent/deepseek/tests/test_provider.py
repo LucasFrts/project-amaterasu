@@ -121,6 +121,23 @@ def test_explicit_provider_close_closes_bridge():
     assert close_calls == [True], "provider.close() must close the bridge"
 
 
+def test_provider_uses_injected_shell_exec_for_shell_tool():
+    """An in-scope shell tool call routes to the provider's injected shell_exec,
+    not the host default — proves the docker sandbox wiring is reachable."""
+    ran = []
+    # Turn 1: assistant issues an in-scope shell tool call. Turn 2: final json.
+    client = _FakeClient([
+        _Msg(tool_calls=[_TC("c1", "shell",
+                             '{"command": "curl https://api.t.com/x"}')]),
+        _Msg(content='```json\n{"ok": true}\n```'),
+    ])
+    p = DeepSeekProvider(["api.t.com"], client=client,
+                         shell_exec=lambda c: ran.append(c) or "INJECTED")
+    out = p.complete("hunt", model="deepseek-v4-pro", max_turns=5, timeout=30)
+    assert ran == ["curl https://api.t.com/x"]
+    assert '"ok": true' in out
+
+
 def test_sequential_complete_calls_reuse_bridge(tmp_path):
     """Two sequential complete() calls both succeed without closing bridge between them."""
     close_calls = []

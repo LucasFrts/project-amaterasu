@@ -8,6 +8,7 @@ import time
 
 from amaterasu.agent.deepseek.agent_loop import run_loop
 from amaterasu.agent.deepseek.mcp_bridge import McpBridge
+from amaterasu.agent.deepseek.sandbox import docker_shell_exec
 from amaterasu.agent.deepseek.tools import ToolExecutor
 from amaterasu.agent.scope_gate import ScopeGate
 
@@ -26,7 +27,7 @@ def _build_client():
 
 class DeepSeekProvider:
     def __init__(self, in_scope, *, mcp_config=None, allowed_tools=None,
-                 event_log=None, client=None):
+                 event_log=None, client=None, shell_exec=None):
         self._gate = ScopeGate(list(in_scope))
         self._event_log = event_log
         self._client = client
@@ -38,8 +39,12 @@ class DeepSeekProvider:
                 self._bridge = McpBridge(registry)
             except Exception as exc:
                 print(f"deepseek: MCP bridge unavailable ({exc})")
+        # Production default: run model-authored shell commands inside the arsenal
+        # container (host-FS isolation). Tests inject a fake shell_exec; the host
+        # default is never reached offline. Network egress stays gated in tools.py.
         self._executor = ToolExecutor(self._gate, mcp_bridge=self._bridge,
-                                      allowed=allowed_tools)
+                                      allowed=allowed_tools,
+                                      shell_exec=shell_exec or docker_shell_exec())
 
     def _emit_limit(self, marker: str) -> None:
         if self._event_log is not None:

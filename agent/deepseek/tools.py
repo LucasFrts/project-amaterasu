@@ -2,10 +2,27 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from typing import Callable
 
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
+
+# A bare hostname (has a dot + TLD) or a dotted IPv4 — catches `curl evil.com`
+# and `nc 10.0.0.1` that carry no scheme and so escape scope_audit's URL regex.
+_BARE_HOST_RE = re.compile(r"\b(?:(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}|(?:\d{1,3}\.){3}\d{1,3})\b")
+
+
+def shell_scope_violations(command: str, gate) -> list[str]:
+    """Fail-closed host check for a shell command. Returns the out-of-scope hosts
+    it would touch — scheme'd URLs, Host: headers (via scope_audit) AND bare
+    domains/IPs. Any out-of-scope host -> the command is denied before exec."""
+    bad = list(scope_audit(command, gate))            # scheme'd + Host: header hosts
+    for tok in _BARE_HOST_RE.findall(command or ""):
+        host = tok.strip().lower()
+        if host and not gate.allows("https://" + host) and host not in bad:
+            bad.append(host)
+    return bad
 
 _SHELL_SCHEMA = {
     "type": "function",
@@ -60,9 +77,9 @@ class ToolExecutor:
     def execute(self, name: str, args: dict) -> str:
         if name == "shell":
             command = str(args.get("command", ""))
-            denial = self._deny(command)
-            if denial:
-                return denial
+            bad = shell_scope_violations(command, self._gate)
+            if bad:
+                return "DENIED: out-of-scope host(s): " + ", ".join(bad)
             return self._shell_exec(command)
         if self._mcp is not None and self._mcp.has(name):
             denial = self._deny(json.dumps(args))

