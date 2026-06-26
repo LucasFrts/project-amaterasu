@@ -1,0 +1,29 @@
+"""Constants for the containerized egress layer (VPNGate pool + ProtonVPN +
+HAProxy). Imported by the fetcher, haproxy generator, runner wrapper, and the
+orchestrator healthcheck."""
+from __future__ import annotations
+
+from pathlib import Path
+
+EGRESS_MODES = ("proxy", "direct", "off")
+
+# VPNGate pool
+VPNGATE_CSV_URL = "https://www.vpngate.net/api/iphone/"
+POOL_SIZE = 5                                   # gluetun egress containers in the pool
+COUNTRY_ALLOWLIST = ("US", "NL", "JP", "CA", "GB")
+MIN_SCORE = 1_000_000                            # VPNGate "Score" column floor
+MIN_UPTIME_MS = 3_600_000                        # 1h uptime floor
+
+# HAProxy front of the pool (one local endpoint, round-robin)
+HAPROXY_HOST = "haproxy"
+HAPROXY_PORT = 8888
+PROXY_URL = f"http://{HAPROXY_HOST}:{HAPROXY_PORT}"
+
+# Trusted tier + forward-looking raw-SYN scanner share the ProtonVPN container
+SCAN_CONTAINER = "amaterasu-arsenal-scan"
+PROTON_CONTAINER = "amaterasu-proton-egress"
+
+# Generated artifacts (gitignored): .ovpn pool + rendered haproxy.cfg
+EGRESS_DIR = Path(__file__).resolve().parent.parent / "docker" / "egress"
+OVPN_POOL_DIR = EGRESS_DIR / "ovpn"
+HAPROXY_CFG = EGRESS_DIR / "haproxy.cfg"
