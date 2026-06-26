@@ -53,5 +53,7 @@ def test_provider_custom_allowed_tools_drop_burp(monkeypatch, tmp_path):
 
 
 def test_bundle_json_declares_four_servers():
-    data = json.loads(Path("amaterasu/agent/mcp/amaterasu-mcp.json").read_text())
+    # repo-relative, not cwd-relative: agent/tests/ -> agent -> mcp/amaterasu-mcp.json
+    bundle = Path(__file__).resolve().parents[1] / "mcp" / "amaterasu-mcp.json"
+    data = json.loads(bundle.read_text())
     assert set(data["mcpServers"]) == {"rag", "hackerone", "burp", "caido"}

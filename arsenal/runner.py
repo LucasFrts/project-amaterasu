@@ -8,7 +8,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 
-from amaterasu.arsenal.config import CONTAINER, SCOPE_CHECKER
+from amaterasu.arsenal.config import COMPOSE_FILE, CONTAINER, SCOPE_CHECKER
 from amaterasu.arsenal.registry import index_by_name, load_registry
 
 
@@ -137,7 +137,7 @@ def ensure_container() -> bool:
     """Bring the amaterasu-arsenal container up (via the A3 compose) if down."""
     if _container_running():
         return True
-    compose = "amaterasu/arsenal/docker/docker-compose.yml"
+    compose = str(COMPOSE_FILE)
     subprocess.run(["docker", "compose", "-f", compose, "up", "-d"],
                    capture_output=True, text=True)
     return _container_running()

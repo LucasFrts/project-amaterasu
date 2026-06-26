@@ -18,24 +18,35 @@ Runs two ways from the same asset set:
 
 This repo is the Python package `amaterasu`. Every module is imported as
 `amaterasu.<sub>` (e.g. `amaterasu.agent.orchestrator`, `amaterasu.rag.build`).
-**You must run all `python3 -m amaterasu.…` commands and pytest from the PARENT
-directory of this repo**, not from inside it. The repo dir itself is the package;
-its parent is the import root. `install.sh` reflects this (`REPO_ROOT` = parent,
-`PLUGIN_DIR` = `REPO_ROOT/amaterasu`).
+The repo dir itself is the package; its **parent** is the import root, so the
+checkout directory must be named `amaterasu` (clone with
+`git clone <url> amaterasu` if needed). The parent is resolved **relatively** —
+never via a hardcoded path — so a clone works anywhere:
+
+- **pytest** runs from INSIDE this repo (`cd amaterasu && python3 -m pytest agent/tests`).
+  `conftest.py` at the repo root puts the parent on `sys.path` automatically — no
+  `PYTHONPATH` prefix needed. (You may still run from the parent: `python3 -m pytest amaterasu/agent/tests`.)
+- **`python3 -m amaterasu.…` runtime commands** still run from the PARENT dir (the
+  import root). `install.sh` reflects this (`REPO_ROOT` = parent, `PLUGIN_DIR` =
+  `REPO_ROOT/amaterasu`).
+
+Secrets/config live in a gitignored `.env` at the repo root (copy `.env.example`).
+`DEEPSEEK_API_KEY` is read from there automatically — do not export it in your shell
+profile.
 
 ## Commands
 
 ```bash
-# from the PARENT dir of this repo (import root):
-python3 -m pytest amaterasu/agent/tests          # agent spine tests
-python3 -m pytest amaterasu/{agent,arsenal,rag,plugin}/tests   # full suite
-python3 -m pytest amaterasu/agent/tests/test_consult.py -k consult_budget  # single test
+# tests — from INSIDE the repo (conftest.py roots imports; no PYTHONPATH):
+python3 -m pytest agent/tests                    # agent spine tests
+python3 -m pytest {agent,arsenal,rag,plugin}/tests   # full suite
+python3 -m pytest agent/tests/test_consult.py -k consult_budget  # single test
 
-# autonomous hunt
+# autonomous hunt — from the PARENT dir (import root):
 python3 -m amaterasu.agent.orchestrator <apex> --scope <program-dir> \
     [--phases recon,rank,analyst] [--burp auto|require|off] [--mock] [--model X]
-# Provider: DeepSeek is the default (cheap). Set the key first:
-#   export DEEPSEEK_API_KEY=sk-...
+# Provider: DeepSeek is the default (cheap). Put the key in .env (gitignored):
+#   cp .env.example .env   # then edit DEEPSEEK_API_KEY=sk-...
 # Force the old claude path with --provider claude-code.
 
 # RAG / arsenal

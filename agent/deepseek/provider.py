@@ -22,6 +22,9 @@ class LimitHit(Exception):
 
 def _build_client():
     from openai import OpenAI
+
+    from amaterasu.agent.config import load_env
+    load_env()                          # pull DEEPSEEK_API_KEY from repo-root .env
     return OpenAI(api_key=os.environ.get("DEEPSEEK_API_KEY"), base_url=_BASE_URL)
 
 

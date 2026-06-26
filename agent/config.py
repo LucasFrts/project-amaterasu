@@ -2,11 +2,36 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 
 # All package paths resolve relative to this file (cwd-independent) and stay
 # inside amaterasu/ — never reach into sibling checkouts that can move/disappear.
 _PKG = Path(__file__).resolve().parent.parent          # amaterasu/
+
+ENV_FILE = _PKG / ".env"
+
+
+def load_env(path: Path = ENV_FILE) -> None:
+    """Load `KEY=VALUE` lines from the repo-root `.env` into os.environ without
+    overriding already-set vars. Zero-dependency (no python-dotenv); blank lines
+    and `#` comments ignored, surrounding quotes stripped. Missing file is a
+    no-op. Keeps secrets (DEEPSEEK_API_KEY) out of the shell profile and git."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        val = val.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = val
 
 TARGETS_DIR = _PKG / "targets"
 # Specialized agent personas (role .md) + A2 hunting skills, injected into the

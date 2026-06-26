@@ -1,3 +1,6 @@
+# Secrets / local env (copy .env.example -> .env)
+.env
+
 # Node
 node_modules/
 package-lock.json
@@ -5,6 +8,9 @@ package-lock.json
 # Python
 __pycache__/
 *.pyc
+*.egg-info/
+build/
+dist/
 .venv/
 venv/
 .pytest_cache/

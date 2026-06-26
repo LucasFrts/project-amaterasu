@@ -120,7 +120,8 @@ def assemble(root: Path, *, link: bool = True) -> dict:
 
 
 def main() -> None:
-    counts = assemble(Path("amaterasu"))
+    # repo root (the amaterasu/ package dir): plugin/assemble.py -> plugin -> amaterasu
+    counts = assemble(Path(__file__).resolve().parent.parent)
     print(f"Assembled plugin: {counts['skills']} skills, {counts['agents']} agents, "
           f"{counts['commands']} commands -> amaterasu/{{skills,agents,commands}}/")
 

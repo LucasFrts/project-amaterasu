@@ -15,5 +15,8 @@ services:
       - NET_RAW       # masscan / naabu SYN scan
       - NET_ADMIN     # interface manipulation
     volumes:
-      - ${BUG_BOUNTY_DIR:-/home/lucas/projects/bug-bounty}:/workspace
+      # Mount the amaterasu repo root (this file lives in arsenal/docker/, so
+      # ../.. is the repo root) — relative, so it works for any clone. Override
+      # with AMATERASU_DIR to mount a different workspace.
+      - ${AMATERASU_DIR:-../..}:/workspace
     command: sleep infinity

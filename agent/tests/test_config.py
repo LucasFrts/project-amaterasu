@@ -1,4 +1,29 @@
+import os
+
 from amaterasu.agent import config
+
+
+def test_load_env_populates_without_overriding(tmp_path, monkeypatch):
+    env = tmp_path / ".env"
+    env.write_text("# comment\n\nDEEPSEEK_API_KEY=sk-from-file\n"
+                   'export QUOTED="val with space"\n')
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("QUOTED", raising=False)
+    config.load_env(env)
+    assert os.environ["DEEPSEEK_API_KEY"] == "sk-from-file"
+    assert os.environ["QUOTED"] == "val with space"          # quotes + export stripped
+
+
+def test_load_env_does_not_override_existing(tmp_path, monkeypatch):
+    env = tmp_path / ".env"
+    env.write_text("DEEPSEEK_API_KEY=sk-from-file\n")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-already-set")
+    config.load_env(env)
+    assert os.environ["DEEPSEEK_API_KEY"] == "sk-already-set"  # env wins over .env
+
+
+def test_load_env_missing_file_is_noop(tmp_path):
+    config.load_env(tmp_path / "nope.env")                     # must not raise
 
 
 def test_phases_include_fingerprint_and_triage():

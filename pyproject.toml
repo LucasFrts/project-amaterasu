@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "amaterasu"
+version = "0.1.0"
+description = "Impact-first bug-bounty hunting agent — recon to report, autonomous or interactive."
+requires-python = ">=3.10"
+dynamic = ["dependencies"]
+
+[project.scripts]
+amaterasu = "amaterasu.agent.orchestrator:main"
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
+# This repo IS the `amaterasu` package (repo dir == package dir), so map the
+# package onto "." and enumerate the importable subpackages explicitly (find/
+# auto-discovery can't express repo==package). `pip install -e .` then makes
+# `import amaterasu.<sub>` work from ANY cwd — no parent-on-sys.path, no
+# PYTHONPATH. Tests still run without install via conftest.py.
+[tool.setuptools]
+package-dir = { "amaterasu" = "." }
+packages = [
+    "amaterasu",
+    "amaterasu.agent",
+    "amaterasu.agent.deepseek",
+    "amaterasu.arsenal",
+    "amaterasu.rag",
+    "amaterasu.plugin",
+    "amaterasu.dashboard",
+    "amaterasu.dashboard.backend",
+    "amaterasu.tools",
+    "amaterasu.tools.bbd_scraper",
+    "amaterasu.tools.watchstack_scraper",
+]
