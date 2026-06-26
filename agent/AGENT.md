@@ -10,6 +10,14 @@ agents that communicate through a two-level file blackboard.
 
 Phases: scope → recon → rank → analyst → hunt → validate → report.
 
+**First run on a new target: do NOT pass `--tier all`.** `--tier` (default
+`core`) controls how much the `fingerprint` phase chews on. `core` = explicit
+scope assets only. `all`/`internal` pulls in every wildcard-zone host
+subfinder found (can be hundreds-to-thousands) and fingerprints all of them in
+one shot — slow and token-heavy. Run `core` first, look at the surface, then
+widen with `--tier internal`/`all` only if you deliberately want the full
+sweep.
+
 - **Deterministic (code):** scope gate, recon (A3 runner), rank (impact-first),
   analyst (C `query` → intel, zero LLM tokens), scope-audit, blackboard.
 - **LLM (claude -p via the provider):** hunt, validate, report.

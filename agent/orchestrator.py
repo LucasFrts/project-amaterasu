@@ -99,6 +99,28 @@ def _url_host(url: str) -> str:
     return parts[2] if len(parts) > 2 else ""
 
 
+def resolve_apex_dir(apex_host: str, base: Path = TARGETS_DIR) -> str:
+    """Map `apex_host` onto an existing target dir name, or pass it through
+    if it's a genuinely new apex. Prevents the orchestrator from silently
+    creating a duplicate sibling dir (e.g. `snapchat` next to `snapchat.com`)
+    when the caller doesn't type the exact existing dir name."""
+    if not Path(base).is_dir():
+        return apex_host
+    existing = [p.name for p in Path(base).iterdir() if p.is_dir()]
+    for name in existing:
+        if name.lower() == apex_host.lower():
+            return name
+    label = apex_host.split(".")[0].lower()
+    conflicts = [name for name in existing if name.split(".")[0].lower() == label
+                 and name.lower() != apex_host.lower()]
+    if conflicts:
+        raise SystemExit(
+            f"apex '{apex_host}' looks like a duplicate of existing target "
+            f"{conflicts!r} — use the exact existing dir name under "
+            f"{base} instead of creating a new one.")
+    return apex_host
+
+
 def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = None,
         base: Path = TARGETS_DIR, provider, runner_fn, query_fn,
         seed_surface: list[dict] | None = None, model: str | None = None,
@@ -110,6 +132,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     def pick(phase, **kw):
         return model if model else model_for(phase, **kw)
     gate = ScopeGate(in_scope, out_scope or [])
+    apex_host = resolve_apex_dir(apex_host, base)
     apex = Apex(Path(base) / apex_host)
     apex.state["scope"] = {"in": in_scope, "out": out_scope or []}
 

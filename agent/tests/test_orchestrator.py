@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from amaterasu.agent.config import MODEL_CHEAP, MODEL_MID
 from amaterasu.agent.orchestrator import run
 from amaterasu.agent.provider import FakeProvider
@@ -446,3 +448,21 @@ def test_find_last_active_apex_none_when_all_done(tmp_path):
     _make_done_apex(tmp_path, "done1.com")
     _make_done_apex(tmp_path, "done2.com")
     assert find_last_active_apex(tmp_path) is None
+
+
+def test_resolve_apex_dir_passthrough_when_no_match(tmp_path):
+    from amaterasu.agent.orchestrator import resolve_apex_dir
+    assert resolve_apex_dir("newapex.com", tmp_path) == "newapex.com"
+
+
+def test_resolve_apex_dir_reuses_exact_case_insensitive_match(tmp_path):
+    from amaterasu.agent.orchestrator import resolve_apex_dir
+    (tmp_path / "Snapchat.com").mkdir()
+    assert resolve_apex_dir("snapchat.com", tmp_path) == "Snapchat.com"
+
+
+def test_resolve_apex_dir_raises_on_first_label_conflict(tmp_path):
+    from amaterasu.agent.orchestrator import resolve_apex_dir
+    (tmp_path / "snapchat.com").mkdir()
+    with pytest.raises(SystemExit):
+        resolve_apex_dir("snapchat", tmp_path)
