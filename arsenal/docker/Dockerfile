@@ -14,3 +14,12 @@ RUN if [ "$WITH_METASPLOIT" = "true" ]; then \
       && apt-get install -y --no-install-recommends metasploit-framework \
       && rm -rf /var/lib/apt/lists/*; \
     fi
+
+# iptables — required by arsenal-firewall.sh (entrypoint). The host runs no VPN,
+# so the default-DROP egress seal is the only thing stopping a proxy-ignoring
+# tool from leaking the real IP. Without iptables the entrypoint exits 127 and
+# the container never starts. Placed last so it never invalidates the expensive
+# metasploit layer's build cache.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends iptables \
+ && rm -rf /var/lib/apt/lists/*

@@ -9,7 +9,11 @@ EGRESS_MODES = ("proxy", "direct", "off")
 
 # VPNGate pool
 VPNGATE_CSV_URL = "https://www.vpngate.net/api/iphone/"
-POOL_SIZE = 5                                   # gluetun egress containers in the pool
+POOL_SIZE = 3                                   # gluetun egress containers in the pool.
+# MUST equal the number of egress-N services in arsenal/docker/docker-compose.yml
+# (and the relay-N.ovpn files it mounts). build_pool renders one haproxy backend
+# per relay; a backend pointing at an egress-N service the compose doesn't define
+# makes haproxy fail to resolve it and crash-loop. Grow both together.
 COUNTRY_ALLOWLIST = ("US", "NL", "JP", "CA", "GB")
 MIN_SCORE = 1_000_000                            # VPNGate "Score" column floor
 MIN_UPTIME_MS = 3_600_000                        # 1h uptime floor
