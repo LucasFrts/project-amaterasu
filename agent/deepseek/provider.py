@@ -1,0 +1,96 @@
+"""DeepSeek provider: OpenAI-compatible client + the homegrown agentic loop.
+Maps any API limit/auth/timeout failure to empty-result (never leaks to a report)."""
+from __future__ import annotations
+
+import json
+import os
+import time
+
+from amaterasu.agent.deepseek.agent_loop import run_loop
+from amaterasu.agent.deepseek.mcp_bridge import McpBridge
+from amaterasu.agent.deepseek.tools import ToolExecutor
+from amaterasu.agent.dispatch import build_roe
+from amaterasu.agent.scope_gate import ScopeGate
+
+_BASE_URL = "https://api.deepseek.com"
+_MAX_RETRIES = 3
+
+
+class LimitHit(Exception):
+    """Terminal API condition (balance/auth/rate) — collapse to empty-result."""
+
+
+def _build_client():
+    from openai import OpenAI
+    return OpenAI(api_key=os.environ.get("DEEPSEEK_API_KEY"), base_url=_BASE_URL)
+
+
+class DeepSeekProvider:
+    def __init__(self, in_scope, *, mcp_config=None, allowed_tools=None,
+                 event_log=None, client=None):
+        self._gate = ScopeGate(list(in_scope))
+        self._event_log = event_log
+        self._client = client
+        self._bridge = None
+        if mcp_config is not None:
+            try:
+                registry = json.loads(open(mcp_config).read())
+                self._bridge = McpBridge(registry)
+            except Exception as exc:
+                print(f"deepseek: MCP bridge unavailable ({exc})")
+        self._executor = ToolExecutor(self._gate, mcp_bridge=self._bridge,
+                                      allowed=allowed_tools)
+
+    def _emit_limit(self, marker: str) -> None:
+        if self._event_log is not None:
+            self._event_log.emit("limit_hit", detail={"marker": marker})
+
+    def _client_or_build(self):
+        if self._client is None:
+            self._client = _build_client()
+        return self._client
+
+    def _make_create_fn(self, model: str, tools: list[dict], thinking):
+        enabled, effort = thinking if thinking else (False, "")
+        client = self._client_or_build()
+
+        def create_fn(messages):
+            kwargs = dict(model=model, messages=messages, tools=tools,
+                          extra_body={"thinking":
+                                      {"type": "enabled" if enabled else "disabled"}})
+            if enabled:
+                kwargs["reasoning_effort"] = effort
+            for attempt in range(_MAX_RETRIES):
+                try:
+                    resp = client.chat.completions.create(**kwargs)
+                    return resp.choices[0].message
+                except LimitHit:
+                    raise
+                except Exception as exc:               # map openai errors
+                    status = getattr(exc, "status_code", None)
+                    if status == 429 and attempt < _MAX_RETRIES - 1:
+                        time.sleep(2 ** attempt)
+                        continue
+                    raise LimitHit(str(exc))
+        return create_fn
+
+    def close(self) -> None:
+        """Close the MCP bridge if one was created, terminating spawned subprocesses."""
+        bridge = getattr(self, "_bridge", None)
+        if bridge is not None:
+            bridge.close()
+
+    def complete(self, prompt: str, *, model: str, max_turns: int = 40,
+                 timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
+        tools = self._executor.schemas()
+        create_fn = self._make_create_fn(model, tools, thinking)
+        messages = [{"role": "user", "content": prompt}]
+        try:
+            try:
+                return run_loop(create_fn, self._executor, messages,
+                                max_turns=max_turns, timeout=timeout)
+            except LimitHit as exc:
+                self._emit_limit(str(exc))
+                return ""
+        finally:
+            self.close()
