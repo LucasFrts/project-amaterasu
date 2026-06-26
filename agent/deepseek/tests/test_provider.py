@@ -77,8 +77,8 @@ def test_api_limit_returns_empty_and_emits_limit_hit(tmp_path):
     assert rec["type"] == "limit_hit"
 
 
-def test_bridge_close_called_after_complete():
-    """close() is invoked in the finally block of complete(), even on success."""
+def test_bridge_not_closed_by_complete():
+    """complete() does NOT close the bridge (provider reuse across phases)."""
     close_calls = []
 
     class _FakeBridge:
@@ -95,11 +95,11 @@ def test_bridge_close_called_after_complete():
     p._executor._mcp = p._bridge
 
     p.complete("test", model="deepseek-v4-pro", max_turns=2, timeout=30)
-    assert close_calls == [True], "bridge.close() must be called exactly once after complete()"
+    assert close_calls == [], "bridge.close() must NOT be called by complete()"
 
 
-def test_bridge_close_called_on_limit_hit(tmp_path):
-    """close() is also invoked when complete() returns '' due to LimitHit."""
+def test_explicit_provider_close_closes_bridge():
+    """Calling provider.close() explicitly closes the bridge."""
     close_calls = []
 
     class _FakeBridge:
@@ -109,15 +109,48 @@ def test_bridge_close_called_on_limit_hit(tmp_path):
         def schemas(self):
             return []
 
-    class _BoomClient(_FakeClient):
-        def create(self, **kwargs):
-            raise LimitHit("out of balance")
-
-    log = EventLog(tmp_path)
-    p = DeepSeekProvider(["api.t.com"], client=_BoomClient([]), event_log=log)
+    client = _FakeClient([_Msg(content='```json\n{"ok": true}\n```')])
+    p = DeepSeekProvider(["api.t.com"], client=client)
     p._bridge = _FakeBridge()
     p._executor._mcp = p._bridge
 
-    out = p.complete("x", model="deepseek-v4-pro", max_turns=2, timeout=30)
-    assert out == ""
-    assert close_calls == [True], "bridge.close() must be called even when LimitHit is raised"
+    # Confirm bridge is not closed before explicit close
+    assert close_calls == []
+    # Now close explicitly
+    p.close()
+    assert close_calls == [True], "provider.close() must close the bridge"
+
+
+def test_sequential_complete_calls_reuse_bridge(tmp_path):
+    """Two sequential complete() calls both succeed without closing bridge between them."""
+    close_calls = []
+
+    class _FakeBridge:
+        def close(self):
+            close_calls.append(True)
+
+        def schemas(self):
+            return []
+
+    # Two successful responses for two complete() calls
+    client = _FakeClient([
+        _Msg(content='```json\n{"result": "first"}\n```'),
+        _Msg(content='```json\n{"result": "second"}\n```')
+    ])
+    p = DeepSeekProvider(["api.t.com"], client=client)
+    p._bridge = _FakeBridge()
+    p._executor._mcp = p._bridge
+
+    # First complete()
+    out1 = p.complete("test 1", model="deepseek-v4-pro", max_turns=2, timeout=30)
+    assert '"result": "first"' in out1
+    assert close_calls == [], "bridge should not be closed after first complete()"
+
+    # Second complete() on same provider (reuse)
+    out2 = p.complete("test 2", model="deepseek-v4-pro", max_turns=2, timeout=30)
+    assert '"result": "second"' in out2
+    assert close_calls == [], "bridge should still not be closed after second complete()"
+
+    # Now explicit close
+    p.close()
+    assert close_calls == [True], "bridge is closed only by explicit provider.close()"

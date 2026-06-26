@@ -9,7 +9,6 @@ import time
 from amaterasu.agent.deepseek.agent_loop import run_loop
 from amaterasu.agent.deepseek.mcp_bridge import McpBridge
 from amaterasu.agent.deepseek.tools import ToolExecutor
-from amaterasu.agent.dispatch import build_roe
 from amaterasu.agent.scope_gate import ScopeGate
 
 _BASE_URL = "https://api.deepseek.com"
@@ -34,7 +33,8 @@ class DeepSeekProvider:
         self._bridge = None
         if mcp_config is not None:
             try:
-                registry = json.loads(open(mcp_config).read())
+                with open(mcp_config) as f:
+                    registry = json.load(f)
                 self._bridge = McpBridge(registry)
             except Exception as exc:
                 print(f"deepseek: MCP bridge unavailable ({exc})")
@@ -86,11 +86,8 @@ class DeepSeekProvider:
         create_fn = self._make_create_fn(model, tools, thinking)
         messages = [{"role": "user", "content": prompt}]
         try:
-            try:
-                return run_loop(create_fn, self._executor, messages,
-                                max_turns=max_turns, timeout=timeout)
-            except LimitHit as exc:
-                self._emit_limit(str(exc))
-                return ""
-        finally:
-            self.close()
+            return run_loop(create_fn, self._executor, messages,
+                            max_turns=max_turns, timeout=timeout)
+        except LimitHit as exc:
+            self._emit_limit(str(exc))
+            return ""
