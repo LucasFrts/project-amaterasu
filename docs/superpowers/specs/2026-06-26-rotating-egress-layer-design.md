@@ -28,6 +28,15 @@ rotating egress layer** — Gemini's "ephemeral containerized infrastructure"
 approach (#2), built with mature tooling (gluetun + HAProxy), reusing existing
 free VPN accounts.
 
+### Critical assumption: the host runs NO VPN
+
+Both ProtonVPN and VPNGate are now managed **entirely by the application** (inside
+containers). The host machine runs no VPN at all. Consequence: there is **no
+safety net underneath the egress layer** — any traffic that escapes the proxy/
+tunnel egresses with the operator's **bare real IP**. This makes fail-closed
+behavior non-negotiable: every leak path must be sealed by construction, not by
+hope that a tool honors `HTTP_PROXY`. See §8.
+
 ## Goals
 
 - Survive a tunnel drop without dropping the run (availability).
@@ -66,7 +75,13 @@ arsenal-scan ──netns──▶ proton-egress (gluetun + ProtonVPN, FIREWALL=o
 |---|---|---|---|---|
 | `proxy` | VPNGate pool + HAProxy | high-volume recon | concurrent | **untrusted** |
 | `direct` | ProtonVPN (gluetun, creds from `.env`) | PoC / credential traffic | none | **trusted** |
-| `off` | none (legacy host path) | fallback / debugging | — | — |
+| `off` | none — **BARE REAL IP** | debugging only, never against a target | — | **none** |
+
+**`off` is dangerous now.** With no host VPN, `off` egresses the operator's real
+IP raw. It is a debugging escape hatch only and must refuse to run against an
+in-scope target without an explicit `--i-know-this-leaks` style confirmation (final
+flag name decided in the plan). It is never a silent fallback — a failed `proxy`/
+`direct` tunnel fails closed (§8), it does **not** degrade to `off`.
 
 Default is `direct` when ProtonVPN creds are present, else `off`. `proxy` is
 always an explicit opt-in. The trust boundary is load-bearing: VPNGate relays are
@@ -182,9 +197,30 @@ disables the `direct` tier (falls back to `off`).
 
 ## §8 — Safety
 
+> Host has no VPN (§ "Critical assumption"). The protections below are the
+> **only** thing between a tool and the operator's bare IP. They must hold by
+> construction.
+
 - **Killswitch fail-closed** on every egress container (`FIREWALL=on`) — a dropped
   tunnel blocks all egress instead of leaking. This is the IP-safety guarantee
   and it is enforced by gluetun's firewall, not by application logic.
+- **Arsenal default-deny egress** — the main `arsenal` container gets a
+  default-DROP egress firewall that permits outbound **only** to the `haproxy`
+  backend (and the `proton-egress` for `direct`). A tool that ignores
+  `HTTP_PROXY` therefore cannot reach the target at all — it fails loud instead of
+  leaking the bare IP. This seals the "tool bypasses the proxy wrapper" leak path
+  that the host VPN used to (accidentally) cover. The `arsenal-scan` context is
+  already sealed by living in `proton-egress`'s killswitched netns.
+- **Runner wrapper fails closed** — the egress wrapper (§5) is **default-deny**:
+  a tool not explicitly mapped to an egress path is **blocked**, not run direct.
+  Adding a new tool without an egress mapping fails safe.
+- **Pre-run egress assertion** — before dispatching any tool against a target,
+  assert the selected egress endpoint is up AND that its public IP is **not** the
+  operator's known real IP (a positive leak check, not just "is something
+  listening"). Failure → honest fail state (§6), never a direct fallback.
+- **Bootstrap leak window** — document that bringing `arsenal` up before the
+  egress containers/firewall are ready is a leak window; compose `depends_on`
+  with healthchecks gates arsenal start on egress readiness.
 - **Trust boundary** — `proxy` (VPNGate) is recon-only; PoC/credential traffic
   uses `direct` (ProtonVPN). Documented prominently; `--egress` defaults never
   silently route sensitive traffic over untrusted relays.
