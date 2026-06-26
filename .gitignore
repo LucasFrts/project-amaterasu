@@ -47,3 +47,5 @@ commands/
 .worktrees/
 
 .superpowers/
+
+arsenal/docker/egress/

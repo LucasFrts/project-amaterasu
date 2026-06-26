@@ -1,4 +1,77 @@
 services:
+  # ── Egress pool: each = one VPNGate relay, killswitch on, HTTP proxy out ──────
+  egress-1: &egress
+    image: qmcgaw/gluetun:latest
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun:/dev/net/tun]
+    environment:
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: openvpn
+      OPENVPN_CUSTOM_CONFIG: /gluetun/relay-0.ovpn
+      FIREWALL: "on"
+      HTTPPROXY: "on"
+      HTTPPROXY_LISTENING_ADDRESS: ":8888"
+    volumes:
+      - ./egress/ovpn/relay-0.ovpn:/gluetun/relay-0.ovpn:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "https://api.ipify.org"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+
+  egress-2:
+    <<: *egress
+    environment:
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: openvpn
+      OPENVPN_CUSTOM_CONFIG: /gluetun/relay-1.ovpn
+      FIREWALL: "on"
+      HTTPPROXY: "on"
+      HTTPPROXY_LISTENING_ADDRESS: ":8888"
+    volumes:
+      - ./egress/ovpn/relay-1.ovpn:/gluetun/relay-1.ovpn:ro
+
+  egress-3:
+    <<: *egress
+    environment:
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: openvpn
+      OPENVPN_CUSTOM_CONFIG: /gluetun/relay-2.ovpn
+      FIREWALL: "on"
+      HTTPPROXY: "on"
+      HTTPPROXY_LISTENING_ADDRESS: ":8888"
+    volumes:
+      - ./egress/ovpn/relay-2.ovpn:/gluetun/relay-2.ovpn:ro
+
+  # ── Trusted tier (ProtonVPN) — powers --egress direct AND the raw-SYN scanner ─
+  proton-egress:
+    image: qmcgaw/gluetun:latest
+    container_name: amaterasu-proton-egress
+    cap_add: [NET_ADMIN, NET_RAW]
+    devices: [/dev/net/tun:/dev/net/tun]
+    environment:
+      VPN_SERVICE_PROVIDER: protonvpn
+      VPN_TYPE: wireguard
+      WIREGUARD_PRIVATE_KEY: ${PROTONVPN_WIREGUARD_PRIVATE_KEY:-}
+      FIREWALL: "on"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "https://api.ipify.org"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+
+  # ── Round-robin front of the VPNGate pool (auto-ejects a dead relay) ─────────
+  haproxy:
+    image: haproxy:2.9-alpine
+    container_name: amaterasu-haproxy
+    depends_on: [egress-1, egress-2, egress-3]
+    volumes:
+      - ./egress/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    restart: unless-stopped
+
+  # ── Main arsenal: NO host network; default-deny egress except via haproxy ────
   amaterasu-arsenal:
     build:
       context: .
@@ -10,13 +83,29 @@ services:
     hostname: amaterasu-arsenal
     stdin_open: true
     tty: true
-    network_mode: host
-    cap_add:
-      - NET_RAW       # masscan / naabu SYN scan
-      - NET_ADMIN     # interface manipulation
+    cap_add: [NET_ADMIN]
+    depends_on:
+      haproxy:
+        condition: service_started
+    environment:
+      HAPROXY_HOST: haproxy
+      HAPROXY_PORT: "8888"
+      HTTP_PROXY: http://haproxy:8888
+      HTTPS_PROXY: http://haproxy:8888
+    entrypoint: ["/workspace/amaterasu/arsenal/docker/arsenal-firewall.sh"]
     volumes:
-      # Mount the amaterasu repo root (this file lives in arsenal/docker/, so
-      # ../.. is the repo root) — relative, so it works for any clone. Override
-      # with AMATERASU_DIR to mount a different workspace.
+      - ${AMATERASU_DIR:-../..}:/workspace
+    command: sleep infinity
+
+  # ── Raw-SYN scanner: shares ProtonVPN netns (masscan/SYN ride the tunnel) ────
+  amaterasu-arsenal-scan:
+    image: amaterasu-arsenal:latest
+    container_name: amaterasu-arsenal-scan
+    network_mode: "container:amaterasu-proton-egress"
+    depends_on:
+      proton-egress:
+        condition: service_healthy
+    cap_add: [NET_RAW, NET_ADMIN]
+    volumes:
       - ${AMATERASU_DIR:-../..}:/workspace
     command: sleep infinity
