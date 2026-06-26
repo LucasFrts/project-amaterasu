@@ -17,8 +17,6 @@ SKILL_BUDGET_CHARS = 6000          # cap inline skill text to bound prompt size
 PHASES = ["recon", "fingerprint", "rank", "triage", "hunt", "validate", "report"]
 SPECIALIZED_PER_HOST = 3        # Top-N suspected classes hunted per host
 TRIAGE_MAX_TURNS = 8            # fast triage agent — low turn budget
-DEFAULT_MODEL = "claude-sonnet-4-6"
-DEFAULT_PROVIDER = "claude-code"
 MAX_HUNTS = 8
 HUNT_TIMEOUT = 600
 # Vendored under amaterasu/dependencies/ so scope checking has no external dep.
@@ -26,11 +24,19 @@ SCOPE_CHECKER = _PKG / "dependencies" / "scope_checker.py"
 
 # Per-phase model policy (cost-optimized). Opus (HEAVY) is never an auto phase
 # model — it is reserved for the senior consult layer (see consult.py).
-MODEL_CHEAP = "claude-haiku-4-5-20251001"
-MODEL_MID   = "claude-sonnet-4-6"
-MODEL_HEAVY = "claude-opus-4-8"
+# DeepSeek V4 — OpenAI-compatible. Thinking is a per-request flag (default on),
+# so cheap phases disable it explicitly. See thinking_for().
+DS_FLASH = "deepseek-v4-flash"   # cheap: fast, thinking off
+DS_PRO   = "deepseek-v4-pro"     # strong default
 
-PHASE_MODELS  = {"triage": MODEL_MID, "validate": MODEL_MID, "report": MODEL_CHEAP}
+# Back-compat aliases (existing imports of MODEL_* keep working; values now DeepSeek).
+MODEL_CHEAP = DS_FLASH
+MODEL_MID   = DS_PRO
+MODEL_HEAVY = DS_PRO   # heavy == pro + thinking(max); the id is the same as PRO
+
+DEFAULT_PROVIDER = "deepseek"
+
+PHASE_MODELS  = {"triage": MODEL_CHEAP, "validate": MODEL_MID, "report": MODEL_CHEAP}
 TRIAGE_SONNET_CAP = 10           # triage: only the top-N hosts by deterministic-
                                   # signal confidence get sonnet; the rest get haiku
 HUNT_CONF_CUT = 0.6                       # suspected hunt: conf >= CUT -> MID else CHEAP
@@ -49,6 +55,24 @@ def model_for(phase: str, *, case: str | None = None, seed: dict | None = None) 
         conf = (seed or {}).get("confidence", 0)
         return MODEL_MID if conf >= HUNT_CONF_CUT else MODEL_CHEAP
     return PHASE_MODELS.get(phase, MODEL_MID)
+
+
+# Phases/cases that earn thinking mode, with effort. Everything else: disabled.
+_THINK_HIGH = frozenset({"validate"})
+_THINK_HUNT_CASES = frozenset({"impact"})   # staged: impact-class hunt leads
+
+
+def thinking_for(phase: str, *, case: str | None = None, seed: dict | None = None
+                 ) -> tuple[bool, str]:
+    """(enabled, effort) for a phase. Thinking is reserved for genuine judgment:
+    validate, the senior consult, and staged impact-class hunt leads."""
+    if phase == "consult":
+        return (True, "max")
+    if phase in _THINK_HIGH:
+        return (True, "high")
+    if phase == "hunt" and case in _THINK_HUNT_CASES:
+        return (True, "high")
+    return (False, "")
 
 
 # --- Senior consult layer (opus) ---------------------------------------------
