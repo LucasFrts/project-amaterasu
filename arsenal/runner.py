@@ -70,21 +70,27 @@ def scope_check_from_patterns(patterns: list[str]):
     return lambda target, _scope_file=None: checker.is_in_scope(target)
 
 
-def _default_exec(parts: list[str]) -> tuple[int, str, str]:
-    full = ["docker", "exec", CONTAINER] + parts
-    p = subprocess.run(full, capture_output=True, text=True)
+def _default_exec(parts: list[str], *, container: str = CONTAINER,
+                  env: dict | None = None) -> tuple[int, str, str]:
+    import os
+    full = ["docker", "exec"]
+    for k, v in (env or {}).items():
+        full += ["-e", f"{k}={v}"]
+    full += [container] + parts
+    p = subprocess.run(full, capture_output=True, text=True,
+                       env={**os.environ})
     return p.returncode, p.stdout, p.stderr
 
 
 def exec_with_timeout(seconds: float):
-    """Return an exec_fn that runs `docker exec <arsenal> ...` with a timeout.
-
-    Without this a passive tool (amass, gau) can hang forever and stall the whole
-    run. On timeout we return code 124 plus whatever partial stdout was captured,
-    so recon keeps the hosts found before the deadline.
-    """
-    def _exec(parts: list[str]) -> tuple[int, str, str]:
-        full = ["docker", "exec", CONTAINER] + parts
+    """Return an exec_fn that runs `docker exec [-e ENV] <container> ...` with a
+    timeout. Container + env are supplied by the egress planner per call."""
+    def _exec(parts: list[str], *, container: str = CONTAINER,
+              env: dict | None = None) -> tuple[int, str, str]:
+        full = ["docker", "exec"]
+        for k, v in (env or {}).items():
+            full += ["-e", f"{k}={v}"]
+        full += [container] + parts
         try:
             p = subprocess.run(full, capture_output=True, text=True, timeout=seconds)
             return p.returncode, p.stdout, p.stderr
@@ -97,7 +103,8 @@ def exec_with_timeout(seconds: float):
 
 def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
              confirm: bool = False, *, registry=None, scope_check=None,
-             exec_fn=None) -> ToolResult:
+             exec_fn=None, egress: str = "off", allow_bare: bool = False) -> ToolResult:
+    from amaterasu.arsenal.egress.wrapper import EgressError, plan_egress
     tools = registry if registry is not None else load_registry()
     tool = index_by_name(tools)[tool_name]          # KeyError on unknown tool
     scope_check = scope_check or _default_scope_check
@@ -118,8 +125,23 @@ def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
                           stderr="requires --confirm (aggressive/exploit tool)",
                           scope_ok=True, ran=False)
 
+    # --egress off egresses the BARE real IP (host has no VPN). Refuse against a
+    # real target unless the operator explicitly accepts the leak.
+    if egress == "off" and target and not allow_bare:
+        return ToolResult(tool_name, target, cmd_str, 126,
+                          stderr="--egress off would leak the BARE real IP; "
+                                 "pass allow_bare/--i-know-this-leaks to override",
+                          scope_ok=True, ran=False)
+
+    try:
+        plan = plan_egress(tool, cmd, egress, main_container=CONTAINER)
+    except EgressError as exc:
+        return ToolResult(tool_name, target, cmd_str, 126,
+                          stderr=f"egress blocked (fail-closed): {exc}",
+                          scope_ok=True, ran=False)
+
     start = time.monotonic()
-    exit_code, out, err = exec_fn(cmd)
+    exit_code, out, err = exec_fn(plan.argv, container=plan.container, env=plan.env)
     return ToolResult(tool_name, target, cmd_str, exit_code, stdout=out, stderr=err,
                       duration_s=round(time.monotonic() - start, 3),
                       scope_ok=True, ran=True)
@@ -171,6 +193,11 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--scope", default=None, help="program dir / file with scope patterns")
     pr.add_argument("--allow", default=None, help="ad-hoc comma-separated scope patterns")
     pr.add_argument("--confirm", action="store_true")
+    pr.add_argument("--egress", choices=["proxy", "direct", "off"], default="off",
+                    help="egress tier: proxy=VPNGate rotation (recon), "
+                         "direct=ProtonVPN (PoC/cred), off=BARE real IP (debug)")
+    pr.add_argument("--i-know-this-leaks", action="store_true", dest="allow_bare",
+                    help="allow --egress off against a real target (leaks real IP)")
     pr.add_argument("args", nargs="*")
     a = p.parse_args(argv)
 
@@ -186,7 +213,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"container {CONTAINER} not available — see amaterasu/arsenal/docker/")
             return 1
         res = run_tool(a.tool, a.target, a.args, scope_file=a.scope,
-                       confirm=a.confirm, scope_check=sc)
+                       confirm=a.confirm, scope_check=sc,
+                       egress=a.egress, allow_bare=a.allow_bare)
         print(f"[{res.exit_code}] ran={res.ran} scope_ok={res.scope_ok}  {res.command}")
         if res.stdout:
             print(res.stdout)

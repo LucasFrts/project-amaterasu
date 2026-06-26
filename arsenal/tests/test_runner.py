@@ -1,4 +1,5 @@
 from amaterasu.arsenal.runner import ToolResult, build_command, run_tool
+from amaterasu.arsenal.egress.config import PROXY_URL, SCAN_CONTAINER
 
 REG = [
     {"name": "nuclei", "category": "vuln-scan", "engine": "kali",
@@ -35,7 +36,8 @@ def test_in_scope_passive_runs():
     res = run_tool("nuclei", "https://x.in-scope.com", scope_file="ignored",
                    registry=REG,
                    scope_check=lambda target, sf: True,
-                   exec_fn=lambda parts: (0, "finding-1\n", ""))
+                   exec_fn=lambda parts, **kw: (0, "finding-1\n", ""),
+                   egress="proxy")
     assert res.scope_ok is True and res.ran is True
     assert res.exit_code == 0
     assert "finding-1" in res.stdout
@@ -55,7 +57,8 @@ def test_confirmation_gate_allows_with_confirm():
     res = run_tool("msfconsole", target="https://x.in-scope.com", scope_file=None,
                    confirm=True, registry=REG,
                    scope_check=lambda target, sf: True,
-                   exec_fn=lambda parts: (0, "session opened", ""))
+                   exec_fn=lambda parts, **kw: (0, "session opened", ""),
+                   egress="proxy")
     assert res.ran is True
     assert "session opened" in res.stdout
 
@@ -84,3 +87,59 @@ def test_unknown_tool_raises():
     with pytest.raises(KeyError):
         run_tool("nope", "https://x.com", registry=REG,
                  scope_check=lambda t, s: True, exec_fn=lambda p: (0, "", ""))
+
+
+# --- egress layer tests (new) ---
+
+def _reg(extra=None):
+    base = {"name": "httpx", "invoke": "httpx -u {target}", "scope_required": True,
+            "safety": "active"}
+    if extra:
+        base.update(extra)
+    return [base]
+
+
+def test_proxy_egress_passes_proxy_env_to_exec():
+    seen = {}
+
+    def fake_exec(parts, *, container=None, env=None):
+        seen["parts"], seen["container"], seen["env"] = parts, container, env
+        return 0, "ok", ""
+
+    res = run_tool("httpx", "https://api.t.com", registry=_reg(),
+                   scope_check=lambda *_: True, exec_fn=fake_exec, egress="proxy")
+    assert res.ran is True
+    assert seen["env"]["HTTP_PROXY"] == PROXY_URL
+
+
+def test_raw_syn_tool_blocked_on_proxy_egress():
+    res = run_tool("masscan", "1.2.3.4",
+                   registry=_reg({"name": "masscan", "invoke": "masscan {target}",
+                                  "raw_syn": True}),
+                   scope_check=lambda *_: True, exec_fn=lambda *a, **k: (0, "", ""),
+                   egress="proxy")
+    assert res.ran is False
+    assert res.exit_code == 126
+
+
+def test_direct_raw_syn_routes_to_scan_container():
+    seen = {}
+
+    def fake_exec(parts, *, container=None, env=None):
+        seen["container"] = container
+        return 0, "", ""
+
+    run_tool("masscan", "1.2.3.4",
+             registry=_reg({"name": "masscan", "invoke": "masscan {target}",
+                            "raw_syn": True}),
+             scope_check=lambda *_: True, exec_fn=fake_exec, egress="direct")
+    assert seen["container"] == SCAN_CONTAINER
+
+
+def test_off_egress_blocked_against_in_scope_target_without_allow_bare():
+    res = run_tool("httpx", "https://api.t.com", registry=_reg(),
+                   scope_check=lambda *_: True, exec_fn=lambda *a, **k: (0, "", ""),
+                   egress="off")
+    assert res.ran is False
+    assert res.exit_code == 126
+    assert "bare" in res.stderr.lower()
