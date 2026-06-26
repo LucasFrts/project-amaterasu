@@ -29,8 +29,8 @@ def run_loop(create_fn: Callable[[list], object], executor, messages: list, *,
                 messages.append({"role": "tool", "tool_call_id": tc.id,
                                  "content": result})
             continue
-        last_text = msg.content or ""
-        if extract_json(last_text) is not None:
-            return last_text
-        return last_text                        # prose, no tools, no json -> done
+        # Any no-tool-call turn ends the loop — whether it carries a final
+        # ```json``` block or is plain prose. dispatch.extract_json (called by
+        # the caller) decides if there is parseable data.
+        return msg.content or ""
     return last_text

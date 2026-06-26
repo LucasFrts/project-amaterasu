@@ -54,3 +54,16 @@ def test_loop_stops_at_max_turns():
                    messages=[{"role": "user", "content": "go"}],
                    max_turns=3, timeout=30)
     assert out == ""        # never produced a final content block
+
+
+def test_loop_tolerates_malformed_tool_arguments():
+    """Tool arguments that fail json.loads should not crash the loop."""
+    scripted = [
+        _Msg(tool_calls=[_TC("c1", "shell", "not-json-at-all")]),
+        _Msg(content='```json\n{"ok": true}\n```'),
+    ]
+    calls = iter(scripted)
+    out = run_loop(lambda m: next(calls), _executor(),
+                   messages=[{"role": "user", "content": "go"}],
+                   max_turns=5, timeout=30)
+    assert '"ok": true' in out
