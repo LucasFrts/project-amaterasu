@@ -34,6 +34,8 @@ MODEL_CHEAP = DS_FLASH
 MODEL_MID   = DS_PRO
 MODEL_HEAVY = DS_PRO   # heavy == pro + thinking(max); the id is the same as PRO
 
+DEFAULT_MODEL = DS_PRO  # default LLM for phases not explicitly configured
+
 DEFAULT_PROVIDER = "deepseek"
 
 PHASE_MODELS  = {"triage": MODEL_CHEAP, "validate": MODEL_MID, "report": MODEL_CHEAP}

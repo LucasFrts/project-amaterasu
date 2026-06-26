@@ -29,9 +29,12 @@ def test_model_for_hunt_cases():
 
 def test_no_auto_phase_uses_max_thinking():
     from amaterasu.agent.config import thinking_for
+    # No auto phase uses max-effort thinking — that is consult-only.
     for phase in ("triage", "validate", "report"):
         _enabled, effort = thinking_for(phase)
         assert effort != "max"
+    # validate still gets thinking, just at "high" — not max.
+    assert thinking_for("validate") == (True, "high")
     assert thinking_for("consult") == (True, "max")
 
 
