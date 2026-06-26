@@ -36,3 +36,6 @@ dependencies/audit-sources/
 skills/
 agents/
 commands/
+
+# git worktrees (subagent-driven dev isolation)
+.worktrees/
