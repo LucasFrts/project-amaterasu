@@ -32,11 +32,12 @@ class ToolExecutor:
                  timeout: int = 180):
         self._gate = gate
         self._mcp = mcp_bridge
-        self._allowed = allowed
+        self._allowed = allowed  # reserved for a future per-tool allowlist; not yet enforced
         self._timeout = timeout
         self._shell_exec = shell_exec or self._default_shell
 
     def _default_shell(self, command: str) -> str:
+        # shell=True + timeout SIGKILLs the shell but not grandchildren (Python limitation); callers must avoid forking commands.
         try:
             p = subprocess.run(command, shell=True, capture_output=True,
                                text=True, timeout=self._timeout)

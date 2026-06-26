@@ -6,6 +6,22 @@ def _gate():
     return ScopeGate(["api.t.com"])
 
 
+class _FakeBridge:
+    """Fake MCP bridge for testing tool executor's MCP path."""
+    def __init__(self):
+        self.calls = []
+
+    def has(self, name):
+        return name == "mcp__rag__rag_search"
+
+    def call(self, name, args):
+        self.calls.append((name, args))
+        return "RAG-RESULT"
+
+    def schemas(self):
+        return []
+
+
 def test_schemas_include_shell():
     ex = ToolExecutor(_gate(), shell_exec=lambda c: "")
     names = [s["function"]["name"] for s in ex.schemas()]
@@ -37,3 +53,28 @@ def test_shell_denies_out_of_scope_host_header():
 def test_unknown_tool_returns_error_not_exception():
     ex = ToolExecutor(_gate(), shell_exec=lambda c: "RAN")
     assert ex.execute("mcp__rag__rag_search", {"q": "x"}).startswith("ERROR")
+
+
+def test_mcp_in_scope_dispatches_to_bridge():
+    """MCP tool with in-scope args is dispatched to the bridge."""
+    b = _FakeBridge()
+    ex = ToolExecutor(_gate(), mcp_bridge=b, shell_exec=lambda c: "x")
+    out = ex.execute("mcp__rag__rag_search", {"q": "ssrf on api.t.com"})
+    assert out == "RAG-RESULT"
+    assert b.calls == [("mcp__rag__rag_search", {"q": "ssrf on api.t.com"})]
+
+
+def test_mcp_out_of_scope_args_denied_before_call():
+    """MCP tool with out-of-scope args is denied before the bridge is called."""
+    b = _FakeBridge()
+    ex = ToolExecutor(_gate(), mcp_bridge=b, shell_exec=lambda c: "x")
+    out = ex.execute("mcp__rag__rag_search", {"q": "hit https://evil.com/x"})
+    assert out.startswith("DENIED")
+    assert b.calls == []  # never dispatched
+
+
+def test_mcp_unknown_tool_with_bridge_returns_error():
+    """Unknown MCP tool is not dispatched even when bridge is available."""
+    b = _FakeBridge()
+    ex = ToolExecutor(_gate(), mcp_bridge=b, shell_exec=lambda c: "x")
+    assert ex.execute("mcp__nope__x", {}).startswith("ERROR")
