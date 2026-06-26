@@ -55,6 +55,13 @@ python3 -m amaterasu.rag.build ingest              # rebuild vector index
 python3 -m amaterasu.arsenal.runner list           # curated tool catalog
 python3 -m amaterasu.arsenal.runner doctor         # container + tool health
 
+# egress (host runs NO VPN — egress layer is the only IP cover; see docs/egress-bringup.md)
+python3 -m amaterasu.arsenal.egress.build_pool        # refresh VPNGate pool + haproxy.cfg
+docker compose -f arsenal/docker/docker-compose.yml up -d
+python3 -m amaterasu.arsenal.runner run httpx --target https://x --egress proxy   # rotated recon
+python3 -m amaterasu.arsenal.runner run sqlmap --target https://x --egress direct # trusted PoC
+# --egress off = BARE real IP (debug only; refuses a real target without --i-know-this-leaks)
+
 # plugin install (run from inside repo; assembles layout, prints /plugin commands)
 ./install.sh [--dry-run]                           # python3 -m amaterasu.plugin.assemble
 ```
