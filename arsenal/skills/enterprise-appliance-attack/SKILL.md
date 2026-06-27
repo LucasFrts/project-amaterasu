@@ -365,3 +365,302 @@ Add `-as` (auto-scan) for broader vuln coverage but slower.
 - **`vmware-vcenter-attack`** — Post-VPN-foothold the natural next pivot is vCenter. Chain primitive: VPN web-shell → cred extraction from VPN appliance config (LDAP bind, RADIUS shared secret) → reuse against internal vCenter → if scope permits, `vmware-vcenter-attack` → datacenter takeover.
 - **`hunt-ntlm-info`** — Some VPN appliances expose anonymous NTLM on management paths. Chain primitive: VPN admin portal NTLM Type-2 capture → `hunt-ntlm-info` AV_PAIR decode → internal AD forest name → `m365-entra-attack` Entra spray on synced tenant.
 - **`mid-engagement-ir-detection`** + **`redteam-report-template`** — VPN appliance CVE exploitation is high-noise; SOC patches fast. Chain primitive: confirmed CVE → baseline capture via `mid-engagement-ir-detection` → if appliance updates mid-test, capture the patched-state as a SECOND finding → run both findings through `triage-validation` → package via `redteam-report-template` with explicit critical-infrastructure framing.
+
+---
+
+## Field techniques (bb context)
+
+> Sources: recon-skills (MIT) — vmware-vcenter-attack, exchange-owa-attack, zimbra-attack, okta-attack, m365-entra-attack.
+
+### VMware vCenter / Workspace ONE / Aria
+
+**Fingerprint (external-only):**
+```bash
+# TLS cert CN often contains "vcenter" or "vcs"
+echo | openssl s_client -connect TARGET:443 2>/dev/null | openssl x509 -noout -subject 2>/dev/null
+
+# UI redirect and SAML metadata — confirms vCenter
+curl -skI "https://TARGET/ui/" | grep -i "location\|server"
+curl -sk "https://TARGET/websso/SAML2/Metadata" | grep -i "entityID\|vsphere"
+
+# REST API version (unauthenticated on some builds)
+curl -sk "https://TARGET/rest/appliance/system/version"
+
+# Aria / vRealize Network Insight banner
+curl -skI "https://TARGET/saml/authn" | grep -i "location\|server"
+```
+
+**CVE matrix (external-exploitable):**
+
+| CVE | Component | Type | Scope-safe detection probe |
+|---|---|---|---|
+| **CVE-2021-21972** | vCenter vROps plugin ≤ 7.0 U1c | Pre-auth arbitrary file upload → RCE | `GET /ui/vropspluginui/rest/services/uploadova` — 200/405 = plugin present, 404 = absent or patched |
+| **CVE-2021-21985** | vCenter vSAN Health Check ≤ 7.0 U2b | Pre-auth RCE via vSAN plugin | `GET /ui/h5-vsan/rest/proxy/service/com.vmware.vsan.client.services.capability.VsanCapabilityProvider/getCapabilities` — probe for 200 vs 404 |
+| **CVE-2021-22005** | vCenter Analytics service ≤ 6.7 U3o/7.0 U2d | Pre-auth file upload → RCE | `GET /analytics/telemetry/ph/api/hyper/send?_c&_i=test` — 200 = endpoint live, signals vulnerability window |
+| **CVE-2022-22954** | Workspace ONE Access / Identity Manager ≤ 21.08 | FreeMarker SSTI → pre-auth RCE | `GET /catalog-portal/ui/oauth/verify?error=&deviceUdid=test` — 200 with reflection = probe surface exists |
+| **CVE-2022-22972** | Workspace ONE Access / vRA | Host-header auth bypass | Send crafted `Host:` header to `/vcac/#/login` — compare response with and without; 302 redirect to admin = bypass |
+| **CVE-2023-20887** | Aria Operations for Networks ≤ 6.10 | Pre-auth command injection | `GET /saml/authn` → 302 = endpoint live; if build ≤ 6.10, treat as critical candidate; use nuclei `cve-2023-20887.yaml` for safe detection |
+| **CVE-2023-34048** | vCenter DCERPC (TCP 2012) | OOB write → pre-auth RCE (APT zero-day) | Port scan only — `nc -zv TARGET 2012`; if open AND vCenter ≤ 8.0 U2, escalate. No safe PoC probe exists; flag for manual review |
+| **CVE-2024-37085** | ESXi Active Directory integration | AD "ESX Admins" group bypass (ransomware-favorite) | Detection only: check whether ESXi management port (TCP 443/902) is internet-facing; if it is and target uses AD join, note the bypass vector (requires AD write access — out of scope for external BB unless AD is in scope) |
+
+**Non-destructive enumeration:**
+```bash
+# Managed Object Browser — frequently left enabled, leaks VM names and configs
+curl -sk "https://TARGET/mob/" | grep -i "vmware\|vCenter\|datacenter"
+
+# vSphere REST API — unauthenticated host listing on some builds
+curl -sk "https://TARGET/rest/vcenter/host" | python3 -m json.tool 2>/dev/null | head -20
+
+# Workspace ONE / Identity Manager SSO paths
+curl -skI "https://TARGET/SAAS/auth/login"
+curl -skI "https://TARGET/hc/en/catalogs"
+
+# Aria / vRealize automation
+curl -skI "https://TARGET/vco/api/info"   # version leak
+curl -skI "https://TARGET/vcac/#/login"
+```
+
+**Nuclei templates:** `vmware-vcenter-*.yaml`, `cve-2021-21972.yaml`, `cve-2022-22954.yaml`, `cve-2023-20887.yaml`
+
+**Anti-pattern:** CVE-2023-34048 has no safe external PoC; never attempt DCERPC exploitation — document port exposure only.
+
+---
+
+### Exchange / OWA
+
+**Fingerprint:**
+```bash
+# Header-based detection
+curl -skI "https://TARGET/owa/" | grep -iE "x-owa-version|x-feserver|x-backendcookie|x-powered-by-plesk"
+
+# Version from auth page source
+curl -sk "https://TARGET/owa/auth/logon.aspx" | grep -oE '(Exchange|15\.[0-9]+\.[0-9]+)'
+
+# Autodiscover for hybrid Office 365 detection
+curl -sk "https://TARGET/autodiscover/autodiscover.xml" | grep -i "Protocol\|Type\|ASUrl"
+```
+
+**NTLM Type-2 challenge → AD info leak (no credentials needed):**
+```bash
+# Send NTLM Type-1 Negotiate; server returns Type-2 challenge encoding domain/forest/computer name
+curl -skI "https://TARGET/owa/" \
+  -H "Authorization: Negotiate TlRMTVNTUAABAAAAB4IIogAAAAAAAAAAAAAAAAAAAAAGAbEdAAAADw==" \
+  | grep -i "www-authenticate"
+
+# Decode the base64 Negotiate blob returned; AV_PAIRS contain:
+#   MsvAvNbComputerName (type 1) — NETBIOS computer name
+#   MsvAvNbDomainName  (type 2) — NETBIOS domain (internal AD domain)
+#   MsvAvDnsComputerName (type 3) — FQDN of Exchange server
+#   MsvAvDnsDomainName   (type 4) — AD domain (e.g. corp.example.com)
+#   MsvAvDnsTreeName     (type 5) — AD forest root
+# This is unauthenticated information disclosure — reportable if internal domain leaks externally
+
+# EWS endpoint (also responds to NTLM probe)
+curl -skI "https://TARGET/EWS/Exchange.asmx" \
+  -H "Authorization: Negotiate TlRMTVNTUAABAAAAB4IIogAAAAAAAAAAAAAAAAAAAAAGAbEdAAAADw==" \
+  | grep -i "www-authenticate"
+```
+
+**Password spray surface assessment (caution — lockout risk; assess only, do not spray without explicit scope):**
+```bash
+# Identify the spray endpoint and auth mechanism
+curl -skI "https://TARGET/owa/auth/owaauth.dll"      # OWA form-post auth
+curl -skI "https://TARGET/owa/auth.owa"               # newer builds
+# Check for: BasicAuth vs. FormsAuth vs. NTLM vs. ADFS redirect
+# If forms-auth → lockout is Exchange policy (default 5-10 attempts); check before any spray
+```
+
+**ADFS / Office 365 hybrid detection:**
+```bash
+# If OWA redirects to sts.example.com or login.microsoftonline.com → federated
+curl -skIL "https://TARGET/owa/" | grep -i "location"
+# federation endpoint reveals IdP type; pivot to m365-entra-attack or hunt-saml
+```
+
+---
+
+### Zimbra
+
+**Fingerprint:**
+```bash
+# Header / title detection
+curl -skI "https://TARGET/" | grep -i "zimbra\|zmail"
+curl -sk "https://TARGET/" | grep -oP '<title>[^<]+' | head -3
+
+# Version from unauthenticated SOAP endpoint
+curl -sk -X POST "https://TARGET/service/soap/" \
+  -H "Content-Type: application/xml" \
+  -d '<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Header><context xmlns="urn:zimbra"/></soap:Header><soap:Body><GetVersionInfoRequest xmlns="urn:zimbraAdmin"/></soap:Body></soap:Envelope>' \
+  | grep -oE '<VersionString>[^<]+|<ReleaseString>[^<]+'
+
+# Download page — sometimes leaks version
+curl -sk "https://TARGET/zimbra/downloads/index.html" | grep -oE 'Zimbra[^<]+'
+```
+
+**SOAP user enumeration (detection-only — single probe per user, no spray):**
+```bash
+# Different SOAP fault codes for missing vs. present users
+curl -sk -X POST "https://TARGET/service/soap/" \
+  -H "Content-Type: application/xml" \
+  -d '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><AuthRequest xmlns="urn:zimbraAccount"><account by="name">test@TARGET</account><password>INVALID_SENTINEL_ONLY</password></AuthRequest></soap:Body></soap:Envelope>' \
+  | grep -oE 'Code>[^<]+|Text>[^<]+'
+# NoSuchAccountFault = user does not exist
+# authentication failed = user EXISTS (different error code)
+```
+
+**CVE matrix:**
+
+| CVE | Affected | Type | Detection probe |
+|---|---|---|---|
+| **CVE-2022-37042** | < 8.8.15 P34 / < 9.0.0 P27 | Auth bypass via UploadServlet path traversal → RCE | `curl -sk "https://TARGET/service/upload?fmt=raw&query=&to=test" -X POST -d "test"` — 200 with upload ID = endpoint live and likely vulnerable; confirm version |
+| **CVE-2023-37580** | < 8.8.15 P41 | Reflected XSS in login page | `curl -sk "https://TARGET/public/login.jsp?loginOp=logout&client=preferred&reason=test"` — check if `reason` param reflects in response |
+| **CVE-2022-27925** | < 8.8.15 P33 | Admin console mboximport RCE (requires admin creds — post-auth) | Detect admin console at `https://TARGET:7071/zimbraAdmin/`; note if TCP 7071 is internet-exposed |
+
+**Internal SSRF via service proxy (if Zimbra is in scope):**
+```bash
+# /service/proxy passes the target URL server-side — probe for SSRF
+curl -sk "https://TARGET/service/proxy?target=http://169.254.169.254/latest/meta-data/" | head -5
+# 200 with AWS metadata = confirmed SSRF; treat as critical
+```
+
+---
+
+### Okta
+
+**Tenant discovery:**
+```bash
+# Standard naming patterns
+EP="TARGET_ORG"   # e.g. acme, acme-corp, acme-us
+for SUFFIX in "" "-admin" "-preview"; do
+  STATUS=$(curl -skI "https://${EP}${SUFFIX}.okta.com/api/v1/meta/schemas/user/default" \
+    -o /dev/null -w "%{http_code}")
+  echo "${EP}${SUFFIX}.okta.com → $STATUS"
+done
+
+# EMEA region
+curl -skI "https://${EP}.okta-emea.com/.well-known/okta-organization"
+
+# Tenant confirmation
+curl -sk "https://${EP}.okta.com/.well-known/okta-organization" | python3 -m json.tool 2>/dev/null | grep -E '"id"|"subdomain"'
+
+# DNS: look for CNAME to oktapreview.com or okta.com
+for PREFIX in sso login auth okta id; do
+  dig +short "${PREFIX}.TARGET_DOMAIN" CNAME | grep -i okta
+done
+```
+
+**Authentication flow analysis (always before any spray):**
+```bash
+# Determine: SAML vs OIDC vs password, MFA factors, lockout policy
+curl -sk "https://TENANT.okta.com/.well-known/openid-configuration" | python3 -m json.tool | grep -E '"issuer"|"authorization_endpoint"'
+
+# Check SAML metadata for apps
+curl -sk "https://TENANT.okta.com/app/APP_ID/sso/saml/metadata"
+```
+
+**User enumeration — timing/error differential (single probe per account; stop immediately if lockout signals):**
+```bash
+# Method: /api/v1/authn returns different errors for missing vs. existing users
+curl -sk -X POST "https://TENANT.okta.com/api/v1/authn" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json" \
+  -d '{"username":"nonexistent_xyzzy@example.com","password":"Sentinel1!"}' \
+  | python3 -m json.tool | grep -E '"errorCode"|"status"'
+# E0000095 / AUTHENTICATION_FAILED = user exists; E0000095 with "There is no account with the Username" = absent
+# Note: Okta hardened this in 2024; differential is tenant-config-dependent — verify on a known-valid address first
+```
+
+**OIDC redirect_uri tampering:**
+```bash
+# Enumerate OIDC apps and test redirect_uri whitelist enforcement
+curl -sk "https://TENANT.okta.com/oauth2/v1/authorize?response_type=token&client_id=CLIENT_ID&redirect_uri=https://attacker.example&scope=openid&nonce=test" -D - | grep -i "location\|error"
+# Open redirect or token leak = reportable misconfig
+```
+
+**CVE probes:**
+
+| CVE | Type | Detection |
+|---|---|---|
+| **CVE-2024-0981** | AD/LDAP DelAuth bcrypt cache-key auth bypass | If Okta uses AD/LDAP delegation (`/api/v1/authn` returns `LOCKED_OUT` then succeeds on retry with a DIFFERENT password): flag for manual validation — exploitable when bcrypt cache key mismatches |
+| **CVE-2024-10327** | Okta Verify iOS push-response bypass | Detection only: confirm whether target Okta org enforces Okta Verify as sole MFA factor; if yes, note susceptibility; no external probe possible |
+
+**Push-notification fatigue check (informational — do not spam):**
+```bash
+# Can the org receive push MFA? Check factor enrollment endpoints (requires valid session)
+curl -sk "https://TENANT.okta.com/api/v1/authn/factors" -H "Accept: application/json" | grep -i "push\|OKTA_VERIFY"
+# If push is enrolled with no number-challenge: note push-fatigue susceptibility as informational
+```
+
+---
+
+### Microsoft 365 / Entra ID
+
+**Tenant discovery and type detection:**
+```bash
+# NameSpaceType: Managed = Entra-native; Federated = external IdP (ADFS/Okta/Ping)
+DOMAIN="example.com"
+curl -sk "https://login.microsoftonline.com/getuserrealm.srf?login=probe@${DOMAIN}&xml=1" \
+  | grep -oE '<NameSpaceType>[^<]+|<AuthURL>[^<]+|<FederationBrandName>[^<]+'
+
+# Tenant ID from openid-configuration
+curl -sk "https://login.microsoftonline.com/${DOMAIN}/.well-known/openid-configuration" \
+  | python3 -m json.tool | grep '"issuer"'
+
+# Tenant validity check — 404 = tenant doesn't exist, 200 = valid
+curl -skI "https://login.microsoftonline.com/${DOMAIN}/v2.0/.well-known/openid-configuration" | head -2
+```
+
+**User enumeration — vectors with 2026 hardening status:**
+```bash
+# ✅ Still works (2026): GetCredentialType timing/response differential
+curl -sk -X POST "https://login.microsoftonline.com/common/GetCredentialType" \
+  -H "Content-Type: application/json" \
+  -d '{"Username":"test@example.com","isOtherIdpSupported":true}' \
+  | python3 -m json.tool | grep -E '"IfExistsResult"|"ThrottleStatus"'
+# IfExistsResult: 0 = user exists, 1 = no account, 4 = throttled, 5 = exists (other IdP), 6 = exists (federated)
+
+# ✅ Federated tenant ADFS endpoint — user existence visible via ADFS error
+# If AuthURL returned above points to on-prem ADFS, probe that endpoint directly
+```
+
+**AADSTS error code reference (memorize for spray interpretation):**
+| Code | Meaning | Action |
+|---|---|---|
+| AADSTS50034 | Account does not exist | User absent — skip |
+| AADSTS50126 | Invalid password, account exists | Valid user, wrong password |
+| AADSTS50053 | Account locked out | Smart Lockout triggered — stop immediately |
+| AADSTS50076 | MFA required | Valid user + valid password, but MFA blocks access |
+| AADSTS50158 | External challenge (device compliance, etc.) | Valid user + valid password, CA blocks |
+| AADSTS50128 | Tenant does not exist | Wrong tenant name |
+| AADSTS700016 | App not found | Wrong client_id |
+
+**Smart Lockout discipline (10-attempt default threshold):**
+- Entra default: 10 failed attempts → temporary lockout (~60 s); counter resets on correct password
+- Never exceed 3 attempts per account per hour in bug-bounty context
+- Use AADSTS50053 as a hard stop signal — immediately cease that account
+
+**ROPC credential validation (detection / authorized engagement only):**
+```bash
+# Resource Owner Password Credentials — bypasses browser-based CA in many configs
+# Use ONE probe with a known-bad sentinel to confirm endpoint is live:
+curl -sk -X POST "https://login.microsoftonline.com/TENANT_ID/oauth2/v2.0/token" \
+  -d "grant_type=password&client_id=1b730954-1685-4b74-9bfd-dac224a7b894&scope=openid&username=probe@example.com&password=SENTINEL_INVALID_ONLY" \
+  | python3 -m json.tool | grep '"error"'
+# AADSTS50034 = user absent; AADSTS50126 = user exists, wrong pw; AADSTS50076 = user+pw valid, MFA blocks
+# ⚠ TRAP: response body may contain literal "access_token" substring even on failure — parse "error" field, NOT presence of "access_token"
+```
+
+**Legacy-protocol surface (Conditional Access bypass candidates):**
+```bash
+# EWS and ActiveSync often excluded from CA policies — test separately
+curl -skI "https://outlook.office365.com/EWS/Exchange.asmx" -u "user@example.com:SENTINEL" | grep -i "www-authenticate\|x-ms-diagnostics"
+# BasicAuth response = legacy auth enabled; pivot to hunt-mfa-bypass for CA-bypass chain
+```
+
+**Federated tenant chain (Managed → ROPC is primary; Federated → follow AuthURL):**
+```bash
+# If NameSpaceType=Federated, get the IdP
+AUTHURL=$(curl -sk "https://login.microsoftonline.com/getuserrealm.srf?login=probe@TARGET_DOMAIN&xml=1" | grep -oE '<AuthURL>[^<]+' | sed 's/<AuthURL>//')
+echo "IdP: $AUTHURL"
+# ADFS → hunt-saml for XSW; Okta → okta-attack; Ping → saml SP probe
+```
