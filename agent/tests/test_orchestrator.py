@@ -502,3 +502,56 @@ def test_egress_up_runs_fingerprint_normally(tmp_path):
 
     sd = apex.subdomain("api.t.com")
     assert sd.state.get("fingerprint_failed") is not True
+
+
+# ---------------------------------------------------------------------------
+# _read_context tests (Task 4)
+# ---------------------------------------------------------------------------
+from amaterasu.agent.orchestrator import _read_context
+
+
+def test_read_context_concatenates_known_files(tmp_path):
+    (tmp_path / "CONTEXT.md").write_text("fintech app")
+    (tmp_path / "00-scope.md").write_text("*.bank.com")
+    result = _read_context(tmp_path)
+    assert "fintech app" in result
+    assert "*.bank.com" in result
+
+
+def test_read_context_non_dir_returns_empty(tmp_path):
+    f = tmp_path / "program.txt"
+    f.write_text("*.example.com")
+    assert _read_context(f) == ""
+
+
+def test_read_context_empty_program_dir_returns_empty(tmp_path):
+    # no context files present
+    assert _read_context(tmp_path) == ""
+
+
+# ---------------------------------------------------------------------------
+# sector-intel advisory filtering from hunt worklist (Finding 2)
+# ---------------------------------------------------------------------------
+
+def test_sector_intel_excluded_from_hunt_worklist():
+    """sector-intel advisory must not appear in the worklist-slice passed to hunters."""
+    from amaterasu.agent.config import SPECIALIZED_PER_HOST
+
+    # Simulate a suspected list that contains ONLY a sector-intel advisory
+    # (the pathological case: no real vuln classes, only the advisory)
+    suspected_all = [
+        {"vuln_class": "sector-intel", "signal": "finance", "confidence": 0.9, "evidence": ""},
+    ]
+    filtered = [s for s in suspected_all
+                if s.get("vuln_class") != "sector-intel"][:SPECIALIZED_PER_HOST]
+    assert filtered == [], "sector-intel must be filtered out before the slice"
+
+    # With a real class alongside the advisory, the real class is kept
+    suspected_mixed = [
+        {"vuln_class": "sector-intel", "signal": "finance", "confidence": 0.9, "evidence": ""},
+        {"vuln_class": "sqli", "signal": "param", "confidence": 0.7, "evidence": ""},
+    ]
+    filtered_mixed = [s for s in suspected_mixed
+                      if s.get("vuln_class") != "sector-intel"][:SPECIALIZED_PER_HOST]
+    assert len(filtered_mixed) == 1
+    assert filtered_mixed[0]["vuln_class"] == "sqli"

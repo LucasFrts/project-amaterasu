@@ -34,3 +34,34 @@ def test_run_triage_tolerates_bad_agent_reply():
     provider = FakeProvider(['no json here'])
     out = run_triage("api.t.com", fp, in_scope=["*.t.com"], provider=provider)
     assert any(s["vuln_class"] == "ssrf" for s in out)   # falls back to deterministic only
+
+
+# --- sector-intel wiring tests ---
+
+def test_run_triage_injects_sector_pointer_on_hit():
+    # "Cerner" is a healthcare EHR tech token; "hospital" + "patient" are context keywords.
+    # detect_sector returns healthcare at conf=0.9 (tech+ctx both hit).
+    fp = {"server": {"tech": ["Cerner"], "cve": []}, "client": {}, "js": {}}
+    provider = FakeProvider(['[]'])
+    out = run_triage("portal.t.com", fp, in_scope=["*.t.com"], provider=provider,
+                     context_text="regional hospital patient portal")
+    # The RAG pointer must appear in the triage prompt
+    assert 'rag_search "healthcare sector baseline"' in provider.calls[0]
+    # SECTOR line header must be present
+    assert "SECTOR (detected" in provider.calls[0]
+    # Advisory entry must be appended to the merged-signal list
+    advisory = [s for s in out if s.get("vuln_class") == "sector-intel"]
+    assert advisory, "expected sector-intel advisory in output"
+    assert advisory[0]["signal"] == "healthcare"
+    assert advisory[0]["confidence"] >= 0.4
+
+
+def test_run_triage_no_sector_when_no_match_or_no_context():
+    # "nginx" is not a sector tech token; default context_text="" has no sector keywords.
+    fp = {"server": {"tech": ["nginx"], "cve": []}, "client": {}, "js": {}}
+    provider = FakeProvider(['[]'])
+    out = run_triage("api.t.com", fp, in_scope=["*.t.com"], provider=provider)
+    # no SECTOR line in prompt
+    assert "SECTOR (detected" not in provider.calls[0]
+    # no sector-intel advisory in output
+    assert not [s for s in out if s.get("vuln_class") == "sector-intel"]
