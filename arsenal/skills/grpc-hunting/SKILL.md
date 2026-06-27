@@ -11,6 +11,8 @@ sources:
 tags: []
 ---
 
+# gRPC Hunting
+
 ## Crown Jewel Targets
 
 gRPC reflection enabled = full service catalog enumeration without source code. The highest-value gRPC bugs exploit the architectural assumption that a service is "internal" — auth enforced at the edge proxy, backend trusts any caller that reaches it. Once you reach the backend directly (exposed port, SSRF, proxy bypass), that trust collapses.

@@ -159,7 +159,6 @@ def test_wordpress_fingerprint_injects_wordpress_skill_end_to_end():
     from amaterasu.agent.personas import tech_signals, build_context
     fp = {"server": {"tech": ["WordPress"]}, "client": {}, "js": {"endpoints": []}}
     sigs = tech_signals(fp)
-    top = sigs[0]["vuln_class"]                 # highest-confidence class
     # the WP class must be present and route to the WP skill
     classes = [s["vuln_class"] for s in sigs]
     assert "wordpress" in classes
