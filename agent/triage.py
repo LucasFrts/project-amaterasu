@@ -4,6 +4,7 @@ from __future__ import annotations
 from amaterasu.agent.config import DEFAULT_MODEL, TRIAGE_MAX_TURNS
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.personas import tech_signals
+from amaterasu.agent.sector import detect_sector, SECTOR_MIN_CONFIDENCE
 
 
 def deterministic_signals(fp: dict) -> list[dict]:
@@ -26,18 +27,38 @@ def merge_suspected(det: list[dict], agent: list[dict]) -> list[dict]:
     return sorted(by_class.values(), key=lambda s: s["confidence"], reverse=True)
 
 
-def _body(host: str, fp: dict, det: list[dict]) -> str:
-    return (f"Triage host https://{host}/.\n"
-            f"FINGERPRINT: {fp}\n"
-            f"DETERMINISTIC SIGNALS (confirm/drop/extend these): {det}\n"
-            "Probe lightly (read-only, via Burp), then return the suspected classes "
-            "as the JSON array described in your persona.")
+def _body(host: str, fp: dict, det: list[dict], sector: dict | None = None) -> str:
+    lines = [
+        f"Triage host https://{host}/.",
+        f"FINGERPRINT: {fp}",
+        f"DETERMINISTIC SIGNALS (confirm/drop/extend these): {det}",
+    ]
+    if sector:
+        lines.append(
+            f'SECTOR (detected, confidence {sector["confidence"]:.2f}): {sector["sector"]}. '
+            f'Prioritise rag_search "{sector["sector"]} sector baseline" for compliance/data-class intel.'
+        )
+    lines.append(
+        "Probe lightly (read-only, via Burp), then return the suspected classes "
+        "as the JSON array described in your persona."
+    )
+    return "\n".join(lines)
 
 
 def run_triage(host: str, fp: dict, *, in_scope: list[str], provider,
-               model: str = DEFAULT_MODEL) -> list[dict]:
+               model: str = DEFAULT_MODEL, context_text: str = "") -> list[dict]:
     det = deterministic_signals(fp)
-    res = run_agent("triage", _body(host, fp, det), in_scope, provider=provider,
-                    model=model, max_turns=TRIAGE_MAX_TURNS)
+    # host contributes to keyword detection — e.g. "patientportal.x.com" matches healthcare
+    hits = [h for h in detect_sector(fp, f"{context_text} {host}")
+            if h["confidence"] >= SECTOR_MIN_CONFIDENCE]
+    sector = hits[0] if hits else None
+    res = run_agent("triage", _body(host, fp, det, sector), in_scope,
+                    provider=provider, model=model, max_turns=TRIAGE_MAX_TURNS)
     agent = res["data"] if isinstance(res["data"], list) else []
-    return merge_suspected(det, agent)
+    merged = merge_suspected(det, agent)
+    if sector:
+        # advisory only: vuln_class "sector-intel" intentionally routes to NO hunt
+        # skill (skill_dir_for finds nothing). It carries the RAG pointer downstream.
+        merged.append({"vuln_class": "sector-intel", "signal": sector["sector"],
+                       "confidence": sector["confidence"], "evidence": sector["evidence"]})
+    return merged
