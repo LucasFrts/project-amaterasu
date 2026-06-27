@@ -43,3 +43,7 @@ def test_grpc_hunting_skill():
 
 def test_attack_patterns_reference_skill():
     _assert_new_skill("attack-patterns-reference", expect_tier=3)
+
+
+def test_google_dorks_catalog_skill():
+    _assert_new_skill("google-dorks-catalog", expect_tier=3, min_chars=1200)
