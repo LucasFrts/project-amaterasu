@@ -1,7 +1,17 @@
+# --- leaklens build stage (Apache-2.0, github.com/dinosn/leaklens) ---
+# Pure-Go install (no vectorscan/CGO) so it links cleanly and needs no native
+# deps in the final Kali image.
+FROM golang:1.22-bookworm AS leaklens-build
+ENV CGO_ENABLED=0 GOTOOLCHAIN=auto
+RUN go install github.com/dinosn/leaklens/cmd/leaklens@main
+
 # amaterasu A3 — extends the base bugbounty-toolkit Kali image with the
 # non-Kali extras + Metasploit (default ON). Build the base first from
 # tooling/bugbounty-docker (image: bugbounty-toolkit:latest).
 FROM bugbounty-toolkit:latest
+
+# leaklens binary from the build stage (no Go toolchain in the final image)
+COPY --from=leaklens-build /go/bin/leaklens /usr/local/bin/leaklens
 
 # non-Kali extras
 RUN git clone --depth 1 https://github.com/s0md3v/XSStrike /opt/XSStrike \
