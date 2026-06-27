@@ -130,3 +130,38 @@ def test_hunt_persona_can_emit_consult():
     for must in ["reason", "blocked", "strong_candidate", "unknown_surface",
                  "needs_chaining", "signal", "tried", "senior"]:
         assert must in body, must
+
+
+def test_new_recon_skill_classes_route_to_skills():
+    from amaterasu.agent.personas import skill_dir_for
+    assert skill_dir_for("wordpress") == "wordpress-hunting"
+    assert skill_dir_for("firebase") == "firebase-hunting"
+    assert skill_dir_for("supabase") == "supabase-hunting"
+    assert skill_dir_for("grpc") == "grpc-hunting"
+
+
+def test_tech_signals_emit_new_recon_classes():
+    from amaterasu.agent.personas import tech_signals
+    fp = {
+        "server": {"tech": ["WordPress", "grpc"]},
+        "client": {},
+        "js": {"endpoints": [
+            "https://proj.firebaseio.com/users.json",
+            "https://abc.supabase.co/rest/v1/profiles",
+        ]},
+    }
+    classes = {s["vuln_class"] for s in tech_signals(fp)}
+    assert {"wordpress", "firebase", "supabase", "grpc"} <= classes
+
+
+def test_wordpress_fingerprint_injects_wordpress_skill_end_to_end():
+    """Fingerprint -> tech_signals -> hunt persona inlines the WP skill body."""
+    from amaterasu.agent.personas import tech_signals, build_context
+    fp = {"server": {"tech": ["WordPress"]}, "client": {}, "js": {"endpoints": []}}
+    sigs = tech_signals(fp)
+    # the WP class must be present and route to the WP skill
+    classes = [s["vuln_class"] for s in sigs]
+    assert "wordpress" in classes
+    ctx = build_context("hunt", "wordpress")
+    assert "# SKILL: wordpress-hunting" in ctx
+    assert len(ctx) > 500                       # real skill text inlined, not empty
