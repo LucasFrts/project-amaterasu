@@ -1,4 +1,83 @@
-from amaterasu.agent.cve_match import _version_in_range
+import json
+from amaterasu.agent.cve_match import _version_in_range, match_cves
+
+
+def _write_index(tmp_path, entries):
+    p = tmp_path / "_index.json"
+    p.write_text(json.dumps({e["cve_id"]: e for e in entries}))
+    return p
+
+
+_DBGATE = {"cve_id": "CVE-2026-48017", "product": "DbGate", "vendor": "DbGate",
+           "version_range": "<=7.1.8", "severity": "HIGH", "cvss": 8.8,
+           "impact_vector": "RCE", "exploit_links": ["https://poc.example/dbgate"]}
+
+
+def _fp(versions=None, tech=None, frameworks=None):
+    return {"server": {"versions": versions or {}, "tech": tech or [],
+                       "webserver": ""},
+            "client": {"frameworks": frameworks or []}}
+
+
+def test_confirmed_version_tier(tmp_path):
+    idx = _write_index(tmp_path, [_DBGATE])
+    out = match_cves(_fp(versions={"dbgate": "7.1.8"}), index_path=idx)
+    assert len(out) == 1
+    c = out[0]
+    assert c["tier"] == "confirmed-version" and c["confidence"] == 0.9
+    assert c["cve_id"] == "CVE-2026-48017"
+    assert c["exploit_links"] == ["https://poc.example/dbgate"]
+
+
+def test_version_out_of_range_drops(tmp_path):
+    idx = _write_index(tmp_path, [_DBGATE])
+    out = match_cves(_fp(versions={"dbgate": "9.0.0"}), index_path=idx)
+    assert out == []
+
+
+def test_possible_tier_when_no_version_range(tmp_path):
+    entry = {**_DBGATE, "version_range": None}
+    idx = _write_index(tmp_path, [entry])
+    out = match_cves(_fp(versions={"dbgate": "7.1.8"}), index_path=idx)
+    assert len(out) == 1 and out[0]["tier"] == "possible"
+    assert out[0]["confidence"] == 0.4
+
+
+def test_possible_tier_when_no_fp_version(tmp_path):
+    idx = _write_index(tmp_path, [_DBGATE])
+    out = match_cves(_fp(tech=["DbGate"]), index_path=idx)  # tech, no version
+    assert len(out) == 1 and out[0]["tier"] == "possible"
+
+
+def test_junk_product_never_matches(tmp_path):
+    junk = {**_DBGATE, "product": "HTTP", "vendor": "HTTP"}
+    idx = _write_index(tmp_path, [junk])
+    out = match_cves(_fp(tech=["http"], versions={"http": "1.1"}), index_path=idx)
+    assert out == []
+
+
+def test_word_boundary_no_substring_match(tmp_path):
+    mongo = {**_DBGATE, "product": "MongoDB", "vendor": "MongoDB"}
+    idx = _write_index(tmp_path, [mongo])
+    out = match_cves(_fp(tech=["go"], versions={"go": "1.2"}), index_path=idx)
+    assert out == []
+
+
+def test_missing_index_returns_empty():
+    assert match_cves(_fp(versions={"dbgate": "7.1.8"}),
+                      index_path="/nonexistent/xyz/_index.json") == []
+
+
+def test_ranking_confirmed_before_possible_then_cvss(tmp_path):
+    high_possible = {"cve_id": "CVE-A", "product": "Zabbix", "vendor": "Zabbix",
+                     "version_range": None, "severity": "CRITICAL", "cvss": 9.9,
+                     "impact_vector": "RCE", "exploit_links": []}
+    low_confirmed = {"cve_id": "CVE-B", "product": "DbGate", "vendor": "DbGate",
+                     "version_range": "<=7.1.8", "severity": "HIGH", "cvss": 7.0,
+                     "impact_vector": "RCE", "exploit_links": []}
+    idx = _write_index(tmp_path, [high_possible, low_confirmed])
+    out = match_cves(_fp(versions={"dbgate": "7.1.8", "zabbix": "6.0"}), index_path=idx)
+    assert [c["cve_id"] for c in out] == ["CVE-B", "CVE-A"]  # confirmed tier first
 
 
 def test_less_than_in_and_out():
