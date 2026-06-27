@@ -37,3 +37,9 @@ def test_gate_threshold_value():
 def test_every_sector_has_both_trigger_lists():
     for sector, trig in SECTOR_TRIGGERS.items():
         assert trig["tech_tokens"] and trig["context_keywords"], sector
+
+
+def test_automotive_context_does_not_falsely_match_ics():
+    # "automotive" contains the substring "ot" — must NOT trigger ics-scada
+    hits = detect_sector(_fp([]), "automotive parts supplier")
+    assert not any(h["sector"] == "ics-scada" for h in hits)

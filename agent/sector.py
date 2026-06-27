@@ -28,7 +28,7 @@ SECTOR_TRIGGERS: dict[str, dict[str, list[str]]] = {
     "ics-scada": {
         "tech_tokens": ["niagara", "tridium", "scada", "modbus", "ifix", "proficy"],
         "context_keywords": ["scada", "plc", "utility", "energy", "ics",
-                            "industrial", "ot", "substation"],
+                            "industrial", "substation"],
     },
     "iot-soho": {
         "tech_tokens": ["hikvision", "dahua", "boa/", "routeros", "webcamxp"],
@@ -41,7 +41,7 @@ SECTOR_TRIGGERS: dict[str, dict[str, list[str]]] = {
                             "council", "ministry", ".gov"],
     },
     "maritime-aviation-auto": {
-        "tech_tokens": ["acars", "ais ", "telematics"],
+        "tech_tokens": ["acars", "telematics"],
         "context_keywords": ["maritime", "shipping", "aviation", "airline",
                             "automotive", "vessel", "fleet", "logistics"],
     },
