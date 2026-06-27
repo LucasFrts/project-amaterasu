@@ -1,8 +1,8 @@
 # --- leaklens build stage (Apache-2.0, github.com/dinosn/leaklens) ---
 # Pure-Go install (no vectorscan/CGO) so it links cleanly and needs no native
 # deps in the final Kali image.
-FROM golang:1.22-bookworm AS leaklens-build
-ENV CGO_ENABLED=0 GOTOOLCHAIN=auto
+FROM golang:1.25-bookworm AS leaklens-build
+ENV CGO_ENABLED=0
 RUN go install github.com/dinosn/leaklens/cmd/leaklens@main
 
 # amaterasu A3 — extends the base bugbounty-toolkit Kali image with the
