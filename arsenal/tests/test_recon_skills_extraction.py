@@ -1,0 +1,29 @@
+from amaterasu.rag.ingest import parse_md, build_chunks
+from amaterasu.rag.config import ARSENAL_SKILLS
+
+# amaterasu frontmatter keys RAG/ingest depend on (rag/ingest.py).
+_REQUIRED_FM = ("name", "doc_id", "capability_id", "category", "vuln_class",
+                "impact_tier", "description", "sources")
+
+
+def _assert_new_skill(name: str, expect_tier: int, min_chars: int = 1800):
+    """Validate a NEW arsenal skill: frontmatter schema, RAG-ingestability,
+    pre-set impact tier, attribution, and a substantive (non-stub) body."""
+    path = ARSENAL_SKILLS / name / "SKILL.md"
+    assert path.exists(), f"{name}/SKILL.md missing"
+    fm, body = parse_md(path.read_text(encoding="utf-8"))
+    for key in _REQUIRED_FM:
+        assert fm.get(key) not in (None, ""), f"{name}: missing frontmatter '{key}'"
+    assert fm["name"] == name
+    assert fm["doc_id"] == name
+    assert fm["impact_tier"] == expect_tier
+    assert any("recon-skills" in str(s) for s in fm["sources"]), \
+        f"{name}: sources must attribute recon-skills"
+    chunks = build_chunks(fm, body, "arsenal")
+    assert chunks, f"{name}: produced no chunks"
+    assert chunks[0].impact_tier == expect_tier
+    assert len(body) >= min_chars, f"{name}: body too short ({len(body)} < {min_chars})"
+
+
+def test_wordpress_hunting_skill():
+    _assert_new_skill("wordpress-hunting", expect_tier=1)
