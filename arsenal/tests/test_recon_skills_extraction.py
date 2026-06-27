@@ -39,3 +39,7 @@ def test_supabase_hunting_skill():
 
 def test_grpc_hunting_skill():
     _assert_new_skill("grpc-hunting", expect_tier=2)
+
+
+def test_attack_patterns_reference_skill():
+    _assert_new_skill("attack-patterns-reference", expect_tier=3)
