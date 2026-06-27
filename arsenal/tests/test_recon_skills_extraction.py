@@ -31,3 +31,7 @@ def test_wordpress_hunting_skill():
 
 def test_firebase_hunting_skill():
     _assert_new_skill("firebase-hunting", expect_tier=1)
+
+
+def test_supabase_hunting_skill():
+    _assert_new_skill("supabase-hunting", expect_tier=1)
