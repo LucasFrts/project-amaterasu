@@ -502,3 +502,28 @@ def test_egress_up_runs_fingerprint_normally(tmp_path):
 
     sd = apex.subdomain("api.t.com")
     assert sd.state.get("fingerprint_failed") is not True
+
+
+# ---------------------------------------------------------------------------
+# _read_context tests (Task 4)
+# ---------------------------------------------------------------------------
+from amaterasu.agent.orchestrator import _read_context
+
+
+def test_read_context_concatenates_known_files(tmp_path):
+    (tmp_path / "CONTEXT.md").write_text("fintech app")
+    (tmp_path / "00-scope.md").write_text("*.bank.com")
+    result = _read_context(tmp_path)
+    assert "fintech app" in result
+    assert "*.bank.com" in result
+
+
+def test_read_context_non_dir_returns_empty(tmp_path):
+    f = tmp_path / "program.txt"
+    f.write_text("*.example.com")
+    assert _read_context(f) == ""
+
+
+def test_read_context_empty_program_dir_returns_empty(tmp_path):
+    # no context files present
+    assert _read_context(tmp_path) == ""

@@ -135,6 +135,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         tier: str = "core", fingerprint_workers: int = 8,
         event_log: EventLog | None = None,
         egress: str = "off",
+        context_text: str = "",
         vpn_check_fn=None) -> Apex:
     phases = phases or PHASES
     if vpn_check_fn is None:
@@ -247,7 +248,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 MODEL_MID if sub["host"] in sonnet_hosts else MODEL_CHEAP)
             suspected = triage_mod.run_triage(sub["host"], sd.state.get("fingerprint", {}),
                                               in_scope=in_scope, provider=provider,
-                                              model=triage_model)
+                                              model=triage_model,
+                                              context_text=context_text)
             sd.set_suspected(suspected)
             print(f"triage {sub['host']}: model={triage_model} suspected="
                   f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
@@ -444,6 +446,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     in_scope = _read_scope(args.scope)
+    context_text = _read_context(args.scope)
     phases = args.phases.split(",") if args.phases else None
 
     if args.mock:
@@ -495,7 +498,8 @@ def main(argv: list[str] | None = None) -> int:
         apex = run(args.apex, in_scope=in_scope, base=out_base, provider=provider,
                    runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
                    model=args.model, phases=phases, tier=args.tier,
-                   fingerprint_workers=args.fingerprint_workers)
+                   fingerprint_workers=args.fingerprint_workers,
+                   context_text=context_text)
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)
@@ -595,6 +599,23 @@ def _read_scope(scope) -> list[str]:
         return []
     return [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines()
             if ln.strip() and not ln.startswith("#")]
+
+
+def _read_context(scope) -> str:
+    """Concatenate program-context text from a scope DIR for sector detection.
+
+    Reads whichever of CONTEXT.md / 00-scope.md / program.txt exist (each capped),
+    for keyword-based sector hints. A non-dir scope (bare patterns file) yields "".
+    """
+    p = Path(scope)
+    if not p.is_dir():
+        return ""
+    parts: list[str] = []
+    for name in ("CONTEXT.md", "00-scope.md", "program.txt"):
+        f = p / name
+        if f.exists():
+            parts.append(f.read_text(encoding="utf-8", errors="ignore")[:4096])
+    return "\n".join(parts)
 
 
 if __name__ == "__main__":
