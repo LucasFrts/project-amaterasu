@@ -282,3 +282,33 @@ trufflehog filesystem /tmp/repo/
 - Source map with secrets: High
 - Swagger with internal routes: Medium-High
 - robots.txt only: Informational
+
+## Tool: leaklens (secrets + source-map recovery)
+
+> Source: leaklens (Apache-2.0, github.com/dinosn/leaklens). Field techniques (bb context).
+
+When mining a live in-scope web app for leaked secrets, prefer `leaklens` over a
+plain JS grep: it crawls the app, follows JS bundles, and — crucially — recovers
+and rescans **inline source-map sources**, catching secrets that minified bundles
+hide.
+
+Run it through the runner so the scope gate and egress mesh apply:
+
+```bash
+python3 -m amaterasu.arsenal.runner run leaklens \
+    --target https://app.in-scope.example.com --egress proxy
+```
+
+- **Egress:** leaklens is a Go binary, so proxychains cannot wrap it; the runner
+  routes it through the pool via `HTTP_PROXY`/`HTTPS_PROXY` env (Go honors these).
+  Always pass `--egress proxy` (recon) — never run it bare against a real target.
+- **Keep OFF in scope:** `--validate` (ships secrets to third-party source APIs),
+  `--js-intel-npm-check` (hits the npm registry), `--crawl-headless` (Chrome
+  bypasses the env proxy). The registry invoke already omits these.
+- **Output:** a JSON array of secret matches; parse with
+  `amaterasu.arsenal.leaklens_intel.parse_secret_findings`.
+
+**Deferred:** leaklens' JS-intel **artifacts** (endpoints, subdomains, cloud URLs)
+are currently emitted only in `human` format, not JSON, so they are NOT yet fed
+into amaterasu's recon surface. Re-enable once leaklens gains JSON js-intel output
+(upstream PR) or a dedicated human-output parser is added.
