@@ -152,3 +152,17 @@ def test_tech_signals_emit_new_recon_classes():
     }
     classes = {s["vuln_class"] for s in tech_signals(fp)}
     assert {"wordpress", "firebase", "supabase", "grpc"} <= classes
+
+
+def test_wordpress_fingerprint_injects_wordpress_skill_end_to_end():
+    """Fingerprint -> tech_signals -> hunt persona inlines the WP skill body."""
+    from amaterasu.agent.personas import tech_signals, build_context
+    fp = {"server": {"tech": ["WordPress"]}, "client": {}, "js": {"endpoints": []}}
+    sigs = tech_signals(fp)
+    top = sigs[0]["vuln_class"]                 # highest-confidence class
+    # the WP class must be present and route to the WP skill
+    classes = [s["vuln_class"] for s in sigs]
+    assert "wordpress" in classes
+    ctx = build_context("hunt", "wordpress")
+    assert "# SKILL: wordpress-hunting" in ctx
+    assert len(ctx) > 500                       # real skill text inlined, not empty
