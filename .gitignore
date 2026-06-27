@@ -38,10 +38,11 @@ targets/
 # Runtime tool scripts in dependencies/ ARE tracked; only the build-time corpora are not.
 dependencies/audit-sources/
 
-# Assembled plugin layout (rebuilt by plugin/assemble.py)
-skills/
-agents/
-commands/
+# Assembled plugin layout (rebuilt by plugin/assemble.py) — repo-root only, so
+# tracked source dirs (arsenal/skills/, agent/...) are NOT silenced.
+/skills/
+/agents/
+/commands/
 
 # git worktrees (subagent-driven dev isolation)
 .worktrees/
