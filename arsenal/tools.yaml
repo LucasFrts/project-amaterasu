@@ -497,3 +497,19 @@ tools:
     when_to_use: "Only against an in-scope login with explicit authorization, to run a controlled, lockout-aware password spray."
     what_for: "Valid credentials on a known-weak/default-policy login — direct authenticated access."
     avoid_when: "Requires --confirm; high risk of account lockout and ToS violation — never without explicit program permission and throttling."
+
+  # leaklens (Apache-2.0, github.com/dinosn/leaklens) — web-aware secrets scanner.
+  - name: leaklens
+    category: js
+    engine: kali
+    invoke: "leaklens scan {target} --crawl --js-intel --format json --output :memory: --no-update-check"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: json
+    requires_confirmation: false
+    raw_syn: false
+    ignores_proxy_env: false
+    when_to_use: "On a live in-scope web app: crawl its pages + JS bundles and scan for leaked secrets, recovering and rescanning inline source-map sources (catches secrets minified bundles hide)."
+    what_for: "A JSON list of secret matches (rule, value location, validation status) grounded in the live app + its recovered original sources."
+    avoid_when: "Not a vuln scanner. Keep --validate and --js-intel-npm-check OFF in scope (they send secrets/third-party traffic). For an endpoint/URL map use katana; for historical URLs use gau."
