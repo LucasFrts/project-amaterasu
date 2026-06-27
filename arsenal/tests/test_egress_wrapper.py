@@ -52,3 +52,21 @@ def test_off_mode_is_bare_no_proxy_env():
     assert plan.container == MAIN
     assert plan.env == {}
     assert plan.argv == ["httpx", "-u", "x"]
+
+
+def test_leaklens_proxy_uses_env_not_proxychains():
+    from amaterasu.arsenal.registry import load_registry, index_by_name
+    from amaterasu.arsenal.config import CONTAINER
+
+    tool = index_by_name(load_registry())["leaklens"]
+    argv = ["leaklens", "scan", "https://app.example.com", "--crawl"]
+    plan = plan_egress(tool, argv, "proxy", main_container=CONTAINER)
+
+    # Go binaries ignore LD_PRELOAD -> proxychains can't wrap them.
+    assert plan.argv[0] != "proxychains4"
+    assert plan.argv == argv
+    # Traffic is forced through the pool via env vars (Go net/http honors these).
+    assert plan.env.get("HTTP_PROXY") == PROXY_URL
+    assert plan.env.get("HTTPS_PROXY") == PROXY_URL
+    assert plan.env.get("ALL_PROXY") == PROXY_URL
+    assert plan.container == CONTAINER

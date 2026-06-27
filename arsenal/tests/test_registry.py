@@ -45,3 +45,28 @@ def test_httpx_fp_registered_and_registry_valid():
     fp = index_by_name(tools)["httpx-fp"]
     assert "-json" in fp["invoke"] and "{target}" in fp["invoke"]
     assert validate_registry(tools) == []        # whole registry still valid
+
+
+def test_leaklens_registered_and_egress_safe():
+    from amaterasu.arsenal.registry import load_registry, index_by_name, validate_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "leaklens" in idx, "leaklens not registered in tools.yaml"
+    t = idx["leaklens"]
+    # secrets scanner over a live crawl
+    assert t["category"] == "js"
+    assert t["safety"] == "passive"
+    assert t["output"] == "json"
+    assert t["engine"] == "kali"
+    assert "{target}" in t["invoke"]
+    # egress safety: Go binary -> proxychains can't catch it; must route via env
+    assert t.get("raw_syn") is False
+    assert t.get("ignores_proxy_env") is False
+    # must NOT send out-of-scope / third-party / secret-exfil traffic by default
+    inv = t["invoke"]
+    assert "--validate" not in inv
+    assert "--js-intel-npm-check" not in inv
+    assert "--crawl-headless" not in inv
+    assert "--no-update-check" in inv          # no outbound GitHub version ping
+    # whole registry still valid after the addition
+    assert validate_registry(tools) == []
