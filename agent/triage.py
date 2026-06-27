@@ -27,7 +27,8 @@ def merge_suspected(det: list[dict], agent: list[dict]) -> list[dict]:
     return sorted(by_class.values(), key=lambda s: s["confidence"], reverse=True)
 
 
-def _body(host: str, fp: dict, det: list[dict], sector: dict | None = None) -> str:
+def _body(host: str, fp: dict, det: list[dict], sector: dict | None = None,
+          cve_leads: str = "") -> str:
     lines = [
         f"Triage host https://{host}/.",
         f"FINGERPRINT: {fp}",
@@ -38,6 +39,11 @@ def _body(host: str, fp: dict, det: list[dict], sector: dict | None = None) -> s
             f'SECTOR (detected, confidence {sector["confidence"]:.2f}): {sector["sector"]}. '
             f'Prioritise rag_search "{sector["sector"]} sector baseline" for compliance/data-class intel.'
         )
+    if cve_leads:
+        lines.append(
+            "KNOWN-STACK CVEs (B2 intel — prioritise; chase the PoC link, "
+            "confirm in-scope before acting):\n" + cve_leads
+        )
     lines.append(
         "Probe lightly (read-only, via Burp), then return the suspected classes "
         "as the JSON array described in your persona."
@@ -46,13 +52,14 @@ def _body(host: str, fp: dict, det: list[dict], sector: dict | None = None) -> s
 
 
 def run_triage(host: str, fp: dict, *, in_scope: list[str], provider,
-               model: str = DEFAULT_MODEL, context_text: str = "") -> list[dict]:
+               model: str = DEFAULT_MODEL, context_text: str = "",
+               cve_leads: str = "") -> list[dict]:
     det = deterministic_signals(fp)
     # host contributes to keyword detection — e.g. "patientportal.x.com" matches healthcare
     hits = [h for h in detect_sector(fp, f"{context_text} {host}")
             if h["confidence"] >= SECTOR_MIN_CONFIDENCE]
     sector = hits[0] if hits else None
-    res = run_agent("triage", _body(host, fp, det, sector), in_scope,
+    res = run_agent("triage", _body(host, fp, det, sector, cve_leads), in_scope,
                     provider=provider, model=model, max_turns=TRIAGE_MAX_TURNS)
     agent = res["data"] if isinstance(res["data"], list) else []
     merged = merge_suspected(det, agent)

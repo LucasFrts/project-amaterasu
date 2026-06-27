@@ -65,3 +65,21 @@ def test_run_triage_no_sector_when_no_match_or_no_context():
     assert "SECTOR (detected" not in provider.calls[0]
     # no sector-intel advisory in output
     assert not [s for s in out if s.get("vuln_class") == "sector-intel"]
+
+
+# --- CVE lead block injection tests ---
+
+def test_run_triage_injects_cve_leads_block():
+    fp = {"server": {"tech": ["DbGate"]}, "client": {}, "js": {"endpoints": []}}
+    prov = FakeProvider(['[]'])
+    block = "[confirmed-version] CVE-2026-48017 | dbgate@7.1.8 | HIGH 8.8 | RCE | PoC: https://poc.example"
+    run_triage("db.t.com", fp, in_scope=["*.t.com"], provider=prov, cve_leads=block)
+    assert "KNOWN-STACK CVEs" in prov.calls[0]
+    assert "CVE-2026-48017" in prov.calls[0]
+
+
+def test_run_triage_no_cve_block_by_default():
+    fp = {"server": {"tech": ["nginx"]}, "client": {}, "js": {"endpoints": []}}
+    prov = FakeProvider(['[]'])
+    run_triage("api.t.com", fp, in_scope=["*.t.com"], provider=prov)  # cve_leads="" default
+    assert "KNOWN-STACK CVEs" not in prov.calls[0]
