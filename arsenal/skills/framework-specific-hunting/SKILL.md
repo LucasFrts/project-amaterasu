@@ -416,9 +416,9 @@ curl -sI https://$TARGET/ | grep -i "x-aspnet-version\|x-aspnetmvc-version\|x-po
 # Trigger version banner
 curl -s -X POST "https://$TARGET/page.aspx" --data "__VIEWSTATE=AAAA"
 # Probe diagnostic/log endpoints
-for PATH in trace.axd elmah.axd elmah.axd/?id=0 Elmah.axd ScriptResource.axd WebResource.axd; do
-  CODE=$(curl -s -o /dev/null -w "%{http_code}" "https://$TARGET/$PATH")
-  [[ "$CODE" == "200" ]] && echo "[+] $PATH → $CODE"
+for EP in trace.axd elmah.axd elmah.axd/?id=0 Elmah.axd ScriptResource.axd WebResource.axd; do
+  CODE=$(curl -s -o /dev/null -w "%{http_code}" "https://$TARGET/$EP")
+  [[ "$CODE" == "200" ]] && echo "[+] $EP → $CODE"
 done
 # WCF service discovery
 curl -s "https://$TARGET/" | grep -oP 'href="[^"]+\.svc[^"]*"' | sort -u
