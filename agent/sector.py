@@ -6,6 +6,8 @@ injected by the caller. (spec: 2026-06-27-sector-intel-rag-design.md)
 """
 from __future__ import annotations
 
+import re
+
 from amaterasu.agent.fingerprint import flat_tech
 
 SECTOR_MIN_CONFIDENCE = 0.4
@@ -52,6 +54,18 @@ _KEYWORD_CONF = 0.4
 _BOTH_BONUS = 0.2
 
 
+def _matches(token: str, blob: str) -> bool:
+    """Word-boundary match for short alphabetic tokens; substring match otherwise.
+
+    Avoids false positives like "ics" inside "analytics"/"metrics"/"logistics".
+    Longer tokens and tokens containing non-alpha chars (spaces, ".", "/") use
+    cheap substring matching.
+    """
+    if len(token) <= 5 and token.isalpha():
+        return re.search(rf"\b{re.escape(token)}\b", blob) is not None
+    return token in blob
+
+
 def detect_sector(fp: dict, context_text: str = "") -> list[dict]:
     """Ranked sector hits from fingerprint tech + program context. Deterministic.
 
@@ -63,8 +77,8 @@ def detect_sector(fp: dict, context_text: str = "") -> list[dict]:
     ctx_blob = (context_text or "").lower()
     hits: list[dict] = []
     for sector, trig in SECTOR_TRIGGERS.items():
-        tech_hit = next((t for t in trig["tech_tokens"] if t in tech_blob), None)
-        kw_hit = next((k for k in trig["context_keywords"] if k in ctx_blob), None)
+        tech_hit = next((t for t in trig["tech_tokens"] if _matches(t, tech_blob)), None)
+        kw_hit = next((k for k in trig["context_keywords"] if _matches(k, ctx_blob)), None)
         if not tech_hit and not kw_hit:
             continue
         if tech_hit and kw_hit:

@@ -46,6 +46,20 @@ def test_automotive_context_does_not_falsely_match_ics():
     assert not any(h["sector"] == "ics-scada" for h in hits)
 
 
+def test_metrics_host_does_not_falsely_match_ics():
+    fp = {"server": {"tech": []}, "client": {}, "js": {"endpoints": []}}
+    for blob in ("metrics.acme.com", "analytics dashboard", "Acme Logistics Ltd",
+                 "robotics startup"):
+        hits = detect_sector(fp, blob)
+        assert not any(h["sector"] == "ics-scada" for h in hits), blob
+
+
+def test_standalone_ics_word_still_matches():
+    fp = {"server": {"tech": []}, "client": {}, "js": {"endpoints": []}}
+    hits = detect_sector(fp, "industrial ics deployment")
+    assert any(h["sector"] == "ics-scada" for h in hits)
+
+
 # --- E2E chain test ---
 
 def test_end_to_end_context_to_triage_pointer(tmp_path):
