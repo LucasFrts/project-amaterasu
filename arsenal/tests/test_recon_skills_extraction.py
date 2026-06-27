@@ -27,3 +27,7 @@ def _assert_new_skill(name: str, expect_tier: int, min_chars: int = 1800):
 
 def test_wordpress_hunting_skill():
     _assert_new_skill("wordpress-hunting", expect_tier=1)
+
+
+def test_firebase_hunting_skill():
+    _assert_new_skill("firebase-hunting", expect_tier=1)
