@@ -555,3 +555,41 @@ def test_sector_intel_excluded_from_hunt_worklist():
                       if s.get("vuln_class") != "sector-intel"][:SPECIALIZED_PER_HOST]
     assert len(filtered_mixed) == 1
     assert filtered_mixed[0]["vuln_class"] == "sqli"
+
+
+# ---------------------------------------------------------------------------
+# _format_cve_leads tests (Task 4)
+# ---------------------------------------------------------------------------
+from amaterasu.agent.orchestrator import _format_cve_leads
+
+
+def test_format_cve_leads_one_line_per_cve_capped():
+    cves = [
+        {"cve_id": "CVE-1", "product": "DbGate", "fp_version": "7.1.8",
+         "version_range": "<=7.1.8", "severity": "HIGH", "cvss": 8.8,
+         "impact_vector": "RCE", "exploit_links": ["https://poc/1"],
+         "tier": "confirmed-version", "confidence": 0.9},
+        {"cve_id": "CVE-2", "product": "Zabbix", "fp_version": "",
+         "version_range": "", "severity": "CRITICAL", "cvss": 9.9,
+         "impact_vector": "SQLi", "exploit_links": [],
+         "tier": "possible", "confidence": 0.4},
+    ]
+    block = _format_cve_leads(cves)
+    lines = block.splitlines()
+    assert len(lines) == 2
+    assert "CVE-1" in lines[0] and "dbgate@7.1.8" in lines[0]
+    assert "PoC: https://poc/1" in lines[0]
+    assert "[confirmed-version]" in lines[0]
+    assert "CVE-2" in lines[1] and "PoC:" in lines[1]  # empty links -> "PoC: "
+
+
+def test_format_cve_leads_empty_is_empty_string():
+    assert _format_cve_leads([]) == ""
+
+
+def test_format_cve_leads_respects_cap():
+    cves = [{"cve_id": f"CVE-{i}", "product": "X", "fp_version": "", "version_range": "",
+             "severity": "HIGH", "cvss": 1.0, "impact_vector": "RCE",
+             "exploit_links": [], "tier": "possible", "confidence": 0.4}
+            for i in range(20)]
+    assert len(_format_cve_leads(cves, cap=8).splitlines()) == 8

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from amaterasu.agent import analyst as analyst_mod
 from amaterasu.agent import consult as consult_mod
+from amaterasu.agent import cve_match as cve_match_mod
 from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import triage as triage_mod
@@ -246,10 +247,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 continue   # no signal yet — host not fingerprinted this run (tier filter)
             triage_model = pick("triage") if model else (
                 MODEL_MID if sub["host"] in sonnet_hosts else MODEL_CHEAP)
-            suspected = triage_mod.run_triage(sub["host"], sd.state.get("fingerprint", {}),
+            fp = sd.state.get("fingerprint", {})
+            context_cves = cve_match_mod.match_cves(fp)
+            sd.state["context_cves"] = context_cves
+            suspected = triage_mod.run_triage(sub["host"], fp,
                                               in_scope=in_scope, provider=provider,
                                               model=triage_model,
-                                              context_text=context_text)
+                                              context_text=context_text,
+                                              cve_leads=_format_cve_leads(context_cves))
             sd.set_suspected(suspected)
             print(f"triage {sub['host']}: model={triage_model} suspected="
                   f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
@@ -600,6 +605,17 @@ def _read_scope(scope) -> list[str]:
         return []
     return [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines()
             if ln.strip() and not ln.startswith("#")]
+
+
+def _format_cve_leads(cves: list[dict], cap: int = 8) -> str:
+    """One compact line per CVE candidate (highest cvss first, capped). Empty -> ''."""
+    lines = []
+    for c in cves[:cap]:
+        poc = (c.get("exploit_links") or [""])[0]
+        ver = f"@{c['fp_version']}" if c.get("fp_version") else ""
+        lines.append(f"[{c['tier']}] {c['cve_id']} | {str(c['product']).lower()}{ver} | "
+                     f"{c['severity']} {c['cvss']} | {c['impact_vector']} | PoC: {poc}")
+    return "\n".join(lines)
 
 
 def _read_context(scope) -> str:
