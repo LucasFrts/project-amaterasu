@@ -100,11 +100,14 @@ class FakeProvider:
         self._responses = list(responses or [])
         self.calls: list[str] = []
         self.models: list[str] = []
+        self.last_kwargs: dict = {}
 
     def complete(self, prompt: str, *, model="", max_turns=0, timeout=0,
                  tools_on=False, thinking=None) -> str:
         self.calls.append(prompt)
         self.models.append(model)
+        self.last_kwargs = {"model": model, "max_turns": max_turns, "timeout": timeout,
+                            "tools_on": tools_on, "thinking": thinking}
         if self._responses:
             return self._responses.pop(0)
         return "```json\n{}\n```"

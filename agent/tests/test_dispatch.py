@@ -65,3 +65,15 @@ def test_run_agent_injects_persona_and_skill_into_prompt():
 def test_fake_provider_accepts_thinking_kwarg():
     p = FakeProvider(["ok"])
     assert p.complete("x", model="m", max_turns=1, timeout=1, thinking=(True, "max")) == "ok"
+
+
+def test_run_agent_tools_on_defaults_false():
+    prov = FakeProvider(["[]"])
+    run_agent("triage", "body", ["*.t.com"], provider=prov)
+    assert prov.last_kwargs.get("tools_on") is False
+
+
+def test_run_agent_tools_on_forwarded_true():
+    prov = FakeProvider(["[]"])
+    run_agent("cve-analyst", "body", ["*.t.com"], provider=prov, tools_on=True)
+    assert prov.last_kwargs.get("tools_on") is True
