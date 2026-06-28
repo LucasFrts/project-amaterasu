@@ -8,7 +8,7 @@ vuln_class: recon
 impact_tier: 3
 sources:
   - recon-skills/meta/attack-patterns-reference
-tags: []
+tags: [rce, ssrf, account-takeover, info-disclosure]
 ---
 
 # Attack Patterns Reference

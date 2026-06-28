@@ -16,7 +16,7 @@ sources:
   - claude-red/offensive-cloud
   - cbb/cloud-recon
   - data/cloud-audit
-tags: [rce, ssrf, xss, priv-esc, account-takeover]
+tags: [rce, ssrf, xss, lfi, priv-esc, account-takeover]
 ---
 ## When to use
 

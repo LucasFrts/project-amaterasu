@@ -8,7 +8,7 @@ vuln_class: auth-bypass
 impact_tier: 2
 sources:
   - recon-skills/redteam/hunt-grpc
-tags: []
+tags: [ssrf, idor]
 ---
 
 # gRPC Hunting

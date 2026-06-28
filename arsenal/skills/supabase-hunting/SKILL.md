@@ -8,7 +8,7 @@ vuln_class: idor
 impact_tier: 1
 sources:
   - recon-skills/redteam/hunt-supabase
-tags: []
+tags: [idor]
 ---
 
 # Supabase Hunting

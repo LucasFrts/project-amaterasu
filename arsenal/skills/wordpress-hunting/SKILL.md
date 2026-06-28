@@ -11,7 +11,7 @@ sources:
   - recon-skills/recon/xmlrpc-exploitation
   - recon-skills/recon/cors-credential-wordpress
   - recon-skills/redteam/wp-plugin-cve-hunt
-tags: []
+tags: [rce, deserialization, ssrf, sqli, xss, csrf, account-takeover, info-disclosure]
 ---
 
 # wordpress-hunting
