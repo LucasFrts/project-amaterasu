@@ -321,6 +321,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
         for item in worklist:
             key = f"{item.get('url','')}|{item.get('param','')}|{item.get('vuln_class','')}"
+            if item.get("case") == "cve":
+                key += "|" + (item.get("seed") or {}).get("cve_id", "")
             if sd.is_tested(key) or hunts >= max_hunts:
                 continue
             if "hunt" not in phases:

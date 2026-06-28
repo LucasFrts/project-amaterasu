@@ -122,7 +122,7 @@ def _load_catalog(path_str: str) -> frozenset:
         raw = yaml.safe_load(Path(path_str).read_text(encoding="utf-8"))
     except (OSError, ValueError, yaml.YAMLError):
         return frozenset()
-    tools = (raw or {}).get("tools", []) if isinstance(raw, dict) else []
+    tools = (raw or {}).get("tools") or [] if isinstance(raw, dict) else []
     return frozenset(str(t.get("name", "")) for t in tools if isinstance(t, dict) and t.get("name"))
 
 

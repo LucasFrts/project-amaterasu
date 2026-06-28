@@ -1,4 +1,3 @@
-import json
 from amaterasu.agent import tool_playbook as tp
 
 
@@ -93,6 +92,14 @@ def test_format_playbook_one_line_per_rec():
     assert len(lines) == 2
     assert "nuclei" in lines[0] and "normal" in lines[0] and "-severity" in lines[0]
     assert tp.format_playbook([]) == ""
+
+
+def test_load_catalog_null_tools_returns_empty(tmp_path):
+    """_load_catalog must not raise when 'tools:' is null (YAML null value)."""
+    p = tmp_path / "tools.yaml"
+    p.write_text("tools:\n")   # null tools key — same as tools: null
+    result = tp._load_catalog(str(p))
+    assert result == frozenset(), f"expected empty frozenset, got {result!r}"
 
 
 def test_every_table_tool_ships_or_known_absent():

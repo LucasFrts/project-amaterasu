@@ -439,6 +439,63 @@ def test_fingerprint_workers_param_accepted(tmp_path):
     assert apex.subdomain("api.t.com").state["fingerprint"]
 
 
+def test_two_confirmed_cves_both_get_hunted(tmp_path):
+    """Regression: two confirmed CVEs on one host must each get a hunt dispatch.
+    Before the fix, all cve-case items shared the same dedup key
+    (url|param|vuln_class all identical), so the second CVE was silently skipped."""
+    import json
+    host = "vuln.t.com"
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir()
+    sub_dir = apex_dir / host
+    sub_dir.mkdir()
+
+    # Pre-populate apex state so run(phases=["hunt"]) sees the subdomain.
+    apex_state = {
+        "name": "t.com", "phase": "init", "created": "2026-01-01T00:00:00Z",
+        "scope": {"in": ["*.t.com"], "out": []},
+        "subdomains": [{"host": host, "live": True, "tech": ["nginx"], "tier": "core"}],
+        "intel": [], "confirmed": [],
+    }
+    (apex_dir / "state.json").write_text(json.dumps(apex_state))
+
+    # Pre-populate subdomain state: fingerprint (so the host isn't skipped) +
+    # two confirmed CVEs that would previously collide on the dedup key.
+    cve_aa = {"cve_id": "CVE-AA", "verdict": "confirmed", "product": "nginx",
+               "severity": "critical", "cvss": 9.8, "tier": "confirmed",
+               "impact_vector": "rce", "exploit_links": [],
+               "exploitation_steps": ["step1"], "poc": {"method": "GET", "path": "/"}}
+    cve_bb = {"cve_id": "CVE-BB", "verdict": "confirmed", "product": "nginx",
+               "severity": "high", "cvss": 8.0, "tier": "confirmed",
+               "impact_vector": "rce", "exploit_links": [],
+               "exploitation_steps": ["step2"], "poc": {"method": "POST", "path": "/"}}
+    sub_state = {
+        "host": host, "phase": "init", "surface": [],
+        "fingerprint": {"status_code": 200,
+                        "server": {"webserver": "nginx", "tech": ["nginx"], "versions": {}},
+                        "client": {"frameworks": []}, "js": {"endpoints": []}},
+        "suspected": [], "tested": [], "candidates": [], "confirmed": [],
+        "definitive_cves": [cve_aa, cve_bb],
+    }
+    (sub_dir / "state.json").write_text(json.dumps(sub_state))
+
+    # One canned hunt reply per CVE.
+    provider = FakeProvider([
+        'h1 ```json\n[{"vuln_class":"known-cve","url":"https://vuln.t.com/","poc":"p1"}]\n```',
+        'h2 ```json\n[{"vuln_class":"known-cve","url":"https://vuln.t.com/","poc":"p2"}]\n```',
+    ])
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=lambda tool, target: _Res(""),
+        query_fn=lambda t: [],
+        max_hunts=5,
+        phases=["hunt"])
+
+    hunt_calls = [c for c in provider.calls if "# ROLE: hunt" in c]
+    assert len(hunt_calls) == 2, (
+        f"Expected 2 hunt dispatches (one per confirmed CVE), got {len(hunt_calls)}. "
+        "Both CVE-AA and CVE-BB must get unique dedup keys so neither is silently skipped.")
+
+
 def test_fingerprint_one_host_error_does_not_abort_others(tmp_path):
     # one host's runner_fn raises (e.g. subprocess timeout/IO error) -- this must
     # not abort the ex.map loop / crash run(); the other host must still be
