@@ -392,3 +392,60 @@ A server-side prefix-match flaw on `redirect_uri` is **necessary but not suffici
 - **`hunt-saml`** — When OAuth is layered atop a SAML IdP, the IdP-level XSW becomes the OAuth ATO path. Chain primitive: SAML SP that issues OAuth tokens after assertion-validation + XSW attack on the assertion alters `NameID` to admin user → SP issues OAuth token bearing admin identity → OAuth-scoped APIs grant admin access.
 - **`security-arsenal`** — Pull the OAuth `redirect_uri` Bypass Table (host-confusion `legit.com@evil.com`, `legit.com.evil.com`, path-traversal, parameter pollution, encoded-slash `%2F`, fragment-injection `#legit.com`) and the open-redirect chain catalog when exact-match validation forces you to find an open-redirect on the whitelisted domain first.
 - **`triage-validation`** — Run the Pre-Severity Gate before claiming Critical on an OAuth "open redirect" that doesn't actually leak a token (only the `state` param, or the callback page doesn't include credentials in URL). State-only leakage is Low; token/code leakage with successful exchange demonstration is Critical. The exchange-the-code step is non-negotiable.
+
+## Field techniques (bb context)
+
+> Source: recon-skills/redteam/hunt-oauth + redteam/hunt-saml + auth/saml-sso-attack (MIT)
+
+The OAuth surface (redirect_uri / state / nonce / deep-link / token-endpoint) is
+covered above. This block adds the **SAML / SSO** half of this skill — net-new
+field techniques for when the SP speaks SAML. Each is `signal → test → impact`.
+
+**Discover the SAML surface first (signal).** Probe these IdP/SP paths; a `200`/`302`
+on any names the stack and gives you the ACS to POST forged assertions at:
+```bash
+for p in /saml2/idp/metadata.php /saml2/sp/metadata.php \
+         /FederationMetadata/2007-06/FederationMetadata.xml \
+         /adfs/ls/IdpInitiatedSignOn.aspx /auth/realms/master/protocol/saml \
+         /sso/saml /idp/shibboleth /simplesamlphp /saml/acs /auth/saml/callback; do
+  code=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 "https://$TARGET$p")
+  [[ "$code" =~ ^(200|302)$ ]] && echo "[FOUND] $p ($code)"
+done
+```
+Pull IdP metadata (`entityID`, signing cert, SSO endpoints, NameID formats) from the
+metadata URL — it tells you whether the Response or only the Assertion is signed.
+
+**Signature stripping → admin ATO.** Test: decode `SAMLResponse` (base64; POST binding =
+raw base64 no compression, Redirect = raw DEFLATE), delete the whole `<ds:Signature>`
+element, change `NameID` to an admin, re-encode, POST to the ACS. If the SP doesn't
+enforce signature *presence* → impersonation.
+
+**XML Signature Wrapping (XSW) → impersonation.** Only the Assertion signed (not the
+whole Response) = wrappable. Inject a forged assertion alongside the signed one; the
+signature still validates (it covers `ID=legit`) but the SP processes the *first* /
+evil assertion. Variants XSW2–XSW8 defeat modern position/ID-bound libraries:
+move `<ds:Signature>` into a child (XSW2), comment-split the reference URI (XSW3),
+extra `AuthnStatement`/`AttributeStatement` inside the signed assertion (XSW4),
+matching-`ID` on the injected assertion (XSW5), namespace-prefix alias (XSW6),
+XXE in the reference URI (XSW7), XSLT transform injection (XSW8).
+
+**Comment injection in NameID → identity confusion.** `<NameID>admin@company.com<!---->.evil.com</NameID>`
+— C14N-without-comments signs `admin@company.com.evil.com` (an address you control)
+but the app's text-node reader stops at the comment and reads `admin@company.com`.
+Bites when signer C14N and app text-extraction disagree (CVE-2017-11428 Ruby-SAML/OneLogin,
+CVE-2016-5697).
+
+**Multi-signature / signature copy.** SP that accepts assertions carrying multiple
+`<ds:Signature>` elements: attach any valid-but-unrelated signature to an evil
+assertion — the SP verifies a signature *exists*, not what it covers.
+
+**Parser differentials.** Signer and verifier use different XML parsers (libxml2 vs
+Xerces vs MSXML vs .NET `System.Xml`) that disagree on comment boundaries, whitespace
+normalisation, entity-expansion order, or CDATA handling. Re-encode the same assertion
+with whitespace / `<![CDATA[...]]>` / namespace-redeclaration variations; if any yields
+a different effective `NameID` than was signed → differential.
+
+**SSO timing-based user enumeration.** Valid users hit the LDAP/AD backend before the
+SAML response returns, so they answer slower. Loop a username list against the SSO login
+with a wrong password, sort by latency — the slow tail likely exists. (Enum-only = Low/Info
+unless chained; pair with lockout-amplification or a working bypass for severity.)

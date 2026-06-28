@@ -452,3 +452,40 @@ app.post('/api/admin/delete', deleteUser);         // no server-side check
 - **`hunt-sharepoint`** — The SP equivalent of the WordPress XMLRPC pattern lives here. Chain primitive: `/_vti_bin/Authentication.asmx` anonymous reachable + native Forms-auth credential accepted + zero rate limit = unlimited credential brute-force endpoint bypassing custom-branded `customlogin.aspx` protections → FedAuth cookie → full SharePoint farm access.
 - **`security-arsenal`** — Pull the JWT-attack payloads section (alg=none, kid path-traversal, JWK injection, RS256→HS256 key confusion) when JWT validation is the auth wall; pull the SAML signature-stripping section when the SP accepts unsigned assertions.
 - **`triage-validation`** — Run the Pre-Severity Gate before claiming Critical on an "auth bypass" that only enumerates usernames or only reveals a 401-vs-403 differential. Username enumeration alone without lockout-amplification is consistently N/A or Informational on H1.
+
+## Field techniques (bb context)
+
+> Source: recon-skills/recon/jwt-attack (MIT)
+
+`alg:none`, RS256→HS256 key confusion, weak-secret brute, and SAML
+signature-stripping/comment-injection are covered above. These are the net-new
+JWT techniques. Each is `signal → test → impact`; **verify** = forged token MUST
+return HTTP 200 on a protected resource (not just "no error").
+
+**`kid` header injection (path traversal / SQLi) → key-source hijack.** Signal: header
+carries a `kid` the server uses to *locate* the signing key. Test: set `kid` to a file
+whose bytes you know (then HMAC-sign with those bytes), or to a SQLi payload if `kid`
+hits a DB key lookup. Path-traversal probe — a `500` differs from a normal invalid-sig
+error → server is processing `kid`:
+```bash
+for KID in "../../../../etc/passwd" "../../.ssh/id_rsa" "file:///etc/passwd"; do
+  H=$(printf '{"alg":"HS256","typ":"JWT","kid":"%s"}' "$KID" | base64 -w0 | tr '+/' '-_' | tr -d '=')
+  T="${H}.$(printf '{"test":1}' | base64 -w0 | tr '+/' '-_' | tr -d '=').dGVzdA"
+  curl -sk --max-time 5 "$TARGET$ENDPOINT" -H "Authorization: Bearer $T" -o /dev/null -w "kid=$KID → %{http_code}\n"
+done
+```
+Impact: if you can point `kid` at a predictable/empty/attacker-controlled key, sign your
+own admin token → full ATO / RCE-LFI when the path is dereferenced.
+
+**Expired-token reuse → session persistence.** Signal: server validates the signature but
+not `exp`. Test: replay a captured token past its expiry (or one mined from JS/logs with a
+far-future `exp`). Impact: indefinite session — a stolen/leaked token never dies. Trivial,
+often missed.
+
+**Hardcoded-JWT mining → instant access.** Signal: JWTs baked into JS bundles, source
+maps, mobile resources, or log dumps. Grep them out and replay against the API:
+```bash
+grep -rhoE 'eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+' ./js_dump/ | sort -u
+```
+Impact: whatever the token grants — confirmed in the field on hardcoded-JWT-in-bundle and
+JWT-in-log-dump cases. Always re-test against the live API; many are still valid.

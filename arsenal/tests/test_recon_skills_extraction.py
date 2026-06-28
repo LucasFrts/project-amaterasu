@@ -59,3 +59,21 @@ def test_recon_playbook_new_reference_skill():
 
 def test_cross_wave_delta_analysis_new_reference_skill():
     _assert_new_skill("cross-wave-delta-analysis", expect_tier=3, min_chars=1200)
+
+
+def _assert_enriched(name: str, new_section: str, preserved_marker: str):
+    """Validate an APPEND-ONLY enrich: the new section is present AND a
+    pre-existing marker survives (proves nothing was clobbered)."""
+    path = ARSENAL_SKILLS / name / "SKILL.md"
+    text = path.read_text(encoding="utf-8")
+    assert new_section in text, f"{name}: missing appended section {new_section!r}"
+    assert preserved_marker in text, \
+        f"{name}: pre-existing content {preserved_marker!r} was clobbered"
+
+
+def test_oauth_saml_sso_enriched_append_only():
+    _assert_enriched("oauth-saml-sso", "## Field techniques (bb context)", "name: oauth-saml-sso")
+
+
+def test_auth_bypass_enriched_append_only():
+    _assert_enriched("auth-bypass", "## Field techniques (bb context)", "name: auth-bypass")
