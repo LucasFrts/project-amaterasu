@@ -8,7 +8,7 @@ impact_tier: 3
 description: "Per-industry attack-surface baselines — protocols, ports, vendor/product tells, sector google-dorks, and severity-escalation rules for healthcare, finance, ICS/SCADA, IoT/SOHO, government, and maritime/aviation/automotive targets. Consulted on demand when triage detects a sector. Conditional enrichment, not a sweep."
 sources:
   - "recon-skills (MIT) — redteam/offensive-osint/references/sector-notes.md"
-tags: []
+tags: [idor]
 ---
 
 # Sector Intel Reference

@@ -16,7 +16,7 @@ sources:
   - bughunter/hunt-aspnet
   - bughunter/hunt-grpc
   - bughunter/hunt-api-misconfig
-tags: [rce, sqli, xss, idor, xxe, path-traversal, priv-esc, account-takeover]
+tags: [rce, deserialization, ssrf, sqli, xss, idor, xxe, ssti, lfi, path-traversal, auth-bypass, priv-esc, account-takeover]
 ---
 ## 12. API SECURITY MISCONFIGURATION
 

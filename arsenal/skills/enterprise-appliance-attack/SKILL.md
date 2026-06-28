@@ -14,7 +14,7 @@ sources:
   - bughunter/vmware-vcenter-attack
   - bughunter/m365-entra-attack
   - bughunter/okta-attack
-tags: [rce, command-injection, sqli, lfi, path-traversal, auth-bypass]
+tags: [rce, command-injection, ssrf, sqli, xss, ssti, lfi, path-traversal, auth-bypass, open-redirect, info-disclosure]
 ---
 ## When to use this skill
 
