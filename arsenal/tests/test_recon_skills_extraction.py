@@ -47,3 +47,7 @@ def test_attack_patterns_reference_skill():
 
 def test_google_dorks_catalog_skill():
     _assert_new_skill("google-dorks-catalog", expect_tier=3, min_chars=1200)
+
+
+def test_pentest_playbook_new_reference_skill():
+    _assert_new_skill("pentest-playbook", expect_tier=3, min_chars=1200)
