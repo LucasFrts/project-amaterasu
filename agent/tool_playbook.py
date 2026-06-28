@@ -6,7 +6,9 @@ intelligence-design.md §3)
 """
 from __future__ import annotations
 
-import re
+import yaml
+from functools import lru_cache
+from pathlib import Path
 
 # --- ported hexstrike tables (MIT), amaterasu-restricted -----------------
 
@@ -107,3 +109,47 @@ def optimize_params(tool: str, fp: dict, profile: str | None = None) -> list[str
     for tech in _detected_techs(fp):
         args += TECH_PARAM_OVERRIDES.get(tech, {}).get(tool, [])
     return args
+
+
+_PKG = Path(__file__).resolve().parent.parent          # amaterasu/
+TOOLS_YAML = _PKG / "arsenal" / "tools.yaml"
+
+
+@lru_cache(maxsize=8)
+def _load_catalog(path_str: str) -> frozenset:
+    """Tool names from arsenal/tools.yaml. Missing/corrupt -> empty (fail-soft)."""
+    try:
+        raw = yaml.safe_load(Path(path_str).read_text(encoding="utf-8"))
+    except (OSError, ValueError, yaml.YAMLError):
+        return frozenset()
+    tools = (raw or {}).get("tools", []) if isinstance(raw, dict) else []
+    return frozenset(str(t.get("name", "")) for t in tools if isinstance(t, dict) and t.get("name"))
+
+
+def recommend_tools(fp: dict, vuln_class=None, *, tools_path=TOOLS_YAML) -> list[dict]:
+    """Ranked, catalog-filtered tool recommendations for a fingerprint. Empty fp or
+    missing catalog -> []. vuln_class biases its preferred tools to the front."""
+    if not fp:
+        return []
+    catalog = _load_catalog(str(tools_path))
+    if not catalog:
+        return []
+    tt = target_type(fp)
+    profile = detect_profile(fp)
+    biased = set(VULN_CLASS_TOOLS.get((vuln_class or "").strip().lower(), []))
+    out: list[dict] = []
+    for tool, score in TOOL_EFFECTIVENESS.get(tt, {}).items():
+        if tool not in catalog:
+            continue
+        eff = score + (1.0 if tool in biased else 0.0)   # bias preferred class tools up
+        out.append({"tool": tool, "score": round(eff, 3), "profile": profile,
+                    "params": optimize_params(tool, fp, profile)})
+    out.sort(key=lambda r: r["score"], reverse=True)
+    return out
+
+
+def format_playbook(recs: list[dict]) -> str:
+    """One compact line per rec. [] -> ''."""
+    return "\n".join(
+        f"{r['tool']} ({r['score']}, {r['profile']}): {' '.join(r['params'])}".rstrip()
+        for r in recs)

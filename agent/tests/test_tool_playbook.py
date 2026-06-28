@@ -1,3 +1,4 @@
+import json
 from amaterasu.agent import tool_playbook as tp
 
 
@@ -50,3 +51,58 @@ def test_no_banned_dos_flags_anywhere():
 def test_only_stealth_and_normal_profiles():
     for tool, profiles in tp.PARAM_PROFILES.items():
         assert set(profiles) == {"stealth", "normal"}, tool
+
+
+def _catalog(tmp_path, names):
+    p = tmp_path / "tools.yaml"
+    body = "tools:\n" + "".join(f"  - name: {n}\n    engine: kali\n" for n in names)
+    p.write_text(body)
+    return p
+
+
+def test_recommend_filters_to_catalog(tmp_path):
+    cat = _catalog(tmp_path, ["nuclei", "ffuf", "httpx"])  # no dalfox/sqlmap/gobuster
+    recs = tp.recommend_tools(_fp(server={"webserver": "nginx", "tech": ["php"], "versions": {}}),
+                               tools_path=cat)
+    tools = {r["tool"] for r in recs}
+    assert tools <= {"nuclei", "ffuf", "httpx"}
+    assert "gobuster" not in tools and "sqlmap" not in tools
+    assert recs == sorted(recs, key=lambda r: r["score"], reverse=True)  # ranked
+
+
+def test_recommend_vuln_class_bias(tmp_path):
+    cat = _catalog(tmp_path, ["nuclei", "sqlmap", "ffuf"])
+    recs = tp.recommend_tools(_fp(), vuln_class="sqli", tools_path=cat)
+    assert recs[0]["tool"] == "sqlmap"  # biased to the front for sqli
+
+
+def test_recommend_missing_catalog_empty():
+    assert tp.recommend_tools(_fp(), tools_path="/no/such/tools.yaml") == []
+
+
+def test_recommend_empty_fp_empty(tmp_path):
+    cat = _catalog(tmp_path, ["nuclei"])
+    assert tp.recommend_tools({}, tools_path=cat) == []
+
+
+def test_format_playbook_one_line_per_rec():
+    recs = [{"tool": "nuclei", "score": 0.95, "profile": "normal", "params": ["-severity", "critical,high"]},
+            {"tool": "ffuf", "score": 0.9, "profile": "stealth", "params": ["-t", "10"]}]
+    out = tp.format_playbook(recs)
+    lines = out.splitlines()
+    assert len(lines) == 2
+    assert "nuclei" in lines[0] and "normal" in lines[0] and "-severity" in lines[0]
+    assert tp.format_playbook([]) == ""
+
+
+def test_every_table_tool_ships_or_known_absent():
+    """Drift guard: each table tool is in tools.yaml or explicitly _KNOWN_ABSENT."""
+    catalog = tp._load_catalog(str(tp.TOOLS_YAML))
+    if not catalog:
+        return  # real catalog absent in this env — guard is a no-op (fail-soft)
+    named = set()
+    for m in tp.TOOL_EFFECTIVENESS.values():
+        named |= set(m)
+    named |= {t for ts in tp.VULN_CLASS_TOOLS.values() for t in ts}
+    drift = named - catalog - tp._KNOWN_ABSENT
+    assert not drift, f"table tools neither shipped nor _KNOWN_ABSENT: {drift}"
