@@ -50,4 +50,17 @@ def test_run_cve_analyst_confirm_gates_aggressive_in_prompt():
     run_cve_analyst("db.t.com", _CANDS, _PLAYBOOK, in_scope=["*.t.com"], provider=prov, confirm=False)
     assert "NOT permitted" in prov.calls[0]  # aggressive tools forbidden without --confirm
     run_cve_analyst("db.t.com", _CANDS, _PLAYBOOK, in_scope=["*.t.com"], provider=prov, confirm=True)
+    assert "NOT permitted" not in prov.calls[1]
     assert "permitted" in prov.calls[1].lower()
+
+
+def test_run_cve_analyst_filters_non_dict_and_missing_cve_id():
+    reply = json.dumps([
+        {"cve_id": "CVE-2026-1", "verdict": "confirmed"},
+        {"verdict": "confirmed"},          # no cve_id -> dropped
+        "garbage-string",                  # non-dict -> dropped
+        {"cve_id": "", "verdict": "rejected"},  # empty cve_id -> dropped
+    ])
+    prov = FakeProvider([reply])
+    out = run_cve_analyst("db.t.com", _CANDS, _PLAYBOOK, in_scope=["*.t.com"], provider=prov)
+    assert [c["cve_id"] for c in out] == ["CVE-2026-1"]
