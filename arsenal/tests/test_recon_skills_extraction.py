@@ -85,3 +85,11 @@ def test_attack_patterns_reference_chains_appended():
 
 def test_wordpress_hunting_full_compromise_appended():
     _assert_enriched("wordpress-hunting", "## Full-compromise chain (bb context)", "## Chains")
+
+
+def test_new_lane2_skills_are_ingestable():
+    for name in ("pentest-playbook", "recon-playbook", "cross-wave-delta-analysis"):
+        fm, body = parse_md((ARSENAL_SKILLS / name / "SKILL.md").read_text(encoding="utf-8"))
+        chunks = build_chunks(fm, body, "arsenal")
+        assert chunks, f"{name}: produced no RAG chunks"
+        assert fm["impact_tier"] == 3
