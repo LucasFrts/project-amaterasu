@@ -1,5 +1,16 @@
+import pytest
+
 from amaterasu.agent.orchestrator import run, _make_provider
 from amaterasu.agent.provider import FakeProvider, ClaudeCodeProvider
+
+
+@pytest.fixture(autouse=True)
+def _no_cve_corpus(monkeypatch):
+	"""Hermetic: the cve_analyst phase must not depend on the real CVE index.
+	Force match_cves -> [] so context_cves is empty and the analyst
+	short-circuits regardless of whether the local watchstack-cve index exists."""
+	monkeypatch.setattr("amaterasu.agent.cve_match.match_cves",
+	                    lambda *a, **k: [])
 
 
 class _Res:
