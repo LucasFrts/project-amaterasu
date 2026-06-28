@@ -1,0 +1,12 @@
+amaterasu — third-party attributions
+
+This product aggregates and ports material from separately-licensed projects.
+amaterasu's own code is MIT (see LICENSE). The following sources are attributed:
+
+- hexstrike-ai (MIT) — deterministic tool-selection and parameter-optimization
+  heuristics ported into agent/tool_playbook.py.
+- leaklens (Apache-2.0) — integrated as an arsenal tool (arsenal/tool-cards/leaklens.md).
+- recon-skills (MIT) — hunt/recon skills and methodology meta.
+
+GPL-licensed sources (Arsenal/ARS3NAL, GTFOBins) are NOT vendored; only mere
+aggregation of separately-licensed, separately-attributed works is intended.
