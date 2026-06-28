@@ -1,0 +1,197 @@
+---
+name: recon-playbook
+description: "End-to-end web recon method — subdomain/asset discovery, JS mining, tech fingerprinting heuristics, rate-limit/evasion notes, and likelihood scoring to prioritise targets. Use via rag_search when mapping a new target's attack surface or deciding which assets are worth deep hunting."
+capability_id: recon-playbook
+doc_id: recon-playbook
+category: recon
+vuln_class: recon
+impact_tier: 3
+sources:
+  - recon-skills/meta/recon-playbook
+tags: []
+---
+
+# Recon Playbook
+
+End-to-end web reconnaissance method distilled from mass-scan campaigns across 600+ targets. Defines a 4-phase pipeline, parallel execution limits, rate-limit evasion, and a likelihood scoring system to decide which assets deserve deep hunting.
+
+## When to Use
+
+- Starting a new engagement with an unknown target or a large domain list.
+- Prioritising which subdomains or tech stacks to escalate.
+- Choosing threading / UA parameters before launching scanners.
+- Selecting the next target after a batch filter pass.
+
+---
+
+## Discovery
+
+### Phase 0 — Asset Generation
+
+Collect candidate domains from certificate transparency and sector keywords.
+
+```bash
+# crt.sh — wildcard cert enumeration (2s sleep between sectors to avoid rate-limit)
+curl -sk "https://crt.sh/?q=%25.TARGET&output=json" | jq -r '.[].name_value' \
+  | sed 's/\*\.//g;s/^www\.//' | sort -u > raw_domains.txt
+
+# Subfinder passive enum
+subfinder -d TARGET -silent -o subdomains.txt
+
+# Combine and deduplicate
+cat raw_domains.txt subdomains.txt | grep -E '^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$' \
+  | sort -u > unique_domains.txt
+```
+
+### Phase 1 — Live Filter & Tech Detection
+
+```bash
+# Fast alive check with tech fingerprinting
+httpx -silent -l unique_domains.txt -threads 50 -tech-detect \
+      -status-code -title -o alive.txt
+
+# Supplemental CMS detection (httpx may miss some)
+# Check /wp-login.php for WordPress; response 200/301/302/403 = WP present
+while read url; do
+  code=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 "$url/wp-login.php")
+  [[ "$code" =~ ^(200|301|302|403)$ ]] && echo "$url"
+done < alive_urls.txt > wp_targets.txt
+```
+
+### JS Mining
+
+JS bundles expose internal endpoints, API keys, S3 buckets, and auth tokens.
+
+```bash
+# Extract JS src URLs from page
+curl -sk "https://TARGET" | grep -oE 'src="[^"]+\.js[^"]*"' | sed 's/src="//;s/"//'
+
+# Download and grep for secrets
+for jsurl in $js_urls; do
+  curl -sk "$jsurl" | grep -iE \
+    'api[_-]?key|secret|bearer|token|auth|password|s3\.amazonaws|internal\.'
+done
+
+# nuclei JS secret templates (broader coverage)
+nuclei -u https://TARGET -t ~/nuclei-templates/exposures/tokens/ -silent
+```
+
+---
+
+## Fingerprinting Heuristics
+
+### Hosting Provider Clustering
+
+Sites sharing a hosting provider share identical vulnerability profiles. Identify host early and batch by provider for parallel efficiency.
+
+| Host | REST Users | CMS Config | CORS | XMLRPC | Recon Depth |
+|------|-----------|-----------|------|--------|-------------|
+| GoDaddy (no CDN) | Usually exposed | Accessible | Often reflects credentials | Usually open | Full pipeline — everything works |
+| Hostinger / Bluehost | Exposed | Accessible | Often reflects | Open | Full pipeline |
+| Cloudflare + WP Engine | Blocked (401/403) | Blocked at CDN | May work | Blocked | CORS matrix + JS secrets only |
+| SiteGround | Mixed | Often accessible | Mixed | Mixed | Try all, fall back to CORS |
+| WP Engine (direct IP) | Blocked | Blocked | Mixed | Blocked | CORS matrix + JS analysis |
+| Vercel / Netlify (SPA) | N/A | N/A | Wildcard CORS common | N/A | Source leak scan + JS mining |
+
+**Key insight:** If one host on a provider has CORS credential reflection, all hosts on that provider in the same batch likely have it.
+
+### CMS / Tech Indicators
+
+| Signal | What to check | Tool |
+|--------|--------------|------|
+| WordPress | `/wp-login.php`, `/wp-json/wp/v2/users`, `/xmlrpc.php` | curl, httpx |
+| REST API live | `/wp-json/` returns JSON | curl |
+| Open registration | `/wp-login.php?action=register` contains `user_login` field | curl |
+| phpinfo exposed | `/info.php` or `/phpinfo.php` showing PHP Version | curl |
+| Error logs | `/debug.log`, `/error_log`, `/logs/error.log` — large files | curl -I first |
+| Source leaks | `/.env`, `/wp-config.php.bak`, `/backup.sql`, `/.git/config` | curl |
+
+---
+
+## Prioritisation (Likelihood Scoring)
+
+Assign a score to each target based on discovered signals. Use the score to decide escalation depth.
+
+| Signal | Score |
+|--------|-------|
+| CMS (WordPress) detected | +1 |
+| REST API users exposed | +2 per user |
+| CORS credential reflection | +3 |
+| XMLRPC system.multicall open | +3 |
+| Open registration enabled | +2 |
+| Source leak verified (content match) | +4 per leak |
+| 3+ source leaks | +6 (bonus) |
+
+**Escalation thresholds:**
+
+| Score | Action |
+|-------|--------|
+| < 3 | Move on — no finding signal |
+| 3–5 | Medium priority — document, revisit if batch has gaps |
+| ≥ 6 | High priority — escalate to deep hunt (SSRF, plugin CVEs, JS, ports) |
+| ≥ 9 | Critical — begin active exploitation immediately |
+
+---
+
+## Rate-Limit & Evasion Notes
+
+### Threading Limits (empirical)
+
+| Operation | Max Threads | Reason |
+|-----------|------------|--------|
+| HTTP probing (httpx) | 50–100 | I/O bound, minimal block risk |
+| CORS testing | 20–30 | Simple HEAD/GET, fast |
+| CMS user enum | 10 | JSON parse overhead; curl UA triggers 5% block |
+| XMLRPC POST | 5 | Heavier body parse — high block rate if sequential |
+| Source leak scan | 20–50 | Multi-path × targets, HEAD/GET |
+| JS bundle download | 2–3 | Large files (500KB+), bandwidth bound |
+| Error log download | 1 (serial) | Files can exceed 500MB — wait 30s between |
+
+### User-Agent Rotation
+
+| UA | Block Rate | Notes |
+|----|-----------|-------|
+| Chrome/125 macOS | ~0% | Best overall — use as default |
+| Chrome/125 Windows | ~0% | Equivalent to macOS variant |
+| curl/8.x | ~5% | Blocked by GoDaddy/Cloudflare |
+| Python urllib | ~15% | Blocked by Cloudflare / WP Engine |
+
+### Evasion Techniques
+
+```bash
+# Chrome UA (default for all probes)
+UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+
+# HTTP/1.0 to bypass some WP Engine / CDN rate limits
+curl -sk --http1.0 -A "$UA" "https://TARGET/wp-json/wp/v2/users"
+
+# 2–4s jitter between targets (standard for large batches)
+sleep $(python3 -c "import random; print(round(random.uniform(2,4),1))")
+
+# Resolve to origin IP, bypassing CDN
+curl -sk --resolve "TARGET:443:ORIGIN_IP" "https://TARGET/path"
+```
+
+---
+
+## Pitfalls
+
+**Parked/for-sale domains inflate Phase 1 false positives.** A parked domain returns HTTP 200 for every path. Detect early: probe `/robots.txt` and `/.env` — if both return 200 with identical HTML title (e.g. "This domain is for sale"), skip all further checks and remove from batch.
+
+**SPA catch-alls inflate source-leak scores.** Single-page apps return 200 for all unknown paths. Always verify content with pattern matching (`DB_`, `APP_KEY`, `CREATE TABLE`, `PHP Version`, `<?php`) before counting a leak.
+
+**XMLRPC sequential POSTs trigger WAF rate limits.** Use system.multicall (single request = 1000 equivalent attempts) as the escalation probe, not sequential POSTs.
+
+**Parallelism overload.** 50+ concurrent curl requests can trigger WAF blocking. Start at 10 workers and increase gradually while monitoring block rate.
+
+**Phase 3 time budget.** Deep host investigation takes 5–10 minutes per target. Only escalate targets scoring ≥ 6. Spending deep-hunt time on score-3 targets kills throughput.
+
+**crt.sh rate-limiting.** Use ≥ 2s delay between sector queries. Burst queries result in empty JSON responses with no error, silently dropping coverage.
+
+**Error log files can be huge.** A single debug.log can exceed 500MB. Always `curl -I` first for Content-Length before downloading. Skip files > 50MB unless the target is critical.
+
+**Subagent verification gap.** When using parallel sub-tasks, always verify that output files were actually written (check size + line count) — a sub-task can report success while writing nothing or truncating content.
+
+---
+
+> Source: recon-skills/meta/recon-playbook (MIT)
