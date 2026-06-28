@@ -55,3 +55,7 @@ def test_pentest_playbook_new_reference_skill():
 
 def test_recon_playbook_new_reference_skill():
     _assert_new_skill("recon-playbook", expect_tier=3, min_chars=1500)
+
+
+def test_cross_wave_delta_analysis_new_reference_skill():
+    _assert_new_skill("cross-wave-delta-analysis", expect_tier=3, min_chars=1200)
