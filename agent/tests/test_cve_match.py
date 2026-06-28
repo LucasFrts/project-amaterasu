@@ -108,3 +108,24 @@ def test_empty_inputs_false():
 def test_unparseable_is_false_not_crash():
     assert _version_in_range("abc", "<2.0") is False
     assert _version_in_range("1.0", "garbage~~") is False
+
+
+def test_end_to_end_fingerprint_to_triage_cve_block(tmp_path):
+    """fingerprint -> match_cves -> _format_cve_leads -> triage prompt block."""
+    from amaterasu.agent.orchestrator import _format_cve_leads
+    from amaterasu.agent.triage import run_triage
+    from amaterasu.agent.provider import FakeProvider
+
+    idx = _write_index(tmp_path, [_DBGATE])
+    fp = {"server": {"versions": {"dbgate": "7.1.8"}, "tech": ["DbGate"],
+                     "webserver": ""},
+          "client": {"frameworks": []}, "js": {"endpoints": []}}
+    cves = match_cves(fp, index_path=idx)
+    block = _format_cve_leads(cves)
+    assert "CVE-2026-48017" in block
+
+    prov = FakeProvider(['[]'])
+    run_triage("db.t.com", fp, in_scope=["*.t.com"], provider=prov, cve_leads=block)
+    assert "KNOWN-STACK CVEs" in prov.calls[0]
+    assert "CVE-2026-48017" in prov.calls[0]
+    assert "PoC: https://poc.example/dbgate" in prov.calls[0]
