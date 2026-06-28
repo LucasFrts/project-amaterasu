@@ -114,3 +114,20 @@ Field-validated catalog of 25 attack patterns (P-01..P-25), 18 WordPress abuse p
 - CORS wildcard (V3) is not submittable alone; chain with data exposure proof.
 - Cross-wave evolution means patterns age; pre-2024 patterns may not work on modern WP versions.
 - CORS variants require browser PoC confirmation, not just curl header inspection.
+
+## Cross-attack chains (bb context)
+
+> Source: recon-skills/chains/cross-attack-chains (MIT)
+
+The catalog above lists *single* patterns. These are field-confirmed **chains** that
+wire two or more of those patterns into one critical path — match the ingredients you
+have, then execute the path. Chained severity always exceeds the sum of the parts; in a
+report, show each step's pattern ID and a PoC that demonstrates the end-to-end impact.
+
+- **Chain A — full server compromise:** `P-02` (CORS cred reflection) exfil users/plugins/config → `P-10` open-registration subscriber account → `P-10` XMLRPC `wp.uploadFile` PHP webshell → RCE → wp-config/MySQL root → pivot. *Minimum: CORS + (Open Reg OR XMLRPC). Critical.*
+- **Chain B — PHPInfo RCE:** `P-16` (`phpinfo()` confirms `shell_exec`/`system` enabled) + `P-10` open-registration upload vector → webshell → RCE. *No CORS needed. Critical.*
+- **Chain C — plugin-CVE RCE:** `P-02` CORS maps installed plugin versions → match a vulnerable version (`P-11`/Plugin CVE Matrix) → unauthenticated plugin RCE. *Critical.*
+- **Chain D — ATO via CORS phishing:** `P-02`/`P-06` (CORS on auth endpoints) harvests admin emails/session data → craft a same-domain phishing page → admin session hijack → full admin ATO. *~80% multi-target hit rate. Critical.*
+- **Chain E — data breach via exposed DB + CORS:** open MySQL `3306` (port-service discovery) + `P-02`/`P-04` CORS wildcard → cross-origin read of regulated data (e.g. healthcare PII). *Critical.*
+- **Chain F — SSRF to cloud-credential theft:** `P-08` XMLRPC `pingback.ping` blind SSRF → `P-09` point source at IMDSv1 → IAM role enum → AWS credential exfil via OOB callback. *Needs OOB proof. Critical.*
+- **Chain I — cross-platform ATO:** XSS in a same-domain non-WP app (e.g. forum/MyBB) → steal the shared-domain `wordpress_logged_in_` cookie → WordPress admin ATO. *Same registrable domain is the bridge. Critical.*

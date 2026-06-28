@@ -393,3 +393,17 @@ Before reporting any finding, confirm:
 5. **Plugin CVE:** Installed version confirmed (not just readme.txt) AND vulnerable code path reachable (endpoint returns non-404, non-rest_no_route). False-positive check: OPTIONS the endpoint first.
 6. **wp-config leak:** File contents include `DB_PASSWORD` or `AUTH_KEY` — a 200 response on an empty or redirect page is not enough.
 7. **All PoC HTTP traffic must touch only in-scope hosts.** Any PoC that sends traffic (including via Host: header or SSRF) to an out-of-scope host is not promotable.
+
+## Full-compromise chain (bb context)
+
+> Source: recon-skills/chains/wordpress-full-compromise (MIT)
+
+The `## Chains` above cover the CORS-exfil and XMLRPC-upload paths. These are the
+net-new kill chains from the full-compromise playbook — pick by the ingredients you
+hold (Kill-Chain Selection Matrix). Each ends in a verified primitive, not a "maybe".
+
+- **PHPInfo → RCE (fastest):** `phpinfo()` page reachable AND it shows `shell_exec`/`system` NOT in `disable_functions` → find any authenticated upload vector → drop `<?php system($_GET['cmd']); ?>` → `curl shell_url?cmd=id`. Skip if exec funcs are disabled — that's the trap.
+- **CORS phishing → ATO:** CORS cred reflection + harvested admin emails → generate a same-domain phishing/login page hosted on a reflected origin → admin submits creds or session leaks cross-origin → log in as admin. (Credential/session capture is the bar; an alert() is not ATO.)
+- **Plugin-CVE → RCE:** fingerprint the *installed* plugin version (not `readme.txt`) → match against the Plugin CVE Matrix (e.g. ElementsKit unauth) → fire the unauthenticated RCE PoC → verify command output. OPTIONS the endpoint first to kill false positives.
+- **Open MySQL → data breach:** `3306` reachable from the internet + creds from `wp-config` leak / debug.log → connect, dump `wp_users` (hashes) + customer tables. Direct DB read = Critical regardless of the app layer.
+- **Staging install.php seizure:** `staging.*/wp-admin/install.php` returns 200 (fresh/uninstalled WP) → run the installer → you own an admin on a site sharing the prod DB/domain → full site takeover. Confirm it's not a redirect-to-prod stub first.

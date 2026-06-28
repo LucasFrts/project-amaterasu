@@ -77,3 +77,11 @@ def test_oauth_saml_sso_enriched_append_only():
 
 def test_auth_bypass_enriched_append_only():
     _assert_enriched("auth-bypass", "## Field techniques (bb context)", "name: auth-bypass")
+
+
+def test_attack_patterns_reference_chains_appended():
+    _assert_enriched("attack-patterns-reference", "## Cross-attack chains (bb context)", "P-01")
+
+
+def test_wordpress_hunting_full_compromise_appended():
+    _assert_enriched("wordpress-hunting", "## Full-compromise chain (bb context)", "## Chains")
