@@ -28,7 +28,7 @@ def test_load_env_missing_file_is_noop(tmp_path):
 
 def test_phases_include_fingerprint_and_triage():
     assert config.PHASES == ["recon", "fingerprint", "rank", "triage",
-                             "hunt", "validate", "report"]
+                             "cve_analyst", "hunt", "validate", "report"]
 
 
 def test_new_knobs_present():

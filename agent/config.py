@@ -39,7 +39,7 @@ TARGETS_DIR = _PKG / "targets"
 ROLES_DIR = _PKG / "agent" / "roles"
 SKILLS_DIR = _PKG / "arsenal" / "skills"
 SKILL_BUDGET_CHARS = 6000          # cap inline skill text to bound prompt size
-PHASES = ["recon", "fingerprint", "rank", "triage", "hunt", "validate", "report"]
+PHASES = ["recon", "fingerprint", "rank", "triage", "cve_analyst", "hunt", "validate", "report"]
 SPECIALIZED_PER_HOST = 3        # Top-N suspected classes hunted per host
 TRIAGE_MAX_TURNS = 8            # fast triage agent — low turn budget
 MAX_HUNTS = 8
@@ -63,7 +63,8 @@ DEFAULT_MODEL = DS_PRO  # default LLM for phases not explicitly configured
 
 DEFAULT_PROVIDER = "deepseek"
 
-PHASE_MODELS  = {"triage": MODEL_CHEAP, "validate": MODEL_MID, "report": MODEL_CHEAP}
+PHASE_MODELS  = {"triage": MODEL_CHEAP, "cve_analyst": MODEL_MID,
+                 "validate": MODEL_MID, "report": MODEL_CHEAP}
 TRIAGE_SONNET_CAP = 10           # triage: only the top-N hosts by deterministic-
                                   # signal confidence get sonnet; the rest get haiku
 HUNT_CONF_CUT = 0.6                       # suspected hunt: conf >= CUT -> MID else CHEAP

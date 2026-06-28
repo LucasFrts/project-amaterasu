@@ -256,7 +256,8 @@ def test_hunt_consult_dispatches_senior_and_rehunts(tmp_path):
     ])
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-               max_hunts=5)
+               max_hunts=5,
+               phases=["recon", "fingerprint", "rank", "triage", "hunt", "validate", "report"])
     # the senior was dispatched on opus, with the enriched packet
     senior_prompt = next(c for c in provider.calls if "# ROLE: senior" in c)
     assert "timing diff on internal host" in senior_prompt     # consult signal carried

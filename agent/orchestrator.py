@@ -10,7 +10,9 @@ from pathlib import Path
 
 from amaterasu.agent import analyst as analyst_mod
 from amaterasu.agent import consult as consult_mod
+from amaterasu.agent import cve_analyst as cve_analyst_mod
 from amaterasu.agent import cve_match as cve_match_mod
+from amaterasu.agent import tool_playbook as tool_playbook_mod
 from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import triage as triage_mod
@@ -259,6 +261,31 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             print(f"triage {sub['host']}: model={triage_model} suspected="
                   f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
 
+    # cve_analyst: tool-enabled confirmation of the deterministic CVE candidates +
+    # the tool playbook -> definitive CVEs (confirmed ones seed the hunt).
+    if "cve_analyst" in phases:
+        _set_phase("cve_analyst")
+        for sub in apex.state["subdomains"]:
+            sd = apex.subdomain(sub["host"])
+            fp = sd.state.get("fingerprint")
+            if not fp:
+                continue
+            candidates = sd.state.get("context_cves", [])
+            if not candidates:
+                sd.state["definitive_cves"] = []
+                continue
+            playbook = tool_playbook_mod.format_playbook(
+                tool_playbook_mod.recommend_tools(fp))
+            analyst_model = pick("cve_analyst") if model else MODEL_MID
+            # confirm is not a parameter of run(); pass False (safe default: no
+            # destructive/aggressive tool calls from the analyst).
+            definitive = cve_analyst_mod.run_cve_analyst(
+                sub["host"], candidates, playbook, in_scope=in_scope,
+                provider=provider, model=analyst_model, confirm=False)
+            sd.state["definitive_cves"] = definitive
+            print(f"cve_analyst {sub['host']}: "
+                  f"{[(c.get('cve_id'), c.get('verdict')) for c in definitive]}")
+
     hunts = 0
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]))
     heavy = model if model else MODEL_HEAVY      # --model override forces senior too
@@ -276,15 +303,18 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             continue   # internal-tier host deferred this run (no seed, no fingerprint -> no hunt)
         suspected = [s for s in sd.state.get("suspected", [])
                      if s.get("vuln_class") != "sector-intel"][:SPECIALIZED_PER_HOST]
+        cve_seeds = _confirmed_cve_seeds(sd.state.get("definitive_cves", []), sub["host"])
         if seeded:
             if "rank" in phases:
                 seeded = rank_surface(seeded)
-            worklist = [{**s, "seed": None, "case": "seed"} for s in seeded]
+            worklist = cve_seeds + [{**s, "seed": None, "case": "seed"} for s in seeded]
         elif suspected:
-            worklist = [{"url": f"https://{sub['host']}/", "host": sub["host"],
+            worklist = cve_seeds + [{"url": f"https://{sub['host']}/", "host": sub["host"],
                          "param": "", "vuln_class": s["vuln_class"], "seed": s,
                          "case": "suspected"}
                         for s in suspected]
+        elif cve_seeds:
+            worklist = cve_seeds
         else:
             worklist = [{"url": f"https://{sub['host']}/", "host": sub["host"],
                          "param": "", "vuln_class": "", "seed": None, "case": "root"}]
@@ -605,6 +635,17 @@ def _read_scope(scope) -> list[str]:
         return []
     return [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines()
             if ln.strip() and not ln.startswith("#")]
+
+
+def _confirmed_cve_seeds(definitive: list[dict], host: str) -> list[dict]:
+    """Worklist seeds for verdict=='confirmed' definitive CVEs (high precedence)."""
+    seeds = []
+    for c in definitive or []:
+        if c.get("verdict") != "confirmed":
+            continue
+        seeds.append({"url": f"https://{host}/", "host": host, "param": "",
+                      "vuln_class": "known-cve", "seed": c, "case": "cve"})
+    return seeds
 
 
 def _format_cve_leads(cves: list[dict], cap: int = 8) -> str:

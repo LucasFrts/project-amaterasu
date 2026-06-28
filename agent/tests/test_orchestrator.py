@@ -593,3 +593,29 @@ def test_format_cve_leads_respects_cap():
              "exploit_links": [], "tier": "possible", "confidence": 0.4}
             for i in range(20)]
     assert len(_format_cve_leads(cves, cap=8).splitlines()) == 8
+
+
+# ---------------------------------------------------------------------------
+# _confirmed_cve_seeds tests (Task 5)
+# ---------------------------------------------------------------------------
+from amaterasu.agent.orchestrator import _confirmed_cve_seeds
+
+
+def test_confirmed_cve_seeds_only_confirmed():
+    definitive = [
+        {"cve_id": "CVE-A", "verdict": "confirmed", "severity": "HIGH", "cvss": 8.8,
+         "exploitation_steps": "do x", "poc": {"source": "link", "content": "u"}},
+        {"cve_id": "CVE-B", "verdict": "plausible", "severity": "HIGH", "cvss": 7.0,
+         "exploitation_steps": "", "poc": {}},
+        {"cve_id": "CVE-C", "verdict": "rejected", "severity": "LOW", "cvss": 1.0},
+    ]
+    seeds = _confirmed_cve_seeds(definitive, "h.t.com")
+    assert [s["vuln_class"] for s in seeds] == ["known-cve"]
+    s = seeds[0]
+    assert s["host"] == "h.t.com" and s["case"] == "cve" and s["url"].startswith("https://h.t.com")
+    assert s["seed"]["cve_id"] == "CVE-A"
+
+
+def test_confirmed_cve_seeds_empty():
+    assert _confirmed_cve_seeds([], "h.t.com") == []
+    assert _confirmed_cve_seeds([{"cve_id": "X", "verdict": "rejected"}], "h.t.com") == []
