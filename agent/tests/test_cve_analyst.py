@@ -64,3 +64,31 @@ def test_run_cve_analyst_filters_non_dict_and_missing_cve_id():
     prov = FakeProvider([reply])
     out = run_cve_analyst("db.t.com", _CANDS, _PLAYBOOK, in_scope=["*.t.com"], provider=prov)
     assert [c["cve_id"] for c in out] == ["CVE-2026-1"]
+
+
+def test_end_to_end_candidates_playbook_to_confirmed_seed(tmp_path):
+    """match_cves + recommend_tools -> run_cve_analyst -> _confirmed_cve_seeds."""
+    from amaterasu.agent.cve_match import match_cves
+    from amaterasu.agent import tool_playbook as tp
+    from amaterasu.agent.orchestrator import _confirmed_cve_seeds
+
+    idx = tmp_path / "_index.json"
+    idx.write_text(json.dumps({"CVE-2026-48017": {
+        "cve_id": "CVE-2026-48017", "product": "DbGate", "vendor": "DbGate",
+        "version_range": "<=7.1.8", "severity": "HIGH", "cvss": 8.8,
+        "impact_vector": "RCE", "exploit_links": ["https://poc.example/dbgate"]}}))
+    cat = tmp_path / "tools.yaml"
+    cat.write_text("tools:\n  - name: nuclei\n    engine: kali\n")
+
+    fp = {"server": {"versions": {"dbgate": "7.1.8"}, "tech": ["DbGate"], "webserver": ""},
+          "client": {"frameworks": []}, "js": {"endpoints": []}}
+    candidates = match_cves(fp, index_path=idx)
+    assert candidates and candidates[0]["cve_id"] == "CVE-2026-48017"
+    playbook = tp.format_playbook(tp.recommend_tools(fp, tools_path=cat))
+
+    prov = FakeProvider([_REPLY])
+    definitive = run_cve_analyst("db.t.com", candidates, playbook,
+                                 in_scope=["*.t.com"], provider=prov)
+    seeds = _confirmed_cve_seeds(definitive, "db.t.com")
+    assert len(seeds) == 1 and seeds[0]["seed"]["cve_id"] == "CVE-2026-48017"
+    assert "CVE-2026-48017" in prov.calls[0]  # candidate reached the analyst prompt
