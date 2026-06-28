@@ -41,17 +41,48 @@ def _satisfies_one(version: str, clause: str) -> bool:
             "==": c == 0, "=": c == 0}[op]
 
 
+def _clause_dir(clause: str) -> str | None:
+    """Return 'upper' for </<= clauses, 'lower' for >/>= clauses, None for
+    bare/=/== (exact) clauses."""
+    m = _OP_RE.match(clause)
+    if not m:
+        return None
+    op = m.group(1) or "=="
+    if op in ("<", "<="):
+        return "upper"
+    if op in (">", ">="):
+        return "lower"
+    return None
+
+
 def _version_in_range(version: str, version_range: str) -> bool:
-    """True iff `version` satisfies every comma-separated clause in
-    `version_range` (e.g. '>=1.0,<2.0'). Bare version = exact match. Empty
-    inputs or any parse failure -> False (never raises)."""
+    """True iff `version` satisfies `version_range` (comma-separated clauses).
+
+    Comma semantics:
+    - All clauses same direction (all upper-bound OR all lower-bound) → OR:
+      vulnerable if ANY clause satisfied.  Used for corpus patterns like
+      ``<8.1.34, <8.2.30, <8.3.29`` (independent branches).
+    - Mixed directions (at least one upper + one lower) → AND: a single
+      bounded interval, e.g. ``>=1.0,<2.0``.
+    - Single clause (incl. bare exact ``==``) → evaluate directly.
+
+    Empty inputs or any parse failure → False (never raises)."""
     if not version or not version_range:
         return False
     clauses = [c for c in version_range.split(",") if c.strip()]
     if not clauses:
         return False
     try:
-        return all(_satisfies_one(version, c) for c in clauses)
+        if len(clauses) == 1:
+            return _satisfies_one(version, clauses[0])
+        dirs = {_clause_dir(c) for c in clauses}
+        dirs.discard(None)
+        if len(dirs) <= 1:
+            # all same direction (or all exact) → OR
+            return any(_satisfies_one(version, c) for c in clauses)
+        else:
+            # mixed directions → AND (bounded interval)
+            return all(_satisfies_one(version, c) for c in clauses)
     except Exception:
         return False
 
@@ -79,11 +110,15 @@ def _load_index(path_str: str) -> tuple:
 
 
 def _norm_products(cve: dict) -> list[str]:
-    """Lowercased product/vendor tokens from a CVE, junk-guarded + comma-split."""
+    """Lowercased product/vendor tokens from a CVE, junk-guarded + comma-split.
+
+    Each token is whitespace-collapsed (``' '.join(tok.split())``) so that
+    multi-word names like ``'Nginx UI'`` normalise to ``'nginx ui'`` and do
+    NOT accidentally equal a single-word fp token such as ``'nginx'``."""
     out: list[str] = []
     for field in ("product", "vendor"):
         for part in str(cve.get(field) or "").split(","):
-            tok = part.strip().lower()
+            tok = " ".join(part.strip().lower().split())
             if len(tok) > 2 and tok not in _JUNK_PRODUCTS and tok not in out:
                 out.append(tok)
     return out
@@ -108,11 +143,6 @@ def _fp_products(fp: dict) -> list[tuple]:
     return pairs
 
 
-def _word_match(a: str, b: str) -> bool:
-    """True if token a is a whole word in b, or b is a whole word in a."""
-    return (re.search(rf"\b{re.escape(a)}\b", b) is not None
-            or re.search(rf"\b{re.escape(b)}\b", a) is not None)
-
 
 def match_cves(fp: dict, *, index_path=CVE_INDEX) -> list[dict]:
     """Deterministic fingerprint -> known-CVE candidates over the B2 corpus.
@@ -133,7 +163,7 @@ def match_cves(fp: dict, *, index_path=CVE_INDEX) -> list[dict]:
         if not cve_prods:
             continue
         matched = next(((fpp, fpv) for (fpp, fpv) in fp_prods
-                        for cp in cve_prods if _word_match(cp, fpp)), None)
+                        for cp in cve_prods if cp == fpp), None)
         if not matched:
             continue
         _fpp, fpv = matched

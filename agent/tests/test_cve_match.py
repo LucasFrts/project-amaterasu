@@ -110,6 +110,32 @@ def test_unparseable_is_false_not_crash():
     assert _version_in_range("1.0", "garbage~~") is False
 
 
+def test_or_branches_same_direction():
+    # Three all-upper clauses: OR semantics — any single branch satisfied counts
+    assert _version_in_range("8.2.5", "<8.1.34,<8.2.30,<8.3.29") is True
+    assert _version_in_range("8.3.40", "<8.1.34,<8.2.30,<8.3.29") is False
+
+
+def test_single_interval_still_and():
+    # Mixed directions (>=lower + <upper) → AND; guards against OR bleeding in
+    assert _version_in_range("1.5", ">=1.0,<2.0") is True
+    assert _version_in_range("2.5", ">=1.0,<2.0") is False
+
+
+def test_generic_token_does_not_match_multiword_product(tmp_path):
+    nginx_ui = {**_DBGATE, "cve_id": "CVE-X-001", "product": "Nginx UI",
+                "vendor": "Nginx UI", "version_range": "<=2.3.5"}
+    idx = _write_index(tmp_path, [nginx_ui])
+    out = match_cves(_fp(versions={"nginx": "1.24.0"}), index_path=idx)
+    assert out == []
+
+
+def test_exact_product_still_matches(tmp_path):
+    idx = _write_index(tmp_path, [_DBGATE])
+    out = match_cves(_fp(versions={"dbgate": "7.1.8"}), index_path=idx)
+    assert len(out) == 1 and out[0]["tier"] == "confirmed-version"
+
+
 def test_end_to_end_fingerprint_to_triage_cve_block(tmp_path):
     """fingerprint -> match_cves -> _format_cve_leads -> triage prompt block."""
     from amaterasu.agent.orchestrator import _format_cve_leads
