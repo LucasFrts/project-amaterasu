@@ -10,3 +10,10 @@ amaterasu's own code is MIT (see LICENSE). The following sources are attributed:
 
 GPL-licensed sources (Arsenal/ARS3NAL, GTFOBins) are NOT vendored; only mere
 aggregation of separately-licensed, separately-attributed works is intended.
+
+Arsenal — https://github.com/inflictx/Arsenal (GPL-3.0)
+    Consulted as a feature/coverage map and probe-approach reference ONLY.
+    No code or content was copied. The vuln-test-checklists skill and the
+    response_differ / sspp_probe / cspt_finder / origin_ip_unmask probes were
+    authored originally (clean-room) for amaterasu (MIT). Orphan-class payloads
+    are sourced from PayloadsAllTheThings (MIT), not from Arsenal.
