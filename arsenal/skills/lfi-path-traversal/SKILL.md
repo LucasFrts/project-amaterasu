@@ -11,7 +11,7 @@ canonical: bughunter/hunt-lfi
 sources:
   - bughunter/hunt-lfi
   - bug-reaper/lfi
-tags: [rce, deserialization, ssrf, xxe, lfi, rfi, path-traversal]
+tags: [rce, deserialization, ssrf, xss, xxe, lfi, rfi, path-traversal, csrf]
 ---
 # HUNT-LFI — Local / Remote File Inclusion & Path Traversal
 
