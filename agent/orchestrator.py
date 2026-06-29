@@ -495,7 +495,7 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="override: force one model on every phase. Unset = per-phase policy.")
     p.add_argument("--provider", default="deepseek", choices=["deepseek", "claude-code"])
     p.add_argument("--phases", default=None,
-                    help="comma list, e.g. recon,fingerprint,rank,triage,hunt,validate,report")
+                    help="comma list, e.g. recon,fingerprint,triage,hunt,validate,report")
     p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
     p.add_argument("--mock", action="store_true")
     p.add_argument("--out-dir", default=None,

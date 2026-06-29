@@ -27,7 +27,7 @@ def test_load_env_missing_file_is_noop(tmp_path):
 
 
 def test_phases_include_fingerprint_and_triage():
-    assert config.PHASES == ["recon", "fingerprint", "rank", "triage",
+    assert config.PHASES == ["recon", "fingerprint", "triage",
                              "cve_analyst", "hunt", "validate", "report"]
 
 
@@ -107,3 +107,13 @@ def test_consult_constants_present():
     assert config.CONSULT_PER_LEAD == 1
     assert config.CONSULT_ROUND_CAP == 2
     assert "rce" in config.IMPACT_CLASSES and "ssrf" in config.IMPACT_CLASSES
+
+
+def test_rank_is_not_a_selectable_phase():
+    # ranking is unconditional (within-host worklist); 'rank' must not be advertised
+    assert "rank" not in config.PHASES
+
+
+def test_phases_are_the_real_phase_machine_steps():
+    assert config.PHASES == ["recon", "fingerprint", "triage", "cve_analyst",
+                            "hunt", "validate", "report"]
