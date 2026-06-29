@@ -449,3 +449,9 @@ a different effective `NameID` than was signed → differential.
 SAML response returns, so they answer slower. Loop a username list against the SSO login
 with a wrong password, sort by latency — the slow tail likely exists. (Enum-only = Low/Info
 unless chained; pair with lockout-amplification or a working bypass for severity.)
+
+## Probe (A3 runner)
+
+OAuth/OIDC flow tester: `python3 -m amaterasu.arsenal.runner run h1-oauth-tester --target <url> --egress direct`
+→ probes redirect_uri validation, state/CSRF, and token leakage on a login flow.
+Active; in-scope only.

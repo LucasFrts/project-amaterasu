@@ -329,58 +329,6 @@ tools:
     avoid_when: "Never on scope alone (requires --confirm); exploit modules can crash services and run code — last resort, with explicit authorization."
 
   # ── CBB orchestrators ───────────────────────────────────────────────────────
-  - name: recon-engine
-    category: recon
-    engine: cbb-script
-    invoke: "bash /workspace/amaterasu/dependencies/recon_engine.sh {target}"
-    target_arg: target
-    scope_required: true
-    safety: passive
-    output: dir
-    requires_confirmation: false
-    when_to_use: "As the one-shot recon kickoff on a new apex — chains subdomain enum, URL discovery, liveness, and a nuclei pass."
-    what_for: "A structured recon output directory (subdomains, live URLs, scan hits) — the full picture before manual hunting."
-    avoid_when: "Heavier and slower than single tools — use for an initial sweep, not when you already know the one host to hit."
-
-  - name: vuln-scanner
-    category: vuln-scan
-    engine: cbb-script
-    invoke: "bash /workspace/amaterasu/dependencies/vuln_scanner.sh {target}"
-    target_arg: target
-    scope_required: true
-    safety: active
-    output: lines
-    requires_confirmation: false
-    when_to_use: "On a live in-scope target to run the bundled XSS/SQLi/SSTI/MFA/SAML probe suite in one pass."
-    what_for: "A consolidated set of vuln probe results across common classes — broad first-pass coverage."
-    avoid_when: "Active probes across multiple classes — confirm scope; for a single class/param, use the dedicated tool (dalfox/sqlmap)."
-
-  - name: cve-scan
-    category: vuln-scan
-    engine: cbb-script
-    invoke: "bash /workspace/amaterasu/dependencies/cve_scan.sh {target}"
-    target_arg: target
-    scope_required: true
-    safety: passive
-    output: lines
-    requires_confirmation: false
-    when_to_use: "On a fingerprinted host to match its detected versions/tech against known CVEs."
-    what_for: "A shortlist of applicable CVEs for the target's stack — points you at exploitable known issues."
-    avoid_when: "Version-match based — confirm exploitability before reporting; not a substitute for nuclei's live template checks."
-
-  - name: secrets-hunter
-    category: secrets
-    engine: cbb-script
-    invoke: "bash /workspace/amaterasu/dependencies/secrets_hunter.sh {target}"
-    target_arg: target
-    scope_required: true
-    safety: passive
-    output: lines
-    requires_confirmation: false
-    when_to_use: "On a target's JS/configs/repos to hunt leaked API keys, tokens, and credentials (wraps trufflehog/gitleaks-style detection)."
-    what_for: "Live leaked secrets (cloud keys, tokens) — often directly exploitable, high-impact findings."
-    avoid_when: "Verify each hit is live and in-scope — secret scanners are noisy with false positives and expired keys."
-
   - name: cloud-recon
     category: cloud
     engine: cbb-script
@@ -393,19 +341,6 @@ tools:
     when_to_use: "To map a target's cloud footprint (buckets, blobs, functions, metadata exposure) in one orchestrated pass."
     what_for: "A picture of the org's exposed cloud assets — candidates for s3scanner and misconfig review."
     avoid_when: "Discovery-oriented; validate exposure on each asset separately before claiming impact."
-
-  - name: cicd-scanner
-    category: cicd
-    engine: cbb-script
-    invoke: "bash /workspace/amaterasu/dependencies/cicd_scanner.sh {target}"
-    target_arg: target
-    scope_required: true
-    safety: passive
-    output: lines
-    requires_confirmation: false
-    when_to_use: "When the target exposes CI/CD surface (GitHub Actions, pipelines, build configs) to find misconfigs and injection points."
-    what_for: "CI/CD weaknesses (pipeline injection, leaked workflow secrets, poisoned artifacts) — supply-chain impact."
-    avoid_when: "Only relevant when CI/CD assets are in scope and reachable; not applicable to a plain web app surface."
 
   - name: h1-idor-scanner
     category: idor
@@ -471,32 +406,6 @@ tools:
     when_to_use: "On a multipart/form-data upload endpoint to mutate boundaries, filenames, and content-types past parser/filter quirks."
     what_for: "An upload-filter bypass (polyglot, double-extension, content-type confusion) leading to stored XSS or RCE."
     avoid_when: "Needs a multipart upload endpoint; writes files server-side — confirm scope and remove test artifacts."
-
-  - name: scope-aggregator
-    category: scope
-    engine: cbb-script
-    invoke: "bash /workspace/amaterasu/dependencies/scope_aggregator.sh {target}"
-    target_arg: target
-    scope_required: true
-    safety: passive
-    output: lines
-    requires_confirmation: false
-    when_to_use: "At program kickoff, to pull and normalize the program's in-scope assets from platform scope sources."
-    what_for: "A clean canonical in-scope asset list — the boundary every later tool must respect."
-    avoid_when: "Run once up front, not per-target; output still needs a human sanity check against the program policy."
-
-  - name: spray-orchestrator
-    category: cred
-    engine: cbb-script
-    invoke: "bash /workspace/amaterasu/dependencies/spray_orchestrator.sh {target}"
-    target_arg: target
-    scope_required: true
-    safety: active
-    output: lines
-    requires_confirmation: true
-    when_to_use: "Only against an in-scope login with explicit authorization, to run a controlled, lockout-aware password spray."
-    what_for: "Valid credentials on a known-weak/default-policy login — direct authenticated access."
-    avoid_when: "Requires --confirm; high risk of account lockout and ToS violation — never without explicit program permission and throttling."
 
   # leaklens (Apache-2.0, github.com/dinosn/leaklens) — web-aware secrets scanner.
   - name: leaklens

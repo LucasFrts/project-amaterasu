@@ -79,14 +79,6 @@ def test_rank_candidates_empty():
 from amaterasu.arsenal.registry import load_registry
 from amaterasu.rag.config import ARSENAL_SKILLS
 
-# Legacy claude-bug-bounty orchestrator carryovers not wired into amaterasu's
-# phase machine. TODO: triage — prune dead vs surface; then shrink this set.
-LEGACY_UNSURFACED = {
-    "recon-engine", "vuln-scanner", "cve-scan", "secrets-hunter", "cicd-scanner",
-    "h1-idor-scanner", "h1-oauth-tester", "h1-race", "zero-day-fuzzer",
-    "multipart-mutator", "scope-aggregator", "spray-orchestrator",
-}
-
 
 def _skill_bodies() -> str:
     return "\n".join(p.read_text(encoding="utf-8")
@@ -95,9 +87,8 @@ def _skill_bodies() -> str:
 
 def test_every_cbb_probe_named_in_a_skill():
     probes = [t["name"] for t in load_registry()
-              if t.get("engine") == "cbb-script" and t.get("name")
-              and t["name"] not in LEGACY_UNSURFACED]
-    assert probes, "no surfaceable cbb-script probes registered"
+              if t.get("engine") == "cbb-script" and t.get("name")]
+    assert probes, "no cbb-script probes registered"
     bodies = _skill_bodies()
     missing = [p for p in probes if p not in bodies]
     assert not missing, f"cbb-script probes not named in any skill: {missing}"
@@ -135,3 +126,10 @@ def test_external_tool_arsenal_describes_real_registry():
         assert probe in text, f"missing probe mention: {probe}"
     # the stale legacy claim is gone
     assert "knows about ~50 tools" not in text, "stale legacy inventory line still present"
+
+
+def test_h1_idor_pointer():        _assert_probe_block("idor-hunting", "h1-idor-scanner")
+def test_h1_oauth_pointer():       _assert_probe_block("oauth-saml-sso", "h1-oauth-tester")
+def test_h1_race_pointer():        _assert_probe_block("race-condition", "h1-race")
+def test_zero_day_fuzzer_pointer(): _assert_probe_block("rce-injection", "zero-day-fuzzer")
+def test_multipart_mutator_pointer(): _assert_probe_block("parameter-pollution", "multipart-mutator")

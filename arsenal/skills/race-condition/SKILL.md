@@ -469,3 +469,9 @@ Implementation: [flatt.tech/research/posts/beyond-the-limit-...](https://flatt.t
 - **`hunt-api-misconfig`** — Wallet/balance/credit endpoints without atomic UPDATE are double-spend candidates. Chain primitive: race + atomic-update missing → double-spend balance → withdraw N× user balance.
 - **`security-arsenal`** — Load the Turbo Intruder single-packet template, h2.cl smuggling for atomic submit, and `curl --next` parallel multi-request patterns.
 - **`triage-validation`** — Apply the Statistical-Sampling gate: a single anomalous response is noise; require 1 successful + N duplicate / over-quota / stale-state demonstrations with response screenshots before reporting.
+
+## Probe (A3 runner)
+
+Concurrency race prober: `python3 -m amaterasu.arsenal.runner run h1-race --target <url> --egress direct`
+→ fires concurrent requests at a state-changing endpoint (coupon redeem, balance
+transfer, vote) to surface TOCTOU/over-redemption. Active; in-scope, idempotency-unsafe.

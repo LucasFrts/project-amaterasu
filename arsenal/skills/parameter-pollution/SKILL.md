@@ -604,3 +604,9 @@ A specific case of parameter pollution that affects social sharing functionality
 - **Explicit Parser Settings**: e.g., in Express set a custom query parser and explicitly forbid duplicates without `[]` suffix for arrays
 - **GraphQL Query Complexity Limits**: Enforce maximum query depth and alias counts
 - **WebSocket Frame Validation**: Parse and validate WS message structures consistently with HTTP parameter handling
+
+## Probe (A3 runner)
+
+Multipart mutator: `python3 -m amaterasu.arsenal.runner run multipart-mutator --target <url> --egress direct`
+→ mutates multipart/form-data boundaries, filenames, and content-types past
+parser/filter quirks on an upload endpoint. Active; in-scope only.
