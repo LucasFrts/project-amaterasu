@@ -23,6 +23,10 @@ WS_POSTS = _PKG / "knowledge-base" / "watchstack-cve" / "posts"
 ARSENAL_SKILLS = _PKG / "arsenal" / "skills"
 TOOL_CARDS = _PKG / "arsenal" / "tool-cards"
 
+# Hash manifest of the ingested skill files; lets a test detect skills edited
+# without a re-ingest. Rebuilt by `rag.build ingest`; gitignored like the index.
+SKILL_MANIFEST = RAG_DIR / "skill-manifest.json"
+
 # --- Chunking (word-based; ~1.33 tokens/word, so 384 words ≈ 512 tokens) ---
 CHUNK_MAX_WORDS = 384
 CHUNK_OVERLAP_WORDS = 48
