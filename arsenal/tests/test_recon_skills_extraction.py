@@ -25,6 +25,26 @@ def _assert_new_skill(name: str, expect_tier: int, min_chars: int = 1800):
     assert len(body) >= min_chars, f"{name}: body too short ({len(body)} < {min_chars})"
 
 
+def _assert_new_skill_src(name: str, expect_tier: int, source_token: str,
+                          min_chars: int = 1800):
+    """Like _assert_new_skill but attribution token is caller-supplied
+    (e.g. 'PayloadsAllTheThings' for GPL-clean payload skills)."""
+    path = ARSENAL_SKILLS / name / "SKILL.md"
+    assert path.exists(), f"{name}/SKILL.md missing"
+    fm, body = parse_md(path.read_text(encoding="utf-8"))
+    for key in _REQUIRED_FM:
+        assert fm.get(key) not in (None, ""), f"{name}: missing frontmatter '{key}'"
+    assert fm["name"] == name
+    assert fm["doc_id"] == name
+    assert fm["impact_tier"] == expect_tier
+    assert any(source_token in str(s) for s in fm["sources"]), \
+        f"{name}: sources must attribute {source_token}"
+    chunks = build_chunks(fm, body, "arsenal")
+    assert chunks, f"{name}: produced no chunks"
+    assert chunks[0].impact_tier == expect_tier
+    assert len(body) >= min_chars, f"{name}: body too short ({len(body)} < {min_chars})"
+
+
 def test_wordpress_hunting_skill():
     _assert_new_skill("wordpress-hunting", expect_tier=1)
 
@@ -93,3 +113,15 @@ def test_new_lane2_skills_are_ingestable():
         chunks = build_chunks(fm, body, "arsenal")
         assert chunks, f"{name}: produced no RAG chunks"
         assert fm["impact_tier"] == 3
+
+
+def test_vuln_test_checklists_new_skill():
+    _assert_new_skill_src("vuln-test-checklists", expect_tier=3,
+                          source_token="PayloadsAllTheThings", min_chars=4000)
+
+
+def test_vuln_test_checklists_has_orphan_payloads():
+    text = (ARSENAL_SKILLS / "vuln-test-checklists" / "SKILL.md").read_text(encoding="utf-8")
+    for marker in ("## CSPT", "## Mass assignment", "## DOM clobbering", "## ORM leak"):
+        assert marker in text, f"missing orphan section {marker!r}"
+    assert text.count("> Source: PayloadsAllTheThings (MIT)") >= 4
