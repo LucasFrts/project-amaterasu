@@ -20,6 +20,16 @@ agent loop, and the egress tiers do not all do what they claim.
    `agent/tool_playbook.py` (`TOOL_EFFECTIVENESS`, `VULN_CLASS_TOOLS`, so
    `recommend_tools` never suggests them) and from every skill body, persona, and
    role. An agent would only fire them by inventing the name.
+   - **Wider reality (found during planning):** 16 of 17 `engine: cbb-script`
+     tools are unsurfaced — only `cloud-recon` is named (in a skill). Besides our
+     4 probes, 12 pre-existing names (`recon-engine`, `vuln-scanner`, `cve-scan`,
+     `secrets-hunter`, `cicd-scanner`, `h1-idor-scanner`, `h1-oauth-tester`,
+     `h1-race`, `zero-day-fuzzer`, `multipart-mutator`, `scope-aggregator`,
+     `spray-orchestrator`) are legacy `claude-bug-bounty` orchestrator carryovers
+     that don't fit amaterasu's phase machine. **Decision:** surface the 4 probes
+     now; quarantine the 12 in an explicit `LEGACY_UNSURFACED` allowlist (with a
+     triage TODO) rather than silently ignoring them. Triaging/pruning the 12 is a
+     separate follow-up, out of this spec.
 2. **`external-tool-arsenal` skill is stale.** Its body describes the legacy
    `tools/external_arsenal.sh` + a ~50-tool list from the old `claude-bug-bounty`
    layer — not amaterasu's `arsenal/tools.yaml` (39 tools incl. leaklens + the 4
@@ -88,10 +98,12 @@ frontmatter intact.
 
 **4.3 Drift-guard test (finding 5).** New `arsenal/tests` test
 `test_every_cbb_probe_named_in_a_skill()`: load `tools.yaml`; for each tool with
-`engine == "cbb-script"`, assert its `name` appears in the body of ≥1
-`arsenal/skills/*/SKILL.md`. Fails loudly when a future probe is registered but
-not surfaced. (Optionally also assert each is rag-ingestable, but the
-name-in-a-skill assertion is the core guard.)
+`engine == "cbb-script"` whose name is **not** in the `LEGACY_UNSURFACED`
+allowlist (the 12 legacy carryover names above, with a `# TODO: triage — prune
+dead vs surface` comment), assert its `name` appears in the body of ≥1
+`arsenal/skills/*/SKILL.md`. Passes once A1 lands (the 4 probes named,
+`cloud-recon` already named); fails loudly when a FUTURE cbb-script tool is
+registered without being surfaced or explicitly allowlisted.
 
 **4.4 Docs drift (finding 4).** Edit CLAUDE.md's per-phase model section + the
 senior-consult paragraph to state the DeepSeek reality: provider default
