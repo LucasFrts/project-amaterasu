@@ -28,22 +28,27 @@ Inspect the external tool inventory used by this plugin.
 
 ## What it covers
 
-`tools/external_arsenal.sh` knows about ~50 tools across:
+The live tool registry is `arsenal/tools.yaml` (39 curated, single-shot,
+target-runnable tools). Inspect it from the import root:
 
-- **Recon** — subfinder, amass, assetfinder, bbot, theHarvester, dnsrecon, massdns, puredns, shuffledns, knockpy
-- **Probing** — httpx, dnsx, naabu, smap, aquatone, eyewitness
-- **Crawling** — katana, gau, waybackurls, waymore, hakrawler, gospider, cariddi
-- **Fuzzing** — ffuf, feroxbuster, gobuster, arjun, x8
-- **Scanning** — nuclei, dalfox, xsstrike, ghauri, sqlmap, fuxploider, log4j-scan, linkfinder
-- **Secrets** — trufflehog, noseyparker, gitleaks, shhgit, git-hound
-- **Cloud** — s3scanner, cloud_enum, cloudfail, scoutsuite
-- **Takeover** — dnsreaper, subjack
-- **Bypass** — byp4xx, whatwaf, unwaf
-- **JWT/auth** — jwt_tool
-- **Scope** — bbscope
-- **Mobile** — mobsf, apkleaks, objection, jadx
-- **OSINT** — maigret, pywhat, sublert
-- **Misc** — gf, qsreplace, anew, interactsh-client
+```
+python3 -m amaterasu.arsenal.runner list      # full catalog (name, engine, safety)
+python3 -m amaterasu.arsenal.runner doctor    # which tools are present in the container
+python3 -m amaterasu.arsenal.runner run <tool> --target <url> --egress <tier>
+```
+
+Tools declare an `engine`:
+
+- **kali** — binary on PATH in the Kali base image (subfinder, httpx, dnsx,
+  naabu, katana, gau, nuclei, dalfox, ffuf, arjun, sqlmap, leaklens, …).
+- **extra** — added by the overlay image (XSStrike, Metasploit).
+- **cbb-script** — Python/stdlib orchestrators in `amaterasu/dependencies/`, run
+  via the runner. Includes the clean-room probes: `response-differ`
+  (baseline-vs-variant verdict), `sspp-probe` (server-side prototype pollution),
+  `cspt-finder` (client-side path-traversal sinks), `origin-ip-unmask` (CDN
+  origin-IP ranking). Each probe is also pointed to from its home hunt skill.
+
+`runner list` / `doctor` are the single source of truth — not any hand-kept list.
 
 ## REQUIRED: egress/VPN layer before running any tool
 

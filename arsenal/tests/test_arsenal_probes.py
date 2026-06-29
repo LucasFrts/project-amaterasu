@@ -123,3 +123,15 @@ def test_origin_ip_unmask_pointer_in_recon_leak_hunting():
 
 def test_response_differ_pointer_in_finding_validation():
     _assert_probe_block("finding-validation", "response-differ")
+
+
+def test_external_tool_arsenal_describes_real_registry():
+    text = (ARSENAL_SKILLS / "external-tool-arsenal" / "SKILL.md").read_text(encoding="utf-8")
+    assert "tools.yaml" in text, "must point at the real registry"
+    assert "runner list" in text, "must name the live-inventory command"
+    assert "cbb-script" in text, "must mention the cbb-script engine"
+    # the 4 probes are surfaced here too
+    for probe in ("response-differ", "sspp-probe", "cspt-finder", "origin-ip-unmask"):
+        assert probe in text, f"missing probe mention: {probe}"
+    # the stale legacy claim is gone
+    assert "knows about ~50 tools" not in text, "stale legacy inventory line still present"
