@@ -3,7 +3,6 @@ import json
 import pytest
 
 from amaterasu.rag import manifest
-from amaterasu.rag.config import SKILL_MANIFEST
 
 
 def test_compute_skill_hashes_is_stable_and_nonempty():
