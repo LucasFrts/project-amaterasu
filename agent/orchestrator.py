@@ -169,7 +169,15 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
     # recon: discover in-scope subdomains
     if "recon" in phases:
-        hosts = recon_mod.discover(apex_host, gate, runner_fn=runner_fn, log=print)
+        if egress != "off" and not vpn_check_fn():
+            # Egress pool down + host has no VPN. Fail closed: skip recon rather
+            # than dispatch tools that would leak the bare real IP. No hosts exist
+            # yet, so nothing to mark — just skip with a clear next step.
+            print("orchestrator: egress down — recon skipped (fail-closed, no "
+                  "bare-IP dispatch). Bring the pool up: arsenal/docker/egress-up.sh")
+            hosts = []
+        else:
+            hosts = recon_mod.discover(apex_host, gate, runner_fn=runner_fn, log=print)
         for host, host_tier in hosts:
             apex.add_subdomain(host, live=True, tech=[], tier=host_tier)
         if not hosts:

@@ -43,3 +43,23 @@ def test_build_runner_fn_threads_egress_scope_and_exec():
     assert kw["egress"] == "proxy"        # the tier reaches run_tool
     assert kw["scope_check"] is sc
     assert kw["exec_fn"] is ex
+
+
+def test_recon_skipped_when_egress_down():
+    from amaterasu.agent.orchestrator import run
+    from amaterasu.agent.provider import FakeProvider
+    import tempfile, pathlib
+
+    called = {"recon": False}
+    def runner_fn(tool, target):
+        called["recon"] = True
+        class _R: stdout = ""
+        return _R()
+
+    with tempfile.TemporaryDirectory() as d:
+        apex = run("acme.com", in_scope=["*.acme.com"], base=pathlib.Path(d),
+                   provider=FakeProvider([]), runner_fn=runner_fn,
+                   query_fn=lambda t: [], phases=["recon"], egress="proxy",
+                   vpn_check_fn=lambda: False)
+    assert called["recon"] is False           # recon never dispatched a tool
+    assert apex.state["subdomains"] == []     # no hosts added
