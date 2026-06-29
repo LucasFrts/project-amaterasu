@@ -492,12 +492,14 @@ def _build_parser() -> argparse.ArgumentParser:
                         "re-run with --tier internal (or all) to map the rest.")
     p.add_argument("--fingerprint-workers", type=int, default=8,
                    help="max concurrent hosts during the fingerprint phase (default: 8)")
-    p.add_argument("--egress", default="off", choices=["proxy", "direct", "off"],
-                   help="egress tier for the deterministic recon/fingerprint tools: "
-                        "proxy=VPNGate rotation, direct=ProtonVPN (needs key + brings up "
-                        "the scan container), off=BARE real IP (default; refuses real "
-                        "targets — host has no VPN). Agent-dispatched tools pick their own "
-                        "tier from skill guidance.")
+    p.add_argument("--egress", default="proxy", choices=["proxy", "direct", "off"],
+                   help="egress tier for the deterministic recon/fingerprint tools "
+                        "(default: proxy = VPNGate rotation — bring the pool up first with "
+                        "arsenal/docker/egress-up.sh; fail-closed if it's down, never a "
+                        "bare-IP leak). direct=ProtonVPN (needs key + brings up the scan "
+                        "container). off=BARE real IP (debug only; refuses real targets — "
+                        "host has no VPN). Agent-dispatched tools pick their own tier from "
+                        "skill guidance.")
     return p
 
 

@@ -7,14 +7,17 @@ import pytest
 from amaterasu.agent.orchestrator import _build_parser, _build_runner_fn
 
 
-def test_egress_arg_defaults_off():
+def test_egress_arg_defaults_proxy():
+    # The autonomous hunt should rotate by default (fail-closed: proxy routes
+    # only through haproxy and the firewall DROPs everything else, so a down pool
+    # blocks rather than leaks). 'off' is an explicit debug opt-in.
     args = _build_parser().parse_args(["acme.com", "--scope", "s"])
-    assert args.egress == "off"
+    assert args.egress == "proxy"
 
 
-def test_egress_arg_accepts_proxy_and_direct():
-    assert _build_parser().parse_args(["x", "--scope", "s", "--egress", "proxy"]).egress == "proxy"
+def test_egress_arg_accepts_direct_and_off():
     assert _build_parser().parse_args(["x", "--scope", "s", "--egress", "direct"]).egress == "direct"
+    assert _build_parser().parse_args(["x", "--scope", "s", "--egress", "off"]).egress == "off"
 
 
 def test_egress_arg_rejects_unknown_tier():
