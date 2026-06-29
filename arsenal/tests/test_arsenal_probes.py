@@ -28,3 +28,19 @@ def test_diff_responses_ignores_noise():
     d = rd.diff_responses(base, var)
     assert d["significant"] is False
     assert d["similarity"] == 1.0
+
+
+def test_sspp_payloads_cover_proto_keys():
+    s = _load("sspp_probe")
+    blobs = s.sspp_payloads()
+    flat = json.dumps(blobs)
+    assert "__proto__" in flat
+    assert "constructor" in flat
+    assert len(blobs) >= 3
+
+
+def test_detect_sspp_flags_510():
+    s = _load("sspp_probe")
+    assert s.detect_sspp(200, 510) is True
+    assert s.detect_sspp(200, 200) is False
+    assert s.detect_sspp(500, 500) is False   # already erroring → not a signal

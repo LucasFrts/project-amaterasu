@@ -526,3 +526,16 @@ tools:
     when_to_use: "To decide if a payload changed the app's behaviour — compares a baseline response against a variant by status/length/time/body-similarity."
     what_for: "A significant/not verdict so blind-injection probes don't chase response noise."
     avoid_when: "Needs a stable baseline; high-variance dynamic pages (per-request tokens/timestamps) inflate the diff — sample twice first."
+
+  - name: sspp-probe
+    category: prototype-pollution
+    engine: cbb-script
+    invoke: "python3 /workspace/amaterasu/dependencies/sspp_probe.py {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: json
+    requires_confirmation: false
+    when_to_use: "On a JSON POST endpoint to test server-side prototype pollution — sends __proto__/constructor bodies and watches for the HTTP 510 / fresh 5xx tell."
+    what_for: "A signal that the backend merges untrusted keys into Object.prototype — a path to DoS, property injection, or RCE gadget chains."
+    avoid_when: "Sends mutating requests; confirm the endpoint is idempotent/safe and in-scope. The 510 tell is Node/Express-specific — absence is not proof of safety."
