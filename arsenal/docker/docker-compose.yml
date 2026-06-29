@@ -94,7 +94,7 @@ services:
       HTTPS_PROXY: http://haproxy:8888
     entrypoint: ["/workspace/amaterasu/arsenal/docker/arsenal-firewall.sh"]
     volumes:
-      - ${AMATERASU_DIR:-../..}:/workspace
+      - ${AMATERASU_DIR:-../../..}:/workspace
     command: sleep infinity
 
   # ── Raw-SYN scanner: shares ProtonVPN netns (masscan/SYN ride the tunnel) ────
@@ -107,5 +107,5 @@ services:
         condition: service_healthy
     cap_add: [NET_RAW, NET_ADMIN]
     volumes:
-      - ${AMATERASU_DIR:-../..}:/workspace
+      - ${AMATERASU_DIR:-../../..}:/workspace
     command: sleep infinity
