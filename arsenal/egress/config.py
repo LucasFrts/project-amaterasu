@@ -25,6 +25,10 @@ PROXY_URL = f"http://{HAPROXY_HOST}:{HAPROXY_PORT}"
 
 # Trusted tier + forward-looking raw-SYN scanner share the ProtonVPN container
 SCAN_CONTAINER = "amaterasu-arsenal-scan"
+# Public-IP echo used by the egress leak check (plain-text body = the caller's
+# public IP). Fetched DIRECTLY for the operator's real IP and THROUGH each tier
+# for the exit IP; the two must differ or the run fails closed.
+EGRESS_IP_ECHO_URL = "https://api.ipify.org"
 PROTON_CONTAINER = "amaterasu-proton-egress"
 
 # Generated artifacts (gitignored): .ovpn pool + rendered haproxy.cfg
