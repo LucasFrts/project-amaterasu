@@ -74,3 +74,52 @@ def test_rank_candidates_orders_by_source_agreement():
 def test_rank_candidates_empty():
     o = _load("origin_ip_unmask")
     assert o.rank_candidates({"crtsh": [], "dns_history": [], "favicon": []}) == []
+
+
+from amaterasu.arsenal.registry import load_registry
+from amaterasu.rag.config import ARSENAL_SKILLS
+
+# Legacy claude-bug-bounty orchestrator carryovers not wired into amaterasu's
+# phase machine. TODO: triage — prune dead vs surface; then shrink this set.
+LEGACY_UNSURFACED = {
+    "recon-engine", "vuln-scanner", "cve-scan", "secrets-hunter", "cicd-scanner",
+    "h1-idor-scanner", "h1-oauth-tester", "h1-race", "zero-day-fuzzer",
+    "multipart-mutator", "scope-aggregator", "spray-orchestrator",
+}
+
+
+def _skill_bodies() -> str:
+    return "\n".join(p.read_text(encoding="utf-8")
+                     for p in ARSENAL_SKILLS.glob("*/SKILL.md"))
+
+
+def test_every_cbb_probe_named_in_a_skill():
+    probes = [t["name"] for t in load_registry()
+              if t.get("engine") == "cbb-script" and t.get("name")
+              and t["name"] not in LEGACY_UNSURFACED]
+    assert probes, "no surfaceable cbb-script probes registered"
+    bodies = _skill_bodies()
+    missing = [p for p in probes if p not in bodies]
+    assert not missing, f"cbb-script probes not named in any skill: {missing}"
+
+
+def _assert_probe_block(skill: str, probe: str):
+    text = (ARSENAL_SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
+    assert "## Probe (A3 runner)" in text, f"{skill}: missing probe block"
+    assert probe in text, f"{skill}: probe {probe!r} not named"
+
+
+def test_sspp_probe_pointer_in_prototype_pollution():
+    _assert_probe_block("prototype-pollution", "sspp-probe")
+
+
+def test_cspt_finder_pointer_in_lfi_path_traversal():
+    _assert_probe_block("lfi-path-traversal", "cspt-finder")
+
+
+def test_origin_ip_unmask_pointer_in_recon_leak_hunting():
+    _assert_probe_block("recon-leak-hunting", "origin-ip-unmask")
+
+
+def test_response_differ_pointer_in_finding_validation():
+    _assert_probe_block("finding-validation", "response-differ")

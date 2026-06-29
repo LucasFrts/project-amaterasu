@@ -145,3 +145,9 @@ Once SSPP is confirmed, look for known Node.js gadget chains:
 - Proof of pollution (console output of `({}).prop`, or JSON response change)
 - For SSPP: response behavior change that confirms prototype was modified
 - For RCE: `id` command output or OOB DNS
+
+## Probe (A3 runner)
+
+Server-side prototype pollution: `python3 -m amaterasu.arsenal.runner run sspp-probe --target <url> --egress direct`
+→ POSTs `__proto__`/`constructor` JSON bodies and watches for the HTTP 510 /
+fresh 5xx tell (Node/Express). Use on a JSON POST endpoint; active tier, in-scope only.

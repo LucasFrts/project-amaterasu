@@ -267,3 +267,10 @@ C:\Windows\System32\inetsrv\config\applicationHost.config
 - Non-sensitive file read: **Medium**
 - File read exposing DB creds / API keys / private keys / cloud creds: **High**
 - RCE via filter-chain / RFI / log / session / phar / CVE: **Critical**
+
+## Probe (A3 runner)
+
+Client-side path-traversal sinks: `python3 -m amaterasu.arsenal.runner run cspt-finder --target <js-or-page-url> --egress proxy`
+→ scans fetch/axios/XHR calls whose URL is built from location/route/path input,
+returning a CSPT candidate shortlist to drive with `../` toward same-origin
+request redirection (→ XSS/CSRF/info-leak). Passive (static scan).

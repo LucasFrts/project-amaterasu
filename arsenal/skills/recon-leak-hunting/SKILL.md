@@ -312,3 +312,10 @@ python3 -m amaterasu.arsenal.runner run leaklens \
 are currently emitted only in `human` format, not JSON, so they are NOT yet fed
 into amaterasu's recon surface. Re-enable once leaklens gains JSON js-intel output
 (upstream PR) or a dedicated human-output parser is added.
+
+## Probe (A3 runner)
+
+CDN origin-IP unmask: `python3 -m amaterasu.arsenal.runner run origin-ip-unmask --target <domain> --egress proxy`
+→ correlates crt.sh cert history, passive DNS, and favicon-hash matches into a
+cross-source-ranked list of candidate origin IPs (test for direct access / WAF
+bypass). Passive; verify each candidate with `curl --resolve` and confirm scope.

@@ -381,3 +381,11 @@ The 7 questions are the umbrella; the discipline rules from `bb-methodology` are
 | Q7 (in scope per program rules) | scope.md lookup (engagement scaffold) |
 
 When a question is hard to answer "yes" to, the cross-linked rule tells you which artifact to produce to make the answer yes. Q6 is the one most engagements stumble on; that's why three discipline rules back it.
+
+## Probe (A3 runner)
+
+Behaviour-change verdict: `python3 -m amaterasu.arsenal.runner run response-differ --target <url> --egress proxy`
+→ compares a baseline response against a payload variant by
+status/length/time/body-similarity and returns a significant/not verdict, so a
+blind-injection candidate isn't chased on response noise. Passive; needs a stable
+baseline (sample twice on dynamic pages).
