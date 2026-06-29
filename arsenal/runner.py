@@ -39,6 +39,13 @@ def build_command(tool: dict, target: str | None, extra_args=()) -> list[str]:
     return parts + list(extra_args or [])
 
 
+def tool_binary(tool: dict) -> str:
+    """The executable a tool actually runs — the first shlex token of its
+    invoke template. Lets doctor check the real binary, not the registry name
+    (e.g. httpx-fp -> httpx)."""
+    return shlex.split(tool["invoke"])[0]
+
+
 # --- default (live) dependencies; unit tests inject fakes instead ---
 
 def _load_scope_checker_cls():
@@ -200,7 +207,7 @@ def doctor() -> int:
     missing = []
     for t in load_registry():
         if t.get("engine") in ("kali", "extra"):
-            r = subprocess.run(["docker", "exec", CONTAINER, "which", t["name"]],
+            r = subprocess.run(["docker", "exec", CONTAINER, "which", tool_binary(t)],
                                capture_output=True, text=True)
             if r.returncode != 0:
                 missing.append(t["name"])
