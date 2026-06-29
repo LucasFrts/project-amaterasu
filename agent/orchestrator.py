@@ -457,7 +457,18 @@ def _make_provider(name: str, *, in_scope, mcp_config, allowed_tools):
     raise ValueError(f"unknown provider '{name}' (have: deepseek, claude-code)")
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_runner_fn(run_tool_fn, *, scope_check, exec_fn, egress: str,
+                     allow_bare: bool = False):
+    """The `(tool, target) -> ToolResult` callable the deterministic phases
+    (recon/fingerprint) use. Threads the operator-chosen egress tier into every
+    tool call — without it run_tool defaults to --egress off and refuses every
+    in-scope target (bare-IP guard), so no external tool ever fires."""
+    return lambda tool, target: run_tool_fn(
+        tool, target, scope_check=scope_check, exec_fn=exec_fn,
+        egress=egress, allow_bare=allow_bare)
+
+
+def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="amaterasu.agent.orchestrator",
                                 description="amaterasu impact-first hunt orchestrator.")
     p.add_argument("apex")
@@ -481,7 +492,17 @@ def main(argv: list[str] | None = None) -> int:
                         "re-run with --tier internal (or all) to map the rest.")
     p.add_argument("--fingerprint-workers", type=int, default=8,
                    help="max concurrent hosts during the fingerprint phase (default: 8)")
-    args = p.parse_args(argv)
+    p.add_argument("--egress", default="off", choices=["proxy", "direct", "off"],
+                   help="egress tier for the deterministic recon/fingerprint tools: "
+                        "proxy=VPNGate rotation, direct=ProtonVPN (needs key + brings up "
+                        "the scan container), off=BARE real IP (default; refuses real "
+                        "targets — host has no VPN). Agent-dispatched tools pick their own "
+                        "tier from skill guidance.")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
 
     in_scope = _read_scope(args.scope)
     context_text = _read_context(args.scope)
@@ -501,7 +522,7 @@ def main(argv: list[str] | None = None) -> int:
 
         # Bug #2: the runner execs tools via `docker exec <arsenal>`; bring the
         # container up first so a missing container is not silently empty output.
-        if not ensure_container():
+        if not ensure_container(args.egress):
             print("orchestrator: arsenal container is DOWN and could not be started. "
                   "Build/run it (see amaterasu/arsenal/docker/) then retry.")
             return 3
@@ -527,8 +548,8 @@ def main(argv: list[str] | None = None) -> int:
         enum_allow = list(in_scope) + [p[2:] for p in in_scope if p.startswith("*.")]
         enum_check = scope_check_from_patterns(enum_allow)
         _timeout_exec = exec_with_timeout(180)
-        runner_fn = lambda tool, target: run_tool(
-            tool, target, scope_check=enum_check, exec_fn=_timeout_exec)
+        runner_fn = _build_runner_fn(run_tool, scope_check=enum_check,
+                                     exec_fn=_timeout_exec, egress=args.egress)
         query_fn = lambda text: rag_query(text, embedder=emb, store=store)
 
     out_base = Path(args.out_dir) if args.out_dir else TARGETS_DIR
@@ -537,7 +558,7 @@ def main(argv: list[str] | None = None) -> int:
                    runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
                    model=args.model, phases=phases, tier=args.tier,
                    fingerprint_workers=args.fingerprint_workers,
-                   context_text=context_text)
+                   egress=args.egress, context_text=context_text)
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)
