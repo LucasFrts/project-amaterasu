@@ -44,3 +44,16 @@ def test_detect_sspp_flags_510():
     assert s.detect_sspp(200, 510) is True
     assert s.detect_sspp(200, 200) is False
     assert s.detect_sspp(500, 500) is False   # already erroring → not a signal
+
+
+def test_find_cspt_sinks_detects_fetch_with_path_input():
+    c = _load("cspt_finder")
+    js = 'const id = location.hash.slice(1); fetch(`/api/items/${id}/info`).then(r=>r.json())'
+    hits = c.find_cspt_sinks(js)
+    assert any(h["sink"] == "fetch" for h in hits)
+
+
+def test_find_cspt_sinks_ignores_static_fetch():
+    c = _load("cspt_finder")
+    js = 'fetch("/api/static/config.json")'
+    assert c.find_cspt_sinks(js) == []

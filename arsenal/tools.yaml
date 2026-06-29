@@ -539,3 +539,16 @@ tools:
     when_to_use: "On a JSON POST endpoint to test server-side prototype pollution — sends __proto__/constructor bodies and watches for the HTTP 510 / fresh 5xx tell."
     what_for: "A signal that the backend merges untrusted keys into Object.prototype — a path to DoS, property injection, or RCE gadget chains."
     avoid_when: "Sends mutating requests; confirm the endpoint is idempotent/safe and in-scope. The 510 tell is Node/Express-specific — absence is not proof of safety."
+
+  - name: cspt-finder
+    category: lfi
+    engine: cbb-script
+    invoke: "python3 /workspace/amaterasu/dependencies/cspt_finder.py {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: json
+    requires_confirmation: false
+    when_to_use: "On a JS bundle or page to surface client-side path-traversal sinks — fetch/axios/XHR calls whose URL is built from location/route/path input."
+    what_for: "A shortlist of CSPT candidates to manually drive with ../ payloads toward same-origin request redirection (→ XSS/CSRF/info-leak)."
+    avoid_when: "Static heuristic — confirms a sink shape, not exploitability. Minified bundles may hide dynamic concatenation; pair with manual DevTools tracing."
