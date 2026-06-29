@@ -107,7 +107,7 @@ scope ─▶ recon ─▶ fingerprint ─▶ rank ─▶ triage ─▶ hunt ─�
   matching skill + tool + MCP) seeded with a triage signal.
 - `triage.py` / `fingerprint.py` — deterministic tech→vuln-class signals +
   a fast analyst; produces ranked `suspected` classes. Does NOT confirm.
-- `consult.py` — the senior-consult (opus) layer. Read-only specialist that
+- `consult.py` — the senior-consult layer (`MODEL_HEAVY` tier). Read-only specialist that
   **advises only** (never sends attack traffic, never confirms). Budget-bounded.
 - `provider.py` — `LLMProvider` Protocol. `ClaudeCodeProvider` shells out to the
   `claude` CLI; `FakeProvider` records calls for tests.
