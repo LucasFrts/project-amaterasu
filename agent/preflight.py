@@ -32,21 +32,35 @@ def burp_ready(url: str, *, probe=probe_burp) -> bool:
     return bool(os.environ.get("BURP_MCP_JAR")) and probe(url)
 
 
+def burp_status(jar_set: bool, endpoint_up: bool) -> str:
+    """Why Burp MCP is/ isn't usable: 'ok' | 'no_jar' | 'unreachable'."""
+    if not jar_set:
+        return "no_jar"
+    if not endpoint_up:
+        return "unreachable"
+    return "ok"
+
+
 def preflight(*, burp_mode: str, burp_url: str, interactive: bool,
               probe=probe_burp, input_fn=input, log_fn=print) -> dict:
     """Decide whether to run with Burp. Returns {"burp": "on"|"off"} or aborts."""
     if burp_mode == "off":
         return {"burp": "off"}
 
-    if burp_ready(burp_url, probe=probe):
+    status = burp_status(bool(os.environ.get("BURP_MCP_JAR")), probe(burp_url))
+    if status == "ok":
         return {"burp": "on"}
 
-    # Burp not reachable.
+    cause = ("Burp MCP jar not configured: set BURP_MCP_JAR (the "
+             "`java -jar ${BURP_MCP_JAR}` bridge cannot start without it)."
+             if status == "no_jar"
+             else f"Burp MCP endpoint unreachable at {burp_url}.")
+
     if burp_mode == "require":
-        raise PreflightAbort(f"Burp MCP required but not reachable at {burp_url}. {_SETUP_HINT}")
+        raise PreflightAbort(f"Burp MCP required but unavailable. {cause} {_SETUP_HINT}")
 
     # auto + down: warn, never silently continue.
-    log_fn(f"WARNING: Burp MCP not reachable at {burp_url}. {_SETUP_HINT}")
+    log_fn(f"WARNING: Burp MCP unavailable. {cause} {_SETUP_HINT}")
     if interactive:
         try:
             ans = (input_fn("Continue without Burp? [y/N] ") or "").strip().lower()
