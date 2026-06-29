@@ -8,7 +8,7 @@ vuln_class: recon
 impact_tier: 3
 sources:
   - recon-skills/meta/recon-playbook
-tags: []
+tags: [ssrf]
 ---
 
 # Recon Playbook

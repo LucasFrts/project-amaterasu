@@ -11,7 +11,7 @@ canonical: bughunter/hunt-auth-bypass
 sources:
   - bughunter/hunt-auth-bypass
   - bug-reaper/auth-bypass
-tags: [idor, auth-bypass, priv-esc, csrf, open-redirect, account-takeover, info-disclosure]
+tags: [rce, sqli, idor, lfi, path-traversal, auth-bypass, priv-esc, csrf, open-redirect, account-takeover, info-disclosure]
 ---
 ## Crown Jewel Targets
 

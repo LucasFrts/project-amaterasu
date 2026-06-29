@@ -13,7 +13,7 @@ sources:
   - bughunter/hunt-saml
   - claude-red/oauth-attacks
   - claude-red/offensive-jwt
-tags: [xss, path-traversal, auth-bypass, csrf, open-redirect, account-takeover]
+tags: [xss, xxe, path-traversal, auth-bypass, csrf, open-redirect, account-takeover]
 ---
 ## Crown Jewel Targets
 
