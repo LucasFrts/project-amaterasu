@@ -142,9 +142,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         vpn_check_fn=None) -> Apex:
     phases = phases or PHASES
     if vpn_check_fn is None:
-        from amaterasu.agent.vpn_check import check_connectivity
-        from amaterasu.arsenal.egress.config import PROXY_URL
-        vpn_check_fn = lambda: check_connectivity(PROXY_URL)
+        from amaterasu.agent.egress_guard import build_vpn_check_fn
+        vpn_check_fn = build_vpn_check_fn(egress)
 
     def pick(phase, **kw):
         return model if model else model_for(phase, **kw)

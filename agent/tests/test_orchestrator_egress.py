@@ -63,3 +63,27 @@ def test_recon_skipped_when_egress_down():
                    vpn_check_fn=lambda: False)
     assert called["recon"] is False           # recon never dispatched a tool
     assert apex.state["subdomains"] == []     # no hosts added
+
+
+def test_default_vpn_check_fn_built_from_egress_guard(monkeypatch):
+    # When run() gets no vpn_check_fn, it must build one via egress_guard for the
+    # chosen tier (this is the wiring C1 lacked). Spy on the factory.
+    from amaterasu.agent import orchestrator, egress_guard
+    from amaterasu.agent.provider import FakeProvider
+    import tempfile, pathlib
+
+    seen = {}
+    def fake_build(tier, **kw):
+        seen["tier"] = tier
+        return lambda: False          # report down -> recon skipped, fast
+    monkeypatch.setattr(egress_guard, "build_vpn_check_fn", fake_build)
+
+    def runner_fn(tool, target):
+        class _R: stdout = ""
+        return _R()
+
+    with tempfile.TemporaryDirectory() as d:
+        orchestrator.run("acme.com", in_scope=["*.acme.com"], base=pathlib.Path(d),
+                         provider=FakeProvider([]), runner_fn=runner_fn,
+                         query_fn=lambda t: [], phases=["recon"], egress="proxy")
+    assert seen["tier"] == "proxy"     # factory called with the run's tier
