@@ -8,7 +8,7 @@ vuln_class: recon
 impact_tier: 3
 sources:
   - PayloadsAllTheThings (MIT)
-tags: []
+tags: [rce, command-injection, deserialization, ssrf, sqli, xss, idor, xxe, ssti, lfi, path-traversal, auth-bypass, csrf, open-redirect, race-condition, account-takeover, info-disclosure]
 ---
 
 # Vuln Test Checklists
