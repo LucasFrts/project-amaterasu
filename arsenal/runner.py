@@ -8,6 +8,7 @@ import shlex
 import subprocess
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from amaterasu.arsenal.config import COMPOSE_FILE, CONTAINER, SCOPE_CHECKER
 from amaterasu.arsenal.egress.wrapper import EgressError
@@ -56,7 +57,6 @@ def _load_scope_checker_cls():
 
 
 def _read_scope_domains(scope_file) -> list[str]:
-    from pathlib import Path
     p = Path(scope_file)
     if p.is_dir():
         p = p / "program.txt"
@@ -179,8 +179,10 @@ def require_proxy_ready(haproxy_up: bool) -> None:
 
 
 def _import_root() -> str:
-    # COMPOSE_FILE = <root>/amaterasu/arsenal/docker/docker-compose.yml
-    return str(COMPOSE_FILE.parents[3])
+    # runner.py = <import_root>/amaterasu/arsenal/runner.py
+    root = Path(__file__).resolve().parents[2]
+    assert (root / "amaterasu").is_dir(), f"import root not resolvable from {__file__}"
+    return str(root)
 
 
 def ensure_container(mode: str = "off") -> bool:

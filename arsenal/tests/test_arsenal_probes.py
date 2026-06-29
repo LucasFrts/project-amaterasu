@@ -2,6 +2,9 @@ import importlib.util
 import json
 from pathlib import Path
 
+from amaterasu.arsenal.registry import load_registry
+from amaterasu.rag.config import ARSENAL_SKILLS
+
 _DEP = Path(__file__).resolve().parent.parent.parent / "dependencies"
 
 
@@ -74,10 +77,6 @@ def test_rank_candidates_orders_by_source_agreement():
 def test_rank_candidates_empty():
     o = _load("origin_ip_unmask")
     assert o.rank_candidates({"crtsh": [], "dns_history": [], "favicon": []}) == []
-
-
-from amaterasu.arsenal.registry import load_registry
-from amaterasu.rag.config import ARSENAL_SKILLS
 
 
 def _skill_bodies() -> str:

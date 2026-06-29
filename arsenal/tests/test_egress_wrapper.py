@@ -35,7 +35,6 @@ def test_proxy_mode_refuses_raw_syn_tool():
 
 
 def test_direct_mode_routes_http_to_scan_container():
-    from amaterasu.arsenal.egress.config import SCAN_CONTAINER
     plan = plan_egress(HTTP_TOOL, ["httpx", "-u", "x"], "direct", main_container=MAIN)
     assert plan.container == SCAN_CONTAINER   # only the scan ctr is on the Proton netns
     assert plan.env == {}                     # netns-tunnelled, no proxy env
