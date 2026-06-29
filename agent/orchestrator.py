@@ -17,8 +17,8 @@ from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import triage as triage_mod
 from amaterasu.agent.blackboard import Apex
-from amaterasu.agent.config import (IMPACT_CLASSES, MAX_HUNTS, MODEL_CHEAP,
-                                     MODEL_HEAVY, MODEL_MID, PHASES,
+from amaterasu.agent.config import (compute_hunt_budget, IMPACT_CLASSES, MAX_HUNTS,
+                                     MODEL_CHEAP, MODEL_HEAVY, MODEL_MID, PHASES,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, model_for, thinking_for)
 from amaterasu.agent.dispatch import run_agent
@@ -134,7 +134,7 @@ def resolve_apex_dir(apex_host: str, base: Path = TARGETS_DIR) -> str:
 def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = None,
         base: Path = TARGETS_DIR, provider, runner_fn, query_fn,
         seed_surface: list[dict] | None = None, model: str | None = None,
-        max_hunts: int = MAX_HUNTS, phases: list[str] | None = None,
+        max_hunts: int | None = None, phases: list[str] | None = None,
         tier: str = "core", fingerprint_workers: int = 8,
         event_log: EventLog | None = None,
         egress: str = "off",
@@ -244,9 +244,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     if apex.subdomain(sub["host"]).state.get("fingerprint")]
 
         def _triage_score(sub):
-            fp = apex.subdomain(sub["host"]).state.get("fingerprint", {})
-            det = triage_mod.deterministic_signals(fp)
-            return max((s.get("confidence", 0) for s in det), default=0)
+            return _host_signal_score(apex.subdomain(sub["host"]).state.get("fingerprint", {}))
 
         ranked = sorted(eligible, key=_triage_score, reverse=True)
         sonnet_hosts = {s["host"] for s in ranked[:TRIAGE_SONNET_CAP]}
@@ -294,10 +292,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             print(f"cve_analyst {sub['host']}: "
                   f"{[(c.get('cve_id'), c.get('verdict')) for c in definitive]}")
 
+    max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]))
     hunts = 0
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]))
     heavy = model if model else MODEL_HEAVY      # --model override forces senior too
-    for sub in apex.state["subdomains"]:
+    for sub in sorted(apex.state["subdomains"],
+                      key=lambda s: _host_signal_score(
+                          apex.subdomain(s["host"]).state.get("fingerprint") or {}),
+                      reverse=True):
         sd = apex.subdomain(sub["host"])
         # Hunt worklist precedence:
         #   1. external seed_surface (back-compat) — hunt the given URLs/params as-is
@@ -313,8 +315,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                      if s.get("vuln_class") != "sector-intel"][:SPECIALIZED_PER_HOST]
         cve_seeds = _confirmed_cve_seeds(sd.state.get("definitive_cves", []), sub["host"])
         if seeded:
-            if "rank" in phases:
-                seeded = rank_surface(seeded)
+            seeded = rank_surface(seeded)   # always rank — budget is spent best-first
             worklist = cve_seeds + [{**s, "seed": None, "case": "seed"} for s in seeded]
         elif suspected:
             worklist = cve_seeds + [{"url": f"https://{sub['host']}/", "host": sub["host"],
@@ -454,6 +455,12 @@ def _fallback_report(state: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _host_signal_score(fp: dict) -> float:
+    """Max deterministic-signal confidence for a fingerprint (0 if none)."""
+    det = triage_mod.deterministic_signals(fp or {})
+    return max((s.get("confidence", 0) for s in det), default=0)
+
+
 def _make_provider(name: str, *, in_scope, mcp_config, allowed_tools):
     if name == "deepseek":
         from amaterasu.agent.deepseek.provider import DeepSeekProvider
@@ -481,7 +488,10 @@ def _build_parser() -> argparse.ArgumentParser:
                                 description="amaterasu impact-first hunt orchestrator.")
     p.add_argument("apex")
     p.add_argument("--scope", required=True, help="program dir / file with in-scope patterns")
-    p.add_argument("--max-hunts", type=int, default=MAX_HUNTS)
+    p.add_argument("--max-hunts", type=int, default=None,
+                   help="hunt budget for the run. Unset = scale with live-host count "
+                        "(floor MAX_HUNTS, cap HUNT_BUDGET_CAP). An explicit value is "
+                        "honored verbatim.")
     p.add_argument("--model", default=None,
                    help="override: force one model on every phase. Unset = per-phase policy.")
     p.add_argument("--provider", default="deepseek", choices=["deepseek", "claude-code"])

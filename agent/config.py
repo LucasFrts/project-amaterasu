@@ -43,6 +43,8 @@ PHASES = ["recon", "fingerprint", "rank", "triage", "cve_analyst", "hunt", "vali
 SPECIALIZED_PER_HOST = 3        # Top-N suspected classes hunted per host
 TRIAGE_MAX_TURNS = 8            # fast triage agent — low turn budget
 MAX_HUNTS = 8
+HUNT_PER_HOST = 2               # unset --max-hunts: hunts allotted per live host
+HUNT_BUDGET_CAP = 40            # …clamped here so a huge program can't run away
 HUNT_TIMEOUT = 600
 # Vendored under amaterasu/dependencies/ so scope checking has no external dep.
 SCOPE_CHECKER = _PKG / "dependencies" / "scope_checker.py"
@@ -116,3 +118,12 @@ IMPACT_CLASSES = frozenset({"rce", "ssrf", "auth-bypass", "mfa-bypass",
 def consult_budget(live_hosts: int) -> int:
     """Proportional opus consult budget per run: max(1, ceil(hosts / 5))."""
     return max(1, math.ceil((live_hosts or 0) / 5))
+
+
+def compute_hunt_budget(explicit, live_hosts: int) -> int:
+    """Effective hunt budget. An explicit --max-hunts is honored verbatim;
+    when unset (None) scale with program size, floored at MAX_HUNTS, capped."""
+    from math import ceil
+    if explicit is not None:
+        return explicit
+    return max(MAX_HUNTS, min(HUNT_BUDGET_CAP, ceil(live_hosts * HUNT_PER_HOST)))
