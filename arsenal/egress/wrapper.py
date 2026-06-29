@@ -31,12 +31,11 @@ def plan_egress(tool: dict, parts: list[str], mode: str, *,
         return EgressPlan(main_container, list(parts), {})
 
     if mode == "direct":
-        # arsenal/arsenal-scan are netns-joined to ProtonVPN at compose level, so
-        # traffic is already tunneled — no proxy env, no wrap. Raw SYN goes to the
-        # scanner context which shares the proton netns with NET_RAW.
-        if raw_syn:
-            return EgressPlan(SCAN_CONTAINER, list(parts), {})
-        return EgressPlan(main_container, list(parts), {})
+        # Only amaterasu-arsenal-scan joins the Proton netns (compose
+        # network_mode: container:amaterasu-proton-egress). Route ALL direct-tier
+        # tools there so trusted traffic actually rides the tunnel — the main
+        # arsenal container is firewalled to haproxy only and would leak/block.
+        return EgressPlan(SCAN_CONTAINER, list(parts), {})
 
     # mode == "proxy"
     if raw_syn:
