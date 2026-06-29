@@ -57,3 +57,20 @@ def test_find_cspt_sinks_ignores_static_fetch():
     c = _load("cspt_finder")
     js = 'fetch("/api/static/config.json")'
     assert c.find_cspt_sinks(js) == []
+
+
+def test_rank_candidates_orders_by_source_agreement():
+    o = _load("origin_ip_unmask")
+    ranked = o.rank_candidates({
+        "crtsh": ["1.1.1.1", "2.2.2.2"],
+        "dns_history": ["2.2.2.2"],
+        "favicon": ["2.2.2.2", "3.3.3.3"],
+    })
+    assert ranked[0]["ip"] == "2.2.2.2"
+    assert ranked[0]["score"] == 3
+    assert set(ranked[0]["sources"]) == {"crtsh", "dns_history", "favicon"}
+
+
+def test_rank_candidates_empty():
+    o = _load("origin_ip_unmask")
+    assert o.rank_candidates({"crtsh": [], "dns_history": [], "favicon": []}) == []

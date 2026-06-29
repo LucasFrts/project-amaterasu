@@ -552,3 +552,16 @@ tools:
     when_to_use: "On a JS bundle or page to surface client-side path-traversal sinks — fetch/axios/XHR calls whose URL is built from location/route/path input."
     what_for: "A shortlist of CSPT candidates to manually drive with ../ payloads toward same-origin request redirection (→ XSS/CSRF/info-leak)."
     avoid_when: "Static heuristic — confirms a sink shape, not exploitability. Minified bundles may hide dynamic concatenation; pair with manual DevTools tracing."
+
+  - name: origin-ip-unmask
+    category: recon
+    engine: cbb-script
+    invoke: "python3 /workspace/amaterasu/dependencies/origin_ip_unmask.py {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: json
+    requires_confirmation: false
+    when_to_use: "To find a target's true origin IP behind a CDN/WAF by correlating crt.sh cert history, passive DNS, and favicon-hash matches."
+    what_for: "Candidate origin IPs to test for direct access (WAF bypass, host-header tricks) — ranked by cross-source agreement."
+    avoid_when: "Passive correlation only; verify each candidate with curl --resolve before claiming origin exposure, and confirm the IP is in scope."
