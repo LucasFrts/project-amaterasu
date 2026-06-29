@@ -469,19 +469,20 @@ def test_resolve_apex_dir_raises_on_first_label_conflict(tmp_path):
 
 
 def test_egress_down_marks_fingerprint_failed_no_dispatch(tmp_path):
+    # Pre-seed a host so the fingerprint gate has something to mark. (Recon is
+    # itself egress-gated now, so we run fingerprint alone with the host already
+    # discovered — this isolates the fingerprint gate's mark-failed behavior.)
+    from amaterasu.agent.blackboard import Apex
+    seeded = Apex(tmp_path / "t.com")
+    seeded.add_subdomain("api.t.com", True, [], "core")
+
     def runner_fn(tool, target):
-        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
-
-    dispatched = {"fp": False}
-
-    def fp_runner(tool, target):           # would be hit only if fingerprint dispatched
-        dispatched["fp"] = True
         return _Res("")
 
     provider = FakeProvider([])
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-               phases=["recon", "fingerprint"], max_hunts=0,
+               phases=["fingerprint"], max_hunts=0,
                egress="proxy", vpn_check_fn=lambda: False)
 
     sub = next(s for s in apex.state["subdomains"] if s["host"] == "api.t.com")
