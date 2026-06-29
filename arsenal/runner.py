@@ -47,6 +47,21 @@ def tool_binary(tool: dict) -> str:
     return shlex.split(tool["invoke"])[0]
 
 
+_INTERPRETERS = {"python", "python3", "python2", "ruby", "perl", "bash", "sh", "node"}
+
+
+def doctor_check_cmd(tool: dict) -> list[str]:
+    """In-container existence check for doctor: `which <binary>` for a plain
+    executable, but `test -e <script>` when the invoke is interpreter-prefixed
+    (`which python3` would always pass and mask a missing script, e.g. xsstrike)."""
+    parts = shlex.split(tool["invoke"])
+    if parts and parts[0] in _INTERPRETERS:
+        for tok in parts[1:]:
+            if "/" in tok:
+                return ["test", "-e", tok]
+    return ["which", tool_binary(tool)]
+
+
 # --- default (live) dependencies; unit tests inject fakes instead ---
 
 def _load_scope_checker_cls():
@@ -209,7 +224,7 @@ def doctor() -> int:
     missing = []
     for t in load_registry():
         if t.get("engine") in ("kali", "extra"):
-            r = subprocess.run(["docker", "exec", CONTAINER, "which", tool_binary(t)],
+            r = subprocess.run(["docker", "exec", CONTAINER, *doctor_check_cmd(t)],
                                capture_output=True, text=True)
             if r.returncode != 0:
                 missing.append(t["name"])

@@ -572,13 +572,14 @@ def main(argv: list[str] | None = None) -> int:
                                      exec_fn=_timeout_exec, egress=args.egress)
         query_fn = lambda text: rag_query(text, embedder=emb, store=store)
 
+    eff_egress = "off" if args.mock else args.egress
     out_base = Path(args.out_dir) if args.out_dir else TARGETS_DIR
     try:
         apex = run(args.apex, in_scope=in_scope, base=out_base, provider=provider,
                    runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
                    model=args.model, phases=phases, tier=args.tier,
                    fingerprint_workers=args.fingerprint_workers,
-                   egress=args.egress, context_text=context_text)
+                   egress=eff_egress, context_text=context_text)
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)

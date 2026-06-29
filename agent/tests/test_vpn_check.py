@@ -37,3 +37,24 @@ def test_assert_not_real_ip_safe_when_different():
 def test_assert_not_real_ip_unsafe_when_same_or_missing():
     assert assert_not_real_ip("198.51.100.2", "198.51.100.2") is False
     assert assert_not_real_ip(None, "198.51.100.2") is False
+
+
+def test_check_connectivity_scheme_prefix_stripped():
+    """C1: PROXY_URL 'http://haproxy:8888' must not parse scheme as host."""
+    captured = {}
+
+    class _P:
+        returncode = 0
+
+    def rec(argv, **kw):
+        captured["argv"] = argv
+        return _P()
+
+    result = check_connectivity("http://haproxy:8888", run_fn=rec)
+    nc_argv = captured["argv"]
+    assert result is True
+    # host must be 'haproxy', NOT 'http'
+    assert "haproxy" in nc_argv
+    assert "8888" in nc_argv
+    assert "http" not in nc_argv
+    assert "//haproxy:8888" not in nc_argv

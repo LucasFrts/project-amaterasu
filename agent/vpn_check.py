@@ -9,7 +9,10 @@ import subprocess
 
 def check_connectivity(endpoint: str, timeout: float = 3.0, *,
                        run_fn=subprocess.run) -> bool:
-    """True if a TCP connect to endpoint 'host:port' succeeds within timeout."""
+    """True if a TCP connect to endpoint 'host:port' succeeds within timeout.
+    Tolerates a scheme prefix (e.g. 'http://haproxy:8888') — the scheme is
+    stripped before parsing host and port."""
+    endpoint = endpoint.rsplit("://", 1)[-1]
     host, _, port = endpoint.partition(":")
     port = port or "8888"
     try:
