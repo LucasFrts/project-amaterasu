@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import shlex
 import subprocess
 import time
 from dataclasses import dataclass, field
 
 from amaterasu.arsenal.config import COMPOSE_FILE, CONTAINER, SCOPE_CHECKER
+from amaterasu.arsenal.egress.wrapper import EgressError
 from amaterasu.arsenal.registry import index_by_name, load_registry
 
 
@@ -155,18 +157,42 @@ def _container_running() -> bool:
     return CONTAINER in q.stdout.split()
 
 
-def ensure_container() -> bool:
-    """Bring the amaterasu-arsenal container up (via the A3 compose) if down."""
-    if _container_running():
+def services_for(mode: str) -> list[str]:
+    """Compose services a given egress mode needs brought up."""
+    if mode == "direct":
+        return ["proton-egress", "amaterasu-arsenal-scan"]
+    return ["amaterasu-arsenal"]
+
+
+def require_proxy_ready(haproxy_up: bool) -> None:
+    """Fail closed when --egress proxy is requested but the pool isn't up."""
+    if not haproxy_up:
+        raise EgressError("egress proxy pool is down — run "
+                          "arsenal/docker/egress-up.sh first")
+
+
+def _import_root() -> str:
+    # COMPOSE_FILE = <root>/amaterasu/arsenal/docker/docker-compose.yml
+    return str(COMPOSE_FILE.parents[3])
+
+
+def ensure_container(mode: str = "off") -> bool:
+    """Bring up only the services `mode` needs (via the A3 compose) if down."""
+    if mode != "direct" and _container_running():
         return True
-    compose = str(COMPOSE_FILE)
-    subprocess.run(["docker", "compose", "-f", compose, "up", "-d"],
-                   capture_output=True, text=True)
+    env = {**os.environ, "AMATERASU_DIR": _import_root()}
+    subprocess.run(["docker", "compose", "-f", str(COMPOSE_FILE),
+                    "up", "-d", *services_for(mode)],
+                   capture_output=True, text=True, env=env)
+    if mode == "direct":
+        q = subprocess.run(["docker", "ps", "--filter", "name=amaterasu-arsenal-scan",
+                            "--format", "{{.Names}}"], capture_output=True, text=True)
+        return "amaterasu-arsenal-scan" in q.stdout.split()
     return _container_running()
 
 
 def doctor() -> int:
-    up = ensure_container()
+    up = ensure_container("off")
     print(f"container {CONTAINER}: {'UP' if up else 'DOWN'}")
     if not up:
         print("  -> build/run amaterasu-arsenal (see amaterasu/arsenal/docker/)")
@@ -209,8 +235,15 @@ def main(argv: list[str] | None = None) -> int:
         return doctor()
     if a.command == "run":
         sc = scope_check_from_patterns(a.allow.split(",")) if a.allow else None
-        if not ensure_container():
-            print(f"container {CONTAINER} not available — see amaterasu/arsenal/docker/")
+        if a.egress == "proxy":
+            hap = subprocess.run(["docker", "ps", "--filter", "name=amaterasu-haproxy",
+                                  "--format", "{{.Names}}"], capture_output=True, text=True)
+            try:
+                require_proxy_ready("amaterasu-haproxy" in hap.stdout.split())
+            except EgressError as exc:
+                print(str(exc)); return 1
+        if not ensure_container(a.egress):
+            print(f"container for --egress {a.egress} not available — see amaterasu/arsenal/docker/")
             return 1
         res = run_tool(a.tool, a.target, a.args, scope_file=a.scope,
                        confirm=a.confirm, scope_check=sc,

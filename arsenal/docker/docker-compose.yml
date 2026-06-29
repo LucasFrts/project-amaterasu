@@ -84,9 +84,6 @@ services:
     stdin_open: true
     tty: true
     cap_add: [NET_ADMIN]
-    depends_on:
-      haproxy:
-        condition: service_started
     environment:
       HAPROXY_HOST: haproxy
       HAPROXY_PORT: "8888"
