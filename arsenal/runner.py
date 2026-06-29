@@ -47,6 +47,13 @@ def tool_binary(tool: dict) -> str:
     return shlex.split(tool["invoke"])[0]
 
 
+def resolve_egress(cli_value: str | None) -> str:
+    """The effective egress tier for a runner invocation. An explicit --egress wins;
+    otherwise inherit the run's tier from AMATERASU_EGRESS (set by the orchestrator);
+    otherwise 'off' (standalone, back-compat)."""
+    return cli_value if cli_value is not None else os.environ.get("AMATERASU_EGRESS", "off")
+
+
 _INTERPRETERS = {"python", "python3", "python2", "ruby", "perl", "bash", "sh", "node"}
 
 
@@ -243,9 +250,10 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--scope", default=None, help="program dir / file with scope patterns")
     pr.add_argument("--allow", default=None, help="ad-hoc comma-separated scope patterns")
     pr.add_argument("--confirm", action="store_true")
-    pr.add_argument("--egress", choices=["proxy", "direct", "off"], default="off",
+    pr.add_argument("--egress", choices=["proxy", "direct", "off"], default=None,
                     help="egress tier: proxy=VPNGate rotation (recon), "
-                         "direct=ProtonVPN (PoC/cred), off=BARE real IP (debug)")
+                         "direct=ProtonVPN (PoC/cred), off=BARE real IP (debug). "
+                         "Unset = inherit AMATERASU_EGRESS (the run's tier), else off.")
     pr.add_argument("--i-know-this-leaks", action="store_true", dest="allow_bare",
                     help="allow --egress off against a real target (leaks real IP)")
     pr.add_argument("args", nargs="*")
@@ -258,6 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.command == "doctor":
         return doctor()
     if a.command == "run":
+        a.egress = resolve_egress(a.egress)
         sc = scope_check_from_patterns(a.allow.split(",")) if a.allow else None
         if a.egress == "proxy":
             hap = subprocess.run(["docker", "ps", "--filter", "name=amaterasu-haproxy",

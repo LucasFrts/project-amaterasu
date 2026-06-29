@@ -522,6 +522,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    os.environ["AMATERASU_EGRESS"] = args.egress   # agent-dispatched tools inherit the run's tier
 
     in_scope = _read_scope(args.scope)
     context_text = _read_context(args.scope)
