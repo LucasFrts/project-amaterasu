@@ -1,90 +1,111 @@
-<h1 align="center">🔴 amaterasu</h1>
+<p align="center">
+  <img src="assets/banner.svg" alt="amaterasu — impact-first bug-bounty agent" width="100%">
+</p>
 
 <p align="center">
   <b>Impact-first bug-bounty agent — recon to report, autonomous or interactive.</b><br>
-  <sub>RAG-grounded · scope-safe · token-efficient · LLM-decoupled.</sub>
+  <sub>RAG-grounded · scope-safe · token-efficient · LLM-decoupled · egress-isolated.</sub>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#safety">Safety</a> ·
+  <a href="#egress">Egress</a>
 </p>
 
 ---
 
-amaterasu fuses a whole workspace of bug-bounty tooling into **one impact-first
-agent**. It grounds every decision in a local RAG knowledge base, runs the
-offensive arsenal behind a deterministic scope gate, and drives a multi-agent
-hunt loop that prioritizes demonstrable impact (RCE → context-CVE → zero-day)
-and kills weak findings fast.
+**amaterasu** fuses a whole workspace of offensive tooling into **one impact-first
+agent**. Every decision is grounded in a local RAG knowledge base, the offensive
+arsenal runs behind a deterministic scope gate, all traffic leaves through an
+isolated egress mesh, and a multi-agent hunt loop prioritizes demonstrable impact
+(RCE → context-CVE → zero-day) and kills weak findings fast.
 
 It runs two ways from the same asset set:
 
 - **Autonomous CLI** — `python3 -m amaterasu.agent.orchestrator <apex> --scope <dir>`
-- **Interactive Claude Code plugin** — `./amaterasu/install.sh`, then `/amaterasu-hunt`
+- **Interactive Claude Code plugin** — `./install.sh`, then `/amaterasu-hunt`
+
+The provider default is **DeepSeek** (cheap); the engine is LLM-decoupled, so any
+backend (DeepSeek, Claude, OpenAI, local) is a one-class swap.
 
 ---
 
 ## Architecture
 
-amaterasu was built in layers (`B → B2 → C → A1 → A2 → A3 → A4`):
+Built in layers (`B → B2 → C → A1 → A2 → A3 → A4`):
 
 | Layer | Module | What it is |
 |---|---|---|
-| **B** | `knowledge-base/bugbountydaily/` | 619 bug-bounty writeups scraped to `.md` |
-| **B2** | `knowledge-base/watchstack-cve/` | 713 CRITICAL/HIGH 2024–2026 CVEs with PoC links |
-| **C** | `rag/` | local `bge-small` embeddings + ChromaDB + impact-first `rag_search` (MCP) |
+| **B**  | `knowledge-base/bugbountydaily/` | 619 bug-bounty writeups scraped to `.md` |
+| **B2** | `knowledge-base/watchstack-cve/`  | 713 CRITICAL/HIGH 2024–2026 CVEs with PoC links |
+| **C**  | `rag/` | local `bge-small` embeddings + ChromaDB + impact-first `rag_search` (MCP) |
 | **A1** | `arsenal/manifest.yaml` | audit of 232 workspace assets → 61 curated capability clusters |
-| **A2** | `arsenal/skills/` | 55 materialized hunt skills, indexed into C |
-| **A3** | `arsenal/runner.py` | scope-safe runner over 35 curated tools (Kali docker, fail-closed gate, confirm gate) |
-| **A4a** | `agent/` | orchestrator spine: `scope → recon → rank → analyst → hunt → validate → report` over a two-level file blackboard |
-| **A4b** | `agent/mcp/` | MCP hands — Burp proxy + HackerOne intel + `rag_search`, with a Burp decision gate |
-| **A4c** | `plugin/`, `.claude-plugin/` | installable Claude Code plugin (skills + agents + slash commands) + browser-use |
+| **A2** | `arsenal/skills/`, `skills/` | 60+ materialized hunt skills, indexed into C |
+| **A3** | `arsenal/runner.py` | scope-safe runner over 34 tools (Kali docker, fail-closed + confirm gates, egress-aware) |
+| **A4a**| `agent/` | orchestrator spine over a two-level file blackboard |
+| **A4b**| `agent/mcp/` | MCP hands — Burp proxy + HackerOne intel + `rag_search` |
+| **A4c**| `plugin/`, `.claude-plugin/` | installable Claude Code plugin + browser-use |
 
 **Design philosophy:** deterministic code wherever possible (scope, recon, rank,
-RAG retrieval, report assembly); an LLM only where judgment is required
-(hunt, validate, report). Agents never chat freely — they communicate through the
-blackboard, so there are no runaway loops or token burn.
-
-```
-scope ─▶ recon ─▶ rank ─▶ analyst ─▶ hunt ─▶ validate ─▶ report
- │        │        │        │          │         │          │
- code    A3       code    C.query    LLM       LLM+code   LLM
- gate   runner   impact-   (intel)   (skill    (7-Q gate) (report
-        +JS-mine  first              +tool+MCP) +scope-    skill)
-                                                 audit)
-```
+RAG retrieval, report assembly); an LLM only where judgment is genuinely required
+(hunt, validate, report). Agents never chat freely — they communicate through a
+two-level file blackboard, so there are no runaway loops or token burn. Every
+external dependency (provider, blackboard, scope) is injectable, which is why
+`--mock` works and the test suite is deterministic.
 
 ---
 
-## Hunt pipeline (engine)
+## The hunt pipeline
 
-`recon → fingerprint → rank → triage → hunt → validate → report`
+```
+scope ─▶ recon ─▶ fingerprint ─▶ triage ─▶ cve_analyst ─▶ hunt ─▶ validate ─▶ report
+ code    code     deterministic   LLM+code    LLM         LLM     LLM+code     LLM
+ gate                                                              (7-Q gate)
+```
 
-- **fingerprint** (deterministic): per-host via httpx-fp(JSON)+nuclei+katana+linkfinder+secrets-hunter → `subdomain.fingerprint` (server: tech/versions/waf/cdn/headers/cve · client: frameworks/libs · js: endpoints/sourcemaps/secrets) + flat `tech`.
-- **triage**: deterministic tech→class signals + a fast `roles/triage.md` analyst (low turns, via Burp) → `subdomain.suspected` (ranked vuln classes with evidence). Does not confirm.
-- **hunt**: Top-N (`--specialized-per-host`) suspected classes per host, each a specialized `run_agent("hunt", …, vuln_class=…)` (persona + matching skill) seeded with the triage signal, via Burp.
+- **fingerprint** (deterministic): per-host httpx-fp + nuclei + katana + linkfinder +
+  secrets-hunter → server tech/versions/waf/cdn/headers/cve · client frameworks/libs ·
+  js endpoints/sourcemaps/secrets.
+- **triage**: deterministic tech→class signals + a fast analyst → ranked `suspected`
+  vuln classes with evidence. Does **not** confirm.
+- **hunt**: top-N suspected classes per host, each a specialized hunt agent
+  (persona + matching skill + tool + MCP) seeded with the triage signal.
+- **validate**: every candidate runs the **7-Question Gate**; flaky signals are
+  re-tested to kill false positives.
 
-Burp is the agents' request/response lens throughout (default `--burp auto`).
+The phase machine is **resumable** — state lives in
+`targets/<apex>/<subdomain>/state.json` (atomic, auditable). Re-running continues
+where it left off. Burp is the agents' request/response lens throughout
+(default `--burp auto`; a missing Burp never silently degrades a run).
 
 ### Model selection (cost-optimized)
 
-Each LLM phase runs on its own model (no flags):
+Provider default is **DeepSeek**. A per-phase map picks a tier:
 
-- triage / hunt(real leads) / validate → **sonnet 4.6**
-- report → **haiku 4.5**
-- hunt(no-signal root, or suspected with triage confidence < 0.6) → **haiku 4.5**
-- opus 4.8 → never an auto phase model; only via the senior consult layer
+| Tier | DeepSeek id | Used for |
+|---|---|---|
+| `MODEL_CHEAP` | `DS_FLASH` | triage, report, no-signal / low-confidence hunt |
+| `MODEL_MID`   | `DS_PRO`   | cve_analyst, hunt on real leads, validate |
+| `MODEL_HEAVY` | `DS_PRO` + max thinking | senior consult only — never an auto phase model |
 
-`--model X` forces X on every phase (blunt override / escape hatch).
+`--model X` forces X on every phase. `--provider claude-code` forces the legacy
+Claude path (the old opus/sonnet/haiku mapping).
 
-### Senior consult (opus)
+### Senior consult layer
 
-The sonnet hunt agent can consult an opus **senior specialist** at key moments —
-when `blocked`, on a `strong_candidate` it can't close, on an `unknown_surface`, or
-when signals `needs_chaining`. The senior is read-only (RAG + Burp read + evidence),
-**advises only** (never sends attack traffic, never confirms), and returns a concrete
-next-step plan that the hunter executes and the validator confirms.
+The hunt agent consults a senior tier (`MODEL_HEAVY`) at key moments — `blocked`,
+a `strong_candidate` it can't close, `unknown_surface`, or `needs_chaining`. The
+senior is read-only (RAG + Burp read + evidence), **advises only** (never sends
+attack traffic, never confirms), and returns a concrete next-step plan the hunter
+executes and the validator confirms.
 
 Bounded so it never undoes the savings: proportional budget
-(`max(1, ceil(hosts/5))` consults/run), 1 consult per lead, an evidence bar
-(no concrete signal+attempts → rejected), and a situation cache. An impact-class
-candidate the validator rejects earns one forced consult before it's discarded.
+(`max(1, ceil(hosts/5))` consults/run), 1 consult per lead, an evidence bar, and a
+situation cache. An impact-class candidate the validator rejects earns one forced
+consult before it is discarded.
 
 ---
 
@@ -92,20 +113,28 @@ candidate the validator rejects earns one forced consult before it's discarded.
 
 ```bash
 # Python deps for the RAG + agent layers
-python3 -m pip install -r amaterasu/requirements.txt          # chromadb, sentence-transformers, mcp
+python3 -m pip install -r requirements.txt          # chromadb, sentence-transformers, mcp
+
+# Secrets/config: copy the example and fill in keys (gitignored)
+cp .env.example .env                                 # set DEEPSEEK_API_KEY, PROTONVPN_WIREGUARD_PRIVATE_KEY
 
 # Build the RAG index (one-time; downloads ~120MB bge-small)
 python3 -m amaterasu.rag.build ingest
 
 # (optional) build the Kali tool-runner image
-docker compose -f amaterasu/arsenal/docker/docker-compose.yml up -d
+docker compose -f arsenal/docker/docker-compose.yml up -d
 
 # (optional) install as a Claude Code plugin: assemble the layout, then register
-./amaterasu/install.sh                # assembles + prints the /plugin commands
+./install.sh                                         # assembles + prints the /plugin commands
 # in Claude Code:
 #   /plugin marketplace add /abs/path/to/amaterasu
 #   /plugin install amaterasu@amaterasu
 ```
+
+> **Package rooting:** this repo *is* the Python package `amaterasu`. Runtime
+> `python3 -m amaterasu.…` commands run from the **parent** dir; `pytest` runs from
+> **inside** the repo (`conftest.py` roots imports — no `PYTHONPATH` needed). The
+> checkout directory must be named `amaterasu`.
 
 ---
 
@@ -115,14 +144,14 @@ docker compose -f amaterasu/arsenal/docker/docker-compose.yml up -d
 
 ```bash
 python3 -m amaterasu.agent.orchestrator <apex> --scope <program-dir> \
-    [--phases recon,rank,analyst] [--burp auto|require|off] [--mock]
+    [--phases recon,fingerprint,triage] [--burp auto|require|off] \
+    [--egress proxy|direct|off] [--mock] [--model X] [--provider claude-code]
 ```
 
-- Engagement state lives in `targets/<apex>/<subdomain>/state.json` — atomic,
-  resumable, auditable. Re-running continues where it left off.
-- `--phases` runs a subset (cheap surface map without LLM hunt).
-- `--burp` gates the Burp proxy: a missing Burp **never silently degrades** a run.
-- `--mock` runs the whole flow offline with fakes (for verifying the pipeline).
+- `--phases` runs a subset (e.g. a cheap surface map without the LLM hunt).
+- `--mock` runs the whole flow offline with fakes — verify the wiring without
+  spending tokens or touching the network.
+- `--egress` selects the traffic path (see [Egress](#egress)).
 
 ### Retrieval (the knowledge base)
 
@@ -134,15 +163,21 @@ python3 -m amaterasu.arsenal.runner doctor         # container + tool health
 
 ### Interactive (Claude Code)
 
-Run `./amaterasu/install.sh`, then in Claude Code `/plugin marketplace add
-<amaterasu-path>` + `/plugin install amaterasu@amaterasu`. The 55 skills then
-auto-load by topic and:
+Run `./install.sh`, then in Claude Code register the marketplace + plugin. The
+hunt skills auto-load by topic and:
 
 ```
 /amaterasu-hunt <apex> <scope-dir>      # full autonomous hunt
-/amaterasu-recon <apex> <scope-dir>     # cheap surface map
-/amaterasu-validate <apex>              # re-validate + report
+/amaterasu-recon <apex> <scope-dir>     # cheap surface map (recon + rank + RAG analyst)
+/amaterasu-validate <apex>              # re-validate candidates + write the report
 ```
+
+### Dashboard (optional)
+
+A local-only, no-auth telemetry viewer (FastAPI backend + frontend) renders status
+per target, decisions, tech, candidates, and confirmed findings straight from
+`targets/<apex>/state.json` + `events.jsonl` — no database. See
+[`dashboard/README.md`](dashboard/README.md).
 
 ---
 
@@ -151,7 +186,7 @@ auto-load by topic and:
 Scope safety is enforced in **three deterministic layers** — never LLM judgment:
 
 1. **Pre-dispatch scope gate** — no agent or tool ever touches an out-of-scope
-   host (reuses an anchored-suffix matcher; fail-closed: no scope file = denied).
+   host (anchored-suffix matcher; **fail-closed**: no scope file = everything denied).
 2. **Rules of engagement** — every agent prompt is prefixed with scope + no
    destructive actions (no writes/deletes/spam/DoS).
 3. **Post-PoC scope audit** — a finding whose PoC touched an out-of-scope host
@@ -162,12 +197,24 @@ Aggressive/exploit tools (sqlmap, metasploit) additionally require explicit
 
 ---
 
-## LLM decoupling
+## Egress
 
-The agent talks to the LLM through an `LLMProvider` protocol
-(`agent/provider.py`). The default `ClaudeCodeProvider` drives headless
-`claude -p`. Swapping to a local model, DeepSeek, or OpenAI is a new provider
-class — zero changes to the orchestrator or agents.
+The host runs **no VPN** — the egress layer is the only IP cover, so `--egress` is
+**required before hunting** and fail-closed by default.
+
+```bash
+./arsenal/docker/egress-up.sh                        # refresh VPNGate pool + bring up the mesh
+python3 -m amaterasu.arsenal.runner run httpx  --target https://x --egress proxy   # rotated recon
+python3 -m amaterasu.arsenal.runner run sqlmap --target https://x --egress direct  # trusted PoC
+```
+
+| Tier | Path | Use |
+|---|---|---|
+| `proxy`  | VPNGate pool rotation (HAProxy) | recon / scanning at volume |
+| `direct` | ProtonVPN WireGuard (needs `.env` key) | trusted PoC traffic |
+| `off`    | **bare real IP** | debug only — refuses a real target without `--i-know-this-leaks` |
+
+Full prerequisites + a leak test live in [`docs/egress-bringup.md`](docs/egress-bringup.md).
 
 ---
 
@@ -177,21 +224,26 @@ class — zero changes to the orchestrator or agents.
 amaterasu/
 ├── knowledge-base/   # B + B2 corpora (gitignored; rebuildable)
 ├── rag/              # C — embeddings + ChromaDB + query + MCP server
-├── arsenal/          # A1 manifest, A2 skills, A3 runner + tool cards + docker
-├── agent/            # A4 orchestrator, blackboard, provider, roles, MCP bundle
+├── arsenal/          # A1 manifest, A2 skills, A3 runner + tool cards + docker + egress
+├── agent/            # A4 orchestrator, blackboard, provider, scope gate, roles, MCP
+├── skills/           # 60+ hunt skills (symlinked from arsenal/skills)
 ├── plugin/           # A4c plugin assembler
+├── dashboard/        # local hunt-telemetry viewer (FastAPI + frontend)
+├── dependencies/     # runtime tool scripts + vendored corpora + MCP servers
+├── tools/            # B/B2 scrapers (regenerate the knowledge base)
 ├── .claude-plugin/   # plugin manifest
 └── install.sh        # assemble + register the Claude Code plugin
 ```
 
-Specs and plans for every layer live under `docs/superpowers/`.
+Specs and plans for every layer live under `docs/`.
 
 ---
 
 ## Status
 
-Complete: B → B2 → C → A1 → A2 → A3 → A4 (a/b/c). 136 tests across the agent,
-plugin, arsenal, and RAG layers. Local-only (no external distribution).
+Complete across all layers (`B → B2 → C → A1 → A2 → A3 → A4 a/b/c`) plus the egress
+mesh and dashboard. 570+ tests across the agent, arsenal, RAG, plugin, dashboard,
+and tools layers. Local-only (no external distribution).
 
 > Third-party corpora (writeups, CVE intel) are stored for local research /
 > RAG grounding only — not redistribution. Attribution is preserved in every
