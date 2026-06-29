@@ -116,15 +116,18 @@ scope ─▶ recon ─▶ fingerprint ─▶ rank ─▶ triage ─▶ hunt ─�
 
 ### Per-phase model selection (cost-optimized, in `config.py`)
 
-No flags — each LLM phase auto-picks its model:
-- triage / hunt(real leads) / validate → **sonnet 4.6** (`MODEL_MID`)
-- report / hunt(no-signal root, or triage confidence < 0.6) → **haiku 4.5** (`MODEL_CHEAP`)
-- **opus 4.8** (`MODEL_HEAVY`) is NEVER an auto phase model — only via senior consult.
-- `--model X` forces X on every phase (blunt escape hatch; also forces the senior).
+Provider default is **DeepSeek** (cheap). The per-phase map picks a tier; the
+back-compat `MODEL_*` names now resolve to DeepSeek ids:
+- `MODEL_CHEAP` → `DS_FLASH` (triage, report, no-signal/low-confidence hunt)
+- `MODEL_MID` → `DS_PRO` (cve_analyst, hunt on real leads, validate)
+- `MODEL_HEAVY` → `DS_PRO` (same id as PRO, run with thinking at max) — used only
+  via the senior consult, never as an auto phase model.
+- `--model X` forces X on every phase (and the senior). `--provider claude-code`
+  forces the legacy Claude path (the old opus/sonnet/haiku mapping).
 
 ### Senior consult layer
 
-The sonnet hunt agent consults an opus senior at key moments (`blocked`,
+The hunt agent consults a senior tier (`MODEL_HEAVY` = DS_PRO + max thinking under the default provider; opus under `--provider claude-code`) at key moments (`blocked`,
 `strong_candidate` it can't close, `unknown_surface`, `needs_chaining`). Bounded
 so it never undoes the savings: proportional budget `max(1, ceil(hosts/5))`
 consults/run (`consult_budget`), 1 consult per lead, an evidence bar, a situation
