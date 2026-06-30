@@ -172,6 +172,23 @@ CONSULT_ROUND_CAP = 2             # reserved upper bound on message rounds per c
 IMPACT_CLASSES = frozenset({"rce", "ssrf", "auth-bypass", "mfa-bypass",
                             "account-takeover", "ato"})
 
+# --- Act/observe/decide hunt loop -------------------------------------------
+PIVOT_DEPTH_CAP = 2          # max hops a pivot chain may grow from an original seed
+PROBE_MEMORY_CAP = 20        # per-host ring of recent probe records injected into hunts
+# Classes that sort a lead to the front of the worklist (impact-first). Superset of
+# IMPACT_CLASSES with the high-value injection classes a pivot commonly surfaces.
+PIVOT_PRIORITY_CLASSES = IMPACT_CLASSES | frozenset({"idor", "sqli", "ssti", "xxe"})
+
+
+def impact_weight(vuln_class) -> float:
+    """Priority weight for a lead's class: 1.0 if any class is high-value, else 0.0.
+    Accepts a string, a list of strings, or None."""
+    classes = vuln_class if isinstance(vuln_class, (list, tuple)) else [vuln_class]
+    for v in classes:
+        if v and str(v).strip().lower() in PIVOT_PRIORITY_CLASSES:
+            return 1.0
+    return 0.0
+
 
 def consult_budget(live_hosts: int) -> int:
     """Proportional opus consult budget per run: max(1, ceil(hosts / 5))."""

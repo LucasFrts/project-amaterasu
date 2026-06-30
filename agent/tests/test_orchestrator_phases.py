@@ -178,7 +178,7 @@ def test_compaction_chains_hunt_laps_then_confirms(tmp_path):
     provider = FakeProvider([
         't ```json\n[{"vuln_class":"ssrf","signal":"u","confidence":0.9,"evidence":"e"}]\n```',
         'lap1 ```json\n{"status":"continue","carry_forward":"reached /api, ssrf next"}\n```',
-        'lap2 ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p"}]\n```',
+        'lap2 ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p","request":"GET / HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET https://api.t.com/?u=x"}\n```',
         'r ```json\n{}\n```',
     ])
@@ -334,7 +334,7 @@ def test_per_phase_models_selected(tmp_path):
     # CONFIRMS (in-scope poc) so the report phase has a finding to write up.
     provider = FakeProvider([
         't ```json\n[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]\n```',
-        'h ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p"}]\n```',
+        'h ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p","request":"GET / HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET https://api.t.com/?u=x"}\n```',
         'r ```json\n{}\n```',
     ])
@@ -386,7 +386,7 @@ def test_hunt_consult_dispatches_senior_and_rehunts(tmp_path):
         '"signal":"timing diff on internal host","blockers":"WAF on raw IP",'
         '"question":"how do I reach metadata?"}\n```',
         's ```json\n{"assessment":"likely ssrf","next_steps":[{"action":"GET /fetch?url=http://169.254.169.254/","why":"metadata","expect":"creds body"}],"tool":"burp","stop_if":"403","confidence":0.7}\n```',
-        'h2 ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/fetch","poc":"GET ...169.254..."}]\n```',
+        'h2 ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/fetch","poc":"GET ...169.254...","request":"GET /fetch HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET ...169.254..."}\n```',
         'r ```json\n{}\n```',
     ])

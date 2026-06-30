@@ -18,6 +18,8 @@ from amaterasu.agent import tool_playbook as tool_playbook_mod
 from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import triage as triage_mod
+from amaterasu.agent import evidence as evidence_mod
+from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (compute_hunt_budget, IMPACT_CLASSES, MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
@@ -34,7 +36,15 @@ from amaterasu.agent.telemetry import EventLog
 
 
 def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
-               allow_continue: bool = False) -> str:
+               allow_continue: bool = False, probe_memory: list[dict] | None = None) -> str:
+    mem_line = ""
+    if probe_memory:
+        rows = "\n".join(
+            f"- {m.get('param','')}={m.get('vuln_class','')}: "
+            f"{str(m.get('observed',''))[:120]} [{m.get('verdict','')}]"
+            for m in probe_memory[-10:])
+        mem_line = ("# ALREADY PROBED ON THIS HOST (don't repeat — build on these):\n"
+                    f"{rows}\n")
     seed = item.get("seed")
     seed_line = ""
     if seed:
@@ -52,7 +62,8 @@ def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
             '{"status":"continue","carry_forward":"<concise: what you confirmed, '
             'what you ruled out, the exact next request to try>"} and you will '
             "resume with a fresh turn budget. ")
-    return (f"Hunt {item.get('vuln_class')} at {item.get('url')} "
+    return (mem_line +
+            f"Hunt {item.get('vuln_class')} at {item.get('url')} "
             f"(param={item.get('param')}). {seed_line}{carry_line}Intel: {intel}. "
             "Send all requests via mcp__burp and read the full response. "
             "Return a JSON array of candidate findings, each with "
@@ -80,8 +91,15 @@ def _senior_body(item: dict, req: dict, intel: list[dict], fp: dict) -> str:
 
 
 def _hunt_body_with_advice(item: dict, intel: list[dict], advice: dict) -> str:
-    return (f"SENIOR ADVICE (follow this): {advice}. "
-            + _hunt_body(item, intel))
+    np = (advice or {}).get("next_probe") if isinstance(advice, dict) else None
+    if isinstance(np, dict) and str(np.get("request", "")).strip():
+        directive = (f"SENIOR DIRECTIVE — execute this EXACT probe now, then report "
+                     f"request + response:\n{np.get('request')}\n"
+                     f"Expected proof: {np.get('expect', '')}. "
+                     "Do NOT consult again on this lead — run it or return your candidate. ")
+    else:
+        directive = f"SENIOR ADVICE (follow this): {advice}. "
+    return directive + _hunt_body(item, intel)
 
 
 def _is_impact(vuln_class) -> bool:
@@ -433,6 +451,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
     max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]))
     hunts = 0
+    analyst_cache: dict[tuple, list] = {}
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
                                        cache_path=apex.dir / "consult-cache.json")
     heavy = model if model else MODEL_HEAVY      # --model override forces senior too
@@ -456,42 +475,66 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         cve_seeds = _confirmed_cve_seeds(sd.state.get("definitive_cves", []), sub["host"])
         if seeded:
             seeded = rank_surface(seeded)   # always rank — budget is spent best-first
-            worklist = cve_seeds + [{**s, "seed": None, "case": "seed"} for s in seeded]
+            raw_items = cve_seeds + [{**s, "seed": None, "case": "seed"} for s in seeded]
         elif suspected:
-            worklist = cve_seeds + [{"url": f"https://{sub['host']}/", "host": sub["host"],
+            raw_items = cve_seeds + [{"url": f"https://{sub['host']}/", "host": sub["host"],
                          "param": "", "vuln_class": s["vuln_class"], "seed": s,
                          "case": "suspected"}
                         for s in suspected]
         elif cve_seeds:
-            worklist = cve_seeds
+            raw_items = cve_seeds
         else:
-            worklist = [{"url": f"https://{sub['host']}/", "host": sub["host"],
+            raw_items = [{"url": f"https://{sub['host']}/", "host": sub["host"],
                          "param": "", "vuln_class": "", "seed": None, "case": "root"}]
 
+        seed_leads = []
+        for _it in raw_items:
+            _param = _it.get("param", "")
+            # CVE seeds: embed cve_id in param so the Worklist key is unique per
+            # CVE (url|param|vuln_class would otherwise collide across CVEs on the
+            # same host — both share url="https://host/" and vuln_class="known-cve").
+            if _it.get("case") == "cve":
+                _cve_id = (_it.get("seed") or {}).get("cve_id", "")
+                if _cve_id:
+                    _param = _cve_id
+            seed_leads.append(pivots_mod.make_lead(
+                url=_it.get("url", ""), host=_it.get("host", sub["host"]),
+                param=_param, vuln_class=_it.get("vuln_class", ""),
+                seed=_it.get("seed"), case=_it.get("case", "ranked")))
+        worklist = pivots_mod.Worklist(
+            seed_leads, is_tested=sd.is_tested, in_scope=gate.allows)
+
         no_progress = 0   # consecutive no-progress hunt counter (reset per host)
-        for item in worklist:
-            key = f"{item.get('url','')}|{item.get('param','')}|{item.get('vuln_class','')}"
-            if item.get("case") == "cve":
-                key += "|" + (item.get("seed") or {}).get("cve_id", "")
-            if sd.is_tested(key) or hunts >= max_hunts:
-                continue
-            if "hunt" not in phases:
+        while hunts < max_hunts:
+            lead = worklist.pop()
+            if lead is None:
+                break
+            item = {"url": lead.url, "host": lead.host, "param": lead.param,
+                    "vuln_class": lead.vuln_class, "seed": lead.seed, "case": lead.case}
+            key = worklist.key(lead)
+            if sd.is_tested(key) or "hunt" not in phases:
                 continue
             # analyst (deterministic RAG) is now a sub-step of hunt — it runs only
             # when we actually hunt, and with real tech from the fingerprint so the
             # query is specific instead of empty.
             _set_phase("analyst")
             tech = " ".join(sub.get("tech", []))
-            fresh_intel = analyst_mod.analyze(
-                f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
+            ac_key = (sub["host"], item.get("vuln_class", ""))
+            fresh_intel = analyst_cache.get(ac_key)
+            if fresh_intel is None:
+                fresh_intel = analyst_mod.analyze(
+                    f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
+                analyst_cache[ac_key] = fresh_intel
             for intel in fresh_intel:
                 apex.add_intel(intel)
             cands_before = len(sd.state.get("candidates", []))
             _set_phase("hunt")
             hunts += 1
+            host_mem = sd.state.get("probe_memory", [])
             hres = run_hunt(
                 lambda carry: _hunt_body(item, fresh_intel, carry=carry,
-                                         allow_continue=compaction),
+                                         allow_continue=compaction,
+                                         probe_memory=host_mem),
                 in_scope, provider=provider,
                 model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                 max_turns=hunt_max_turns(case=item.get("case"), seed=item.get("seed")),
@@ -506,9 +549,27 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                     in_scope, provider, pick, fresh_intel, _set_phase, elog)
             cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
             cands = [c for c in cands if not consult_mod.is_consult(c)]
+            responses = []
             for cand in cands:
                 if not isinstance(cand, dict):
                     continue
+                responses.append(str(cand.get("response", "")))
+                g = evidence_mod.gate(cand, gate.allows, burp_verify=None)
+                elog.emit("evidence", host=sub["host"], phase="hunt",
+                          detail={"verdict": g["verdict"], "source": g["evidence_source"],
+                                  "reason": g["reason"], "vuln_class": cand.get("vuln_class")})
+                sd.add_probe_memory({
+                    "url": item["url"], "param": item.get("param", ""),
+                    "vuln_class": cand.get("vuln_class", ""),
+                    "observed": (cand.get("proof_note") or str(cand.get("response", "")))[:120],
+                    "verdict": g["verdict"]})
+                if g["verdict"] == "hypothesis":
+                    sd.add_hypothesis(cand, g)
+                    elog.emit("hypothesis", host=sub["host"], phase="hunt",
+                              detail={"vuln_class": cand.get("vuln_class"),
+                                      "reason": g["reason"]})
+                    continue
+                cand["evidence_source"] = g["evidence_source"]
                 sd.add_candidate(cand)
                 rid = elog.emit(
                     "reasoning", host=sub["host"], phase="hunt",
@@ -554,6 +615,27 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                               _set_phase, elog)
                         for rc in (redata if isinstance(redata, list) else []):
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
+                                # Gate the re-hunt candidate exactly as the main loop
+                                # does — an evidence-less rc must not bypass the gate.
+                                g = evidence_mod.gate(rc, gate.allows, burp_verify=None)
+                                sd.add_probe_memory({
+                                    "url": item["url"], "param": item.get("param", ""),
+                                    "vuln_class": rc.get("vuln_class", ""),
+                                    "observed": (rc.get("proof_note")
+                                                 or str(rc.get("response", "")))[:120],
+                                    "verdict": g["verdict"]})
+                                elog.emit("evidence", host=sub["host"], phase="hunt",
+                                          detail={"verdict": g["verdict"],
+                                                  "source": g["evidence_source"],
+                                                  "reason": g["reason"],
+                                                  "vuln_class": rc.get("vuln_class")})
+                                if g["verdict"] == "hypothesis":
+                                    sd.add_hypothesis(rc, g)
+                                    elog.emit("hypothesis", host=sub["host"], phase="hunt",
+                                              detail={"vuln_class": rc.get("vuln_class"),
+                                                      "reason": g["reason"]})
+                                    continue
+                                rc["evidence_source"] = g["evidence_source"]
                                 sd.add_candidate(rc)
                                 vr = run_agent("validate", _validate_body(rc), in_scope,
                                                provider=provider, model=pick("validate"),
@@ -572,10 +654,20 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                               detail={"vuln_class": rc.get("vuln_class"),
                                                       "confirmed": True,
                                                       "severity": vd.get("severity", "unknown")})
-            # No-progress loop guard: reset on any candidate addition; break when
-            # consecutive failures hit NO_PROGRESS_CAP — stops rate-limit spin.
+            # Enqueue pivots from the hunt reply and from probe response signals.
+            new_leads = pivots_mod.merge(
+                pivots_mod.from_agent(data if isinstance(data, dict) else {}, lead),
+                pivots_mod.extract_pivots(responses + [hres.get("raw", "")], lead))
+            accepted = sum(worklist.push(nl) for nl in new_leads)
+            elog.emit("pivot", host=sub["host"], phase="hunt",
+                      detail={"found": len(new_leads), "accepted": accepted,
+                              "depth": lead.depth + 1})
+            # No-progress loop guard: reset when a real candidate was promoted OR new
+            # in-scope surface was discovered; break when consecutive failures hit
+            # NO_PROGRESS_CAP. Hypothesis-only turns do NOT count as progress.
             made_progress = (bool(hres.get("raw")) and
-                             len(sd.state.get("candidates", [])) > cands_before)
+                             (len(sd.state.get("candidates", [])) > cands_before
+                              or accepted > 0))
             if made_progress:
                 no_progress = 0
             else:

@@ -45,8 +45,13 @@ End with a single fenced ```json``` object:
   ],
   "tool": "the arsenal tool or Burp technique to use",
   "stop_if": "the condition under which the hunter should give up",
-  "confidence": 0.0
+  "confidence": 0.0,
+  "next_probe": {"request": "the EXACT raw HTTP request the hunter must send next",
+                 "expect": "the response that proves or kills it",
+                 "vuln_class": "the class this tests"}
 }
 
 - confidence is a float in [0,1]. Do NOT claim the bug is confirmed — that is the
   validator's job. Hand the hunter a sharp, concrete plan and stop.
+- `next_probe` is mandatory and must be a single concrete request the hunter can
+  send verbatim. It is how the hunter acts on your advice without coming back.
