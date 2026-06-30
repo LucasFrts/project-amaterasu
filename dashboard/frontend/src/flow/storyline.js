@@ -70,10 +70,17 @@ export function buildStoryline(events) {
   for (let i = 1; i < spine.length; i++) {
     edges.push({ id: `${spine[i - 1].id}~>${spine[i].id}`, source: spine[i - 1].id, target: spine[i].id, kind: 'sequence' })
   }
+  // Cascade the lane heads in discovery order: only the FIRST domain forks off the
+  // Domains card; each subsequent domain chains off the previous domain's head. This
+  // keeps the timeline a single clean spine instead of a 17-line fan from one node.
   const domainsId = 's:domains'
+  let prevHead = domainsId
   for (const lane of lanes) {
     if (!lane.cards.length) continue
-    edges.push({ id: `${domainsId}->${lane.cards[0].id}`, source: domainsId, target: lane.cards[0].id, kind: 'fork' })
+    const head = lane.cards[0]
+    const kind = prevHead === domainsId ? 'fork' : 'sequence'
+    edges.push({ id: `${prevHead}~>${head.id}`, source: prevHead, target: head.id, kind })
+    prevHead = head.id
     for (let i = 1; i < lane.cards.length; i++) {
       edges.push({ id: `${lane.cards[i - 1].id}~>${lane.cards[i].id}`, source: lane.cards[i - 1].id, target: lane.cards[i].id, kind: 'sequence' })
     }

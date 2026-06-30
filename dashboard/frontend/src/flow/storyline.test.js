@@ -45,13 +45,20 @@ describe('buildStoryline', () => {
     expect(cards.some((c) => c.type === 'finding' && c.detail.vuln_class === 'ssrf')).toBe(true)
   })
 
-  it('forks from domains-listed to each lane domain card and chains lane cards', () => {
+  it('forks only the first lane head from domains, then cascades lane heads in timeline order', () => {
     const s = buildStoryline(EV)
     const domainsId = s.spine.find((c) => c.type === 'domains').id
+    // exactly one edge leaves the Domains card (no 17-line fan): the first lane head
+    const fromDomains = s.edges.filter((e) => e.source === domainsId)
+    expect(fromDomains).toHaveLength(1)
+    expect(fromDomains[0]).toMatchObject({ target: s.lanes[0].cards[0].id, kind: 'fork' })
+    // subsequent lane heads chain off the previous lane head, not off Domains
     expect(s.edges).toEqual(expect.arrayContaining([
-      expect.objectContaining({ source: domainsId, target: s.lanes[0].cards[0].id, kind: 'fork' }),
+      expect.objectContaining({
+        source: s.lanes[0].cards[0].id, target: s.lanes[1].cards[0].id, kind: 'sequence',
+      }),
     ]))
-    // lane chain: domain -> triage -> hunt -> finding (sequence)
+    // within-lane chain still holds: domain -> phase -> finding (sequence)
     const laneIds = s.lanes[0].cards.map((c) => c.id)
     expect(s.edges).toEqual(expect.arrayContaining([
       expect.objectContaining({ source: laneIds[0], target: laneIds[1], kind: 'sequence' }),
