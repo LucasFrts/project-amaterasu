@@ -5,6 +5,15 @@ target, decisions, tech, candidates, and confirmed findings. Reads
 `targets/<apex>/state.json` and `targets/<apex>/events.jsonl` directly — no
 database.
 
+## Map (node-web)
+
+The **Map** tab renders the hunt as an Obsidian-style node-web derived from
+`events.jsonl` (`GET /api/targets/<apex>/graph`): host → reasoning → tool_run →
+finding, with causal links. Toggle DAG⇄Force layout, filter by node type, click a
+node for full detail. From a host/finding node, **Steer** queues a directive
+(`POST /api/targets/<apex>/directives` → `directives.jsonl`) that the orchestrator
+drains at the next hunt phase (scope-gated, fail-closed).
+
 ## Run the backend
 
 From the parent directory of this repo (the `amaterasu` package's import root):

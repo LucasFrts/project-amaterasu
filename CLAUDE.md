@@ -168,4 +168,8 @@ Aggressive/exploit tools (sqlmap, metasploit) additionally require explicit
   gitignored and rebuildable, not edited by hand.
 - `agent/mcp/amaterasu-mcp.json` — MCP server registry: `rag`, `hackerone`,
   `burp` (needs `BURP_MCP_JAR`), `caido`.
+- `dashboard/` — serves the derived graph (`/graph`, built by `agent/graph.py` from
+  `events.jsonl`) and accepts steering directives (`directives.jsonl`, drained at the
+  hunt boundary, scope-gated). `agent/cost_report.py` summarizes a run's cost/tool/loop
+  telemetry from the same events.
 ```
