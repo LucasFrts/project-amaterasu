@@ -80,8 +80,15 @@ def _senior_body(item: dict, req: dict, intel: list[dict], fp: dict) -> str:
 
 
 def _hunt_body_with_advice(item: dict, intel: list[dict], advice: dict) -> str:
-    return (f"SENIOR ADVICE (follow this): {advice}. "
-            + _hunt_body(item, intel))
+    np = (advice or {}).get("next_probe") if isinstance(advice, dict) else None
+    if isinstance(np, dict) and str(np.get("request", "")).strip():
+        directive = (f"SENIOR DIRECTIVE — execute this EXACT probe now, then report "
+                     f"request + response:\n{np.get('request')}\n"
+                     f"Expected proof: {np.get('expect', '')}. "
+                     "Do NOT consult again on this lead — run it or return your candidate. ")
+    else:
+        directive = f"SENIOR ADVICE (follow this): {advice}. "
+    return directive + _hunt_body(item, intel)
 
 
 def _is_impact(vuln_class) -> bool:
