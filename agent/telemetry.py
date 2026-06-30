@@ -129,11 +129,23 @@ def compute_health_from(records: list[dict], *, now: datetime | None = None) -> 
 
 
 def host_health(records: list[dict], host: str, *, now: datetime | None = None) -> str:
-    """Status for a single host — filters records to that host then delegates."""
+    """Status for a single host.
+
+    Liveness is a property of the PROCESS, not the host: a host emits events
+    only while it is actively being worked, so its own last event goes stale
+    between steps (e.g. a core host sits idle while the fingerprint sweep is
+    busy on another host). Measuring per-host staleness in isolation therefore
+    flags every not-currently-active host as "crashed" even though the run is
+    healthy. So we decide crash/done/token-exhaustion from the GLOBAL stream
+    (which carries a heartbeat every 15s); a host with any events of its own is
+    "running" whenever the run as a whole is still alive, and "idle" if it has
+    no events yet."""
     filtered = [r for r in records if r.get("host") == host]
     if not filtered:
         return "idle"
-    return compute_health_from(filtered, now=now)
+    g = compute_health_from(records, now=now)
+    # Terminal/known run states propagate to the host; otherwise it's running.
+    return g if g in ("crashed", "token-exhausted", "done") else "running"
 
 
 def host_phase(records: list[dict], host: str) -> str:

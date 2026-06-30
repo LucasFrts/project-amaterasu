@@ -157,15 +157,28 @@ def test_host_phase_is_latest_host_tagged_phase(tmp_path):
     assert host_phase(recs, "never.x") == "init"
 
 
-def test_host_health_filters_to_that_host(tmp_path):
+def test_host_health_uses_global_liveness_not_per_host_staleness(tmp_path):
+    # Append-only, chronological (as in production): the last line is the most
+    # recent global heartbeat. A core host last touched 60s ago must NOT show
+    # crashed while the run is alive (fresh global heartbeat 1s old).
     now = datetime(2026, 6, 29, 0, 1, 0, tzinfo=timezone.utc)
     recs = _write_events(tmp_path, [
-        {"id": "e0", "ts": "2026-06-29T00:00:59Z", "host": "fresh.x", "phase": "hunt", "type": "heartbeat", "detail": {}},
-        {"id": "e1", "ts": "2026-06-29T00:00:00Z", "host": "stale.x", "phase": "hunt", "type": "heartbeat", "detail": {}},
+        {"id": "e0", "ts": "2026-06-29T00:00:00Z", "host": "worked-early.x", "phase": "fingerprint", "type": "phase_change", "detail": {}},
+        {"id": "e1", "ts": "2026-06-29T00:00:58Z", "host": "current.x", "phase": "hunt", "type": "heartbeat", "detail": {}},
+        {"id": "e2", "ts": "2026-06-29T00:00:59Z", "host": "current.x", "phase": "hunt", "type": "heartbeat", "detail": {}},
     ])
-    assert host_health(recs, "fresh.x", now=now) == "running"   # 1s old
-    assert host_health(recs, "stale.x", now=now) == "crashed"   # 60s old > 30s
-    assert host_health(recs, "missing.x", now=now) == "idle"
+    assert host_health(recs, "worked-early.x", now=now) == "running"  # idle-but-alive, not crashed
+    assert host_health(recs, "current.x", now=now) == "running"
+    assert host_health(recs, "missing.x", now=now) == "idle"          # no events yet
+
+
+def test_host_health_crashed_only_when_whole_run_stale(tmp_path):
+    # No event of any kind for >30s -> the process itself is gone -> crashed.
+    now = datetime(2026, 6, 29, 0, 2, 0, tzinfo=timezone.utc)
+    recs = _write_events(tmp_path, [
+        {"id": "e0", "ts": "2026-06-29T00:00:00Z", "host": "a.x", "phase": "hunt", "type": "heartbeat", "detail": {}},
+    ])
+    assert host_health(recs, "a.x", now=now) == "crashed"
 
 
 def test_emit_assigns_monotonic_ids_and_returns_them(tmp_path):
