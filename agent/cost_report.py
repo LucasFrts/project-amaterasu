@@ -1,0 +1,80 @@
+"""Turn a run's events.jsonl into a cost/flow optimization picture — which phases
+and hosts cost the most, which tools the agent actually used, where it looped, and
+how phases fanned out. Pure aggregation; feeds the (deferred) refinement effort."""
+from __future__ import annotations
+
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+
+def analyze_run(events: list[dict]) -> dict:
+    cost_by_phase: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0})
+    cost_by_host: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0})
+    tool_freq: dict[str, dict] = defaultdict(lambda: {"count": 0, "duration_ms": 0})
+    loop_incidents: list[dict] = []
+    phase_fanout: Counter = Counter()
+    llm_calls: list[dict] = []
+
+    for ev in events:
+        t = ev.get("type")
+        d = ev.get("detail") or {}
+        if t == "llm_call":
+            llm_calls.append(ev)
+            for bucket, key in ((cost_by_phase, ev.get("phase")), (cost_by_host, ev.get("host"))):
+                b = bucket[key or "—"]
+                b["cost_usd"] += d.get("cost_usd") or 0.0
+                b["input_tokens"] += d.get("input_tokens") or 0
+                b["output_tokens"] += d.get("output_tokens") or 0
+                b["calls"] += 1
+        elif t == "tool_call":
+            f = tool_freq[d.get("tool", "?")]
+            f["count"] += 1
+            f["duration_ms"] += d.get("duration_ms") or 0
+        elif t == "loop_detected":
+            loop_incidents.append(d)
+        elif t == "phase_change":
+            phase_fanout[d.get("new")] += 1
+
+    top_calls = sorted(llm_calls,
+                       key=lambda e: ((e.get("detail") or {}).get("cost_usd") or 0.0,
+                                      (e.get("detail") or {}).get("num_turns") or 0),
+                       reverse=True)[:10]
+    return {
+        "cost_by_phase": {k: v for k, v in cost_by_phase.items()},
+        "cost_by_host": {k: v for k, v in cost_by_host.items()},
+        "tool_frequency": {k: v for k, v in tool_freq.items()},
+        "loop_incidents": loop_incidents,
+        "phase_fanout": dict(phase_fanout),
+        "top_calls": top_calls,
+    }
+
+
+def _format(report: dict) -> str:
+    lines = ["== cost by phase =="]
+    for ph, v in sorted(report["cost_by_phase"].items(), key=lambda kv: kv[1]["cost_usd"], reverse=True):
+        lines.append(f"  {ph:14} ${v['cost_usd']:.4f}  in={v['input_tokens']} out={v['output_tokens']} calls={v['calls']}")
+    lines.append("== tool frequency ==")
+    for tool, v in sorted(report["tool_frequency"].items(), key=lambda kv: kv[1]["count"], reverse=True):
+        lines.append(f"  {tool:18} {v['count']}x  {v['duration_ms']}ms")
+    lines.append(f"== loop incidents: {len(report['loop_incidents'])} ==")
+    lines.append("== phase fanout ==")
+    for ph, c in sorted(report["phase_fanout"].items(), key=lambda kv: kv[1], reverse=True):
+        lines.append(f"  {str(ph):14} {c}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    from amaterasu.agent.config import TARGETS_DIR
+    from amaterasu.agent.telemetry import parse_events
+    argv = argv if argv is not None else sys.argv[1:]
+    if not argv:
+        print("usage: python3 -m amaterasu.agent.cost_report <apex>")
+        return 2
+    events = parse_events(Path(TARGETS_DIR) / argv[0] / "events.jsonl")
+    print(_format(analyze_run(events)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
