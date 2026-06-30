@@ -99,14 +99,62 @@ def _parse_ts(ts: str) -> datetime:
     return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
 
 
+def compute_health_from(records: list[dict], *, now: datetime | None = None) -> str:
+    """Status decision over already-parsed event records. Never LLM judgment.
+
+    Priority: last session_end wins; limit_hit → token-exhausted; stale last
+    event → crashed; fresh last event → running; empty list → idle."""
+    now = now or datetime.now(timezone.utc)
+    if not records:
+        return "idle"
+
+    last = records[-1]
+    last_type = last.get("type")
+
+    if last_type == "session_end":
+        detail = last.get("detail") or {}
+        return "done" if detail.get("reason") == "done" else "idle"
+
+    if last_type == "limit_hit":
+        return "token-exhausted"
+
+    try:
+        age = (now - _parse_ts(last["ts"])).total_seconds()
+    except (KeyError, ValueError):
+        return "crashed"
+
+    if age > HEARTBEAT_INTERVAL * CRASH_MULTIPLIER:
+        return "crashed"
+    return "running"
+
+
+def host_health(records: list[dict], host: str, *, now: datetime | None = None) -> str:
+    """Status for a single host — filters records to that host then delegates."""
+    filtered = [r for r in records if r.get("host") == host]
+    if not filtered:
+        return "idle"
+    return compute_health_from(filtered, now=now)
+
+
+def host_phase(records: list[dict], host: str) -> str:
+    """Latest phase seen on a record for *host*; returns 'init' if none found."""
+    phase = "init"
+    for r in records:
+        if r.get("host") == host and r.get("phase"):
+            phase = r["phase"]
+    return phase
+
+
 def compute_health(events_path: Path, *, now: datetime | None = None) -> str:
     """Deterministic status from an apex's events.jsonl. Never LLM judgment.
 
     Priority: last session_end wins if it's truly the last line; otherwise a
     recent limit_hit means token-exhausted; otherwise a stale heartbeat (no
     session_end after it) means crashed; a fresh heartbeat means running;
-    no file / empty file means idle."""
-    now = now or datetime.now(timezone.utc)
+    no file / empty file means idle.
+
+    Preserves crash-on-truncated-last-line behaviour; delegates status decision
+    to compute_health_from."""
     if not events_path.exists():
         return "idle"
     lines = [l for l in events_path.read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -124,27 +172,4 @@ def compute_health(events_path: Path, *, now: datetime | None = None) -> str:
                 return "crashed"
             raise
 
-    last = records[-1]
-
-    # Guard against missing fields in the record.
-    last_type = last.get("type")
-
-    if last_type == "session_end":
-        # Guard against null/missing detail field.
-        detail = last.get("detail") or {}
-        return "done" if detail.get("reason") == "done" else "idle"
-
-    if last_type == "limit_hit":
-        return "token-exhausted"
-
-    # For heartbeat and all other event types, check age.
-    # Only proceed if we can parse the timestamp.
-    try:
-        age = (now - _parse_ts(last["ts"])).total_seconds()
-    except (KeyError, ValueError):
-        # Missing or unparseable timestamp → treat as crash
-        return "crashed"
-
-    if age > HEARTBEAT_INTERVAL * CRASH_MULTIPLIER:
-        return "crashed"
-    return "running"
+    return compute_health_from(records, now=now)

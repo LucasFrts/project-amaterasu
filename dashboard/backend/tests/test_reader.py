@@ -69,15 +69,22 @@ def test_get_target_and_events(tmp_path):
 
 def test_get_target_merges_per_host_state_into_subdomains(tmp_path):
     """get_target should merge per-host phase/candidates/confirmed into each
-    subdomains[] entry, since those fields never exist on the apex state.json."""
+    subdomains[] entry, since those fields never exist on the apex state.json.
+    Phase now derives from events.jsonl (not host state.json)."""
     from amaterasu.dashboard.backend.reader import get_target
     apex_dir = _make_apex(tmp_path, "snapchat.com", core_hosts=("a.t.com", "b.t.com"))
 
+    # candidates/confirmed still come from per-host state.json
     host_state = json.loads((apex_dir / "a.t.com" / "state.json").read_text())
-    host_state["phase"] = "validate"
     host_state["candidates"] = [{"vuln_class": "idor"}]
     host_state["confirmed"] = [{"vuln_class": "idor", "severity": "high"}]
     (apex_dir / "a.t.com" / "state.json").write_text(json.dumps(host_state))
+
+    # phase now comes from events; write an event for a.t.com with phase=validate
+    (apex_dir / "events.jsonl").write_text(
+        json.dumps({"id": "e0", "ts": "2026-06-29T00:00:00Z", "host": "a.t.com",
+                    "phase": "validate", "type": "phase_change", "detail": {}}) + "\n"
+    )
 
     # b.t.com per-host state.json is missing entirely
     (apex_dir / "b.t.com" / "state.json").unlink()
@@ -86,19 +93,46 @@ def test_get_target_merges_per_host_state_into_subdomains(tmp_path):
 
     by_host = {s["host"]: s for s in target["subdomains"]}
     a = by_host["a.t.com"]
-    assert a["phase"] == "validate"
+    assert a["phase"] == "validate"        # derived from events
     assert a["candidates"] == [{"vuln_class": "idor"}]
     assert a["confirmed"] == [{"vuln_class": "idor", "severity": "high"}]
     # apex-level fields untouched
     assert a["tier"] == "core"
 
     b = by_host["b.t.com"]
-    assert b["phase"] == "init"
+    assert b["phase"] == "init"            # no events for this host → default
     assert b["candidates"] == []
     assert b["confirmed"] == []
 
     # top-level target.confirmed rollup remains untouched
     assert target["confirmed"] == []
+
+
+def test_get_target_host_phase_comes_from_events_not_init(tmp_path):
+    """Regression: per-host phase must derive from events, not the never-written
+    host state.json 'phase' key (which was always missing → always 'init')."""
+    from amaterasu.dashboard.backend import reader
+    apex = tmp_path / "acme.com"
+    apex.mkdir()
+    (apex / "state.json").write_text(json.dumps({
+        "name": "acme.com", "phase": "hunt",
+        "subdomains": [{"host": "api.acme.com", "tier": "core", "tech": []}],
+        "intel": [], "confirmed": [],
+    }))
+    # host has a state.json WITHOUT a phase key (reproduces the real bug)
+    hdir = apex / "api.acme.com"
+    hdir.mkdir()
+    (hdir / "state.json").write_text(json.dumps({"host": "api.acme.com", "candidates": [], "confirmed": []}))
+    (apex / "events.jsonl").write_text("\n".join([
+        json.dumps({"id": "e0", "ts": "2026-06-29T00:00:00Z", "host": "api.acme.com",
+                    "phase": "fingerprint", "type": "phase_change", "detail": {}}),
+        json.dumps({"id": "e1", "ts": "2026-06-29T00:00:01Z", "host": "api.acme.com",
+                    "phase": "hunt", "type": "decision", "detail": {}}),
+    ]) + "\n")
+    target = reader.get_target(tmp_path, "acme.com")
+    entry = target["subdomains"][0]
+    assert entry["phase"] == "hunt"         # was always "init" before the fix
+    assert entry["status"] in {"running", "crashed", "idle"}   # derived, not absent
 
 
 def test_list_targets_skips_malformed_state_json(tmp_path):

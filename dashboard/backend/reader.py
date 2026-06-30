@@ -8,7 +8,7 @@ from pathlib import Path
 
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.orchestrator import compute_status
-from amaterasu.agent.telemetry import compute_health
+from amaterasu.agent.telemetry import compute_health, parse_events, host_health, host_phase
 
 
 def _read_json(path: Path) -> dict:
@@ -60,11 +60,13 @@ def get_target(targets_dir: Path, apex: str) -> dict | None:
         # Return None for malformed state.json (same as not-found case)
         return None
     state["status"] = compute_health(apex_dir / "events.jsonl")
+    records = parse_events(apex_dir / "events.jsonl")
     for entry in state.get("subdomains", []):
-        host_state = _host_state(apex_dir, entry["host"])
-        entry["phase"] = host_state.get("phase", "init")
-        entry["candidates"] = host_state.get("candidates", [])
-        entry["confirmed"] = host_state.get("confirmed", [])
+        host_st = _host_state(apex_dir, entry["host"])
+        entry["phase"] = host_phase(records, entry["host"])
+        entry["status"] = host_health(records, entry["host"])
+        entry["candidates"] = host_st.get("candidates", [])
+        entry["confirmed"] = host_st.get("confirmed", [])
     state.update(compute_status(Apex(apex_dir)))
     return state
 

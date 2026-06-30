@@ -6,7 +6,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from amaterasu.agent.telemetry import EventLog, compute_health
+from amaterasu.agent.telemetry import EventLog, compute_health, parse_events, host_health, host_phase
 
 
 def _write_lines(path, lines):
@@ -138,6 +138,34 @@ def test_emit_does_not_raise_on_oserror(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "telemetry: failed to write event" in captured.out
     assert "continuing" in captured.out
+
+
+def _write_events(tmp_path, recs):
+    (tmp_path / "events.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+    return parse_events(tmp_path / "events.jsonl")
+
+
+def test_host_phase_is_latest_host_tagged_phase(tmp_path):
+    recs = _write_events(tmp_path, [
+        {"id": "e0", "ts": "2026-06-29T00:00:00Z", "host": "a.x", "phase": "fingerprint", "type": "phase_change", "detail": {}},
+        {"id": "e1", "ts": "2026-06-29T00:00:01Z", "host": "a.x", "phase": "hunt", "type": "decision", "detail": {}},
+        {"id": "e2", "ts": "2026-06-29T00:00:02Z", "host": "b.x", "phase": "triage", "type": "phase_change", "detail": {}},
+    ])
+    assert host_phase(recs, "a.x") == "hunt"
+    assert host_phase(recs, "b.x") == "triage"
+    assert host_phase(recs, "never.x") == "init"
+
+
+def test_host_health_filters_to_that_host(tmp_path):
+    now = datetime(2026, 6, 29, 0, 1, 0, tzinfo=timezone.utc)
+    recs = _write_events(tmp_path, [
+        {"id": "e0", "ts": "2026-06-29T00:00:59Z", "host": "fresh.x", "phase": "hunt", "type": "heartbeat", "detail": {}},
+        {"id": "e1", "ts": "2026-06-29T00:00:00Z", "host": "stale.x", "phase": "hunt", "type": "heartbeat", "detail": {}},
+    ])
+    assert host_health(recs, "fresh.x", now=now) == "running"   # 1s old
+    assert host_health(recs, "stale.x", now=now) == "crashed"   # 60s old > 30s
+    assert host_health(recs, "missing.x", now=now) == "idle"
 
 
 def test_emit_assigns_monotonic_ids_and_returns_them(tmp_path):
