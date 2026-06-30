@@ -1679,6 +1679,365 @@ git commit -m "docs: map node-web + steering directives"
 
 ---
 
+## SLICE 6 — Cost + loop-waste observability (added 2026-06-29; runs RIGHT AFTER Slice 1)
+
+> Execution order override: after Task 2, run Tasks **17 → 16 → 18** (DeepSeek FIRST —
+> it is the primary/default provider; Claude second), THEN resume at Task 3.
+> Motivated by a snapchat run that spent ~$1.5 with no progress and no way to see where
+> it went. 6C (consult `cache_hit` flag) folds into Task 5.
+
+### Task 16: `llm_call` telemetry from ClaudeCodeProvider
+
+**Files:**
+- Modify: `agent/provider.py` (`ClaudeCodeProvider.complete`)
+- Test: `agent/tests/test_provider.py`
+
+**Interfaces:**
+- Consumes: `EventLog.emit` (Task 1); the parsed `obj` from `claude -p --output-format json`.
+- Produces: an `llm_call` event per successful completion, `detail={model, input_tokens, output_tokens, cost_usd, num_turns}`, with `phase`/`host` taken from the event_log position.
+
+- [ ] **Step 1: Write the failing test**
+
+```python
+# agent/tests/test_provider.py  (add)
+import json
+from types import SimpleNamespace
+from amaterasu.agent.provider import ClaudeCodeProvider
+
+class _RecLog:
+    def __init__(self): self.events = []; self._current_phase = "hunt"; self._current_host = "api.x"
+    def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
+        self.events.append({"type": type, "host": host, "phase": phase, "detail": detail or {}})
+        return f"e{len(self.events)-1}"
+
+def test_complete_emits_llm_call_with_cost_and_tokens(monkeypatch):
+    log = _RecLog()
+    prov = ClaudeCodeProvider(event_log=log)
+    fake_stdout = json.dumps({"is_error": False, "result": "ok",
+                              "total_cost_usd": 0.0123, "num_turns": 4,
+                              "usage": {"input_tokens": 1500, "output_tokens": 300}})
+    monkeypatch.setattr("amaterasu.agent.provider.subprocess.run",
+                        lambda *a, **k: SimpleNamespace(stdout=fake_stdout, stderr="", returncode=0))
+    out = prov.complete("hi", model="claude-opus-4-8")
+    assert out == "ok"
+    calls = [e for e in log.events if e["type"] == "llm_call"]
+    assert len(calls) == 1
+    d = calls[0]["detail"]
+    assert d["cost_usd"] == 0.0123 and d["num_turns"] == 4
+    assert d["input_tokens"] == 1500 and d["output_tokens"] == 300
+    assert d["model"] == "claude-opus-4-8"
+    assert calls[0]["phase"] == "hunt" and calls[0]["host"] == "api.x"
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/tests/test_provider.py -k emits_llm_call -v`
+Expected: FAIL — no `llm_call` event.
+
+- [ ] **Step 3: Implement**
+
+Add a helper to `ClaudeCodeProvider` and call it on the success path of `complete` (just before `return result`):
+
+```python
+    def _emit_llm_call(self, model: str, obj: dict) -> None:
+        if self.event_log is None:
+            return
+        usage = obj.get("usage") or {}
+        self.event_log.emit("llm_call",
+                            host=getattr(self.event_log, "_current_host", None),
+                            phase=getattr(self.event_log, "_current_phase", None),
+                            detail={"model": model,
+                                    "input_tokens": usage.get("input_tokens"),
+                                    "output_tokens": usage.get("output_tokens"),
+                                    "cost_usd": obj.get("total_cost_usd"),
+                                    "num_turns": obj.get("num_turns")})
+```
+
+In `complete`, after the `is_error` guard and computing `result`, before the limit-marker
+check's `return`, emit on the genuine-result path. Place the call so it fires only for a
+real completion (not for limit/error short-circuits):
+
+```python
+        result = obj.get("result") or ""
+        marker = _matched_marker(result)
+        if marker:
+            self._emit_limit(marker)
+            return ""
+        self._emit_llm_call(model, obj)
+        return result
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/tests/test_provider.py -v`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add agent/provider.py agent/tests/test_provider.py
+git commit -m "feat(telemetry): llm_call cost/token events from ClaudeCodeProvider"
+```
+
+---
+
+### Task 17: `llm_call` token accounting for the DeepSeek provider (default)
+
+**Files:**
+- Modify: `agent/deepseek/agent_loop.py` (`run_loop` accumulates per-turn usage)
+- Modify: `agent/deepseek/provider.py` (`complete` emits `llm_call`)
+- Test: `agent/deepseek/tests/test_agent_loop.py` (or the existing loop test module), `agent/deepseek/tests/test_provider.py`
+
+**Interfaces:**
+- Consumes: `EventLog.emit` (Task 1).
+- Produces:
+  - `run_loop(create_fn, executor, messages, *, max_turns, timeout, extract_json=…, usage_sink=None) -> str` — when `usage_sink` is a list, append each turn's `usage` object to it (no behavior change when `None`).
+  - DeepSeek `complete` emits one `llm_call` event summing `usage_sink` (`detail={model, input_tokens, output_tokens, cost_usd: None, num_turns}`; DeepSeek's API has no per-call USD, so `cost_usd` is `None` and tokens carry the signal).
+
+- [ ] **Step 1: Write the failing test (run_loop accumulation)**
+
+```python
+# agent/deepseek/tests/test_agent_loop.py  (add)
+from types import SimpleNamespace
+from amaterasu.agent.deepseek.agent_loop import run_loop
+
+class _Exec:
+    def execute(self, name, args): return "tool-result"
+
+def test_run_loop_collects_usage_per_turn():
+    # Turn 1: a tool call (usage 10/5); Turn 2: final text (usage 8/4).
+    msgs = [
+        SimpleNamespace(content=None, usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+                        tool_calls=[SimpleNamespace(id="t1",
+                            function=SimpleNamespace(name="shell", arguments="{}"))]),
+        SimpleNamespace(content="done", usage=SimpleNamespace(prompt_tokens=8, completion_tokens=4),
+                        tool_calls=None),
+    ]
+    seq = iter(msgs)
+    sink = []
+    out = run_loop(lambda m: next(seq), _Exec(), [{"role": "user", "content": "x"}],
+                   max_turns=5, timeout=600, usage_sink=sink)
+    assert out == "done"
+    assert [(u.prompt_tokens, u.completion_tokens) for u in sink] == [(10, 5), (8, 4)]
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/deepseek/tests/test_agent_loop.py -k collects_usage -v`
+Expected: FAIL — `run_loop` has no `usage_sink` param.
+
+- [ ] **Step 3: Implement `run_loop` accumulation**
+
+Add the optional `usage_sink` param and append each turn's usage when present:
+
+```python
+def run_loop(create_fn, executor, messages, *, max_turns, timeout,
+             extract_json=_extract_json, usage_sink=None):
+    start = time.monotonic()
+    last_text = ""
+    for _ in range(max_turns):
+        if time.monotonic() - start > timeout:
+            break
+        msg = create_fn(messages)
+        messages.append(msg)
+        if usage_sink is not None:
+            u = getattr(msg, "usage", None)
+            if u is not None:
+                usage_sink.append(u)
+        tool_calls = getattr(msg, "tool_calls", None)
+        if tool_calls:
+            for tc in tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                result = executor.execute(tc.function.name, args)
+                messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+            continue
+        return msg.content or ""
+    return last_text
+```
+
+> Note: `_make_create_fn` must return a `msg` that carries `usage`. Read it; if it
+> currently returns `resp.choices[0].message` (no usage), attach it:
+> `m = resp.choices[0].message; m.usage = resp.usage; return m`. If `usage` is already
+> present on the returned object, no change is needed there.
+
+- [ ] **Step 4: Write the provider emit test**
+
+```python
+# agent/deepseek/tests/test_provider.py  (add)
+from types import SimpleNamespace
+from amaterasu.agent.deepseek.provider import DeepSeekProvider  # match the real class name
+
+class _RecLog:
+    def __init__(self): self.events = []; self._current_phase = "hunt"; self._current_host = "api.x"
+    def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
+        self.events.append({"type": type, "detail": detail or {}}); return "e0"
+
+def test_complete_emits_llm_call_summed(monkeypatch):
+    log = _RecLog()
+    prov = DeepSeekProvider(event_log=log)   # match the real ctor kwarg for the log
+    # Patch run_loop to fill the sink and return text.
+    def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout, usage_sink=None, **kw):
+        if usage_sink is not None:
+            usage_sink.append(SimpleNamespace(prompt_tokens=100, completion_tokens=40))
+            usage_sink.append(SimpleNamespace(prompt_tokens=50, completion_tokens=20))
+        return "result"
+    monkeypatch.setattr("amaterasu.agent.deepseek.provider.run_loop", fake_run_loop)
+    out = prov.complete("hi", model="deepseek-chat")
+    assert out == "result"
+    calls = [e for e in log.events if e["type"] == "llm_call"]
+    assert len(calls) == 1
+    assert calls[0]["detail"]["input_tokens"] == 150
+    assert calls[0]["detail"]["output_tokens"] == 60
+    assert calls[0]["detail"]["model"] == "deepseek-chat"
+```
+
+> Match `DeepSeekProvider`'s real class name and the event-log ctor kwarg (read
+> `agent/deepseek/provider.py` — the limit-log uses `self._event_log`; the ctor kwarg is
+> `event_log`). Adjust the import/imported-symbol for `run_loop` to the name the provider
+> module actually binds.
+
+- [ ] **Step 5: Implement the provider emit**
+
+In `DeepSeekProvider.complete`, pass a `usage_sink`, sum it, emit `llm_call`:
+
+```python
+    def complete(self, prompt, *, model, max_turns=40, timeout=600, tools_on=False, thinking=None):
+        tools = self._executor.schemas()
+        create_fn = self._make_create_fn(model, tools, thinking)
+        messages = [{"role": "user", "content": prompt}]
+        usage_sink = []
+        try:
+            text = run_loop(create_fn, self._executor, messages,
+                            max_turns=max_turns, timeout=timeout, usage_sink=usage_sink)
+        except LimitHit as exc:
+            self._emit_limit(str(exc))
+            return ""
+        self._emit_llm_call(model, usage_sink)
+        return text
+
+    def _emit_llm_call(self, model, usage_sink):
+        if self._event_log is None:
+            return
+        in_tok = sum(getattr(u, "prompt_tokens", 0) or 0 for u in usage_sink)
+        out_tok = sum(getattr(u, "completion_tokens", 0) or 0 for u in usage_sink)
+        self._event_log.emit("llm_call",
+                             host=getattr(self._event_log, "_current_host", None),
+                             phase=getattr(self._event_log, "_current_phase", None),
+                             detail={"model": model, "input_tokens": in_tok,
+                                     "output_tokens": out_tok, "cost_usd": None,
+                                     "num_turns": len(usage_sink)})
+```
+
+- [ ] **Step 6: Run tests**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/deepseek/tests -v`
+Expected: PASS.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add agent/deepseek/agent_loop.py agent/deepseek/provider.py agent/deepseek/tests/
+git commit -m "feat(telemetry): llm_call token accounting for the DeepSeek provider"
+```
+
+---
+
+### Task 18: No-progress loop guard (detect + hard cap)
+
+**Files:**
+- Modify: `agent/config.py` (add `NO_PROGRESS_CAP`)
+- Modify: `agent/orchestrator.py` (worklist loop)
+- Test: `agent/tests/test_orchestrator.py`
+
+**Interfaces:**
+- Consumes: `EventLog.emit`; the hunt result (`hres`) and whether a candidate was added.
+- Produces: a `loop_detected` event (`detail={reason, consecutive, phase, host}`) and an early `break` of the worklist when consecutive no-progress iterations reach `NO_PROGRESS_CAP`.
+
+A no-progress iteration = the hunt agent returned empty/error (`not hres.get("raw")`) OR
+added no new candidate. This catches the rate-limit empty-spin and unproductive churn
+that burned tokens, without misfiring on healthy `analyst→hunt` per-item structure.
+
+- [ ] **Step 1: Write the failing test**
+
+```python
+# agent/tests/test_orchestrator.py
+from amaterasu.agent.telemetry import parse_events
+
+def test_worklist_breaks_after_consecutive_no_progress(run_mock_hunt_empty):
+    """run_mock_hunt_empty drives a hunt where the hunt agent returns empty (rate-limited)
+    for EVERY worklist item, across a worklist longer than NO_PROGRESS_CAP.
+    Returns the apex dir."""
+    apex_dir = run_mock_hunt_empty(worklist_len=20)
+    recs = parse_events(apex_dir / "events.jsonl")
+    loops = [e for e in recs if e["type"] == "loop_detected"]
+    assert loops, "expected a loop_detected event after repeated no-progress hunts"
+    # Far fewer than 20 hunt phase-changes — the guard broke the worklist early.
+    hunt_starts = [e for e in recs if e["type"] == "phase_change" and e["detail"].get("new") == "hunt"]
+    assert len(hunt_starts) <= loops[0]["detail"]["consecutive"] + 2
+```
+
+> Build `run_mock_hunt_empty` in `conftest.py` from the same scaffolding as
+> `run_mock_hunt` (Task 4): a FakeProvider whose hunt responses are all empty strings,
+> and a seeded surface/worklist of length `worklist_len`.
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/tests/test_orchestrator.py -k breaks_after_consecutive -v`
+Expected: FAIL — no guard, worklist runs all 20.
+
+- [ ] **Step 3: Add the cap to `agent/config.py`**
+
+```python
+# Loop guard: break the worklist after this many consecutive no-progress hunt
+# iterations (empty/error LLM result or no new candidate) — stops rate-limit spin
+# and unproductive churn from silently burning tokens.
+NO_PROGRESS_CAP = 5
+```
+
+- [ ] **Step 4: Implement the guard in the worklist loop**
+
+Import `NO_PROGRESS_CAP` where the other config constants are imported. Initialize
+`no_progress = 0` just before `for item in worklist:` (per host). Inside the loop, after
+the hunt agent returns and candidates are processed, update the counter and break:
+
+```python
+            cands_before = len(sd.state.get("candidates", []))
+            # ... existing hunt dispatch + candidate handling ...
+            made_progress = bool(hres.get("raw")) and len(sd.state.get("candidates", [])) > cands_before
+            if made_progress:
+                no_progress = 0
+            else:
+                no_progress += 1
+                if no_progress >= NO_PROGRESS_CAP:
+                    elog.emit("loop_detected", host=sub["host"], phase="hunt",
+                              detail={"reason": "consecutive_no_progress",
+                                      "consecutive": no_progress, "phase": "hunt",
+                                      "host": sub["host"]})
+                    break
+```
+
+> Place `cands_before` capture immediately before the hunt dispatch and the
+> progress check after the candidate-handling block (after the `for cand in cands:`
+> loop completes), so a real new candidate resets the counter. Confirm the exact
+> variable names (`hres`, `sd`, `sub`) against the current worklist body before editing.
+
+- [ ] **Step 5: Run tests**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/tests/test_orchestrator.py -v` then `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/tests -q`
+Expected: PASS.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add agent/config.py agent/orchestrator.py agent/tests/test_orchestrator.py
+git commit -m "feat(orchestrator): no-progress loop guard — cap worklist spin, emit loop_detected"
+```
+
+---
+
 ## Self-Review notes (coverage map)
 
 - Spec §1a (status bug) → Task 2. §1b/§1c (id/parent + new event types) → Tasks 1, 3, 4, 5.

@@ -194,6 +194,54 @@ Hosts / Timeline / Findings. React Flow canvas.
 4. **`tool_run` could bloat the log.** Full output goes to `evidence/`; the event keeps
    only a summary + `result_ref`.
 
+## §6 — Cost + loop-waste observability (added 2026-06-29)
+
+Motivated by a live snapchat run: ~$1.5 spent, ~7 findings, no real advance. Analysis
+of `events.jsonl` (2368 events) found: a hunt↔analyst phase flip 92× (mostly the
+*normal* per-worklist-item `analyst→hunt` structure, accelerated to 2-3s intervals
+during rate-limit windows when the LLM returns empty instantly), ~25 opus senior
+consults including an exact duplicate (`map.snapchat.com/blocked/ssrf` twice), and —
+the root gap — **zero token/cost telemetry**. Spend could not be attributed to any
+phase/host/call.
+
+### 6A. `llm_call` cost telemetry (the missing primitive)
+
+Every LLM call emits an `llm_call` event so spend is attributable per phase/host/model.
+- `ClaudeCodeProvider`: the data is already parsed and discarded — `claude -p
+  --output-format json` returns `total_cost_usd`, `usage.{input,output}_tokens`, and
+  `num_turns` in `obj` (provider.py:75). Emit them.
+- DeepSeek provider (the default): `agent_loop.run_loop` currently returns only the
+  text; sum each turn's `usage` and have the provider emit `llm_call` after the loop.
+- detail: `{model, phase, host, input_tokens, output_tokens, cost_usd, num_turns}`.
+  phase/host come from the `event_log` position (same source heartbeats use).
+- `num_turns` is also the per-call thrash signal (a 40-turn hunt that finds nothing).
+
+### 6B. Loop / no-progress guard (detect + hard cap)
+
+A naive phase-pair counter would misfire — `analyst→hunt` per worklist item is normal.
+The real waste signal is **non-productive spin**: the worklist loop running iterations
+that return empty/error (rate-limited) or yield no new candidate. Deterministic guard in
+the orchestrator worklist:
+- Track consecutive no-progress iterations per session (LLM result empty/error, or no
+  new candidate added).
+- When it exceeds a cap, emit `loop_detected` (detail: `{reason, consecutive, phase,
+  host}`) and **break the worklist** — stop spending, move on. Bounded, deterministic,
+  never LLM judgment (consistent with the safety-layer philosophy).
+- On the map, `loop_detected` renders as a flagged node so a human sees where a run
+  stalled.
+
+### 6C. Consult cache hit/miss flag
+
+The senior `consult` event (§1c) gains a `cache_hit` boolean and the duplicate-suppression
+key, so a leaking situation-cache (the `map/ssrf` double-consult) is visible on the map
+and in tests. Folds into the §1c consult event.
+
+### Sequencing note
+
+6A + 6B are prioritized to run immediately after Slice 1 (before the capture/graph/UI
+slices) because they stop active token burn and make spend attributable. 6C folds into
+the §1c consult event.
+
 ## Out of scope (explicit)
 
 - Live pause/inject/resume into a running process (rejected in favor of the async
