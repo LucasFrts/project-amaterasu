@@ -6,7 +6,7 @@ export const INFRA_TYPES = new Set(['session_start', 'session_end', 'phase_chang
 export const RUNTIME0 = { status: 'idle', phase: 'init', activeHost: null, beat: 0 }
 
 export function eventToNode(ev) {
-  return { id: ev.id, type: ev.type, host: ev.host ?? null, data: ev.detail || {} }
+  return { id: ev.id, type: ev.type, host: ev.host ?? null, ts: ev.ts ?? null, phase: ev.phase ?? null, data: ev.detail || {} }
 }
 
 export function eventToEdges(ev, existingIds) {
@@ -17,6 +17,29 @@ export function eventToEdges(ev, existingIds) {
   }
   if (ev.parent && existingIds.has(ev.parent)) {
     edges.push({ id: `${ev.parent}->${ev.id}`, source: ev.parent, target: ev.id, kind: 'causal' })
+  }
+  return edges
+}
+
+const STRUCTURAL = new Set(['target', 'host'])
+
+// Derive a left-to-right chain per lane (host value, or 'GLOBAL' for host-less
+// events) ordered by ts. This is the "flow" the raw log lacks (parent is unset
+// in practice). Consecutive same-lane work nodes link e_n -> e_{n+1}.
+export function sequenceEdges(nodes) {
+  const byLane = new Map()
+  for (const n of nodes) {
+    if (STRUCTURAL.has(n.type)) continue
+    const lane = n.host ?? 'GLOBAL'
+    if (!byLane.has(lane)) byLane.set(lane, [])
+    byLane.get(lane).push(n)
+  }
+  const edges = []
+  for (const group of byLane.values()) {
+    const sorted = [...group].sort((a, b) => ((a.ts ?? '') > (b.ts ?? '') ? 1 : (a.ts ?? '') < (b.ts ?? '') ? -1 : 0))
+    for (let i = 1; i < sorted.length; i++) {
+      edges.push({ id: `${sorted[i - 1].id}~>${sorted[i].id}`, source: sorted[i - 1].id, target: sorted[i].id, kind: 'sequence' })
+    }
   }
   return edges
 }

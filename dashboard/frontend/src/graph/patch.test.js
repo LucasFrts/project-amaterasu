@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { applyEvent, filterInfraNodes, reduceRuntime, RUNTIME0 } from './patch'
+import { applyEvent, filterInfraNodes, reduceRuntime, RUNTIME0, eventToNode, sequenceEdges } from './patch'
 
 const base = { nodes: [{ id: 'host:a.x', type: 'host' }], edges: [] }
 
@@ -77,5 +77,32 @@ describe('reduceRuntime', () => {
 
   it('limit_hit -> token-exhausted', () => {
     expect(reduceRuntime(RUNTIME0, { type: 'limit_hit' }).status).toBe('token-exhausted')
+  })
+})
+
+describe('eventToNode', () => {
+  it('carries ts and phase', () => {
+    const n = eventToNode({ id: 'e1', host: 'a.x', ts: 't1', phase: 'hunt', type: 'tool_run', detail: { tool: 'httpx' } })
+    expect(n).toMatchObject({ id: 'e1', host: 'a.x', ts: 't1', phase: 'hunt', type: 'tool_run' })
+  })
+})
+
+describe('sequenceEdges', () => {
+  it('chains consecutive work nodes within a host by ts, never crossing hosts', () => {
+    const nodes = [
+      { id: 'host:a.x', type: 'host', host: 'a.x' },
+      { id: 'e1', type: 'tool_run', host: 'a.x', ts: 't1' },
+      { id: 'e3', type: 'decision', host: 'a.x', ts: 't3' },
+      { id: 'e2', type: 'tool_run', host: 'a.x', ts: 't2' },
+      { id: 'g1', type: 'phase_change', host: null, ts: 't0' },
+      { id: 'b1', type: 'tool_run', host: 'b.x', ts: 't5' },
+    ]
+    const edges = sequenceEdges(nodes)
+    const pairs = edges.map((e) => [e.source, e.target])
+    expect(pairs).toEqual(expect.arrayContaining([['e1', 'e2'], ['e2', 'e3']]))
+    // no edge touches b.x (only one node) or crosses a.x<->b.x
+    expect(edges.every((e) => e.kind === 'sequence')).toBe(true)
+    expect(pairs.some(([s, t]) => (s === 'b1' || t === 'b1'))).toBe(false)
+    expect(pairs.some(([s, t]) => /host:/.test(s) || /host:/.test(t))).toBe(false)
   })
 })
