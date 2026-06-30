@@ -90,10 +90,8 @@ class DeepSeekProvider:
                 try:
                     resp = client.chat.completions.create(**kwargs)
                     m = resp.choices[0].message
-                    try:
-                        m.usage = resp.usage
-                    except (AttributeError, TypeError):
-                        pass
+                    usage = getattr(resp, "usage", None)
+                    object.__setattr__(m, "usage", usage)
                     return m
                 except LimitHit:
                     raise
