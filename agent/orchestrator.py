@@ -5,8 +5,10 @@ import argparse
 import json
 import os
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlparse
 
 from amaterasu.agent import analyst as analyst_mod
 from amaterasu.agent import consult as consult_mod
@@ -110,6 +112,53 @@ def _url_host(url: str) -> str:
     return parts[2] if len(parts) > 2 else ""
 
 
+def _host_of(target: str | None) -> str | None:
+    if not target:
+        return None
+    netloc = urlparse(target).netloc if "//" in target else target
+    return netloc.split("@")[-1].split(":")[0] or None
+
+
+def _instrument_runner(runner_fn, elog, evidence_dir: Path):
+    """Wrap a (tool, target)->ToolResult callable so every call lands on the
+    timeline as a tool_run event. Full stdout goes to evidence/<n>.txt; the
+    event keeps only a 200-char summary + a relative result_ref. The evidence
+    file is named by a lock-guarded counter (not the event id) so concurrent
+    fingerprint-pool calls can't collide, and result_ref is computed BEFORE the
+    emit so it is part of the persisted record."""
+    evidence_dir = Path(evidence_dir)
+    counter = {"n": 0}
+    lock = threading.Lock()
+
+    def wrapped(tool, target):
+        res = runner_fn(tool, target)
+        stdout = getattr(res, "stdout", "") or ""
+        tgt = getattr(res, "target", None) or target
+        ref = None
+        if stdout:
+            with lock:
+                n = counter["n"]
+                counter["n"] += 1
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            fname = evidence_dir / f"tool_{n}.txt"
+            fname.write_text(stdout, encoding="utf-8")
+            ref = str(fname.relative_to(evidence_dir.parent))
+        detail = {
+            "tool": getattr(res, "tool", None) or tool,
+            "target": tgt,
+            "exit": getattr(res, "exit_code", None),
+            "ran": getattr(res, "ran", False),
+            "duration_ms": int(round(getattr(res, "duration_s", 0.0) * 1000)),
+            "summary": stdout[:200],
+            "result_ref": ref,
+        }
+        elog.emit("tool_run", host=_host_of(tgt),
+                  phase=elog._current_phase, detail=detail)
+        return res
+
+    return wrapped
+
+
 def resolve_apex_dir(apex_host: str, base: Path = TARGETS_DIR) -> str:
     """Map `apex_host` onto an existing target dir name, or pass it through
     if it's a genuinely new apex. Prevents the orchestrator from silently
@@ -154,6 +203,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     apex.state["scope"] = {"in": in_scope, "out": out_scope or []}
 
     elog = event_log or EventLog(apex.dir)
+    runner_fn = _instrument_runner(runner_fn, elog, apex.dir / "evidence")
     elog.emit("session_start", detail={"apex": apex_host, "phases": phases, "tier": tier})
     elog.start_heartbeat()
     if hasattr(provider, "event_log") and provider.event_log is None:

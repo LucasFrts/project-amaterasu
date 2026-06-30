@@ -11,6 +11,58 @@ class _Res:
     def __init__(self, out): self.stdout = out
 
 
+# ---------------------------------------------------------------------------
+# Task 3: tool_run instrumentation
+# ---------------------------------------------------------------------------
+
+def test_host_of_extracts_hostname():
+    from amaterasu.agent.orchestrator import _host_of
+    assert _host_of("https://api.x.com/login?a=1") == "api.x.com"
+    assert _host_of("api.x.com") == "api.x.com"
+    assert _host_of(None) is None
+
+
+def test_instrument_runner_emits_tool_run_and_writes_evidence(tmp_path):
+    from types import SimpleNamespace
+    from amaterasu.agent.telemetry import EventLog
+    from amaterasu.agent.orchestrator import _instrument_runner
+
+    elog = EventLog(tmp_path)
+    ev = tmp_path / "evidence"
+    big = "HEAD " + ("x" * 400) + " UNIQUE_TAIL"     # > 200 chars so summary truncates
+
+    def fake_runner(tool, target):
+        return SimpleNamespace(tool=tool, target=target, command="httpx ...",
+                               exit_code=0, stdout=big, stderr="",
+                               duration_s=1.5, output_files=[], scope_ok=True, ran=True)
+
+    runner = _instrument_runner(fake_runner, elog, ev)
+    res = runner("httpx", "https://api.x.com")
+    assert res.exit_code == 0                      # passthrough unchanged
+    rec = [json.loads(l) for l in (tmp_path / "events.jsonl").read_text().splitlines()][-1]
+    assert rec["type"] == "tool_run"
+    assert rec["host"] == "api.x.com"
+    assert rec["detail"]["tool"] == "httpx"
+    assert rec["detail"]["exit"] == 0
+    assert rec["detail"]["duration_ms"] == 1500
+    ref = rec["detail"]["result_ref"]
+    assert (tmp_path / ref).read_text() == big                # full output on disk, not in the log
+    assert "UNIQUE_TAIL" not in json.dumps(rec["detail"])     # only the 200-char summary inline
+
+
+def test_instrument_runner_tolerates_bare_stdout_result(tmp_path):
+    # recon/fingerprint fakes return objects with only .stdout — must not crash.
+    from amaterasu.agent.telemetry import EventLog
+    from amaterasu.agent.orchestrator import _instrument_runner
+    elog = EventLog(tmp_path)
+    runner = _instrument_runner(lambda t, x: _Res(""), elog, tmp_path / "evidence")
+    res = runner("subfinder", "x.com")
+    assert res.stdout == ""
+    rec = [json.loads(l) for l in (tmp_path / "events.jsonl").read_text().splitlines()][-1]
+    assert rec["type"] == "tool_run"
+    assert rec["detail"]["result_ref"] is None       # no stdout -> no evidence file
+
+
 class _Hit:
     def __init__(self, ref, source, tier, vc):
         self.ref, self.source, self.impact_tier, self.vuln_class = ref, source, tier, vc
