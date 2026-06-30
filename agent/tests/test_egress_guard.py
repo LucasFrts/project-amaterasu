@@ -1,4 +1,5 @@
 from amaterasu.agent import egress_guard
+from amaterasu.arsenal.config import CONTAINER as ARSENAL_CONTAINER
 
 
 def test_bootstrap_real_ip_ok():
@@ -31,6 +32,49 @@ def test_egress_safe_truth_table():
         raise OSError("proxy down")
     no_exit = {**ok, "proxy_fetch_fn": boom}
     assert egress_guard.egress_safe("proxy", **no_exit) is False      # exit ip unknown
+
+
+def test_proxy_tier_defaults_run_inside_arsenal_container(monkeypatch):
+    """Regression: the host can't resolve `haproxy` nor route the proton netns,
+    so the proxy-tier exit-IP fetch and reachability probe MUST `docker exec`
+    into the arsenal container — never hit a host-resolved name."""
+    seen = []
+
+    class _R:
+        returncode = 0
+        stdout = "9.9.9.9"
+
+    monkeypatch.setattr(egress_guard.subprocess, "run",
+                        lambda cmd, **kw: seen.append(cmd) or _R())
+
+    assert egress_guard.default_proxy_fetch_fn("proxy")() == "9.9.9.9"
+    assert egress_guard.default_connect_fn("proxy")() is True
+
+    fetch_cmd, connect_cmd = seen
+    assert fetch_cmd[:3] == ["docker", "exec", ARSENAL_CONTAINER]
+    assert "-x" in fetch_cmd and egress_guard.PROXY_URL in fetch_cmd
+    assert connect_cmd == ["docker", "exec", ARSENAL_CONTAINER, "true"]
+
+
+def test_proxy_fetch_retries_over_flaky_relays(monkeypatch):
+    """A single empty/slow VPNGate relay must not fail-close: the fetch retries
+    over haproxy's rotation and returns the first non-empty body."""
+    bodies = iter(["", "", "9.9.9.9"])
+
+    class _R:
+        def __init__(self, out):
+            self.stdout = out
+
+    monkeypatch.setattr(egress_guard.subprocess, "run",
+                        lambda cmd, **kw: _R(next(bodies)))
+    assert egress_guard.default_proxy_fetch_fn("proxy")() == "9.9.9.9"
+
+
+def test_proxy_fetch_empty_after_all_attempts(monkeypatch):
+    """All attempts empty -> "" (caller treats as egress down, fail-closed)."""
+    monkeypatch.setattr(egress_guard.subprocess, "run",
+                        lambda cmd, **kw: type("R", (), {"stdout": "  "})())
+    assert egress_guard.default_proxy_fetch_fn("proxy")() == ""
 
 
 def test_build_vpn_check_fn_caches_real_ip_and_verdict():

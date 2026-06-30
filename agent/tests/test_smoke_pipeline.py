@@ -5,7 +5,7 @@ would have caught C1 — it does NOT inject vpn_check_fn."""
 import pathlib
 import tempfile
 
-from amaterasu.agent import egress_guard, vpn_check, orchestrator
+from amaterasu.agent import egress_guard, orchestrator
 from amaterasu.agent.provider import FakeProvider
 
 
@@ -26,21 +26,25 @@ def _fake_http_get(real_ip, vpn_ip):
     return _get
 
 
-def _fake_nc(returncode):
+def _fake_docker_exec(returncode, vpn_ip):
+    # The proxy-tier egress check now docker-execs INSIDE the arsenal container:
+    #   ["docker","exec",C,"true"]            -> reachability  (returncode)
+    #   ["docker","exec",C,"curl",...,echo]   -> exit IP       (stdout = vpn_ip)
     def _run(argv, *a, **k):
         class _P:
             pass
         p = _P()
         p.returncode = returncode
-        p.stdout = b""
-        p.stderr = b""
+        p.stdout = vpn_ip if "curl" in argv else ""
+        p.stderr = ""
         return p
     return _run
 
 
 def _run_once(monkeypatch, *, nc_rc, real_ip, vpn_ip):
     monkeypatch.setattr(egress_guard, "_http_get", _fake_http_get(real_ip, vpn_ip))
-    monkeypatch.setattr(vpn_check.subprocess, "run", _fake_nc(nc_rc))
+    monkeypatch.setattr(egress_guard.subprocess, "run",
+                        _fake_docker_exec(nc_rc, vpn_ip))
     with tempfile.TemporaryDirectory() as d:
         return orchestrator.run(
             "acme.com", in_scope=["*.acme.com"], base=pathlib.Path(d),

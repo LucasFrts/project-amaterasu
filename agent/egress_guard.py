@@ -7,13 +7,13 @@ from __future__ import annotations
 import subprocess
 import urllib.request
 
-from amaterasu.agent.vpn_check import (assert_not_real_ip, check_connectivity,
-                                       egress_public_ip)
-from amaterasu.arsenal.egress.config import (EGRESS_IP_ECHO_URL, HAPROXY_HOST,
-                                             HAPROXY_PORT, PROXY_URL,
+from amaterasu.agent.vpn_check import assert_not_real_ip, egress_public_ip
+from amaterasu.arsenal.config import CONTAINER as ARSENAL_CONTAINER
+from amaterasu.arsenal.egress.config import (EGRESS_IP_ECHO_URL, PROXY_URL,
                                              SCAN_CONTAINER)
 
 _UNSET = object()
+EGRESS_FETCH_ATTEMPTS = 3   # retries over haproxy's rotation before fail-closing
 
 
 def _http_get(url: str, *, proxy: str | None = None, timeout: float = 5.0) -> str:
@@ -30,30 +30,47 @@ def default_bare_fetch_fn():
 
 
 def default_proxy_fetch_fn(tier: str):
-    """Exit public IP as seen THROUGH `tier`."""
-    if tier == "direct":
-        # direct tier routes via the proton-egress scan container; the host can't
-        # proxy through it, so fetch from INSIDE the container.
-        def _fetch() -> str:
+    """Exit public IP as seen THROUGH `tier`.
+
+    Both tiers fetch from INSIDE a container, never from the host: the proxy
+    (`haproxy`) and the proton exit are only reachable on the compose network,
+    and the arsenal container is the path real recon tools actually egress
+    through, so this measures the true exit IP. The host cannot resolve
+    `haproxy` nor route through the proton netns, so a host-side fetch always
+    fails closed — which is exactly the false "egress down" this avoids."""
+    container = SCAN_CONTAINER if tier == "direct" else ARSENAL_CONTAINER
+    # proxy tier curls through haproxy (resolvable only in-container); direct
+    # tier rides the proton netns the scan container shares, so no proxy flag.
+    proxy_args = [] if tier == "direct" else ["-x", PROXY_URL]
+
+    def _fetch() -> str:
+        # VPNGate relays are flaky/slow; one slow exit must not fail-close the
+        # whole run. HAProxy round-robins + auto-ejects dead backends, so each
+        # retry opens a fresh connection that lands on a (likely healthy) relay.
+        # Return the first non-empty body; "" only after every attempt is empty.
+        for _ in range(EGRESS_FETCH_ATTEMPTS):
             r = subprocess.run(
-                ["docker", "exec", SCAN_CONTAINER, "curl", "-s",
+                ["docker", "exec", container, "curl", "-s", *proxy_args,
                  "--max-time", "5", EGRESS_IP_ECHO_URL],
                 capture_output=True, text=True, timeout=8)
-            return r.stdout.strip()
-        return _fetch
-    # proxy tier: haproxy is an HTTP proxy reachable from the host.
-    return lambda: _http_get(EGRESS_IP_ECHO_URL, proxy=PROXY_URL)
+            body = r.stdout.strip()
+            if body:
+                return body
+        return ""
+    return _fetch
 
 
 def default_connect_fn(tier: str):
-    """Reachability of `tier`'s exit."""
-    if tier == "direct":
-        def _up() -> bool:
-            r = subprocess.run(["docker", "exec", SCAN_CONTAINER, "true"],
-                               capture_output=True, timeout=6)
-            return r.returncode == 0
-        return _up
-    return lambda: check_connectivity(f"{HAPROXY_HOST}:{HAPROXY_PORT}")
+    """Reachability of `tier`'s exit. Confirms the container that carries this
+    tier's traffic is up; the actual exit reachability + IP masking is proven by
+    `default_proxy_fetch_fn` (empty body -> fail closed)."""
+    container = SCAN_CONTAINER if tier == "direct" else ARSENAL_CONTAINER
+
+    def _up() -> bool:
+        r = subprocess.run(["docker", "exec", container, "true"],
+                           capture_output=True, timeout=6)
+        return r.returncode == 0
+    return _up
 
 
 def bootstrap_real_ip(*, bare_fetch_fn) -> str | None:
