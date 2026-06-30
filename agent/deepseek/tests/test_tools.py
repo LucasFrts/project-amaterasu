@@ -108,3 +108,44 @@ def test_shell_denies_bare_out_of_scope_ip():
 def test_shell_allows_bare_in_scope_host():
     ex = ToolExecutor(_gate(), shell_exec=lambda c: "RAN:" + c)
     assert ex.execute("shell", {"command": "curl api.t.com/x"}) == "RAN:curl api.t.com/x"
+
+
+# ---------------------------------------------------------------------------
+# Task 19: tool_call telemetry
+# ---------------------------------------------------------------------------
+
+class _RecLog:
+    def __init__(self):
+        self.events = []
+        self._current_phase = "hunt"
+        self._current_host = "api.x"
+
+    def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
+        self.events.append({"type": type, "host": host, "phase": phase, "detail": detail or {}})
+        return f"e{len(self.events)-1}"
+
+
+def test_execute_emits_tool_call_event():
+    from amaterasu.agent.deepseek.tools import ToolExecutor
+    from amaterasu.agent.scope_gate import ScopeGate
+    log = _RecLog()
+    ex = ToolExecutor(ScopeGate(["x.com"], []), shell_exec=lambda c: "output-text", event_log=log)
+    out = ex.execute("shell", {"command": "echo hi"})
+    assert out == "output-text"
+    calls = [e for e in log.events if e["type"] == "tool_call"]
+    assert len(calls) == 1
+    d = calls[0]["detail"]
+    assert d["tool"] == "shell" and d["ok"] is True
+    assert d["result_len"] == len("output-text")
+    assert calls[0]["phase"] == "hunt" and calls[0]["host"] == "api.x"
+
+
+def test_execute_tool_call_marks_error_not_ok():
+    from amaterasu.agent.deepseek.tools import ToolExecutor
+    from amaterasu.agent.scope_gate import ScopeGate
+    log = _RecLog()
+    def boom(c): raise RuntimeError("nope")
+    ex = ToolExecutor(ScopeGate(["x.com"], []), shell_exec=boom, event_log=log)
+    ex.execute("shell", {"command": "echo hi"})   # catch-all turns it into an ERROR string
+    d = [e for e in log.events if e["type"] == "tool_call"][0]["detail"]
+    assert d["ok"] is False

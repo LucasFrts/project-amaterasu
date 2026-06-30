@@ -47,7 +47,21 @@ class DeepSeekProvider:
         # default is never reached offline. Network egress stays gated in tools.py.
         self._executor = ToolExecutor(self._gate, mcp_bridge=self._bridge,
                                       allowed=allowed_tools,
-                                      shell_exec=shell_exec or docker_shell_exec())
+                                      shell_exec=shell_exec or docker_shell_exec(),
+                                      event_log=event_log)
+
+    @property
+    def event_log(self):
+        return self._event_log
+
+    @event_log.setter
+    def event_log(self, value):
+        # The orchestrator wires the EventLog in after construction
+        # (`provider.event_log = elog`). Propagate it to the executor so
+        # mid-hunt tool_call telemetry actually fires in the real path.
+        self._event_log = value
+        if getattr(self, "_executor", None) is not None:
+            self._executor._event_log = value
 
     def _emit_limit(self, marker: str) -> None:
         if self._event_log is not None:

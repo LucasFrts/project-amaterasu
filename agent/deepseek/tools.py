@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from typing import Callable
 
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
@@ -46,12 +47,13 @@ class ToolExecutor:
     def __init__(self, gate: ScopeGate, *, mcp_bridge=None,
                  allowed: list[str] | None = None,
                  shell_exec: Callable[[str], str] | None = None,
-                 timeout: int = 180):
+                 timeout: int = 180, event_log=None):
         self._gate = gate
         self._mcp = mcp_bridge
         self._allowed = allowed  # reserved for a future per-tool allowlist; not yet enforced
         self._timeout = timeout
         self._shell_exec = shell_exec or self._default_shell
+        self._event_log = event_log
 
     def _default_shell(self, command: str) -> str:
         # shell=True + timeout SIGKILLs the shell but not grandchildren (Python limitation); callers must avoid forking commands.
@@ -80,10 +82,21 @@ class ToolExecutor:
         # exception becomes an error string the model can react to. The scope
         # check runs INSIDE the try, before exec, so a crash there is fail-closed
         # (the command never runs).
+        start = time.monotonic()
         try:
-            return self._execute(name, args)
+            result = self._execute(name, args)
         except Exception as e:  # noqa: BLE001 — deliberate catch-all resilience layer
-            return f"ERROR: tool '{name}' failed: {type(e).__name__}: {e}"
+            result = f"ERROR: tool '{name}' failed: {type(e).__name__}: {e}"
+        if self._event_log is not None:
+            self._event_log.emit("tool_call",
+                                 host=getattr(self._event_log, "_current_host", None),
+                                 phase=getattr(self._event_log, "_current_phase", None),
+                                 detail={"tool": name,
+                                         "ok": not result.startswith("ERROR:"),
+                                         "duration_ms": int((time.monotonic() - start) * 1000),
+                                         "result_len": len(result),
+                                         "args_summary": str(args)[:120]})
+        return result
 
     def _execute(self, name: str, args: dict) -> str:
         if name == "shell":
