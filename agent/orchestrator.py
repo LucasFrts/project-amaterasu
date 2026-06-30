@@ -20,10 +20,11 @@ from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import triage as triage_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (compute_hunt_budget, IMPACT_CLASSES, MAX_HUNTS,
-                                     MODEL_CHEAP, MODEL_HEAVY, MODEL_MID,
+                                     MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, PHASES,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
-                                     TRIAGE_SONNET_CAP, model_for, thinking_for)
+                                     TRIAGE_SONNET_CAP, hunt_max_turns,
+                                     model_for, thinking_for, triage_model_for)
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
@@ -255,7 +256,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                   "bare-IP dispatch). Bring the pool up: arsenal/docker/egress-up.sh")
             hosts = []
         else:
-            hosts = recon_mod.discover(apex_host, gate, runner_fn=runner_fn, log=print)
+            hosts = recon_mod.discover(
+                apex_host, gate, runner_fn=runner_fn, log=print,
+                known_hosts={s["host"] for s in apex.state["subdomains"]})
         for host, host_tier in hosts:
             apex.add_subdomain(host, live=True, tech=[], tier=host_tier)
         if not hosts:
@@ -270,6 +273,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         targets = [s["host"] for s in apex.state["subdomains"]
                    if s.get("tier", "core") in wanted_tiers
                    and not apex.subdomain(s["host"]).state.get("fingerprint")]
+        # Active content discovery (ffuf brute + gau) is reserved for core-tier
+        # assets — never the internal wildcard-zone infra (lower value, higher
+        # noise/ban risk). Reachability is gated inside collect().
+        core_hosts = {s["host"] for s in apex.state["subdomains"]
+                      if s.get("tier", "core") == "core"}
 
         if egress != "off" and not vpn_check_fn():
             # Host has no VPN; egress is down. Fail closed: mark this run's
@@ -293,7 +301,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 # the host is left unfingerprinted and naturally retried on a later run.
                 try:
                     return host, fingerprint_mod.collect(host, runner_fn=runner_fn,
-                                                          in_scope_fn=gate.allows)
+                                                          in_scope_fn=gate.allows,
+                                                          fuzz_ok=host in core_hosts)
                 except Exception as exc:
                     return host, exc
 
@@ -331,8 +340,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             sd = apex.subdomain(sub["host"])
             if not sd.state.get("fingerprint"):
                 continue   # no signal yet — host not fingerprinted this run (tier filter)
-            triage_model = pick("triage") if model else (
-                MODEL_MID if sub["host"] in sonnet_hosts else MODEL_CHEAP)
+            triage_model = triage_model_for(
+                signal_score=_triage_score(sub),
+                in_top=sub["host"] in sonnet_hosts,
+                override=model)
             fp = sd.state.get("fingerprint", {})
             context_cves = cve_match_mod.match_cves(fp)
             sd.state["context_cves"] = context_cves
@@ -464,6 +475,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             hres = run_agent("hunt", _hunt_body(item, fresh_intel), in_scope,
                              provider=provider,
                              model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
+                             max_turns=hunt_max_turns(case=item.get("case"), seed=item.get("seed")),
                              vuln_class=item.get("vuln_class"),
                              thinking=think("hunt", case=item.get("case"), seed=item.get("seed")))
             sd.mark_tested(key)
@@ -559,14 +571,22 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     apex.rollup()
     if "report" in phases:
         _set_phase("report")
-        rres = run_agent("report", f"Write a report for: {apex.state['confirmed']}", in_scope,
-                         provider=provider, model=pick("report"),
-                         thinking=think("report"))
-        # When the LLM report is unavailable (empty / usage limit / error), fall back
-        # to a deterministic report built from the confirmed findings — never lose
-        # them and never write an error notice as the report body.
-        (apex.dir / "report.md").write_text(
-            rres["raw"] or _fallback_report(apex.state), encoding="utf-8")
+        # No confirmed findings -> there is nothing for the LLM to write up. Skip the
+        # dispatch entirely (it only ever produced a wasted "I see no findings"
+        # notice) and emit the deterministic fallback. The LLM is spent ONLY when
+        # there are real findings to turn into prose.
+        if not apex.state.get("confirmed"):
+            (apex.dir / "report.md").write_text(
+                _fallback_report(apex.state), encoding="utf-8")
+        else:
+            rres = run_agent("report", f"Write a report for: {apex.state['confirmed']}",
+                             in_scope, provider=provider, model=pick("report"),
+                             thinking=think("report"))
+            # When the LLM report is unavailable (empty / usage limit / error), fall
+            # back to a deterministic report built from the confirmed findings — never
+            # lose them and never write an error notice as the report body.
+            (apex.dir / "report.md").write_text(
+                rres["raw"] or _fallback_report(apex.state), encoding="utf-8")
     apex.save()
     elog.stop_heartbeat()
     elog.emit("session_end", detail={"reason": "done"})

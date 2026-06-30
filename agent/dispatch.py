@@ -14,6 +14,11 @@ _ROE = (
     "- NO destructive actions: no writes/updates/deletes, no spam, no account "
     "creation, no DoS. If proof would require an out-of-scope or intrusive action, "
     "report the finding and set proof_note and DO NOT perform it.\n"
+    "- CONTEXT DISCIPLINE: do NOT paste full HTTP response bodies / raw HTML / "
+    "large JSON back into your reasoning. Pipe noisy output through a filter "
+    "(`| head -c 800`, `grep`, `jq`) and keep only the bytes that matter (status, "
+    "headers, the matched marker). Long verbatim dumps waste the context budget "
+    "and degrade your own reasoning.\n"
     "- End your reply with a single fenced ```json``` block containing your "
     "structured result.\n"
 )

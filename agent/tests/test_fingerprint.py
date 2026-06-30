@@ -53,6 +53,48 @@ def test_collect_skips_deep_js_on_locked_status():
     assert fp["js"]["endpoints"] == [] and fp["js"]["secrets"] == []   # deep JS skipped on 403
 
 
+def test_collect_merges_ffuf_and_gau_when_fuzz_ok():
+    # Content discovery: with fuzz_ok, deterministic ffuf (brute) + gau (historical)
+    # endpoints are merged into the surface map, scope-filtered. This is how an
+    # unlinked endpoint like /api/v3/explore_tabs lands in the map instead of only
+    # being dug up by hand mid-hunt.
+    import json as _j
+    hx = {"status_code": 200, "tech": ["nginx"], "webserver": "nginx"}
+    outputs = {"httpx-fp": _j.dumps(hx), "nuclei": "", "linkfinder": "",
+               "katana": "https://h/crawled",
+               "ffuf": "admin\napi/v3/explore_tabs\n",          # ffuf -s: matched paths
+               "gau": "https://h/legacy?x=1\nhttps://evil.com/x\n"}
+    fp = collect("h", runner_fn=_runner(outputs),
+                 in_scope_fn=lambda u: "evil.com" not in u, fuzz_ok=True)
+    eps = fp["js"]["endpoints"]
+    assert "https://h/crawled" in eps                            # katana still merged
+    assert "https://h/admin" in eps                              # ffuf path -> url
+    assert "https://h/api/v3/explore_tabs" in eps
+    assert "https://h/legacy?x=1" in eps                         # gau historical url
+    assert "https://evil.com/x" not in eps                       # scope-filtered
+
+
+def test_collect_skips_fuzz_by_default():
+    # Without fuzz_ok (e.g. internal-tier or active-scan disabled) the active ffuf
+    # brute and gau pull are NOT run — surface stays crawl+JS only.
+    import json as _j
+    hx = {"status_code": 200, "tech": ["nginx"]}
+    outputs = {"httpx-fp": _j.dumps(hx), "nuclei": "", "katana": "", "linkfinder": "",
+               "ffuf": "admin\n", "gau": "https://h/x"}
+    fp = collect("h", runner_fn=_runner(outputs), in_scope_fn=lambda u: True)
+    assert "https://h/admin" not in fp["js"]["endpoints"]
+    assert "https://h/x" not in fp["js"]["endpoints"]
+
+
+def test_collect_skips_fuzz_on_locked_status():
+    # fuzz_ok set but host is locked (403) -> no active brute against a wall.
+    import json as _j
+    hx = {"status_code": 403, "tech": ["nginx"]}
+    outputs = {"httpx-fp": _j.dumps(hx), "nuclei": "", "ffuf": "admin\n", "gau": "https://h/x"}
+    fp = collect("h", runner_fn=_runner(outputs), in_scope_fn=lambda u: True, fuzz_ok=True)
+    assert fp["js"]["endpoints"] == []
+
+
 def test_flat_tech_merges_all():
     fp = {"server": {"tech": ["nginx"], "webserver": "nginx"},
           "client": {"frameworks": [{"name": "react", "version": "18"}], "libs": ["lodash"]},

@@ -379,20 +379,18 @@ def test_triage_caps_sonnet_to_top_n_by_deterministic_confidence(tmp_path):
         provider=provider, runner_fn=lambda *_: None, query_fn=lambda t: [],
         phases=["triage"], max_hunts=0)
 
-    # the 6 nonzero-confidence hosts always make the cut (cap=10); the
-    # remaining 4 slots go to the zero-confidence hosts in original order
-    # (h0, h2, h4, h6) — h8 and h11 are excluded even though h8 comes before
-    # h9/h10 in the list, proving the split is confidence-ranked.
-    sonnet_hosts = {"h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7", "h9", "h10"}
-    haiku_hosts = {"h8", "h11"}
+    # The pro tier is reserved for hosts that are both in the top signal band AND
+    # clear the signal bar (>= TRIAGE_PRO_SIGNAL_CUT = 0.5). Only h1(0.8), h3(0.7),
+    # h5(0.6), h7(0.5) qualify; weak signals (h9=0.4, h10=0.3) and the zero-signal
+    # hosts all stay cheap — so a wide program of bare hosts can't all run on pro.
+    pro_hosts = {"h1", "h3", "h5", "h7"}
     by_host = dict(zip([h for h, _ in hosts_fp], provider.models))
-    for host in sonnet_hosts:
-        assert by_host[host] == MODEL_MID, f"{host}: {by_host[host]}"
-    for host in haiku_hosts:
-        assert by_host[host] == MODEL_CHEAP, f"{host}: {by_host[host]}"
+    for host, _ in hosts_fp:
+        expect = MODEL_MID if host in pro_hosts else MODEL_CHEAP
+        assert by_host[host] == expect, f"{host}: {by_host[host]}"
 
 
-def test_triage_all_sonnet_when_host_count_at_or_below_cap(tmp_path):
+def test_triage_no_signal_hosts_stay_cheap_even_under_cap(tmp_path):
     from amaterasu.agent.blackboard import Apex
 
     apex = Apex(tmp_path / "t.com")
@@ -407,7 +405,9 @@ def test_triage_all_sonnet_when_host_count_at_or_below_cap(tmp_path):
         provider=provider, runner_fn=lambda *_: None, query_fn=lambda t: [],
         phases=["triage"], max_hunts=0)
 
-    assert provider.models == [MODEL_MID] * 10
+    # 10 hosts, all under the cap, but none carry a real deterministic signal ->
+    # all cheap. (Was the airbnb bug: 9 bare hosts all ran on pro.)
+    assert provider.models == [MODEL_CHEAP] * 10
 
 
 def test_triage_global_model_override_skips_the_cap(tmp_path):

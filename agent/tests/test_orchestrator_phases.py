@@ -125,6 +125,103 @@ def test_specialized_dispatch_uses_suspected_topn_and_seed(tmp_path):
     assert (tmp_path / "t.com" / "report.md").exists()
 
 
+class _RecProvider(FakeProvider):
+    """FakeProvider that records (role-tag, max_turns) for every dispatch."""
+    def __init__(self, responses=None):
+        super().__init__(responses)
+        self.turns_by_role = []
+
+    def complete(self, prompt, *, model="", max_turns=0, timeout=0,
+                 tools_on=False, thinking=None):
+        role = "hunt" if "# ROLE: hunt" in prompt else (
+            "triage" if "triage" in prompt.lower()[:200] else "other")
+        self.turns_by_role.append((role, max_turns))
+        return super().complete(prompt, model=model, max_turns=max_turns,
+                                timeout=timeout, tools_on=tools_on, thinking=thinking)
+
+
+def test_hunt_dispatch_threads_per_case_turn_budget(tmp_path):
+    from amaterasu.agent.config import (HUNT_SUSPECTED_HI_MAX_TURNS,
+                                        HUNT_SUSPECTED_MAX_TURNS)
+    def runner_fn(tool, target):
+        import json
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
+    # triage seeds two suspected classes: hi-confidence ssrf, lo-confidence idor.
+    provider = _RecProvider([
+        't ```json\n[{"vuln_class":"ssrf","signal":"u","confidence":0.9,"evidence":"e"},{"vuln_class":"idor","signal":"u","confidence":0.3,"evidence":"e"}]\n```',
+        'h ```json\n[]\n```',          # ssrf hunt -> no candidate
+        'h ```json\n[]\n```',          # idor hunt -> no candidate
+        'r ```json\n{}\n```',
+    ])
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+        phases=["recon", "fingerprint", "rank", "triage", "hunt", "report"],
+        max_hunts=5)
+    hunt_turns = [t for role, t in provider.turns_by_role if role == "hunt"]
+    # hi-confidence suspected lead gets more turns than the lo-confidence one,
+    # and neither gets the full 40-turn budget reserved for real seeds.
+    assert HUNT_SUSPECTED_HI_MAX_TURNS in hunt_turns
+    assert HUNT_SUSPECTED_MAX_TURNS in hunt_turns
+    assert all(t < 40 for t in hunt_turns)
+
+
+def test_fingerprint_runs_content_discovery_on_core_host(tmp_path):
+    # A core-tier reachable host gets ffuf/gau content discovery merged into its
+    # endpoint map during fingerprint (the deterministic surface-build the airbnb
+    # run lacked).
+    import json
+    def runner_fn(tool, target):
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""), "katana": _Res(""), "linkfinder": _Res(""),
+                "ffuf": _Res("api/v3/explore_tabs\n"),
+                "gau": _Res("https://api.t.com/legacy\n")}.get(tool, _Res(""))
+    provider = FakeProvider([])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "fingerprint"])
+    eps = apex.subdomain("api.t.com").state["fingerprint"]["js"]["endpoints"]
+    assert "https://api.t.com/api/v3/explore_tabs" in eps   # ffuf-discovered
+    assert "https://api.t.com/legacy" in eps                # gau-discovered
+
+
+def test_report_skips_llm_when_no_confirmed_findings(tmp_path):
+    # With zero confirmed findings the report phase must NOT spend an LLM call
+    # (the airbnb run wasted one producing an "I see no findings" notice). It
+    # writes the deterministic fallback instead.
+    import json
+    def runner_fn(tool, target):
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
+    provider = FakeProvider([])     # every dispatch -> empty -> nothing confirmed
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               max_hunts=3)
+    assert apex.state["confirmed"] == []
+    assert not any("# ROLE: report" in c for c in provider.calls)   # no report LLM call
+    report = (tmp_path / "t.com" / "report.md").read_text()
+    assert "No confirmed findings" in report                        # deterministic fallback
+
+
+def test_triage_no_signal_host_uses_cheap_tier(tmp_path):
+    # A reachable host with no real deterministic signal must triage on the cheap
+    # tier even though it is "in the top N" (the airbnb regression: 9/9 hosts on pro).
+    from amaterasu.agent.config import MODEL_CHEAP
+    import json
+    def runner_fn(tool, target):
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": []})),
+                "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
+    provider = FakeProvider(['t ```json\n[]\n```'])
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+        phases=["recon", "fingerprint", "rank", "triage"])
+    assert provider.models == [MODEL_CHEAP]     # the one triage call ran cheap
+
+
 def test_full_pipeline_no_crash_with_fakes(tmp_path):
     from amaterasu.agent.provider import FakeProvider
     def runner_fn(tool, target):
@@ -207,21 +304,23 @@ def test_per_phase_models_selected(tmp_path):
         return {"subfinder": _Res("api.t.com\n"),
                 "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
                 "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
-    # triage -> suspected ssrf@0.9 (high -> MID hunt); hunt -> 1 cand; validate; report
+    # triage -> suspected ssrf@0.9 (high -> MID hunt); hunt -> 1 cand; validate
+    # CONFIRMS (in-scope poc) so the report phase has a finding to write up.
     provider = FakeProvider([
         't ```json\n[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]\n```',
         'h ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p"}]\n```',
-        'v ```json\n{"confirmed": false, "severity": "low", "poc": "p"}\n```',
+        'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET https://api.t.com/?u=x"}\n```',
         'r ```json\n{}\n```',
     ])
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
                max_hunts=5)        # model=None -> policy
     # call order: triage, hunt, validate, report
-    assert provider.models[0] == MODEL_MID        # triage
+    assert provider.models[0] == MODEL_CHEAP      # triage: bare nginx = weak signal (0.4 < cut)
     assert provider.models[1] == MODEL_MID        # hunt: suspected conf 0.9 >= 0.6
     assert provider.models[2] == MODEL_MID        # validate
-    assert provider.models[-1] == MODEL_CHEAP     # report (last phase)
+    assert apex.state["confirmed"]                # finding confirmed -> report runs
+    assert provider.models[-1] == MODEL_CHEAP     # report (last phase, only when findings)
 
 
 def test_model_override_forces_uniform(tmp_path):
@@ -346,11 +445,26 @@ def test_full_pipeline_with_models_and_consult_no_crash(tmp_path):
     sd = apex.subdomain("api.t.com")
     assert sd.state["fingerprint"]["server"]["tech"]      # fingerprint ran
     assert sd.state["suspected"]                          # triage ran
-    assert (tmp_path / "t.com" / "report.md").exists()    # report written
+    assert (tmp_path / "t.com" / "report.md").exists()    # report written (fallback)
     assert apex.state["confirmed"] == []                  # empty replies confirm nothing
-    # report dispatched on the cheap model under the policy
-    from amaterasu.agent.config import MODEL_CHEAP
-    assert provider.models[-1] == MODEL_CHEAP
+    # nothing confirmed -> report phase spends no LLM call (deterministic fallback)
+    assert not any("# ROLE: report" in c for c in provider.calls)
+    assert "No confirmed findings" in (tmp_path / "t.com" / "report.md").read_text()
+
+
+def test_recon_resume_skips_already_enumerated(tmp_path):
+    # A second recon pass over the same engagement must not re-enumerate the zone
+    # whose hosts are already in state (resume idempotency).
+    calls = []
+    def runner_fn(tool, target):
+        if tool == "subfinder":
+            calls.append(target)
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+    for _ in range(2):
+        run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+            provider=FakeProvider([]), runner_fn=runner_fn, query_fn=lambda t: [],
+            phases=["recon"])
+    assert calls == ["t.com"]      # subfinder ran exactly once across both passes
 
 
 def test_recon_persists_tier_per_subdomain(tmp_path):

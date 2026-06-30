@@ -15,6 +15,15 @@ def test_build_roe_lists_scope():
     assert "json" in roe.lower()                  # tells the agent to emit json
 
 
+def test_build_roe_caps_response_dumps():
+    # Context-discipline: the agent must be told not to paste full HTTP response
+    # bodies back into its transcript (the airbnb hunt ballooned to 6.45M tokens
+    # by re-feeding full curl HTML dumps across 40 turns).
+    roe = build_roe(["api.t.com"])
+    low = roe.lower()
+    assert "full" in low and ("body" in low or "response" in low)
+
+
 def test_run_agent_prepends_roe_and_parses(monkeypatch):
     p = FakeProvider(['done ```json\n[{"vuln_class":"lfi","poc":"x"}]\n```'])
     out = run_agent("hunt", "body of the task", ["*.t.com"], provider=p)

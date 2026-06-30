@@ -24,7 +24,8 @@ def _enum_plan(apex_host: str, in_patterns: list[str]) -> tuple[list[str], list[
     return explicit, sorted(apexes)
 
 
-def discover(apex_host: str, gate, *, runner_fn, log=None) -> list[tuple[str, str]]:
+def discover(apex_host: str, gate, *, runner_fn, log=None,
+             known_hosts=None) -> list[tuple[str, str]]:
     """runner_fn(tool, target) -> object with .stdout. Returns [(host, tier), ...].
 
     tier is "core" for explicit scope-file hosts and for hosts found by enumerating
@@ -33,10 +34,18 @@ def discover(apex_host: str, gate, *, runner_fn, log=None) -> list[tuple[str, st
     wildcard-zone apexes as enumeration targets; every discovered host is still
     gated by `gate` (strict hunt scope) before being returned, so a zone apex never
     leaks into the hunt surface.
+
+    `known_hosts` (hosts discovered in a prior run) makes enumeration idempotent on
+    resume: a zone that already has a known host is not re-enumerated, so a crash
+    mid-recon doesn't re-run subfinder across every apex on the next start.
     """
     say = log or (lambda *_: None)
+    known = {h.strip().lower() for h in (known_hosts or set()) if h}
     in_patterns = list(getattr(gate, "in_patterns", []) or [])
     explicit, enum_apexes = _enum_plan(apex_host, in_patterns)
+
+    def _zone_done(ap: str) -> bool:
+        return any(h == ap or h.endswith("." + ap) for h in known)
 
     out, seen = [], set()
     def add(host: str, tier: str) -> None:
@@ -50,9 +59,12 @@ def discover(apex_host: str, gate, *, runner_fn, log=None) -> list[tuple[str, st
         add(h, "core")
     say(f"recon: seeded {len(out)} explicit in-scope host(s)")
 
-    # 2. enumerate the apex + each wildcard zone
+    # 2. enumerate the apex + each wildcard zone (skip zones already enumerated)
     for ap in enum_apexes:
         tier = "core" if ap == apex_host else "internal"
+        if _zone_done(ap):
+            say(f"recon: subfinder {ap}: SKIPPED (already enumerated this run)")
+            continue
         res = runner_fn("subfinder", ap)
         ran = getattr(res, "ran", True)
         stdout = getattr(res, "stdout", "") or ""

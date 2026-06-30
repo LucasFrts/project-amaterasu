@@ -62,13 +62,32 @@ def _scope_lines(text: str, in_scope_fn) -> list[str]:
     return out
 
 
-def collect(host: str, *, runner_fn, in_scope_fn) -> dict:
+def _ffuf_urls(target: str, text: str, in_scope_fn) -> list[str]:
+    """ffuf -s prints one matched path (the FUZZ word) per line. Turn each into a
+    full, scope-filtered URL under target. Lines that already look like URLs
+    (defensive — ffuf without -s) are passed through scope_lines instead."""
+    base = target.rstrip("/")
+    out: list[str] = []
+    for ln in (text or "").splitlines():
+        p = ln.strip()
+        if not p or p.startswith("#"):
+            continue
+        url = p if p.startswith("http") else base + "/" + p.lstrip("/")
+        if in_scope_fn(url) and url not in out:
+            out.append(url)
+    return out
+
+
+def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict:
     """Build the fingerprint dict for one host using runner_fn(tool, target).
 
     httpx-fp returns JSON (tech/webserver/cdn/headers/status). Status gates the
     deep-JS tools (katana/linkfinder/secrets-hunter) so locked hosts don't burn
-    crawl time. All field reads are defensive (.get) — a missing field yields an
-    empty value, never a crash.
+    crawl time. With `fuzz_ok` (core-tier, active-scan permitted) a reachable host
+    also gets content discovery — ffuf (brute) + gau (historical) — merged into the
+    endpoint map so unlinked endpoints surface deterministically, not by hand. All
+    field reads are defensive (.get) — a missing field yields an empty value, never
+    a crash.
     """
     target = "https://" + host
     hx = _httpx_json(getattr(runner_fn("httpx-fp", target), "stdout", ""))
@@ -101,6 +120,16 @@ def collect(host: str, *, runner_fn, in_scope_fn) -> dict:
         for u in _scope_lines(getattr(runner_fn("linkfinder", target), "stdout", ""), in_scope_fn):
             if u not in eps:
                 eps.append(u)
+        if fuzz_ok:
+            # Content discovery (active): brute unlinked paths + pull historical
+            # URLs, then merge what's in scope into the same endpoint map.
+            for u in _ffuf_urls(target, getattr(runner_fn("ffuf", target), "stdout", ""),
+                                in_scope_fn):
+                if u not in eps:
+                    eps.append(u)
+            for u in _scope_lines(getattr(runner_fn("gau", target), "stdout", ""), in_scope_fn):
+                if u not in eps:
+                    eps.append(u)
         maps = [u for u in eps if u.endswith(".map")]
         secrets = [ln.strip() for ln in
                    getattr(runner_fn("secrets-hunter", target), "stdout", "").splitlines()

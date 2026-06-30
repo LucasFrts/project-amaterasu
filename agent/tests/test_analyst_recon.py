@@ -53,6 +53,23 @@ def test_discover_tags_other_wildcard_zones_internal():
     assert by_host["box.zone.net"] == "internal"
 
 
+def test_discover_skips_already_enumerated_zone():
+    # Resume idempotency: a zone whose hosts were already discovered in a prior
+    # (crashed) run must NOT be re-enumerated — the airbnb run re-ran subfinder on
+    # all 7 apexes after a mid-recon restart (~7 wasted min).
+    calls = []
+    class _Res:
+        def __init__(self, out): self.stdout = out
+    def fake_runner(tool, target):
+        calls.append(target)
+        return _Res("box.zone.net\n") if target == "zone.net" else _Res("")
+    g = ScopeGate(["*.t.com", "*.zone.net"], [])
+    subs = discover("t.com", g, runner_fn=fake_runner, known_hosts={"api.t.com"})
+    assert "t.com" not in calls        # done zone (api.t.com already known) -> skipped
+    assert "zone.net" in calls         # fresh zone still enumerated
+    assert dict(subs).get("box.zone.net") == "internal"
+
+
 def test_discover_explicit_hosts_are_core():
     class _Res:
         def __init__(self, out): self.stdout = out

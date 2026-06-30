@@ -46,6 +46,15 @@ MAX_HUNTS = 8
 HUNT_PER_HOST = 2               # unset --max-hunts: hunts allotted per live host
 HUNT_BUDGET_CAP = 40            # …clamped here so a huge program can't run away
 HUNT_TIMEOUT = 600
+# Per-hunt turn budgets. A hunt is one provider subprocess that runs up to N
+# internal turns; each turn re-feeds the agent's growing transcript (incl. full
+# tool dumps), so input tokens balloon with turn count. Only real leads earn the
+# full budget — a no-signal root probe is capped tight so it can't burn a
+# 40-turn session for nothing. (Root cause of the airbnb 6.45M-token hunt.)
+HUNT_MAX_TURNS = 40               # full budget: real leads (seed / confirmed-CVE / advice)
+HUNT_ROOT_MAX_TURNS = 10          # no-signal generic root probe
+HUNT_SUSPECTED_MAX_TURNS = 18     # triage-suspected, low confidence
+HUNT_SUSPECTED_HI_MAX_TURNS = 26  # triage-suspected, confidence >= HUNT_CONF_CUT
 # Loop guard: break the worklist after this many consecutive no-progress hunt
 # iterations (empty/error LLM result or no new candidate) — stops rate-limit spin
 # and unproductive churn from silently burning tokens.
@@ -71,8 +80,11 @@ DEFAULT_PROVIDER = "deepseek"
 
 PHASE_MODELS  = {"triage": MODEL_CHEAP, "cve_analyst": MODEL_MID,
                  "validate": MODEL_MID, "report": MODEL_CHEAP}
-TRIAGE_SONNET_CAP = 10           # triage: only the top-N hosts by deterministic-
-                                  # signal confidence get sonnet; the rest get haiku
+TRIAGE_SONNET_CAP = 10           # triage: at most the top-N hosts by deterministic-
+                                  # signal confidence are *eligible* for the pro tier
+TRIAGE_PRO_SIGNAL_CUT = 0.5      # …and only if their signal actually clears this bar.
+                                  # Default tier is cheap: a small program must not run
+                                  # every host on pro just because it's "in the top N".
 HUNT_CONF_CUT = 0.6                       # suspected hunt: conf >= CUT -> MID else CHEAP
 HUNT_MODEL_SEED  = MODEL_MID              # case 1: external seed_surface
 HUNT_MODEL_NOSIG = MODEL_CHEAP            # case 3: root fallback, no signal
@@ -89,6 +101,34 @@ def model_for(phase: str, *, case: str | None = None, seed: dict | None = None) 
         conf = (seed or {}).get("confidence", 0)
         return MODEL_MID if conf >= HUNT_CONF_CUT else MODEL_CHEAP
     return PHASE_MODELS.get(phase, MODEL_MID)
+
+
+def triage_model_for(*, signal_score: float, in_top: bool,
+                     override: str | None = None) -> str:
+    """Triage tier for one host. Cheap by default; the pro tier is reserved for a
+    host that is both in the top signal band (`in_top`) AND carries a real
+    deterministic signal (>= TRIAGE_PRO_SIGNAL_CUT). An explicit --model override
+    wins. Stops a small program from running every host on pro."""
+    if override:
+        return override
+    if in_top and signal_score >= TRIAGE_PRO_SIGNAL_CUT:
+        return MODEL_MID
+    return MODEL_CHEAP
+
+
+def hunt_max_turns(*, case: str | None = None, seed: dict | None = None) -> int:
+    """Per-hunt internal-turn budget. Bounds the context blow-up of a hunt
+    session by giving weak leads fewer turns and real leads the full budget.
+
+    case: "seed"/"cve" (real lead) -> full; "suspected" -> confidence-tiered;
+    "root" (no signal) -> tight. Unknown/None -> full (never truncate a lead)."""
+    if case == "root":
+        return HUNT_ROOT_MAX_TURNS
+    if case == "suspected":
+        conf = (seed or {}).get("confidence", 0)
+        return (HUNT_SUSPECTED_HI_MAX_TURNS if conf >= HUNT_CONF_CUT
+                else HUNT_SUSPECTED_MAX_TURNS)
+    return HUNT_MAX_TURNS
 
 
 # Phases/cases that earn thinking mode, with effort. Everything else: disabled.

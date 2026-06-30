@@ -92,6 +92,43 @@ def test_thinking_for_judgment_phases_enabled():
     assert thinking_for("hunt", case="impact") == (True, "high")
 
 
+def test_triage_model_for_reserves_pro_for_high_signal():
+    from amaterasu.agent.config import (triage_model_for, TRIAGE_PRO_SIGNAL_CUT,
+                                        MODEL_MID, MODEL_CHEAP)
+    cut = TRIAGE_PRO_SIGNAL_CUT
+    # Default is the cheap tier — a small program where every host is "in top N"
+    # but carries no real deterministic signal must NOT all get the pro tier
+    # (the airbnb run ran 9/9 hosts on pro because they were all top-10).
+    assert triage_model_for(signal_score=0.0, in_top=True) == MODEL_CHEAP
+    assert triage_model_for(signal_score=cut - 0.01, in_top=True) == MODEL_CHEAP
+    # Genuine high signal in the top band earns pro.
+    assert triage_model_for(signal_score=cut, in_top=True) == MODEL_MID
+    assert triage_model_for(signal_score=0.95, in_top=True) == MODEL_MID
+    # High signal but outside the top band stays cheap (budget guard on wide scope).
+    assert triage_model_for(signal_score=0.95, in_top=False) == MODEL_CHEAP
+    # Explicit --model override wins over the policy.
+    assert triage_model_for(signal_score=0.0, in_top=True, override="x") == "x"
+
+
+def test_hunt_max_turns_scales_with_lead_strength():
+    from amaterasu.agent.config import hunt_max_turns, HUNT_MAX_TURNS
+    # A no-signal root hunt gets the smallest turn budget — it should not be
+    # allowed to burn a 40-turn session accumulating full tool dumps.
+    root = hunt_max_turns(case="root")
+    seed = hunt_max_turns(case="seed")
+    cve = hunt_max_turns(case="cve")
+    sus_lo = hunt_max_turns(case="suspected", seed={"confidence": 0.2})
+    sus_hi = hunt_max_turns(case="suspected", seed={"confidence": 0.9})
+    assert root < sus_lo <= sus_hi < seed
+    assert root < cve
+    # seed / cve are real leads — full budget, capped at HUNT_MAX_TURNS.
+    assert seed == HUNT_MAX_TURNS and cve == HUNT_MAX_TURNS
+    # high-confidence suspected earns more turns than low-confidence.
+    assert sus_hi > sus_lo
+    # unknown case falls back to the full budget (never silently truncate a lead).
+    assert hunt_max_turns(case=None) == HUNT_MAX_TURNS
+
+
 def test_consult_budget_is_proportional():
     from amaterasu.agent.config import consult_budget
     assert consult_budget(0) == 1       # floor
