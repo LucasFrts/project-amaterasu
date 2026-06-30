@@ -83,8 +83,8 @@ def test_run_mock_end_to_end(tmp_path):
     provider = FakeProvider([
         # triage -> suspected classes (consumed once per host before hunt)
         '```json\n[{"vuln_class":"lfi","signal":"seeded","confidence":0.5,"evidence":""}]\n```',
-        # hunt -> one candidate
-        '```json\n[{"vuln_class":"lfi","url":"https://api.t.com/x","poc":"curl https://api.t.com/x"}]\n```',
+        # hunt -> one candidate (with probe evidence so gate promotes it)
+        '```json\n[{"vuln_class":"lfi","url":"https://api.t.com/x","poc":"curl https://api.t.com/x","request":"GET /x HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         # validate -> confirm
         '```json\n{"confirmed":true,"severity":"high","poc":"curl https://api.t.com/x"}\n```',
         # report
@@ -155,7 +155,7 @@ def test_run_emits_finding_event_on_confirm(tmp_path):
 
     provider = FakeProvider([
         '```json\n[{"vuln_class":"lfi","signal":"seeded","confidence":0.9,"evidence":""}]\n```',
-        '```json\n[{"vuln_class":"lfi","url":"https://api.t.com/x","poc":"curl https://api.t.com/x"}]\n```',
+        '```json\n[{"vuln_class":"lfi","url":"https://api.t.com/x","poc":"curl https://api.t.com/x","request":"GET /x HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         '```json\n{"confirmed":true,"severity":"high","poc":"curl https://api.t.com/x"}\n```',
         '```json\n{}\n```',
     ])
@@ -181,7 +181,7 @@ def test_hunt_emits_reasoning_parenting_the_finding(tmp_path):
 
     provider = FakeProvider([
         '```json\n[{"vuln_class":"lfi","signal":"seeded","confidence":0.9,"evidence":""}]\n```',
-        '```json\n[{"vuln_class":"xss","url":"https://api.t.com/x","poc":"curl x","proof_note":"reflected in q"}]\n```',
+        '```json\n[{"vuln_class":"xss","url":"https://api.t.com/x","poc":"curl x","proof_note":"reflected in q","request":"GET /x HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         '```json\n{"confirmed":true,"severity":"high","poc":"curl https://api.t.com/x"}\n```',
         '```json\n{}\n```',
     ])

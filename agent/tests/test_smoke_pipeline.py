@@ -68,3 +68,81 @@ def test_smoke_leaking_egress_skips_recon(monkeypatch):
     # nc succeeds (reachable) but exit IP == real IP -> leak -> gate must trip.
     apex = _run_once(monkeypatch, nc_rc=0, real_ip="1.1.1.1", vpn_ip="1.1.1.1")
     assert apex.state["subdomains"] == []  # proves the LEAK check is wired, not just reachability
+
+
+# ---------------------------------------------------------------------------
+# Task 7: gate candidates, enqueue pivots, record probe memory
+# ---------------------------------------------------------------------------
+import pytest
+from amaterasu.agent.blackboard import Apex as _Apex
+
+_HOST = "api.test.com"
+_APEX = "test.com"
+_IN_SCOPE = ["*.test.com"]
+
+
+@pytest.fixture
+def run_pipeline(tmp_path):
+    """Thin harness: one pre-seeded in-scope host, injected FakeProvider,
+    hunt+validate phases only. Returns apex with _provider_calls attached."""
+    def _run(hunt_reply=None, hunt_replies=None, validate_reply=None):
+        # Pre-seed apex state so the hunt phase finds a subdomain without recon.
+        pre = _Apex(tmp_path / _APEX)
+        pre.add_subdomain(_HOST, live=True, tech=[], tier="core")
+        pre.save()
+
+        replies = []
+        if hunt_replies:
+            for r in hunt_replies:
+                replies.append(r.replace("HOST", _HOST))
+        elif hunt_reply:
+            replies.append(hunt_reply.replace("HOST", _HOST))
+        if validate_reply:
+            replies.append(validate_reply)
+
+        provider = FakeProvider(replies)
+        seed = [{"url": f"https://{_HOST}/", "param": "", "vuln_class": "ssrf", "impact_tier": 0}]
+
+        apex = orchestrator.run(
+            _APEX, in_scope=_IN_SCOPE,
+            base=tmp_path,
+            provider=provider,
+            runner_fn=lambda t, x: _Res(),
+            query_fn=lambda t: [],
+            seed_surface=seed,
+            phases=["hunt", "validate"],
+            max_hunts=4,
+        )
+        apex._provider_calls = provider.calls
+        return apex
+    return _run
+
+
+def test_candidate_without_probe_is_demoted(run_pipeline):
+    # hunt returns a candidate with NO request/response → must NOT be confirmed,
+    # must land in hypotheses, validate must not run on it.
+    apex = run_pipeline(hunt_reply='```json\n[{"vuln_class":"ssrf","poc":"x"}]\n```')
+    sd = apex.subdomain(apex.state["subdomains"][0]["host"])
+    assert sd.state["candidates"] == []          # gate blocked promotion
+    assert sd.state["hypotheses"]                # logged instead
+    assert apex.state["confirmed"] == []
+
+
+def test_candidate_with_probe_is_promoted(run_pipeline):
+    cand = ('[{"vuln_class":"ssrf","poc":"x",'
+            '"request":"GET / HTTP/1.1\\nHost: HOST\\n\\n","response":"HTTP/1.1 200"}]')
+    apex = run_pipeline(hunt_reply=f'```json\n{cand}\n```',
+                        validate_reply='```json\n{"confirmed":true,"severity":"high","poc":"x"}\n```')
+    sd = apex.subdomain(apex.state["subdomains"][0]["host"])
+    assert sd.state["candidates"]                # gate passed
+    assert sd.state["confirmed"]
+
+
+def test_agent_pivot_is_enqueued_and_hunted(run_pipeline):
+    # first hunt emits a pivot; the pivot must be hunted (FakeProvider receives a
+    # second hunt prompt referencing the pivot url), bounded by depth cap.
+    apex = run_pipeline(hunt_replies=[
+        '```json\n{"pivots":[{"url":"https://HOST/x","param":"id","vuln_class":"idor","why":"n"}]}\n```',
+        '```json\n[]\n```'])
+    prompts = apex._provider_calls           # helper exposes FakeProvider.calls
+    assert any("/x" in p for p in prompts)

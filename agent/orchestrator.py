@@ -18,6 +18,8 @@ from amaterasu.agent import tool_playbook as tool_playbook_mod
 from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import triage as triage_mod
+from amaterasu.agent import evidence as evidence_mod
+from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (compute_hunt_budget, IMPACT_CLASSES, MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
@@ -463,26 +465,46 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         cve_seeds = _confirmed_cve_seeds(sd.state.get("definitive_cves", []), sub["host"])
         if seeded:
             seeded = rank_surface(seeded)   # always rank — budget is spent best-first
-            worklist = cve_seeds + [{**s, "seed": None, "case": "seed"} for s in seeded]
+            raw_items = cve_seeds + [{**s, "seed": None, "case": "seed"} for s in seeded]
         elif suspected:
-            worklist = cve_seeds + [{"url": f"https://{sub['host']}/", "host": sub["host"],
+            raw_items = cve_seeds + [{"url": f"https://{sub['host']}/", "host": sub["host"],
                          "param": "", "vuln_class": s["vuln_class"], "seed": s,
                          "case": "suspected"}
                         for s in suspected]
         elif cve_seeds:
-            worklist = cve_seeds
+            raw_items = cve_seeds
         else:
-            worklist = [{"url": f"https://{sub['host']}/", "host": sub["host"],
+            raw_items = [{"url": f"https://{sub['host']}/", "host": sub["host"],
                          "param": "", "vuln_class": "", "seed": None, "case": "root"}]
 
+        seed_leads = []
+        for _it in raw_items:
+            _param = _it.get("param", "")
+            # CVE seeds: embed cve_id in param so the Worklist key is unique per
+            # CVE (url|param|vuln_class would otherwise collide across CVEs on the
+            # same host — both share url="https://host/" and vuln_class="known-cve").
+            if _it.get("case") == "cve":
+                _cve_id = (_it.get("seed") or {}).get("cve_id", "")
+                if _cve_id:
+                    _param = _cve_id
+            seed_leads.append(pivots_mod.make_lead(
+                url=_it.get("url", ""), host=_it.get("host", sub["host"]),
+                param=_param, vuln_class=_it.get("vuln_class", ""),
+                seed=_it.get("seed"), case=_it.get("case", "ranked")))
+        worklist = pivots_mod.Worklist(
+            seed_leads, is_tested=sd.is_tested, in_scope=gate.allows)
+
         no_progress = 0   # consecutive no-progress hunt counter (reset per host)
-        for item in worklist:
-            key = f"{item.get('url','')}|{item.get('param','')}|{item.get('vuln_class','')}"
-            if item.get("case") == "cve":
+        while hunts < max_hunts:
+            lead = worklist.pop()
+            if lead is None:
+                break
+            item = {"url": lead.url, "host": lead.host, "param": lead.param,
+                    "vuln_class": lead.vuln_class, "seed": lead.seed, "case": lead.case}
+            key = worklist.key(lead)
+            if item["case"] == "cve":
                 key += "|" + (item.get("seed") or {}).get("cve_id", "")
-            if sd.is_tested(key) or hunts >= max_hunts:
-                continue
-            if "hunt" not in phases:
+            if sd.is_tested(key) or "hunt" not in phases:
                 continue
             # analyst (deterministic RAG) is now a sub-step of hunt — it runs only
             # when we actually hunt, and with real tech from the fingerprint so the
@@ -513,9 +535,27 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                     in_scope, provider, pick, fresh_intel, _set_phase, elog)
             cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
             cands = [c for c in cands if not consult_mod.is_consult(c)]
+            responses = []
             for cand in cands:
                 if not isinstance(cand, dict):
                     continue
+                responses.append(str(cand.get("response", "")))
+                g = evidence_mod.gate(cand, gate.allows, burp_verify=None)
+                elog.emit("evidence", host=sub["host"], phase="hunt",
+                          detail={"verdict": g["verdict"], "source": g["evidence_source"],
+                                  "reason": g["reason"], "vuln_class": cand.get("vuln_class")})
+                sd.add_probe_memory({
+                    "url": item["url"], "param": item.get("param", ""),
+                    "vuln_class": cand.get("vuln_class", ""),
+                    "observed": (cand.get("proof_note") or str(cand.get("response", "")))[:120],
+                    "verdict": g["verdict"]})
+                if g["verdict"] == "hypothesis":
+                    sd.add_hypothesis(cand, g)
+                    elog.emit("hypothesis", host=sub["host"], phase="hunt",
+                              detail={"vuln_class": cand.get("vuln_class"),
+                                      "reason": g["reason"]})
+                    continue
+                cand["evidence_source"] = g["evidence_source"]
                 sd.add_candidate(cand)
                 rid = elog.emit(
                     "reasoning", host=sub["host"], phase="hunt",
@@ -579,6 +619,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                               detail={"vuln_class": rc.get("vuln_class"),
                                                       "confirmed": True,
                                                       "severity": vd.get("severity", "unknown")})
+            # Enqueue pivots from the hunt reply and from probe response signals.
+            new_leads = pivots_mod.merge(
+                pivots_mod.from_agent(data if isinstance(data, dict) else {}, lead),
+                pivots_mod.extract_pivots(responses + [hres.get("raw", "")], lead))
+            accepted = sum(worklist.push(nl) for nl in new_leads)
+            elog.emit("pivot", host=sub["host"], phase="hunt",
+                      detail={"found": len(new_leads), "accepted": accepted,
+                              "depth": lead.depth + 1})
             # No-progress loop guard: reset on any candidate addition; break when
             # consecutive failures hit NO_PROGRESS_CAP — stops rate-limit spin.
             made_progress = (bool(hres.get("raw")) and
