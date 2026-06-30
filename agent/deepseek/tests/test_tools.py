@@ -140,6 +140,50 @@ def test_execute_emits_tool_call_event():
     assert calls[0]["phase"] == "hunt" and calls[0]["host"] == "api.x"
 
 
+def test_cap_observation_passes_short_through():
+    from amaterasu.agent.deepseek.tools import cap_observation
+    assert cap_observation("short text", cap_bytes=100) == "short text"
+    assert cap_observation("", cap_bytes=100) == ""
+    assert cap_observation(None, cap_bytes=100) == ""   # null-safe
+
+
+def test_cap_observation_truncates_long_keeping_head_and_tail():
+    from amaterasu.agent.deepseek.tools import cap_observation
+    text = "H" * 1000 + "m" * 4000 + "T" * 1000
+    out = cap_observation(text, cap_bytes=600, head=300, tail=200)
+    assert len(out) < len(text)
+    assert out.startswith("H" * 300)         # head preserved (curl status/headers live here)
+    assert out.endswith("T" * 200)           # tail preserved
+    assert "truncated" in out.lower()        # marker present
+    assert str(len(text) - 300 - 200) in out  # exact cut byte-count reported
+
+
+def test_execute_caps_large_shell_output_but_records_original_len():
+    from amaterasu.agent.deepseek.tools import ToolExecutor
+    from amaterasu.agent.scope_gate import ScopeGate
+    big = "A" * 50000
+    log = _RecLog()
+    ex = ToolExecutor(ScopeGate(["x.com"], []), shell_exec=lambda c: big,
+                      event_log=log, obs_cap_bytes=2048)
+    out = ex.execute("shell", {"command": "curl http://x.com/"})
+    assert len(out) < len(big)               # observation handed to the model is capped
+    assert "truncated" in out.lower()
+    d = [e for e in log.events if e["type"] == "tool_call"][0]["detail"]
+    assert d["result_len"] == len(big)       # telemetry keeps the ORIGINAL size
+    assert d["truncated"] is True
+
+
+def test_execute_does_not_cap_small_output():
+    from amaterasu.agent.deepseek.tools import ToolExecutor
+    from amaterasu.agent.scope_gate import ScopeGate
+    log = _RecLog()
+    ex = ToolExecutor(ScopeGate(["x.com"], []), shell_exec=lambda c: "tiny",
+                      event_log=log, obs_cap_bytes=2048)
+    assert ex.execute("shell", {"command": "echo hi"}) == "tiny"
+    d = [e for e in log.events if e["type"] == "tool_call"][0]["detail"]
+    assert d["truncated"] is False
+
+
 def test_execute_tool_call_marks_error_not_ok():
     from amaterasu.agent.deepseek.tools import ToolExecutor
     from amaterasu.agent.scope_gate import ScopeGate

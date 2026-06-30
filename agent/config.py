@@ -55,6 +55,13 @@ HUNT_MAX_TURNS = 40               # full budget: real leads (seed / confirmed-CV
 HUNT_ROOT_MAX_TURNS = 10          # no-signal generic root probe
 HUNT_SUSPECTED_MAX_TURNS = 18     # triage-suspected, low confidence
 HUNT_SUSPECTED_HI_MAX_TURNS = 26  # triage-suspected, confidence >= HUNT_CONF_CUT
+# Tool-observation cap (DeepSeek path only — we own that tool loop). A single tool
+# result is truncated to head+tail before it is appended to the agent transcript,
+# so a full page/JSON dump can't balloon context every turn regardless of whether
+# the agent honors the ROE. Full output stays available via a re-run with a filter.
+TOOL_OBS_CAP_BYTES = 2048   # only truncate observations longer than this
+TOOL_OBS_HEAD = 1400        # keep this many leading bytes (curl status/headers live here)
+TOOL_OBS_TAIL = 400         # …and this many trailing bytes
 # Loop guard: break the worklist after this many consecutive no-progress hunt
 # iterations (empty/error LLM result or no new candidate) — stops rate-limit spin
 # and unproductive churn from silently burning tokens.

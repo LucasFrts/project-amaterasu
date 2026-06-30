@@ -7,7 +7,28 @@ import subprocess
 import time
 from typing import Callable
 
+from amaterasu.agent.config import (TOOL_OBS_CAP_BYTES, TOOL_OBS_HEAD,
+                                     TOOL_OBS_TAIL)
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
+
+
+def cap_observation(text, *, cap_bytes: int = TOOL_OBS_CAP_BYTES,
+                    head: int = TOOL_OBS_HEAD, tail: int = TOOL_OBS_TAIL) -> str:
+    """Bound a tool observation before it enters the agent transcript. Short
+    output passes through untouched; long output keeps `head` leading bytes
+    (where an HTTP status line + headers sit) and `tail` trailing bytes, joined
+    by a marker that reports the exact byte-count dropped and how to see more.
+    Null-safe."""
+    if not text:
+        return ""
+    if len(text) <= cap_bytes or head + tail >= len(text):
+        return text
+    cut = len(text) - head - tail
+    return (text[:head]
+            + f"\n…[{cut} bytes truncated — re-run piping through "
+              "`head -c`/`grep`/`jq` to see the part you need]…\n"
+            + text[-tail:])
+
 
 # A bare hostname (has a dot + TLD) or a dotted IPv4 — catches `curl evil.com`
 # and `nc 10.0.0.1` that carry no scheme and so escape scope_audit's URL regex.
@@ -47,13 +68,18 @@ class ToolExecutor:
     def __init__(self, gate: ScopeGate, *, mcp_bridge=None,
                  allowed: list[str] | None = None,
                  shell_exec: Callable[[str], str] | None = None,
-                 timeout: int = 180, event_log=None):
+                 timeout: int = 180, event_log=None,
+                 obs_cap_bytes: int = TOOL_OBS_CAP_BYTES,
+                 obs_head: int = TOOL_OBS_HEAD, obs_tail: int = TOOL_OBS_TAIL):
         self._gate = gate
         self._mcp = mcp_bridge
         self._allowed = allowed  # reserved for a future per-tool allowlist; not yet enforced
         self._timeout = timeout
         self._shell_exec = shell_exec or self._default_shell
         self._event_log = event_log
+        self._obs_cap_bytes = obs_cap_bytes
+        self._obs_head = obs_head
+        self._obs_tail = obs_tail
 
     def _default_shell(self, command: str) -> str:
         # shell=True + timeout SIGKILLs the shell but not grandchildren (Python limitation); callers must avoid forking commands.
@@ -87,6 +113,11 @@ class ToolExecutor:
             result = self._execute(name, args)
         except Exception as e:  # noqa: BLE001 — deliberate catch-all resilience layer
             result = f"ERROR: tool '{name}' failed: {type(e).__name__}: {e}"
+        # Cap the observation handed back to the model so one big dump can't
+        # balloon the transcript every turn. Telemetry keeps the ORIGINAL length
+        # so truncation stays visible in cost_report.
+        capped = cap_observation(result, cap_bytes=self._obs_cap_bytes,
+                                 head=self._obs_head, tail=self._obs_tail)
         if self._event_log is not None:
             self._event_log.emit("tool_call",
                                  host=getattr(self._event_log, "_current_host", None),
@@ -95,8 +126,9 @@ class ToolExecutor:
                                          "ok": not result.startswith("ERROR:"),
                                          "duration_ms": int((time.monotonic() - start) * 1000),
                                          "result_len": len(result),
+                                         "truncated": len(capped) < len(result),
                                          "args_summary": str(args)[:120]})
-        return result
+        return capped
 
     def _execute(self, name: str, args: dict) -> str:
         if name == "shell":
