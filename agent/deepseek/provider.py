@@ -31,6 +31,12 @@ def _build_client():
 class DeepSeekProvider:
     def __init__(self, in_scope, *, mcp_config=None, allowed_tools=None,
                  event_log=None, client=None, shell_exec=None):
+        # Load .env BEFORE building the MCP bridge: bridge server args resolve
+        # ${VARS} (e.g. BURP_MCP_PROXY_JAR) from os.environ, and load_env is
+        # otherwise only triggered lazily by _build_client() — too late, so a
+        # .env-defined MCP server would be silently skipped as "unresolved".
+        from amaterasu.agent.config import load_env
+        load_env()
         self._gate = ScopeGate(list(in_scope))
         self._event_log = event_log
         self._client = client
