@@ -44,15 +44,36 @@ export function sequenceEdges(nodes) {
   return edges
 }
 
-export function applyEvent(graph, ev) {
+function targetIdFrom(graph, apex) {
+  if (apex) return `target:${apex}`
+  const t = graph.nodes.find((n) => n.type === 'target')
+  return t ? t.id : null
+}
+
+export function applyEvent(graph, ev, apex) {
   if (!ev || !ev.id) return graph
   if (INFRA_TYPES.has(ev.type)) return graph       // infra -> status bar/pulse, never a node
-  const ids = new Set(graph.nodes.map((n) => n.id))
-  if (ids.has(ev.id)) return graph                 // idempotent
+  let nodes = graph.nodes
+  let edges = graph.edges
+  const ids = new Set(nodes.map((n) => n.id))
+
+  // Materialize the owning host node if a hosted event arrives before its host
+  // (live SSE path; the backend's build_graph does this via ensure_host).
+  if (ev.host) {
+    const hid = `host:${ev.host}`
+    if (!ids.has(hid)) {
+      nodes = [...nodes, { id: hid, type: 'host', host: ev.host, ts: ev.ts ?? null, phase: null, data: {} }]
+      ids.add(hid)
+      const tid = targetIdFrom(graph, apex)
+      if (tid) edges = [...edges, { id: `${tid}->${hid}`, source: tid, target: hid, kind: 'containment' }]
+    }
+  }
+
+  if (ids.has(ev.id)) return { nodes, edges }       // idempotent
   const node = eventToNode(ev)
-  const edgeIds = new Set(graph.edges.map((e) => e.id))
+  const edgeIds = new Set(edges.map((e) => e.id))
   const newEdges = eventToEdges(ev, new Set([...ids, ev.id])).filter((e) => !edgeIds.has(e.id))
-  return { nodes: [...graph.nodes, node], edges: [...graph.edges, ...newEdges] }
+  return { nodes: [...nodes, node], edges: [...edges, ...newEdges] }
 }
 
 // The initial /graph payload still contains infra nodes (build_graph is the

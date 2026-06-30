@@ -26,7 +26,7 @@ export default function MapView({ apex }) {
       setRuntime((r) => ({ ...r, status: t.status || r.status, phase: t.phase || r.phase }))
     ).catch(() => {})
     const ws = openEventStream(apex, (ev) => {
-      setGraph((g) => applyEvent(g, ev))
+      setGraph((g) => applyEvent(g, ev, apex))
       setRuntime((r) => reduceRuntime(r, ev))
     })
     return () => ws.close()

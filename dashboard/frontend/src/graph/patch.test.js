@@ -106,3 +106,36 @@ describe('sequenceEdges', () => {
     expect(pairs.some(([s, t]) => /host:/.test(s) || /host:/.test(t))).toBe(false)
   })
 })
+
+describe('applyEvent host materialization', () => {
+  it('creates the host node + target edge for a hosted event on an unseen host', () => {
+    const g0 = { nodes: [{ id: 'target:x', type: 'target' }], edges: [] }
+    const g = applyEvent(g0, { id: 'e1', host: 'api.x', type: 'tool_run', detail: { tool: 'httpx' } }, 'x')
+    expect(g.nodes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'host:api.x', type: 'host', host: 'api.x' }),
+    ]))
+    expect(g.edges).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: 'target:x', target: 'host:api.x', kind: 'containment' }),
+      expect.objectContaining({ source: 'host:api.x', target: 'e1', kind: 'containment' }),
+    ]))
+    // the event is NOT orphaned: its containment source exists as a node
+    const ids = new Set(g.nodes.map((n) => n.id))
+    const ev = g.edges.find((e) => e.target === 'e1' && e.kind === 'containment')
+    expect(ids.has(ev.source)).toBe(true)
+  })
+
+  it('does not duplicate the host node on a second same-host event', () => {
+    const g0 = { nodes: [{ id: 'target:x', type: 'target' }], edges: [] }
+    let g = applyEvent(g0, { id: 'e1', host: 'api.x', type: 'tool_run', detail: {} }, 'x')
+    g = applyEvent(g, { id: 'e2', host: 'api.x', type: 'tool_run', detail: {} }, 'x')
+    expect(g.nodes.filter((n) => n.id === 'host:api.x')).toHaveLength(1)
+  })
+
+  it('derives the target id from an existing target node when apex is omitted', () => {
+    const g0 = { nodes: [{ id: 'target:zz', type: 'target' }], edges: [] }
+    const g = applyEvent(g0, { id: 'e1', host: 'api.zz', type: 'tool_run', detail: {} })
+    expect(g.edges).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: 'target:zz', target: 'host:api.zz', kind: 'containment' }),
+    ]))
+  })
+})
