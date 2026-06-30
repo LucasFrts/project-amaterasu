@@ -75,6 +75,17 @@ class ToolExecutor:
         return None
 
     def execute(self, name: str, args: dict) -> str:
+        # Resilience: a single misbehaving tool (malformed URL in scope audit,
+        # non-utf8 output, MCP hiccup) must never crash the whole hunt. Any
+        # exception becomes an error string the model can react to. The scope
+        # check runs INSIDE the try, before exec, so a crash there is fail-closed
+        # (the command never runs).
+        try:
+            return self._execute(name, args)
+        except Exception as e:  # noqa: BLE001 — deliberate catch-all resilience layer
+            return f"ERROR: tool '{name}' failed: {type(e).__name__}: {e}"
+
+    def _execute(self, name: str, args: dict) -> str:
         if name == "shell":
             command = str(args.get("command", ""))
             bad = shell_scope_violations(command, self._gate)

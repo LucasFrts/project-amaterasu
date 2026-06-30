@@ -67,7 +67,8 @@ class ClaudeCodeProvider:
         if not tools_on:
             cmd.append("--disable-slash-commands")
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            p = subprocess.run(cmd, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
             return ""
         try:

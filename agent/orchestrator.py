@@ -272,12 +272,17 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         _set_phase("cve_analyst")
         for sub in apex.state["subdomains"]:
             sd = apex.subdomain(sub["host"])
+            # Checkpoint: a host already analysed in a prior (possibly crashed)
+            # run keeps its result — don't redo cve_analyst from scratch on resume.
+            if "definitive_cves" in sd.state:
+                continue
             fp = sd.state.get("fingerprint")
             if not fp:
                 continue
             candidates = sd.state.get("context_cves", [])
             if not candidates:
                 sd.state["definitive_cves"] = []
+                sd.save()      # persist the checkpoint so resume skips this host
                 continue
             playbook = tool_playbook_mod.format_playbook(
                 tool_playbook_mod.recommend_tools(fp))
@@ -288,6 +293,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 sub["host"], candidates, playbook, in_scope=in_scope,
                 provider=provider, model=analyst_model, confirm=False)
             sd.state["definitive_cves"] = definitive
+            sd.save()          # persist the checkpoint so resume skips this host
             print(f"cve_analyst {sub['host']}: "
                   f"{[(c.get('cve_id'), c.get('verdict')) for c in definitive]}")
 

@@ -35,7 +35,13 @@ def scope_audit(text: str, gate: ScopeGate) -> list[str]:
     raw = list(_HOST_RE.findall(text or "")) + list(_HOSTHDR_RE.findall(text or ""))
     bad = []
     for m in raw:
-        host = urlparse("https://" + m if "://" not in m else m).hostname or m
-        if host and not gate.allows("https://" + host) and host not in bad:
-            bad.append(host)
+        try:
+            host = urlparse("https://" + m if "://" not in m else m).hostname or m
+            if host and not gate.allows("https://" + host) and host not in bad:
+                bad.append(host)
+        except ValueError:
+            # Malformed token (e.g. unbalanced '[' → urlparse "Invalid IPv6 URL").
+            # Fail-closed: never crash the audit — record the raw token as a touch.
+            if m and m not in bad:
+                bad.append(m)
     return bad

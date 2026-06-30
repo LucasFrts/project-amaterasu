@@ -11,7 +11,7 @@ class _CP:
 
 
 def _patch_run(monkeypatch, captured):
-    def fake_run(cmd, capture_output, text, timeout):
+    def fake_run(cmd, capture_output, text, timeout, **kwargs):
         captured["cmd"] = cmd
         return _CP(json.dumps({"result": "OUT"}))
     monkeypatch.setattr(prov.subprocess, "run", fake_run)

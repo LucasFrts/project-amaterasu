@@ -27,7 +27,7 @@ def test_claude_provider_builds_argv_and_parses_result(monkeypatch):
         def __init__(self, rc, out):
             self.returncode, self.stdout, self.stderr = rc, out, ""
 
-    def fake_run(cmd, capture_output, text, timeout):
+    def fake_run(cmd, capture_output, text, timeout, **kwargs):
         captured["cmd"] = cmd
         import json
         return _CP(0, json.dumps({"result": "AGENT OUTPUT", "num_turns": 3}))
@@ -54,7 +54,7 @@ class _CP:
 
 
 def _run_returning(out):
-    def fake_run(cmd, capture_output, text, timeout):
+    def fake_run(cmd, capture_output, text, timeout, **kwargs):
         return _CP(0, out)
     return fake_run
 

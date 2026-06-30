@@ -109,7 +109,7 @@ def _default_exec(parts: list[str], *, container: str = CONTAINER,
         full += ["-e", f"{k}={v}"]
     full += [container] + parts
     p = subprocess.run(full, capture_output=True, text=True,
-                       env={**os.environ})
+                       encoding="utf-8", errors="replace", env={**os.environ})
     return p.returncode, p.stdout, p.stderr
 
 
@@ -123,7 +123,8 @@ def exec_with_timeout(seconds: float):
             full += ["-e", f"{k}={v}"]
         full += [container] + parts
         try:
-            p = subprocess.run(full, capture_output=True, text=True, timeout=seconds)
+            p = subprocess.run(full, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=seconds)
             return p.returncode, p.stdout, p.stderr
         except subprocess.TimeoutExpired as exc:
             out = exc.stdout if isinstance(exc.stdout, str) else (

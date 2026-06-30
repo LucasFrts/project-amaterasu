@@ -34,6 +34,17 @@ def test_shell_runs_in_scope_command():
     assert out == "RAN:curl https://api.t.com/x"
 
 
+def test_execute_wraps_tool_exception_instead_of_crashing():
+    # A tool that raises (e.g. non-utf8 decode crash) must become an error
+    # string, not propagate up and kill the whole hunt (resilience regression).
+    def boom(cmd):
+        raise UnicodeDecodeError("utf-8", b"\xcf", 0, 1, "invalid")
+    ex = ToolExecutor(_gate(), shell_exec=boom)
+    out = ex.execute("shell", {"command": "curl https://api.t.com/x"})
+    assert out.startswith("ERROR: tool 'shell' failed")
+    assert "UnicodeDecodeError" in out
+
+
 def test_shell_denies_out_of_scope_host_before_exec():
     calls = []
     ex = ToolExecutor(_gate(), shell_exec=lambda c: calls.append(c) or "RAN")
