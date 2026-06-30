@@ -125,7 +125,7 @@ tools:
   - name: ffuf
     category: fuzz
     engine: kali
-    invoke: "ffuf -u {target}/FUZZ -w /usr/share/seclists/Discovery/Web-Content/common.txt -mc 200,301,302,401,403 -t 10 -rate 40 -ac -s"
+    invoke: "ffuf -u {target}/FUZZ -w /root/wordlists/SecLists/Discovery/Web-Content/common.txt -mc 200,301,302,401,403 -t 10 -rate 40 -ac -s"
     target_arg: target
     scope_required: true
     safety: active
