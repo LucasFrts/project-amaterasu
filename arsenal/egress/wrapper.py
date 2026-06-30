@@ -44,6 +44,12 @@ def plan_egress(tool: dict, parts: list[str], mode: str, *,
             "use --egress direct")
     if tool.get("ignores_proxy_env"):
         return EgressPlan(main_container, ["proxychains4", "-q", *parts], {})
-    return EgressPlan(main_container, list(parts),
-                      {"HTTP_PROXY": PROXY_URL, "HTTPS_PROXY": PROXY_URL,
-                       "ALL_PROXY": PROXY_URL})
+    env = {"HTTP_PROXY": PROXY_URL, "HTTPS_PROXY": PROXY_URL, "ALL_PROXY": PROXY_URL}
+    # Some Go tools (httpx) use a custom dialer that ignores the *_PROXY env vars and
+    # need their native proxy flag instead — without it they connect direct and time
+    # out (the container has no direct egress on the proxy tier). proxy_flag declares
+    # that flag; env is still set, harmless for tools that do honor it.
+    proxy_flag = tool.get("proxy_flag")
+    if proxy_flag:
+        return EgressPlan(main_container, [*parts, proxy_flag, PROXY_URL], env)
+    return EgressPlan(main_container, list(parts), env)

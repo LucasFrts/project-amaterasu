@@ -29,6 +29,24 @@ def test_proxy_mode_wraps_env_blind_tool_with_proxychains():
     assert plan.argv[2:] == ["sqlmap", "-u", "x"]
 
 
+PROXY_FLAG_TOOL = {"name": "httpx", "invoke": "httpx -u {target}", "proxy_flag": "-proxy"}
+
+
+def test_proxy_mode_appends_native_proxy_flag():
+    # httpx is a Go binary but uses a custom dialer that ignores HTTP_PROXY env —
+    # it needs its native -proxy flag pointed at the pool, or it connects direct and
+    # times out (the container has no direct egress). proxy_flag declares that flag.
+    plan = plan_egress(PROXY_FLAG_TOOL, ["httpx", "-u", "x"], "proxy", main_container=MAIN)
+    assert plan.argv == ["httpx", "-u", "x", "-proxy", PROXY_URL]
+    assert plan.env["HTTPS_PROXY"] == PROXY_URL          # env still set (harmless for env-honoring paths)
+
+
+def test_direct_mode_does_not_append_proxy_flag():
+    # direct tier rides the Proton netns tunnel — no proxy, so no -proxy flag.
+    plan = plan_egress(PROXY_FLAG_TOOL, ["httpx", "-u", "x"], "direct", main_container=MAIN)
+    assert plan.argv == ["httpx", "-u", "x"]
+
+
 def test_proxy_mode_refuses_raw_syn_tool():
     with pytest.raises(EgressError):
         plan_egress(SYN_TOOL, ["masscan", "x"], "proxy", main_container=MAIN)
