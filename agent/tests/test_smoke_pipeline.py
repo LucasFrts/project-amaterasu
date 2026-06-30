@@ -126,6 +126,7 @@ def test_candidate_without_probe_is_demoted(run_pipeline):
     assert sd.state["candidates"] == []          # gate blocked promotion
     assert sd.state["hypotheses"]                # logged instead
     assert apex.state["confirmed"] == []
+    assert sd.state.get("probe_memory")          # every processed candidate is recorded
 
 
 def test_candidate_with_probe_is_promoted(run_pipeline):
@@ -145,4 +146,8 @@ def test_agent_pivot_is_enqueued_and_hunted(run_pipeline):
         '```json\n{"pivots":[{"url":"https://HOST/x","param":"id","vuln_class":"idor","why":"n"}]}\n```',
         '```json\n[]\n```'])
     prompts = apex._provider_calls           # helper exposes FakeProvider.calls
-    assert any("/x" in p for p in prompts)
+    # Filter to hunt-role prompts via the dispatch marker injected by run_agent
+    # ("# ROLE: hunt\n") so we confirm the pivot was dispatched AS a hunt call,
+    # not merely mentioned in a validate/senior/report prompt.
+    hunt_prompts = [p for p in prompts if "# ROLE: hunt\n" in p]
+    assert any("/x" in p for p in hunt_prompts)

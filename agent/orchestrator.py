@@ -502,8 +502,6 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             item = {"url": lead.url, "host": lead.host, "param": lead.param,
                     "vuln_class": lead.vuln_class, "seed": lead.seed, "case": lead.case}
             key = worklist.key(lead)
-            if item["case"] == "cve":
-                key += "|" + (item.get("seed") or {}).get("cve_id", "")
             if sd.is_tested(key) or "hunt" not in phases:
                 continue
             # analyst (deterministic RAG) is now a sub-step of hunt — it runs only
@@ -515,7 +513,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
             for intel in fresh_intel:
                 apex.add_intel(intel)
-            cands_before = len(sd.state.get("candidates", []))
+            # Track combined candidates+hypotheses so hypothesis-only hunt turns
+            # count as progress and don't trip the no-progress guard prematurely.
+            cands_before = (len(sd.state.get("candidates", []))
+                            + len(sd.state.get("hypotheses", [])))
             _set_phase("hunt")
             hunts += 1
             hres = run_hunt(
@@ -630,7 +631,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # No-progress loop guard: reset on any candidate addition; break when
             # consecutive failures hit NO_PROGRESS_CAP — stops rate-limit spin.
             made_progress = (bool(hres.get("raw")) and
-                             len(sd.state.get("candidates", [])) > cands_before)
+                             (len(sd.state.get("candidates", []))
+                              + len(sd.state.get("hypotheses", []))) > cands_before)
             if made_progress:
                 no_progress = 0
             else:
