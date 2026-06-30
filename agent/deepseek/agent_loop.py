@@ -10,7 +10,8 @@ from amaterasu.agent.dispatch import extract_json as _extract_json
 
 
 def run_loop(create_fn: Callable[[list], object], executor, messages: list, *,
-             max_turns: int, timeout: int, extract_json=_extract_json) -> str:
+             max_turns: int, timeout: int, extract_json=_extract_json,
+             usage_sink=None) -> str:
     start = time.monotonic()
     last_text = ""
     for _ in range(max_turns):
@@ -18,6 +19,10 @@ def run_loop(create_fn: Callable[[list], object], executor, messages: list, *,
             break
         msg = create_fn(messages)               # may raise (provider maps it)
         messages.append(msg)                    # whole object -> carries reasoning_content
+        if usage_sink is not None:
+            u = getattr(msg, "usage", None)
+            if u is not None:
+                usage_sink.append(u)
         tool_calls = getattr(msg, "tool_calls", None)
         if tool_calls:
             for tc in tool_calls:

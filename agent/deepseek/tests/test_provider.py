@@ -1,5 +1,6 @@
 import json
 import pytest
+from types import SimpleNamespace
 
 from amaterasu.agent.deepseek.provider import DeepSeekProvider, LimitHit
 from amaterasu.agent.telemetry import EventLog
@@ -136,6 +137,76 @@ def test_provider_uses_injected_shell_exec_for_shell_tool():
     out = p.complete("hunt", model="deepseek-v4-pro", max_turns=5, timeout=30)
     assert ran == ["curl https://api.t.com/x"]
     assert '"ok": true' in out
+
+
+class _RecLog:
+    """Minimal in-memory event log stub for provider emit tests."""
+    def __init__(self):
+        self.events = []
+        self._current_phase = "hunt"
+        self._current_host = "api.x"
+
+    def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
+        self.events.append({"type": type, "host": host, "phase": phase, "detail": detail or {}})
+        return "e0"
+
+
+def test_complete_emits_llm_call_summed(monkeypatch):
+    """complete() emits one llm_call event that sums token usage across all turns."""
+    log = _RecLog()
+    prov = DeepSeekProvider([], event_log=log)
+
+    def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
+                      usage_sink=None, **kw):
+        if usage_sink is not None:
+            usage_sink.append(SimpleNamespace(prompt_tokens=100, completion_tokens=40))
+            usage_sink.append(SimpleNamespace(prompt_tokens=50, completion_tokens=20))
+        return "result"
+
+    monkeypatch.setattr("amaterasu.agent.deepseek.provider.run_loop", fake_run_loop)
+    out = prov.complete("hi", model="deepseek-chat")
+    assert out == "result"
+    calls = [e for e in log.events if e["type"] == "llm_call"]
+    assert len(calls) == 1
+    assert calls[0]["detail"]["input_tokens"] == 150
+    assert calls[0]["detail"]["output_tokens"] == 60
+    assert calls[0]["detail"]["model"] == "deepseek-chat"
+    assert calls[0]["detail"]["cost_usd"] is None
+    assert calls[0]["detail"]["num_turns"] == 2
+    # host/phase should be threaded from _event_log context
+    assert calls[0]["host"] == "api.x"
+    assert calls[0]["phase"] == "hunt"
+
+
+def test_complete_no_llm_call_on_limit_hit(monkeypatch):
+    """When LimitHit is raised, no llm_call event is emitted (only limit_hit)."""
+    log = _RecLog()
+    prov = DeepSeekProvider([], event_log=log)
+
+    def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
+                      usage_sink=None, **kw):
+        raise LimitHit("insufficient balance")
+
+    monkeypatch.setattr("amaterasu.agent.deepseek.provider.run_loop", fake_run_loop)
+    out = prov.complete("hi", model="deepseek-chat")
+    assert out == ""
+    assert not any(e["type"] == "llm_call" for e in log.events)
+    assert any(e["type"] == "limit_hit" for e in log.events)
+
+
+def test_complete_no_emit_when_no_event_log(monkeypatch):
+    """No error when event_log is None (default)."""
+    prov = DeepSeekProvider([])
+
+    def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
+                      usage_sink=None, **kw):
+        if usage_sink is not None:
+            usage_sink.append(SimpleNamespace(prompt_tokens=5, completion_tokens=3))
+        return "ok"
+
+    monkeypatch.setattr("amaterasu.agent.deepseek.provider.run_loop", fake_run_loop)
+    out = prov.complete("hi", model="deepseek-chat")
+    assert out == "ok"   # no AttributeError
 
 
 def test_sequential_complete_calls_reuse_bridge(tmp_path):

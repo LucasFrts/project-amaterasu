@@ -53,6 +53,24 @@ class DeepSeekProvider:
         if self._event_log is not None:
             self._event_log.emit("limit_hit", detail={"marker": marker})
 
+    def _emit_llm_call(self, model: str, usage_sink: list) -> None:
+        if self._event_log is None:
+            return
+        in_tok = sum(getattr(u, "prompt_tokens", 0) or 0 for u in usage_sink)
+        out_tok = sum(getattr(u, "completion_tokens", 0) or 0 for u in usage_sink)
+        self._event_log.emit(
+            "llm_call",
+            host=getattr(self._event_log, "_current_host", None),
+            phase=getattr(self._event_log, "_current_phase", None),
+            detail={
+                "model": model,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "cost_usd": None,
+                "num_turns": len(usage_sink),
+            },
+        )
+
     def _client_or_build(self):
         if self._client is None:
             self._client = _build_client()
@@ -71,7 +89,12 @@ class DeepSeekProvider:
             for attempt in range(_MAX_RETRIES):
                 try:
                     resp = client.chat.completions.create(**kwargs)
-                    return resp.choices[0].message
+                    m = resp.choices[0].message
+                    try:
+                        m.usage = resp.usage
+                    except (AttributeError, TypeError):
+                        pass
+                    return m
                 except LimitHit:
                     raise
                 except Exception as exc:               # map openai errors
@@ -93,9 +116,13 @@ class DeepSeekProvider:
         tools = self._executor.schemas()
         create_fn = self._make_create_fn(model, tools, thinking)
         messages = [{"role": "user", "content": prompt}]
+        usage_sink: list = []
         try:
-            return run_loop(create_fn, self._executor, messages,
-                            max_turns=max_turns, timeout=timeout)
+            text = run_loop(create_fn, self._executor, messages,
+                            max_turns=max_turns, timeout=timeout,
+                            usage_sink=usage_sink)
         except LimitHit as exc:
             self._emit_limit(str(exc))
             return ""
+        self._emit_llm_call(model, usage_sink)
+        return text
