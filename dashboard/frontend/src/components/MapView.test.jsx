@@ -1,11 +1,18 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, fireEvent } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 // vi.hoisted runs before vi.mock factories (and before imports), so it is safe
-// to reference layoutSpy inside the mock factory below.
+// to reference layoutSpy inside the mock factory below. The spy mirrors the real
+// layoutGraph output shape (reactflow card nodes: { id, type:'card', data, position })
+// so onNodeClick yields a node carrying host/data — needed by the neighbor test.
 const { layoutSpy } = vi.hoisted(() => ({
   layoutSpy: vi.fn((g) => ({
-    nodes: (g.nodes || []).map((n, i) => ({ ...n, position: { x: i * 100, y: 0 } })),
+    nodes: (g.nodes || []).map((n, i) => ({
+      id: n.id, type: 'card',
+      data: { type: n.type, host: n.host, data: n.data || {},
+              label: n.data?.tool ? `${n.data.tool} → exit ${n.data.exit}` : n.type },
+      position: { x: i * 100, y: 0 },
+    })),
     edges: g.edges || [],
   })),
 }))
@@ -13,6 +20,22 @@ const { layoutSpy } = vi.hoisted(() => ({
 // Spy on layoutGraph to inspect what edges are passed — avoids relying on
 // ReactFlow's SVG DOM (edge testids are unreliable in jsdom / no layout engine).
 vi.mock('../graph/layout', () => ({ layoutGraph: layoutSpy }))
+
+// ReactFlow has no layout engine in jsdom — render nodes as clickable buttons so
+// we can drive onNodeClick and assert the detail panel's narrative.
+vi.mock('reactflow', () => ({
+  __esModule: true,
+  default: ({ nodes, onNodeClick }) => (
+    <div data-testid="rf">
+      {(nodes || []).map((n) => (
+        <button key={n.id} data-testid="rf-node" onClick={() => onNodeClick({}, n)}>
+          {n.data.label}
+        </button>
+      ))}
+    </div>
+  ),
+  Background: () => null, Controls: () => null, MiniMap: () => null,
+}))
 
 vi.mock('../api', () => ({
   fetchGraph: vi.fn().mockResolvedValue({
@@ -72,5 +95,21 @@ describe('MapView', () => {
     expect(lastCallEdges.some((e) => e.id === 'e1~>e3')).toBe(true)
     // Regression guard: the hidden node e2 must not appear as either endpoint of any edge.
     expect(lastCallEdges.every((e) => e.source !== 'e2' && e.target !== 'e2')).toBe(true)
+  })
+
+  it('passes neighbor context so the panel explains a node relation', async () => {
+    fetchGraph.mockResolvedValue({
+      nodes: [
+        { id: 'target:x', type: 'target' },
+        { id: 'host:api.x', type: 'host', host: 'api.x' },
+        { id: 'e1', type: 'tool_run', host: 'api.x', ts: '2026-06-30T00:00:01Z', data: { tool: 'httpx', exit: 0 } },
+        { id: 'e2', type: 'tool_run', host: 'api.x', ts: '2026-06-30T00:00:02Z', data: { tool: 'nuclei', exit: 0 } },
+      ],
+      edges: [],
+    })
+    render(<MapView apex="x" />)
+    const cards = await screen.findAllByTestId('rf-node')
+    fireEvent.click(cards.find((c) => c.textContent.includes('nuclei')))
+    expect(await screen.findByText(/depois de:.*httpx/)).toBeInTheDocument()
   })
 })

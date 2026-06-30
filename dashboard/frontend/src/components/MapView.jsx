@@ -4,13 +4,28 @@ import 'reactflow/dist/style.css'
 import { fetchGraph, fetchTarget, openEventStream } from '../api'
 import { applyEvent, filterInfraNodes, reduceRuntime, sequenceEdges, RUNTIME0 } from '../graph/patch'
 import { layoutGraph } from '../graph/layout'
-import NodeCard, { NODE_STYLE } from './nodes/NodeCard'
+import NodeCard, { NODE_STYLE, semanticLabel } from './nodes/NodeCard'
 import MapStatusBar from './MapStatusBar'
 import DetailPanel from './DetailPanel'
 
 const nodeTypes = { card: NodeCard }
 const TYPES = Object.keys(NODE_STYLE)
 const HIDDEN_BY_DEFAULT = ['llm_call', 'tool_call']
+
+function neighborsOf(graph, selected) {
+  if (!selected || !selected.host) return undefined
+  const chain = graph.nodes
+    .filter((n) => n.host === selected.host && n.type !== 'host' && n.type !== 'target')
+    .sort((a, b) => ((a.ts ?? '') > (b.ts ?? '') ? 1 : (a.ts ?? '') < (b.ts ?? '') ? -1 : 0))
+  const i = chain.findIndex((n) => n.id === selected.id)
+  if (i === -1) return undefined
+  const lbl = (n) => semanticLabel(n.type, n.host, n.data || {})
+  return {
+    prev: i > 0 ? { label: lbl(chain[i - 1]), detail: chain[i - 1].data } : null,
+    next: i < chain.length - 1 ? { label: lbl(chain[i + 1]) } : null,
+    index: i, count: chain.length,
+  }
+}
 
 export default function MapView({ apex }) {
   const [graph, setGraph] = useState({ nodes: [], edges: [] })
@@ -68,7 +83,9 @@ export default function MapView({ apex }) {
         <MiniMap pannable zoomable className="!bg-slate-900" />
         <Controls />
       </ReactFlow>
-      <DetailPanel selected={selected} apex={apex} onClose={() => setSelected(null)} />
+      <DetailPanel selected={selected} apex={apex}
+                   neighbors={neighborsOf(graph, selected)}
+                   onClose={() => setSelected(null)} />
     </div>
   )
 }
