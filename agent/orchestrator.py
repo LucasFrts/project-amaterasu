@@ -84,7 +84,9 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
     `intel` is the calling hunt's fresh RAG hits, not the run's full history."""
     if not ledger.admit(key, req):
         return []
-    advice = ledger.cache_get(req)
+    cached = ledger.cache_get(req)
+    cache_hit = cached is not None
+    advice = cached
     if advice is None:
         set_phase("senior")
         sres = run_agent("senior", _senior_body(item, req, intel,
@@ -111,6 +113,7 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
                   "advice_summary": (str(advice.get("assessment") or advice.get("next_step")
                                          or advice or ""))[:200] if isinstance(advice, dict) else "",
                   "leads": [c.get("vuln_class") for c in cont if isinstance(c, dict)],
+                  "cache_hit": cache_hit,
               })
     return cont
 
@@ -385,7 +388,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
     max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]))
     hunts = 0
-    ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]))
+    ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
+                                       cache_path=apex.dir / "consult-cache.json")
     heavy = model if model else MODEL_HEAVY      # --model override forces senior too
     for sub in sorted(apex.state["subdomains"],
                       key=lambda s: _host_signal_score(

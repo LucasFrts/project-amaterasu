@@ -3,6 +3,9 @@ evidence bar + per-run budget + per-lead cap + situation cache). Pure logic; the
 orchestrator owns the actual senior dispatch and the continued-hunt loop."""
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from amaterasu.agent.config import CONSULT_PER_LEAD, CONSULT_REASONS, consult_budget
 
 
@@ -40,11 +43,18 @@ def situation_key(req: dict) -> str:
 class ConsultLedger:
     """Per-run opus budget + per-lead cap + advice cache."""
 
-    def __init__(self, live_hosts: int, *, per_lead: int = CONSULT_PER_LEAD):
+    def __init__(self, live_hosts: int, *, per_lead: int = CONSULT_PER_LEAD,
+                 cache_path: Path | None = None):
         self.remaining = consult_budget(live_hosts)
         self._per_lead = per_lead
         self._lead_counts: dict[str, int] = {}
+        self._cache_path = Path(cache_path) if cache_path else None
         self._cache: dict[str, dict] = {}
+        if self._cache_path and self._cache_path.exists():
+            try:
+                self._cache = json.loads(self._cache_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                self._cache = {}   # corrupt/unreadable cache → start empty, never crash
 
     def admit(self, lead_key: str, req: dict) -> bool:
         """May we spend a consult on this lead now? Does not consume budget."""
@@ -64,3 +74,9 @@ class ConsultLedger:
 
     def cache_put(self, req: dict, advice: dict) -> None:
         self._cache[situation_key(req)] = advice
+        if self._cache_path:
+            try:
+                self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+                self._cache_path.write_text(json.dumps(self._cache), encoding="utf-8")
+            except OSError:
+                pass   # durability is best-effort; never block the hunt
