@@ -111,3 +111,21 @@ def test_graph_route_404_when_missing(tmp_path):
     app = _build_app(tmp_path)
     client = TestClient(app)
     assert client.get("/api/targets/nope/graph").status_code == 404
+
+
+def test_post_directive(tmp_path):
+    (tmp_path / "x").mkdir(exist_ok=True)
+    (tmp_path / "x" / "state.json").write_text('{"name":"x","subdomains":[]}')
+    app = _build_app(tmp_path)
+    client = TestClient(app)
+    r = client.post("/api/targets/x/directives", json={"seed_host": "api.x", "vuln_class": "ssti"})
+    assert r.status_code == 200 and r.json()["status"] == "pending"
+    bad = client.post("/api/targets/x/directives", json={"hint": "no host"})
+    assert bad.status_code == 400
+
+
+def test_post_directive_404_missing_apex(tmp_path):
+    app = _build_app(tmp_path)
+    client = TestClient(app)
+    r = client.post("/api/targets/nope/directives", json={"seed_host": "a.x"})
+    assert r.status_code == 404

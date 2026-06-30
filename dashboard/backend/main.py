@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
+from amaterasu.agent import directives as directives_mod
 from amaterasu.agent.config import TARGETS_DIR
 from amaterasu.dashboard.backend import reader
 
@@ -16,7 +17,7 @@ from amaterasu.dashboard.backend import reader
 def create_app(targets_dir: Path = TARGETS_DIR) -> FastAPI:
     app = FastAPI(title="amaterasu dashboard")
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"],
-                       allow_methods=["GET"], allow_headers=["*"])
+                       allow_methods=["GET", "POST"], allow_headers=["*"])
 
     @app.get("/api/targets")
     def get_targets():
@@ -39,6 +40,16 @@ def create_app(targets_dir: Path = TARGETS_DIR) -> FastAPI:
         if g is None:
             raise HTTPException(status_code=404, detail="apex not found")
         return g
+
+    @app.post("/api/targets/{apex}/directives")
+    def post_directive(apex: str, body: dict):
+        apex_dir = targets_dir / apex
+        if not (apex_dir / "state.json").exists():
+            raise HTTPException(status_code=404, detail="apex not found")
+        try:
+            return directives_mod.append_directive(apex_dir, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.websocket("/api/targets/{apex}/stream")
     async def stream_events(websocket: WebSocket, apex: str):
