@@ -206,6 +206,42 @@ def test_hunt_emits_reasoning_parenting_the_finding(tmp_path):
     assert conf["parent"] == vdec["id"]
 
 
+def test_inscope_directive_is_consumed_and_logged(tmp_path):
+    from amaterasu.agent import directives
+    from amaterasu.agent.telemetry import parse_events
+    apex_dir = tmp_path / "acme.com"
+    directives.append_directive(apex_dir, {"seed_host": "api.acme.com", "vuln_class": "ssti"})
+
+    def runner_fn(tool, target):
+        return _Res("api.acme.com\n") if tool == "subfinder" else _Res("")
+
+    apex = run("acme.com", in_scope=["acme.com", "*.acme.com"], out_scope=[], base=tmp_path,
+               provider=FakeProvider([]), runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "hunt"])
+    assert directives.pending(apex.dir) == []                      # drained
+    recs = parse_events(apex.dir / "events.jsonl")
+    consumed = [e for e in recs if e["type"] == "directive_consumed"]
+    assert consumed and not consumed[0]["detail"].get("rejected")
+
+
+def test_out_of_scope_directive_is_rejected(tmp_path):
+    from amaterasu.agent import directives
+    from amaterasu.agent.telemetry import parse_events
+    apex_dir = tmp_path / "acme.com"
+    directives.append_directive(apex_dir, {"seed_host": "evil.other.com", "vuln_class": "ssti"})
+
+    def runner_fn(tool, target):
+        return _Res("api.acme.com\n") if tool == "subfinder" else _Res("")
+
+    apex = run("acme.com", in_scope=["acme.com", "*.acme.com"], out_scope=[], base=tmp_path,
+               provider=FakeProvider([]), runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "hunt"])
+    recs = parse_events(apex.dir / "events.jsonl")
+    rejected = [e for e in recs if e["type"] == "directive_consumed" and e["detail"].get("rejected")]
+    assert rejected, "out-of-scope directive must be logged as rejected"
+    assert directives.pending(apex.dir) == []                      # consumed, not left pending
+
+
 def test_main_real_path_wires_event_log_into_provider(tmp_path, monkeypatch):
     from amaterasu.agent import orchestrator
 

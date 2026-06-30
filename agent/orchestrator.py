@@ -356,6 +356,33 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             print(f"cve_analyst {sub['host']}: "
                   f"{[(c.get('cve_id'), c.get('verdict')) for c in definitive]}")
 
+    # Steering: drain operator directives at the hunt boundary. Each pending
+    # directive whose seed_host is in scope bumps that host's suspected classes
+    # (so the existing ranking/dispatch picks it up first — no separate dispatch
+    # path, existing budgets still bound it). Out-of-scope directives are
+    # consumed + logged as rejected, never dispatched (fail-closed).
+    if "hunt" in phases:
+        from amaterasu.agent import directives as directives_mod
+        for d in directives_mod.pending(apex.dir):
+            host = d.get("seed_host")
+            in_scope_ok = bool(host) and gate.allows(host)
+            elog.emit("directive_consumed", host=host, phase="hunt",
+                      detail={"directive_id": d["id"], "seed_host": host,
+                              "vuln_class": d.get("vuln_class"),
+                              "rejected": not in_scope_ok})
+            directives_mod.mark_consumed(apex.dir, d["id"])
+            if not in_scope_ok:
+                continue   # fail-closed: never dispatch an out-of-scope directive
+            if not any(s["host"] == host for s in apex.state["subdomains"]):
+                apex.add_subdomain(host, live=True, tech=[], tier="core")
+            sd = apex.subdomain(host)
+            suspected = sd.state.get("suspected", [])
+            vc = d.get("vuln_class")
+            if vc and not any(s.get("vuln_class") == vc for s in suspected):
+                suspected.insert(0, {"vuln_class": vc, "confidence": 1.0,
+                                     "source": "directive", "hint": d.get("hint")})
+                sd.set_suspected(suspected)
+
     max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]))
     hunts = 0
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]))
