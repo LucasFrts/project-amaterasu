@@ -7,10 +7,11 @@ export function layoutGraph(graph, mode = 'dag') {
     id: n.id, type: 'card', data: n,
     position: { x: 0, y: 0 }, width: W, height: H,
   }))
+  const EDGE_STROKE = { containment: '#334155', causal: '#7c3aed', sequence: '#0ea5e9' }
   const rfEdges = graph.edges.map((e) => ({
     id: e.id, source: e.source, target: e.target,
-    animated: e.kind === 'causal',
-    style: { stroke: e.kind === 'containment' ? '#334155' : '#7c3aed' },
+    animated: e.kind === 'causal' || e.kind === 'sequence',
+    style: { stroke: EDGE_STROKE[e.kind] || '#334155' },
   }))
 
   if (mode === 'force') {
