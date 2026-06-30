@@ -18,6 +18,8 @@ whether the vuln is exploitable RIGHT NOW.
 - Do not spray unrelated payloads. Stay strictly in scope. Read-only proof.
 - End with a fenced ```json``` array of candidates:
   `[{"vuln_class": "...", "url": "...", "poc": "...", "proof_note": "..."}]`
+  Include a short `"rationale"` string per candidate explaining WHY you believe
+  it (one sentence) — it feeds the observability map's reasoning node.
 
 ## When to ask the senior instead
 
