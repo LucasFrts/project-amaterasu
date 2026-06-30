@@ -129,7 +129,7 @@ tools:
   - name: ffuf
     category: fuzz
     engine: kali
-    invoke: "ffuf -u {target}/FUZZ -w /root/wordlists/SecLists/Discovery/Web-Content/common.txt -mc 200,301,302,401,403 -t 10 -rate 40 -ac -s"
+    invoke: "ffuf -u {target}/FUZZ -w /root/wordlists/SecLists/Discovery/Web-Content/quickhits.txt -mc 200,301,302,401,403 -t 30 -rate 60 -ac -s"
     target_arg: target
     scope_required: true
     safety: active
@@ -138,10 +138,13 @@ tools:
     when_to_use: "On a live host to brute-force hidden directories/files (admin, backups, .git, API roots) when crawling found little."
     what_for: "Unlinked content — admin panels, exposed configs, backup archives — that becomes the foothold for a finding."
     avoid_when: "Active and high-volume — confirm scope and add rate limiting on fragile/WAF'd targets; tune the wordlist to the tech stack."
-    # Stealth-gated default: -t 10 (low concurrency) + -rate 40 (cap req/s) keep it
-    # under the WAF radar on targets like airbnb; -ac auto-calibrates out false
-    # positives; -s prints matched paths only (one per line) so fingerprint can parse
-    # them. common.txt (~4700) finishes inside the 180s tool budget at this rate.
+    # Content discovery through the rotating proxy egress is latency-bound (~6-8s/req
+    # on VPNGate), so a full 4700-word brute can't finish in the 180s tool ceiling.
+    # quickhits.txt (~2.5k curated high-value paths: admin, .git, backups, API roots)
+    # front-loads the valuable hits so even a partial (exit 124) run yields them; -t 30
+    # -rate 60 push throughput without going full-blast on the WAF; -ac calibrates out
+    # false positives; -s prints matched paths only for the fingerprint parser. For an
+    # exhaustive brute use --egress direct (faster ProtonVPN tunnel).
 
   - name: arjun
     category: param

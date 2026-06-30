@@ -34,6 +34,9 @@ RUN pip3 install --no-cache-dir --break-system-packages arjun \
     done \
  && git clone --depth 1 https://github.com/initstring/cloud_enum /opt/cloud_enum \
  && pip3 install --no-cache-dir --break-system-packages dnspython requests requests-futures \
+ # The git-cloned tools ship `#!/usr/bin/env python` shebangs, but the Kali base
+ # has only python3 (no `python`) -> every one of them exits 127. Provide `python`.
+ && ln -sf /usr/bin/python3 /usr/local/bin/python \
  && ln -sf /opt/jwt_tool/jwt_tool.py   /usr/local/bin/jwt_tool \
  && ln -sf /opt/dnsreaper/main.py      /usr/local/bin/dnsreaper \
  && ln -sf /opt/LinkFinder/linkfinder.py /usr/local/bin/linkfinder \
