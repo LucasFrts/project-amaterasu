@@ -422,7 +422,15 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 if not isinstance(cand, dict):
                     continue
                 sd.add_candidate(cand)
-                elog.emit("finding", host=sub["host"], phase="hunt",
+                rid = elog.emit(
+                    "reasoning", host=sub["host"], phase="hunt",
+                    detail={
+                        "summary": cand.get("rationale") or cand.get("proof_note")
+                                   or (hres.get("raw") or "")[:200],
+                        "confidence": cand.get("confidence"),
+                        "next_action": cand.get("vuln_class"),
+                    })
+                elog.emit("finding", host=sub["host"], phase="hunt", parent=rid,
                           detail={"vuln_class": cand.get("vuln_class"), "confirmed": False})
                 if "validate" not in phases:
                     continue
@@ -431,7 +439,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                  provider=provider, model=pick("validate"),
                                  thinking=think("validate"))
                 vdata = vres["data"] if isinstance(vres["data"], dict) else {}
-                elog.emit("decision", host=sub["host"], phase="validate",
+                vdecision = elog.emit("decision", host=sub["host"], phase="validate", parent=rid,
                           detail={"action": "validate", "confirmed": vdata.get("confirmed", False)})
                 touched_out = scope_audit(cand.get("poc", "") + " " + str(vdata.get("poc", "")), gate)
                 if vdata.get("confirmed") and not touched_out:
@@ -439,7 +447,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                 "severity": vdata.get("severity", "unknown"),
                                 "poc": vdata.get("poc") or cand.get("poc"),
                                 "evidence": ""})
-                    elog.emit("finding", host=sub["host"], phase="validate",
+                    elog.emit("finding", host=sub["host"], phase="validate", parent=vdecision,
                               detail={"vuln_class": cand.get("vuln_class"), "confirmed": True,
                                       "severity": vdata.get("severity", "unknown")})
                 elif _is_impact(cand.get("vuln_class")):

@@ -169,6 +169,43 @@ def test_run_emits_finding_event_on_confirm(tmp_path):
     assert any(f["detail"].get("confirmed") for f in findings)
 
 
+def test_hunt_emits_reasoning_parenting_the_finding(tmp_path):
+    # hunt returns one candidate; a reasoning event must precede & parent the
+    # hunt finding (causal chain host -> reasoning -> finding). validate's
+    # decision then parents off that reasoning, and the confirmed finding off
+    # the decision.
+    from amaterasu.agent.telemetry import parse_events
+
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+
+    provider = FakeProvider([
+        '```json\n[{"vuln_class":"lfi","signal":"seeded","confidence":0.9,"evidence":""}]\n```',
+        '```json\n[{"vuln_class":"xss","url":"https://api.t.com/x","poc":"curl x","proof_note":"reflected in q"}]\n```',
+        '```json\n{"confirmed":true,"severity":"high","poc":"curl https://api.t.com/x"}\n```',
+        '```json\n{}\n```',
+    ])
+    seed = [{"url": "https://api.t.com/x", "param": "q", "vuln_class": "xss", "impact_tier": 0}]
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               seed_surface=seed, max_hunts=4)
+
+    recs = parse_events(apex.dir / "events.jsonl")
+    reasoning = [r for r in recs if r["type"] == "reasoning"]
+    hunt_finding = [r for r in recs if r["type"] == "finding"
+                    and r["phase"] == "hunt" and r["detail"].get("vuln_class") == "xss"][0]
+    assert reasoning, "expected a reasoning event for the candidate"
+    assert reasoning[0]["detail"]["summary"] == "reflected in q"    # falls back to proof_note
+    assert reasoning[0]["detail"]["next_action"] == "xss"
+    assert hunt_finding["parent"] == reasoning[0]["id"]             # causal link
+
+    # validate decision parents off the reasoning; confirmed finding off the decision
+    vdec = [r for r in recs if r["type"] == "decision" and r["phase"] == "validate"][0]
+    assert vdec["parent"] == reasoning[0]["id"]
+    conf = [r for r in recs if r["type"] == "finding" and r["phase"] == "validate"][0]
+    assert conf["parent"] == vdec["id"]
+
+
 def test_main_real_path_wires_event_log_into_provider(tmp_path, monkeypatch):
     from amaterasu.agent import orchestrator
 
