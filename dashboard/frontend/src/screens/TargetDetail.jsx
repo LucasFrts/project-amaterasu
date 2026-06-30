@@ -5,6 +5,7 @@ import Tabs from '../components/Tabs'
 import HostsTable from '../components/HostsTable'
 import Timeline from '../components/Timeline'
 import Findings from '../components/Findings'
+import MapView from '../components/MapView'
 
 export default function TargetDetail({ apex, onBack }) {
   const [target, setTarget] = useState(null)
@@ -27,8 +28,9 @@ export default function TargetDetail({ apex, onBack }) {
         <h2 className="text-2xl font-semibold">{target.name}</h2>
         <StatusPill status={target.status} />
       </div>
-      <Tabs tabs={['Hosts', 'Timeline', 'Findings']} active={tab} onChange={setTab} />
+      <Tabs tabs={['Hosts', 'Map', 'Timeline', 'Findings']} active={tab} onChange={setTab} />
       {tab === 'Hosts' && <HostsTable subdomains={target.subdomains || []} />}
+      {tab === 'Map' && <MapView apex={apex} />}
       {tab === 'Timeline' && <Timeline events={events} />}
       {tab === 'Findings' && <Findings subdomains={target.subdomains || []} />}
     </div>
