@@ -236,11 +236,45 @@ The senior `consult` event (§1c) gains a `cache_hit` boolean and the duplicate-
 key, so a leaking situation-cache (the `map/ssrf` double-consult) is visible on the map
 and in tests. Folds into the §1c consult event.
 
+### 6D. `tool_call` telemetry (which tools the agent actually uses)
+
+§1c's `tool_run` captures the *deterministic* recon/fingerprint tools that flow through
+`runner_fn`. But the hunt agent's real, mid-hunt tool use happens inside the DeepSeek
+`ToolExecutor` (`agent/deepseek/tools.py`) — shell/curl, MCP (burp/rag/hackerone),
+browser. Those are invisible today. Emit a `tool_call` event from `ToolExecutor.execute`
+(`detail={tool, ok, duration_ms, result_len, args_summary}`, phase/host from the
+event-log position). This is the flow-efficiency signal: which tools fire, how often, how
+long, and whether the agent is even reaching for the right tooling (under-connected
+tools = the "agent feels limited" symptom).
+
+### 6E. Durable consult dedup
+
+The consult advice cache (`ConsultLedger._cache`) is per-run in-memory. The snapchat
+double-consult (`map.snapchat.com/ssrf` at 03:51 and 03:58) was across **session
+restarts** — each process reset the cache and re-spent the (expensive) opus consult.
+Fix: persist the cache per apex (`targets/<apex>/consult-cache.json`) so a resumed/
+restarted run reuses prior advice; emit `cache_hit` on the consult event so the leak is
+visible. (Supersedes the §6C fold — the consult event + `cache_hit` + durable cache land
+together.)
+
+### §7 — Cost/flow analysis bridge + the deferred refinement effort
+
+The telemetry above (`llm_call`, `tool_call`, `loop_detected`, `phase_change`) is the
+*instrument*. The bridge task turns it into a ranked optimization backlog:
+`agent/cost_report.py` (pure) computes cost-by-phase, cost-by-host, tool-call frequency,
+loop incidents, and phase fan-out from a run's events, exposed via
+`python3 -m amaterasu.agent.cost_report <apex>`. Its written output seeds a **separate,
+deferred** brainstorm→spec→plan for the actual refinements across all four levers the
+user named — **prompt quality, model tiers, workflow/iterations, tool wiring** — done
+*after* telemetry lands so each change is measured against real cost deltas, not guessed.
+Already-evident quick-wins it will surface (e.g. `--tier all` on a 380-host program;
+under-used MCP tools) are recorded in the backlog, not coded blind here.
+
 ### Sequencing note
 
-6A + 6B are prioritized to run immediately after Slice 1 (before the capture/graph/UI
-slices) because they stop active token burn and make spend attributable. 6C folds into
-the §1c consult event.
+6A + 6B run immediately after Slice 1 (stop active token burn, make spend attributable).
+6D (tool_call), 6E (consult dedup), and §7 (analysis bridge) follow in Slice 7. The
+four-lever refinement work is explicitly deferred to its own data-driven spec.
 
 ## Out of scope (explicit)
 

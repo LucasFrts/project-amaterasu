@@ -2038,6 +2038,370 @@ git commit -m "feat(orchestrator): no-progress loop guard — cap worklist spin,
 
 ---
 
+## SLICE 7 — Tool telemetry, durable consult dedup, cost/flow analysis (added 2026-06-29)
+
+> Execution order: after Task 18, run **19 → 20 → 21**, THEN resume at Task 3.
+> **Task 5 (consult event) is SUPERSEDED by Task 20** — skip it; Task 20 emits the
+> consult event with the `cache_hit` flag and the durable cache together.
+
+### Task 19: `tool_call` telemetry in the DeepSeek ToolExecutor
+
+**Files:**
+- Modify: `agent/deepseek/tools.py` (`ToolExecutor.__init__`, `execute`)
+- Modify: `agent/deepseek/provider.py` (pass `event_log` into `ToolExecutor`)
+- Test: `agent/deepseek/tests/test_tools.py`
+
+**Interfaces:**
+- Consumes: `EventLog.emit` (Task 1).
+- Produces: `ToolExecutor(gate, *, mcp_bridge=None, allowed=None, timeout=…, shell_exec=None, event_log=None)` — emits one `tool_call` event per `execute()`, `detail={tool, ok, duration_ms, result_len, args_summary}`, host/phase from the event-log position. No-op when `event_log` is None.
+
+- [ ] **Step 1: Write the failing test**
+
+```python
+# agent/deepseek/tests/test_tools.py  (add)
+import time
+from amaterasu.agent.deepseek.tools import ToolExecutor
+from amaterasu.agent.scope_gate import ScopeGate
+
+class _RecLog:
+    def __init__(self): self.events = []; self._current_phase = "hunt"; self._current_host = "api.x"
+    def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
+        self.events.append({"type": type, "host": host, "phase": phase, "detail": detail or {}})
+        return f"e{len(self.events)-1}"
+
+def test_execute_emits_tool_call_event():
+    log = _RecLog()
+    ex = ToolExecutor(ScopeGate(["x.com"], []), shell_exec=lambda c: "output-text", event_log=log)
+    out = ex.execute("shell", {"command": "echo hi"})
+    calls = [e for e in log.events if e["type"] == "tool_call"]
+    assert len(calls) == 1
+    d = calls[0]["detail"]
+    assert d["tool"] == "shell" and d["ok"] is True
+    assert d["result_len"] == len("output-text")
+    assert calls[0]["phase"] == "hunt" and calls[0]["host"] == "api.x"
+
+def test_execute_tool_call_marks_error_not_ok():
+    log = _RecLog()
+    def boom(c): raise RuntimeError("nope")
+    ex = ToolExecutor(ScopeGate(["x.com"], []), shell_exec=boom, event_log=log)
+    ex.execute("shell", {"command": "echo hi"})   # catch-all turns it into an ERROR string
+    d = [e for e in log.events if e["type"] == "tool_call"][0]["detail"]
+    assert d["ok"] is False
+```
+
+> The repo's `ToolExecutor.execute` already wraps `_execute` in a catch-all that returns
+> an `ERROR: …` string (pre-existing resilience layer). Use that: `ok = not
+> result.startswith("ERROR:")`. Confirm the exact ctor params from the file before editing
+> (`gate` is positional; `mcp_bridge/allowed/timeout/shell_exec` are keyword).
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/deepseek/tests/test_tools.py -k tool_call -v`
+Expected: FAIL — no `tool_call` event / ctor has no `event_log`.
+
+- [ ] **Step 3: Implement**
+
+Add `event_log=None` to `ToolExecutor.__init__` (store `self._event_log = event_log`).
+Wrap `execute` so it times and emits around the existing catch-all:
+
+```python
+    def execute(self, name: str, args: dict) -> str:
+        start = time.monotonic()
+        try:
+            result = self._execute(name, args)
+        except Exception as e:  # noqa: BLE001 — deliberate catch-all resilience layer
+            result = f"ERROR: tool '{name}' failed: {type(e).__name__}: {e}"
+        if self._event_log is not None:
+            self._event_log.emit("tool_call",
+                                 host=getattr(self._event_log, "_current_host", None),
+                                 phase=getattr(self._event_log, "_current_phase", None),
+                                 detail={"tool": name,
+                                         "ok": not result.startswith("ERROR:"),
+                                         "duration_ms": int((time.monotonic() - start) * 1000),
+                                         "result_len": len(result),
+                                         "args_summary": str(args)[:120]})
+        return result
+```
+
+In `agent/deepseek/provider.py`, pass the log when constructing the executor (line ~48):
+
+```python
+        self._executor = ToolExecutor(self._gate, mcp_bridge=self._bridge,
+                                      ..., event_log=event_log)
+```
+
+(Keep the other existing kwargs unchanged; only add `event_log=event_log`.)
+
+- [ ] **Step 4: Run tests**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/deepseek/tests -v`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add agent/deepseek/tools.py agent/deepseek/provider.py agent/deepseek/tests/test_tools.py
+git commit -m "feat(telemetry): tool_call events from the DeepSeek ToolExecutor (mid-hunt tool usage)"
+```
+
+---
+
+### Task 20: Durable consult cache + `cache_hit` flag (supersedes Task 5)
+
+**Files:**
+- Modify: `agent/consult.py` (`ConsultLedger` durable load/save)
+- Modify: `agent/orchestrator.py` (`_run_consult`: cache_get before dispatch, cache_put after, emit `consult` with `cache_hit`)
+- Test: `agent/tests/test_consult.py`
+
+**Interfaces:**
+- Consumes: `EventLog.emit`; `situation_key` (existing).
+- Produces:
+  - `ConsultLedger(live_hosts, *, per_lead=…, cache_path: Path | None = None)` — when `cache_path` is given, `__init__` loads the JSON cache from it and `cache_put` writes through to it (durable across process restarts). When `None`, behaves exactly as today (in-memory only).
+  - a `consult` event in `_run_consult`: `detail={reason, advice_summary, leads, cache_hit}`.
+
+- [ ] **Step 1: Write the failing tests**
+
+```python
+# agent/tests/test_consult.py  (add)
+import json
+from amaterasu.agent.consult import ConsultLedger
+
+def test_consult_cache_persists_across_instances(tmp_path):
+    p = tmp_path / "consult-cache.json"
+    req = {"host": "map.x", "vuln_class": "ssrf", "signal": "param url= reflected"}
+    led1 = ConsultLedger(10, cache_path=p)
+    assert led1.cache_get(req) is None
+    led1.cache_put(req, {"advice": "try gopher"})
+    # a NEW ledger over the same path (simulates a session restart) sees the advice
+    led2 = ConsultLedger(10, cache_path=p)
+    assert led2.cache_get(req) == {"advice": "try gopher"}
+
+def test_consult_cache_none_path_is_in_memory_only(tmp_path):
+    req = {"host": "a.x", "vuln_class": "xss", "signal": "s"}
+    led = ConsultLedger(10)                     # no path
+    led.cache_put(req, {"advice": "x"})
+    assert ConsultLedger(10).cache_get(req) is None   # nothing persisted
+```
+
+> For the orchestrator-side `consult` event with `cache_hit`, add (or extend) a test in
+> the same module using the existing consult-flow scaffolding: drive a hunt where the
+> hunter requests a consult, assert a `consult` event is emitted with a `cache_hit`
+> boolean, and that a SECOND identical request in the same run emits `cache_hit: true`.
+> Reuse the module's existing FakeProvider consult script — do not invent a new provider.
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/tests/test_consult.py -k "persists or in_memory or cache_hit" -v`
+Expected: FAIL.
+
+- [ ] **Step 3: Implement durable cache in `ConsultLedger`**
+
+```python
+import json
+from pathlib import Path
+
+class ConsultLedger:
+    def __init__(self, live_hosts: int, *, per_lead: int = CONSULT_PER_LEAD,
+                 cache_path: Path | None = None):
+        self.remaining = consult_budget(live_hosts)
+        self._per_lead = per_lead
+        self._lead_counts: dict[str, int] = {}
+        self._cache_path = Path(cache_path) if cache_path else None
+        self._cache: dict[str, dict] = {}
+        if self._cache_path and self._cache_path.exists():
+            try:
+                self._cache = json.loads(self._cache_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                self._cache = {}   # corrupt/unreadable cache → start empty, never crash
+
+    # admit / record unchanged
+
+    def cache_get(self, req: dict):
+        return self._cache.get(situation_key(req))
+
+    def cache_put(self, req: dict, advice: dict) -> None:
+        self._cache[situation_key(req)] = advice
+        if self._cache_path:
+            try:
+                self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+                self._cache_path.write_text(json.dumps(self._cache), encoding="utf-8")
+            except OSError:
+                pass   # durability is best-effort; never block the hunt
+```
+
+- [ ] **Step 4: Wire orchestrator — durable path + cache_hit + consult event**
+
+Read `_run_consult` and the `ConsultLedger(...)` construction in `run()` first. Then:
+1. Where the ledger is built, pass `cache_path=apex.dir / "consult-cache.json"`.
+2. In `_run_consult`, before dispatching the senior, check `cached = ledger.cache_get(req)`. Emit the `consult` event with `cache_hit=bool(cached)`; if cached, reuse it instead of dispatching opus. After a real dispatch, `ledger.cache_put(req, advice)`.
+3. The `consult` event shape: `detail={"reason": req.get("reason"), "advice_summary": <≤200 chars>, "leads": [...], "cache_hit": bool(cached)}`.
+
+> Adjust local variable names to what `_run_consult` actually binds. The event shape +
+> `cache_hit` + durable cache_path are the contract.
+
+- [ ] **Step 5: Run tests**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/tests/test_consult.py -v` then `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/tests -q`
+Expected: PASS.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add agent/consult.py agent/orchestrator.py agent/tests/test_consult.py
+git commit -m "feat(consult): durable advice cache across sessions + cache_hit on consult event"
+```
+
+---
+
+### Task 21: Cost/flow analysis bridge
+
+**Files:**
+- Create: `agent/cost_report.py`
+- Test: `agent/tests/test_cost_report.py`
+
+**Interfaces:**
+- Consumes: `telemetry.parse_events` (Task 2); `llm_call` / `tool_call` / `loop_detected` / `phase_change` events.
+- Produces:
+  - `analyze_run(events) -> dict` with keys: `cost_by_phase` (sum cost_usd + token totals per phase), `cost_by_host`, `tool_frequency` (Counter of tool name → count + total duration_ms), `loop_incidents` (list of loop_detected details), `phase_fanout` (count of phase_change into each phase), `top_calls` (the N highest-cost/most-turns llm_calls).
+  - CLI `python3 -m amaterasu.agent.cost_report <apex>` printing a readable summary (a `main()` that reads `targets/<apex>/events.jsonl`).
+
+- [ ] **Step 1: Write the failing test**
+
+```python
+# agent/tests/test_cost_report.py
+from amaterasu.agent.cost_report import analyze_run
+
+EVENTS = [
+    {"type": "llm_call", "phase": "hunt", "host": "a.x", "detail": {"cost_usd": 0.02, "input_tokens": 100, "output_tokens": 50, "num_turns": 6}},
+    {"type": "llm_call", "phase": "triage", "host": "b.x", "detail": {"cost_usd": 0.01, "input_tokens": 40, "output_tokens": 10, "num_turns": 2}},
+    {"type": "tool_call", "phase": "hunt", "host": "a.x", "detail": {"tool": "shell", "ok": True, "duration_ms": 120}},
+    {"type": "tool_call", "phase": "hunt", "host": "a.x", "detail": {"tool": "shell", "ok": True, "duration_ms": 80}},
+    {"type": "loop_detected", "phase": "hunt", "host": "a.x", "detail": {"reason": "consecutive_no_progress", "consecutive": 5}},
+    {"type": "phase_change", "detail": {"new": "hunt"}},
+    {"type": "phase_change", "detail": {"new": "hunt"}},
+]
+
+def test_analyze_run_aggregates():
+    r = analyze_run(EVENTS)
+    assert round(r["cost_by_phase"]["hunt"]["cost_usd"], 4) == 0.02
+    assert r["cost_by_phase"]["hunt"]["input_tokens"] == 100
+    assert r["tool_frequency"]["shell"]["count"] == 2
+    assert r["tool_frequency"]["shell"]["duration_ms"] == 200
+    assert len(r["loop_incidents"]) == 1
+    assert r["phase_fanout"]["hunt"] == 2
+    assert r["top_calls"][0]["detail"]["cost_usd"] == 0.02
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/tests/test_cost_report.py -v`
+Expected: FAIL — module missing.
+
+- [ ] **Step 3: Implement**
+
+```python
+# agent/cost_report.py
+"""Turn a run's events.jsonl into a cost/flow optimization picture — which phases
+and hosts cost the most, which tools the agent actually used, where it looped, and
+how phases fanned out. Pure aggregation; feeds the (deferred) refinement effort."""
+from __future__ import annotations
+
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+
+def analyze_run(events: list[dict]) -> dict:
+    cost_by_phase: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0})
+    cost_by_host: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0})
+    tool_freq: dict[str, dict] = defaultdict(lambda: {"count": 0, "duration_ms": 0})
+    loop_incidents: list[dict] = []
+    phase_fanout: Counter = Counter()
+    llm_calls: list[dict] = []
+
+    for ev in events:
+        t = ev.get("type")
+        d = ev.get("detail") or {}
+        if t == "llm_call":
+            llm_calls.append(ev)
+            for bucket, key in ((cost_by_phase, ev.get("phase")), (cost_by_host, ev.get("host"))):
+                b = bucket[key or "—"]
+                b["cost_usd"] += d.get("cost_usd") or 0.0
+                b["input_tokens"] += d.get("input_tokens") or 0
+                b["output_tokens"] += d.get("output_tokens") or 0
+                b["calls"] += 1
+        elif t == "tool_call":
+            f = tool_freq[d.get("tool", "?")]
+            f["count"] += 1
+            f["duration_ms"] += d.get("duration_ms") or 0
+        elif t == "loop_detected":
+            loop_incidents.append(d)
+        elif t == "phase_change":
+            phase_fanout[d.get("new")] += 1
+
+    top_calls = sorted(llm_calls,
+                       key=lambda e: ((e.get("detail") or {}).get("cost_usd") or 0.0,
+                                      (e.get("detail") or {}).get("num_turns") or 0),
+                       reverse=True)[:10]
+    return {
+        "cost_by_phase": {k: v for k, v in cost_by_phase.items()},
+        "cost_by_host": {k: v for k, v in cost_by_host.items()},
+        "tool_frequency": {k: v for k, v in tool_freq.items()},
+        "loop_incidents": loop_incidents,
+        "phase_fanout": dict(phase_fanout),
+        "top_calls": top_calls,
+    }
+
+
+def _format(report: dict) -> str:
+    lines = ["== cost by phase =="]
+    for ph, v in sorted(report["cost_by_phase"].items(), key=lambda kv: kv[1]["cost_usd"], reverse=True):
+        lines.append(f"  {ph:14} ${v['cost_usd']:.4f}  in={v['input_tokens']} out={v['output_tokens']} calls={v['calls']}")
+    lines.append("== tool frequency ==")
+    for tool, v in sorted(report["tool_frequency"].items(), key=lambda kv: kv[1]["count"], reverse=True):
+        lines.append(f"  {tool:18} {v['count']}x  {v['duration_ms']}ms")
+    lines.append(f"== loop incidents: {len(report['loop_incidents'])} ==")
+    lines.append("== phase fanout ==")
+    for ph, c in sorted(report["phase_fanout"].items(), key=lambda kv: kv[1], reverse=True):
+        lines.append(f"  {str(ph):14} {c}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    from amaterasu.agent.config import TARGETS_DIR
+    from amaterasu.agent.telemetry import parse_events
+    argv = argv if argv is not None else sys.argv[1:]
+    if not argv:
+        print("usage: python3 -m amaterasu.agent.cost_report <apex>")
+        return 2
+    events = parse_events(Path(TARGETS_DIR) / argv[0] / "events.jsonl")
+    print(_format(analyze_run(events)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/tests/test_cost_report.py -v`
+Expected: PASS.
+
+- [ ] **Step 5: Smoke the CLI on the real snapchat run**
+
+Run: `cd /home/lucas/projects/bug-bounty && python3 -m amaterasu.agent.cost_report snapchat.com`
+Expected: a readable cost/tool/loop/fanout summary (older events lack `llm_call`, so cost is sparse — that's fine; the structure is what matters).
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add agent/cost_report.py agent/tests/test_cost_report.py
+git commit -m "feat(analysis): cost_report — per-phase/host cost, tool frequency, loops, fanout"
+```
+
+---
+
 ## Self-Review notes (coverage map)
 
 - Spec §1a (status bug) → Task 2. §1b/§1c (id/parent + new event types) → Tasks 1, 3, 4, 5.
