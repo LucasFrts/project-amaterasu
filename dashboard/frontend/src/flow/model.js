@@ -43,7 +43,7 @@ export function buildFlowModel(events, { gapClampSec = 5, pxPerSec = 8 } = {}) {
     })
   }
 
-  // Active host = host of the last heartbeat (fallback: last work event's host).
+  // Active host = host of the last heartbeat.
   let activeHost = null
   for (let i = sorted.length - 1; i >= 0; i--) {
     if (sorted[i].type === 'heartbeat' && sorted[i].host) { activeHost = sorted[i].host; break }

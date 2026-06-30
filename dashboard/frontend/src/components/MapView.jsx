@@ -37,7 +37,7 @@ export default function MapView({ apex }) {
       .filter((n) => !hidden.has(n.type))
       .map((n) => (n.type === 'host' && n.host === runtime.activeHost ? { ...n, active: true } : n))
     const ids = new Set(nodes.map((n) => n.id))
-    const edges = [...graph.edges, ...sequenceEdges(graph.nodes)]
+    const edges = [...graph.edges, ...sequenceEdges(nodes)]
       .filter((e) => ids.has(e.source) && ids.has(e.target))
     return layoutGraph({ nodes, edges }, mode)
   }, [graph, mode, hidden, runtime.activeHost])
