@@ -1,5 +1,6 @@
 import json
 import subprocess
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from amaterasu.agent import provider as prov
@@ -111,3 +112,33 @@ def test_limit_hit_emits_event(tmp_path):
     rec = json.loads(lines[0])
     assert rec["type"] == "limit_hit"
     assert "usage limit" in rec["detail"]["marker"]
+
+
+class _RecLog:
+    def __init__(self):
+        self.events = []
+        self._current_phase = "hunt"
+        self._current_host = "api.x"
+
+    def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
+        self.events.append({"type": type, "host": host, "phase": phase, "detail": detail or {}})
+        return f"e{len(self.events)-1}"
+
+
+def test_complete_emits_llm_call_with_cost_and_tokens(monkeypatch):
+    log = _RecLog()
+    prov_inst = ClaudeCodeProvider(event_log=log)
+    fake_stdout = json.dumps({"is_error": False, "result": "ok",
+                              "total_cost_usd": 0.0123, "num_turns": 4,
+                              "usage": {"input_tokens": 1500, "output_tokens": 300}})
+    monkeypatch.setattr("amaterasu.agent.provider.subprocess.run",
+                        lambda *a, **k: SimpleNamespace(stdout=fake_stdout, stderr="", returncode=0))
+    out = prov_inst.complete("hi", model="claude-opus-4-8")
+    assert out == "ok"
+    calls = [e for e in log.events if e["type"] == "llm_call"]
+    assert len(calls) == 1
+    d = calls[0]["detail"]
+    assert d["cost_usd"] == 0.0123 and d["num_turns"] == 4
+    assert d["input_tokens"] == 1500 and d["output_tokens"] == 300
+    assert d["model"] == "claude-opus-4-8"
+    assert calls[0]["phase"] == "hunt" and calls[0]["host"] == "api.x"

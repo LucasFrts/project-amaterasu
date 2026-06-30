@@ -54,6 +54,19 @@ class ClaudeCodeProvider:
         if self.event_log is not None:
             self.event_log.emit("limit_hit", detail={"marker": marker})
 
+    def _emit_llm_call(self, model: str, obj: dict) -> None:
+        if self.event_log is None:
+            return
+        usage = obj.get("usage") or {}
+        self.event_log.emit("llm_call",
+                            host=getattr(self.event_log, "_current_host", None),
+                            phase=getattr(self.event_log, "_current_phase", None),
+                            detail={"model": model,
+                                    "input_tokens": usage.get("input_tokens"),
+                                    "output_tokens": usage.get("output_tokens"),
+                                    "cost_usd": obj.get("total_cost_usd"),
+                                    "num_turns": obj.get("num_turns")})
+
     def complete(self, prompt: str, *, model: str = "claude-sonnet-4-6",
                  max_turns: int = 40, timeout: int = 600, tools_on: bool = False,
                  thinking=None) -> str:   # claude has no thinking flag — ignored
@@ -91,6 +104,7 @@ class ClaudeCodeProvider:
         if marker:
             self._emit_limit(marker)
             return ""
+        self._emit_llm_call(model, obj)
         return result
 
 
