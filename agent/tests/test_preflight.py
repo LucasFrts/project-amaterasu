@@ -12,7 +12,15 @@ def test_off_skips_probe_and_runs_without_burp():
 
 
 def test_auto_up_uses_burp(monkeypatch):
-    monkeypatch.setenv("BURP_MCP_JAR", "/x/burp-mcp.jar")
+    monkeypatch.setenv("BURP_MCP_PROXY_JAR", "/x/burp-mcp.jar")
+    out = preflight(burp_mode="auto", burp_url="http://x:9876", interactive=False,
+                    probe=lambda u, timeout=1.0: True)
+    assert out == {"burp": "on"}
+
+
+def test_auto_up_legacy_jar_var_still_works(monkeypatch):
+    monkeypatch.delenv("BURP_MCP_PROXY_JAR", raising=False)
+    monkeypatch.setenv("BURP_MCP_JAR", "/x/burp-mcp.jar")   # legacy name fallback
     out = preflight(burp_mode="auto", burp_url="http://x:9876", interactive=False,
                     probe=lambda u, timeout=1.0: True)
     assert out == {"burp": "on"}
@@ -49,13 +57,14 @@ from amaterasu.agent.preflight import burp_ready, burp_status
 
 
 def test_burp_ready_needs_reachable_and_jar(monkeypatch):
-    monkeypatch.setenv("BURP_MCP_JAR", "/x/burp-mcp.jar")
+    monkeypatch.delenv("BURP_MCP_JAR", raising=False)
+    monkeypatch.setenv("BURP_MCP_PROXY_JAR", "/x/burp-mcp.jar")
     assert burp_ready("http://localhost:9876", probe=lambda u, timeout=1.0: True) is True
     # reachable but no jar -> not ready
-    monkeypatch.delenv("BURP_MCP_JAR", raising=False)
+    monkeypatch.delenv("BURP_MCP_PROXY_JAR", raising=False)
     assert burp_ready("http://localhost:9876", probe=lambda u, timeout=1.0: True) is False
     # jar set but unreachable -> not ready
-    monkeypatch.setenv("BURP_MCP_JAR", "/x/burp-mcp.jar")
+    monkeypatch.setenv("BURP_MCP_PROXY_JAR", "/x/burp-mcp.jar")
     assert burp_ready("http://localhost:9876", probe=lambda u, timeout=1.0: False) is False
 
 
@@ -68,14 +77,15 @@ def test_burp_status_three_cases():
 
 def test_preflight_require_no_jar_message(monkeypatch):
     monkeypatch.delenv("BURP_MCP_JAR", raising=False)
+    monkeypatch.delenv("BURP_MCP_PROXY_JAR", raising=False)
     with pytest.raises(PreflightAbort) as e:
         preflight(burp_mode="require", burp_url="http://x:9876",
                   interactive=False, probe=lambda u: True)
-    assert "BURP_MCP_JAR" in str(e.value)            # cause-specific: jar not set
+    assert "BURP_MCP_PROXY_JAR" in str(e.value)       # cause-specific: jar not set
 
 
 def test_preflight_require_unreachable_message(monkeypatch):
-    monkeypatch.setenv("BURP_MCP_JAR", "/x/burp.jar")
+    monkeypatch.setenv("BURP_MCP_PROXY_JAR", "/x/burp.jar")
     with pytest.raises(PreflightAbort) as e:
         preflight(burp_mode="require", burp_url="http://x:9876",
                   interactive=False, probe=lambda u: False)

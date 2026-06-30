@@ -6,8 +6,14 @@ import socket
 from urllib.parse import urlparse
 
 _SETUP_HINT = ("Setup: in Burp, install the 'MCP Server' extension (BApp Store) "
-               "and enable it; set BURP_MCP_URL / BURP_MCP_JAR. See "
+               "and enable it; set BURP_MCP_URL / BURP_MCP_PROXY_JAR. See "
                "amaterasu/agent/AGENT.md.")
+
+
+def _jar_set() -> bool:
+    """Burp bridge jar configured. The MCP registry + .env use BURP_MCP_PROXY_JAR;
+    accept the legacy BURP_MCP_JAR name as a fallback."""
+    return bool(os.environ.get("BURP_MCP_PROXY_JAR") or os.environ.get("BURP_MCP_JAR"))
 
 
 class PreflightAbort(Exception):
@@ -28,8 +34,8 @@ def probe_burp(url: str, timeout: float = 1.0) -> bool:
 
 def burp_ready(url: str, *, probe=probe_burp) -> bool:
     """Burp MCP usable only if the SSE endpoint is reachable AND the bridge jar
-    is configured (the `java -jar ${BURP_MCP_JAR}` server cannot start without it)."""
-    return bool(os.environ.get("BURP_MCP_JAR")) and probe(url)
+    is configured (the `java -jar ${BURP_MCP_PROXY_JAR}` server cannot start without it)."""
+    return _jar_set() and probe(url)
 
 
 def burp_status(jar_set: bool, endpoint_up: bool) -> str:
@@ -47,12 +53,12 @@ def preflight(*, burp_mode: str, burp_url: str, interactive: bool,
     if burp_mode == "off":
         return {"burp": "off"}
 
-    status = burp_status(bool(os.environ.get("BURP_MCP_JAR")), probe(burp_url))
+    status = burp_status(_jar_set(), probe(burp_url))
     if status == "ok":
         return {"burp": "on"}
 
-    cause = ("Burp MCP jar not configured: set BURP_MCP_JAR (the "
-             "`java -jar ${BURP_MCP_JAR}` bridge cannot start without it)."
+    cause = ("Burp MCP jar not configured: set BURP_MCP_PROXY_JAR (the "
+             "`java -jar ${BURP_MCP_PROXY_JAR}` bridge cannot start without it)."
              if status == "no_jar"
              else f"Burp MCP endpoint unreachable at {burp_url}.")
 

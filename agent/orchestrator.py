@@ -800,6 +800,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    # Load repo-root .env into os.environ up front so the preflight (Burp jar/URL)
+    # and egress checks below see BURP_MCP_PROXY_JAR / BURP_MCP_URL etc. — these run
+    # before any provider is built, which is where .env was previously first loaded.
+    from amaterasu.agent.config import load_env
+    load_env()
     os.environ["AMATERASU_EGRESS"] = args.egress   # agent-dispatched tools inherit the run's tier
 
     in_scope = _read_scope(args.scope)
