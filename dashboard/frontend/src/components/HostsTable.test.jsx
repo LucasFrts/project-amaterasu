@@ -13,4 +13,10 @@ describe('HostsTable', () => {
     expect(screen.getByText('b.t.com')).toBeInTheDocument()
     expect(screen.getByText('nginx')).toBeInTheDocument()
   })
+
+  it('renders per-host status pill and real phase', () => {
+    render(<HostsTable subdomains={[{ host: 'a.x', tier: 'core', tech: [], phase: 'hunt', status: 'running' }]} />)
+    expect(screen.getByText('hunt')).toBeInTheDocument()
+    expect(screen.getByTestId('status-pill')).toBeInTheDocument()
+  })
 })
