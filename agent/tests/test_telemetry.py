@@ -137,3 +137,19 @@ def test_emit_does_not_raise_on_oserror(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "telemetry: failed to write event" in captured.out
     assert "continuing" in captured.out
+
+
+def test_emit_assigns_monotonic_ids_and_returns_them(tmp_path):
+    log = EventLog(tmp_path)
+    id0 = log.emit("session_start")
+    id1 = log.emit("phase_change", phase="recon", parent=id0)
+    assert (id0, id1) == ("e0", "e1")
+    recs = [json.loads(l) for l in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert recs[0]["id"] == "e0" and recs[0]["parent"] is None
+    assert recs[1]["id"] == "e1" and recs[1]["parent"] == "e0"
+
+
+def test_emit_id_resumes_from_existing_file(tmp_path):
+    EventLog(tmp_path).emit("session_start")          # writes e0
+    resumed = EventLog(tmp_path)                       # new log over same file
+    assert resumed.emit("heartbeat") == "e1"           # continues, not e0

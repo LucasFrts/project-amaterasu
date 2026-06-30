@@ -25,13 +25,21 @@ class EventLog:
         self._stop = threading.Event()
         self._current_phase: str | None = None
         self._current_host: str | None = None
+        self._seq = 0
+        if self.path.exists():
+            self._seq = sum(
+                1 for l in self.path.read_text(encoding="utf-8").splitlines() if l.strip()
+            )
 
     def emit(self, type: str, *, host: str | None = None,
-              phase: str | None = None, detail: dict | None = None) -> None:
-        rec = {"ts": _now(), "host": host, "phase": phase, "type": type,
-               "detail": detail or {}}
-        line = json.dumps(rec) + "\n"
+              phase: str | None = None, detail: dict | None = None,
+              parent: str | None = None) -> str:
         with self._lock:
+            eid = f"e{self._seq}"
+            self._seq += 1
+            rec = {"id": eid, "parent": parent, "ts": _now(), "host": host,
+                   "phase": phase, "type": type, "detail": detail or {}}
+            line = json.dumps(rec) + "\n"
             try:
                 with self.path.open("a", encoding="utf-8") as f:
                     f.write(line)
@@ -39,6 +47,7 @@ class EventLog:
                 # Telemetry must never be a single point of failure for the hunt
                 # pipeline. Log the error to stdout and continue.
                 print(f"telemetry: failed to write event ({exc}) — continuing")
+            return eid
 
     def note_position(self, *, phase: str | None = None,
                         host: str | None = None) -> None:
