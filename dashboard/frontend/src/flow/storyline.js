@@ -25,6 +25,38 @@ export function buildStoryline(events) {
     if (e.host && !seenHost.has(e.host)) { seenHost.add(e.host); hostOrder.push(e.host) }
   }
 
+  // ---- Host hierarchy (apex domains vs their subdomains) ----
+  // A host's parent is the longest other host that is a dot-boundary suffix of it;
+  // hosts with no such parent are roots. This lets a subdomain hang off its parent
+  // domain's recon card instead of sitting as a sibling in a flat chain.
+  const parentOf = (h) => {
+    let best = null
+    for (const o of hostOrder) {
+      if (o !== h && h.endsWith('.' + o) && (!best || o.length > best.length)) best = o
+    }
+    return best
+  }
+  const parent = new Map(hostOrder.map((h) => [h, parentOf(h)]))
+  const depthCache = new Map()
+  const depthOf = (h) => {
+    if (depthCache.has(h)) return depthCache.get(h)
+    const p = parent.get(h)
+    const d = p ? depthOf(p) + 1 : 0
+    depthCache.set(h, d)
+    return d
+  }
+  const children = new Map(hostOrder.map((h) => [h, []]))
+  const roots = []
+  for (const h of hostOrder) {
+    const p = parent.get(h)
+    if (p && children.has(p)) children.get(p).push(h)
+    else roots.push(h)
+  }
+  // DFS so each root is immediately followed by its descendants (discovery order).
+  const ordered = []
+  const visit = (h) => { ordered.push(h); for (const c of children.get(h)) visit(c) }
+  roots.forEach(visit)
+
   // ---- Spine (global / host-less) ----
   const spine = []
   spine.push({ id: 's:recon', type: 'recon', host: null, phase: 'recon',
@@ -32,8 +64,8 @@ export function buildStoryline(events) {
   spine.push({ id: 's:domains', type: 'domains', host: null, phase: 'recon',
     label: `${hostOrder.length} domínios listados`, actions: 0, subEvents: [], detail: { hosts: hostOrder } })
 
-  // ---- Lanes (per host) ----
-  const lanes = hostOrder.map((host) => ({ host, cards: [] }))
+  // ---- Lanes (per host, depth-tagged, parent-before-child order) ----
+  const lanes = ordered.map((host) => ({ host, depth: depthOf(host), cards: [] }))
   const laneByHost = new Map(lanes.map((l) => [l.host, l]))
 
   for (const host of hostOrder) {
@@ -70,17 +102,30 @@ export function buildStoryline(events) {
   for (let i = 1; i < spine.length; i++) {
     edges.push({ id: `${spine[i - 1].id}~>${spine[i].id}`, source: spine[i - 1].id, target: spine[i].id, kind: 'sequence' })
   }
-  // Cascade the lane heads in discovery order: only the FIRST domain forks off the
-  // Domains card; each subsequent domain chains off the previous domain's head. This
-  // keeps the timeline a single clean spine instead of a 17-line fan from one node.
+  // Root domains cascade off the Domains card (single clean spine); each subdomain
+  // branches from its parent domain's recon card, so the tree reads
+  //   Domains -> domain -> Recon -> sub.domain -> Fingerprint.
   const domainsId = 's:domains'
-  let prevHead = domainsId
+  const anchorOf = (host) => {
+    const lane = laneByHost.get(host)
+    if (!lane || !lane.cards.length) return null
+    const recon = lane.cards.find((c) => c.type === 'phase' && c.phase === 'recon')
+    const anyPhase = lane.cards.find((c) => c.type === 'phase')
+    return (recon || anyPhase || lane.cards[0]).id
+  }
+  let prevRoot = domainsId
   for (const lane of lanes) {
     if (!lane.cards.length) continue
     const head = lane.cards[0]
-    const kind = prevHead === domainsId ? 'fork' : 'sequence'
-    edges.push({ id: `${prevHead}~>${head.id}`, source: prevHead, target: head.id, kind })
-    prevHead = head.id
+    const p = parent.get(lane.host)
+    if (p && laneByHost.has(p)) {
+      const src = anchorOf(p)
+      edges.push({ id: `${src}->${head.id}`, source: src, target: head.id, kind: 'fork' })
+    } else {
+      const kind = prevRoot === domainsId ? 'fork' : 'sequence'
+      edges.push({ id: `${prevRoot}~>${head.id}`, source: prevRoot, target: head.id, kind })
+      prevRoot = head.id
+    }
     for (let i = 1; i < lane.cards.length; i++) {
       edges.push({ id: `${lane.cards[i - 1].id}~>${lane.cards[i].id}`, source: lane.cards[i - 1].id, target: lane.cards[i].id, kind: 'sequence' })
     }

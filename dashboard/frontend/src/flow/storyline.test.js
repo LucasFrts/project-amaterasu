@@ -65,6 +65,32 @@ describe('buildStoryline', () => {
     ]))
   })
 
+  it('nests a subdomain under its parent domain recon (not as a flat sibling)', () => {
+    const NEST = [
+      { id: 'n0', ts: T(0), host: null, phase: 'recon', type: 'phase_change', detail: {} },
+      { id: 'n1', ts: T(1), host: 'shop.io', phase: 'recon', type: 'tool_run', detail: { tool: 'subfinder' } },
+      { id: 'n2', ts: T(2), host: 'api.shop.io', phase: 'fingerprint', type: 'phase_change', detail: {} },
+      { id: 'n3', ts: T(3), host: 'api.shop.io', phase: 'fingerprint', type: 'tool_run', detail: { tool: 'httpx' } },
+    ]
+    const s = buildStoryline(NEST)
+    // lanes are parent-before-child; the subdomain lane is depth 1
+    expect(s.lanes.map((l) => l.host)).toEqual(['shop.io', 'api.shop.io'])
+    const subLane = s.lanes.find((l) => l.host === 'api.shop.io')
+    expect(subLane.depth).toBe(1)
+    const subHead = subLane.cards[0].id
+    const reconCard = s.lanes[0].cards.find((c) => c.type === 'phase' && c.phase === 'recon')
+
+    // subdomain branches from the parent's recon card — not from the Domains card
+    expect(s.edges).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: reconCard.id, target: subHead, kind: 'fork' }),
+    ]))
+    expect(s.edges.some((e) => e.source === 's:domains' && e.target === subHead)).toBe(false)
+    // the root domain still forks off Domains
+    expect(s.edges).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: 's:domains', target: s.lanes[0].cards[0].id, kind: 'fork' }),
+    ]))
+  })
+
   it('returns empty structure for no events', () => {
     expect(buildStoryline([])).toEqual({ spine: [], lanes: [], edges: [] })
   })

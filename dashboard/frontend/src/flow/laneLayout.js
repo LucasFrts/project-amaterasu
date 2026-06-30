@@ -12,10 +12,13 @@ export function layoutStoryline(storyline, { colW = 260, laneH = 120 } = {}) {
     nodes.push(mkNode(card, i * colW, 0))
   })
 
-  const spineCols = spine.length            // lane cards begin in this column
+  // lane cards begin in this column; subdomains indent right by their depth so the
+  // hierarchy reads as a tree (root domain -> recon -> subdomain -> fingerprint).
+  const spineCols = spine.length
   lanes.forEach((lane, li) => {
+    const base = spineCols + (lane.depth || 0)
     lane.cards.forEach((card, ci) => {
-      nodes.push(mkNode(card, (spineCols + ci) * colW, (li + 1) * laneH))
+      nodes.push(mkNode(card, (base + ci) * colW, (li + 1) * laneH))
     })
   })
 

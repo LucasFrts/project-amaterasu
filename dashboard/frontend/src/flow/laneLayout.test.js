@@ -36,4 +36,16 @@ describe('layoutStoryline', () => {
       expect(typeof n.position.x).toBe('number')
     }
   })
+
+  it('indents a subdomain lane right of its parent by depth', () => {
+    const NEST = [
+      { id: 'n1', ts: T(1), host: 'shop.io', phase: 'recon', type: 'tool_run', detail: { tool: 'subfinder' } },
+      { id: 'n2', ts: T(2), host: 'api.shop.io', phase: 'fingerprint', type: 'tool_run', detail: { tool: 'httpx' } },
+    ]
+    const out = layoutStoryline(buildStoryline(NEST), { colW: 260 })
+    const rootHead = out.nodes.find((n) => n.id === 'h:shop.io')
+    const subHead = out.nodes.find((n) => n.id === 'h:api.shop.io')
+    // subdomain head sits one column right of the root head (depth 1)
+    expect(subHead.position.x).toBe(rootHead.position.x + 260)
+  })
 })
