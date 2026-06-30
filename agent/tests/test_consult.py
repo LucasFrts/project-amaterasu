@@ -54,3 +54,40 @@ def test_ledger_cache_roundtrip():
     assert led.cache_get(_req()) is None
     led.cache_put(_req(), {"assessment": "real"})
     assert led.cache_get(_req())["assessment"] == "real"
+
+
+# ---------------------------------------------------------------------------
+# Task 5: consult events from the senior layer (end-to-end through run())
+# ---------------------------------------------------------------------------
+
+def test_consult_emits_consult_event(tmp_path):
+    from amaterasu.agent.orchestrator import run
+    from amaterasu.agent.provider import FakeProvider
+    from amaterasu.agent.telemetry import parse_events
+
+    class _Res:
+        def __init__(self, out): self.stdout = out
+
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+
+    provider = FakeProvider([
+        # hunt -> a consult request (admissible: whitelisted reason + signal + tried)
+        '```json\n{"reason":"blocked","host":"api.t.com","vuln_class":"ssrf",'
+        '"signal":"500 on payload","tried":["curl x"],"question":"how bypass?"}\n```',
+        # senior -> advice
+        '```json\n{"assessment":"try a DNS rebinding bypass","next_step":"use collaborator"}\n```',
+        # continued hunt with advice -> no candidates
+        '```json\n[]\n```',
+    ])
+    seed = [{"url": "https://api.t.com/x", "param": "u", "vuln_class": "ssrf", "impact_tier": 1}]
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               seed_surface=seed, max_hunts=4, phases=["recon", "hunt"])
+
+    recs = parse_events(apex.dir / "events.jsonl")
+    consult = [r for r in recs if r["type"] == "consult"]
+    assert consult, "expected a consult event"
+    assert consult[0]["detail"]["reason"] == "blocked"
+    assert "advice_summary" in consult[0]["detail"]
+    assert consult[0]["host"] == "api.t.com"

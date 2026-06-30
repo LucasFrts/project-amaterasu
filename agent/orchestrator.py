@@ -104,7 +104,15 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
                      model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                      vuln_class=item.get("vuln_class"),
                      thinking=think("hunt", case=item.get("case"), seed=item.get("seed")))
-    return hres["data"] if isinstance(hres["data"], list) else []
+    cont = hres["data"] if isinstance(hres["data"], list) else []
+    elog.emit("consult", host=sub["host"], phase="senior",
+              detail={
+                  "reason": req.get("reason"),
+                  "advice_summary": (str(advice.get("assessment") or advice.get("next_step")
+                                         or advice or ""))[:200] if isinstance(advice, dict) else "",
+                  "leads": [c.get("vuln_class") for c in cont if isinstance(c, dict)],
+              })
+    return cont
 
 
 def _url_host(url: str) -> str:
