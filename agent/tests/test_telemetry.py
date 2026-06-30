@@ -3,6 +3,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
 
 from amaterasu.agent.telemetry import EventLog, compute_health
@@ -153,3 +154,58 @@ def test_emit_id_resumes_from_existing_file(tmp_path):
     EventLog(tmp_path).emit("session_start")          # writes e0
     resumed = EventLog(tmp_path)                       # new log over same file
     assert resumed.emit("heartbeat") == "e1"           # continues, not e0
+
+
+def test_emit_no_id_collision_after_write_failure(tmp_path, capsys):
+    """Verify that failed writes don't create id collisions when a new process starts.
+
+    Scenario:
+    1. Process 1 emits e0 successfully (on disk)
+    2. Process 1 emits e1 but the write fails (make the file a directory)
+    3. Process 1 emits again - should get e1 again (no increment after failure)
+    4. Process 2 opens the same file and emits - should get e1 (disk has 1 line)
+    5. Process 2's write of e1 should succeed
+
+    The guarantee: no two distinct event objects share the same id on disk.
+    """
+    # Process 1: Emit e0 successfully
+    log1 = EventLog(tmp_path)
+    eid0 = log1.emit("session_start")
+    assert eid0 == "e0"
+    original_content = (tmp_path / "events.jsonl").read_text()
+    assert original_content.count("\n") == 1
+
+    # Process 1: Make the path a directory so the next write fails
+    # This simulates an OSError during emit
+    (tmp_path / "events.jsonl").unlink()
+    (tmp_path / "events.jsonl").mkdir()
+
+    # Attempt to emit e1 - should catch OSError and return an id anyway
+    eid1_failed = log1.emit("test_event_1")
+    assert eid1_failed == "e1"  # returned even though write failed
+    capsys.readouterr()  # clear the warning message
+
+    # Restore the file (restore original e0 content)
+    (tmp_path / "events.jsonl").rmdir()
+    (tmp_path / "events.jsonl").write_text(original_content)
+
+    # Process 1: Try to emit again in same session - should get e1 again
+    # (because _seq was not incremented on the failed write)
+    eid1_retry = log1.emit("test_event_2")
+    assert eid1_retry == "e1", "Same id should be reused after write failure"
+    # This one succeeds
+    assert (tmp_path / "events.jsonl").read_text().count("\n") == 2
+
+    # Process 2: Open a new EventLog over the same file
+    log2 = EventLog(tmp_path)
+    # log2 should have seeded _seq from the 2 lines now on disk
+    eid2 = log2.emit("new_process_event")
+    assert eid2 == "e2"
+    # Verify it wrote successfully
+    assert (tmp_path / "events.jsonl").read_text().count("\n") == 3
+
+    # Verify all ids on disk are unique
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    ids = [json.loads(l)["id"] for l in lines]
+    assert ids == ["e0", "e1", "e2"], f"Expected monotonic ids, got {ids}"
+    assert len(set(ids)) == len(ids), "All ids should be unique"

@@ -36,13 +36,13 @@ class EventLog:
               parent: str | None = None) -> str:
         with self._lock:
             eid = f"e{self._seq}"
-            self._seq += 1
             rec = {"id": eid, "parent": parent, "ts": _now(), "host": host,
                    "phase": phase, "type": type, "detail": detail or {}}
             line = json.dumps(rec) + "\n"
             try:
                 with self.path.open("a", encoding="utf-8") as f:
                     f.write(line)
+                self._seq += 1
             except OSError as exc:
                 # Telemetry must never be a single point of failure for the hunt
                 # pipeline. Log the error to stdout and continue.
