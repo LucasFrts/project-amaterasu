@@ -1,0 +1,51 @@
+from amaterasu.agent import pivots
+
+
+def _wl(seeds=(), tested=(), scope=("t.example.com",)):
+    return pivots.Worklist(
+        list(seeds),
+        is_tested=lambda k: k in set(tested),
+        in_scope=lambda h: h in set(scope))
+
+
+def test_pop_order_impact_before_low_value():
+    lo = pivots.make_lead(url="https://t.example.com/a", host="t.example.com",
+                          vuln_class="open-redirect", case="ranked")
+    hi = pivots.make_lead(url="https://t.example.com/b", host="t.example.com",
+                          vuln_class="rce", case="ranked")
+    wl = _wl([lo, hi])
+    assert wl.pop().vuln_class == "rce"
+    assert wl.pop().vuln_class == "open-redirect"
+    assert wl.pop() is None
+
+
+def test_push_rejects_over_depth_cap():
+    wl = _wl()
+    deep = pivots.make_lead(url="https://t.example.com/x", host="t.example.com",
+                            vuln_class="xss", case="pivot",
+                            depth=pivots.config.PIVOT_DEPTH_CAP + 1)
+    assert wl.push(deep) is False
+    assert len(wl) == 0
+
+
+def test_push_rejects_out_of_scope():
+    wl = _wl()
+    bad = pivots.make_lead(url="https://evil.org/x", host="evil.org",
+                           vuln_class="xss", case="pivot")
+    assert wl.push(bad) is False
+
+
+def test_push_rejects_already_tested_or_queued():
+    seed = pivots.make_lead(url="https://t.example.com/x", host="t.example.com",
+                            param="q", vuln_class="xss", case="pivot")
+    wl = _wl(tested=[seed_key := f"https://t.example.com/x|q|xss"])
+    assert wl.push(seed) is False               # already tested
+    wl2 = _wl()
+    assert wl2.push(seed) is True               # first time
+    assert wl2.push(seed) is False              # already queued
+
+
+def test_key_format_matches_orchestrator():
+    lead = pivots.make_lead(url="https://t.example.com/x", host="t.example.com",
+                            param="q", vuln_class="xss")
+    assert _wl().key(lead) == "https://t.example.com/x|q|xss"
