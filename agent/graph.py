@@ -48,6 +48,7 @@ def build_graph(events: list[dict], *, apex: str) -> dict:
             continue
         nodes.append({"id": eid, "type": ev.get("type", "event"),
                       "host": ev.get("host"), "label": _label(ev),
+                      "ts": ev.get("ts"), "phase": ev.get("phase"),
                       "data": ev.get("detail") or {}})
         seen_ids.add(eid)
 

@@ -31,3 +31,12 @@ def test_build_graph_tolerates_dangling_parent():
                       "phase": "hunt", "type": "finding", "detail": {}}], apex="x")
     # dangling parent must not create a causal edge to a non-existent node
     assert all(e["kind"] != "causal" for e in g["edges"])
+
+
+def test_event_nodes_carry_ts_and_phase():
+    g = build_graph(EVENTS, apex="x")
+    by_id = {n["id"]: n for n in g["nodes"]}
+    assert by_id["e3"]["ts"] == "t3"
+    assert by_id["e3"]["phase"] == "fingerprint"
+    # structural nodes don't need ts but must not crash
+    assert by_id["host:api.x"].get("ts") is None
