@@ -6,6 +6,8 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+from amaterasu.agent.config import PROBE_MEMORY_CAP
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -29,7 +31,8 @@ class Subdomain:
                           "fingerprint": {}, "suspected": [],
                           "tested": [], "candidates": [], "confirmed": []}
             self.save()
-        for k, default in (("fingerprint", {}), ("suspected", [])):
+        for k, default in (("fingerprint", {}), ("suspected", []),
+                           ("hypotheses", []), ("probe_memory", [])):
             self.state.setdefault(k, default)
 
     def save(self) -> None:
@@ -63,6 +66,21 @@ class Subdomain:
 
     def add_candidate(self, cand: dict) -> None:
         self.state["candidates"].append(cand)
+        self.save()
+
+    def add_hypothesis(self, cand: dict, gate_result: dict) -> None:
+        """Record a candidate the evidence gate demoted. Logged for observability;
+        never validated or reported."""
+        self.state["hypotheses"].append({**cand, "_gate": gate_result})
+        self.save()
+
+    def add_probe_memory(self, entry: dict) -> None:
+        """Append a compact probe record, ring-capped so the per-host body the hunt
+        consumes stays small."""
+        mem = self.state["probe_memory"]
+        mem.append(entry)
+        if len(mem) > PROBE_MEMORY_CAP:
+            del mem[:len(mem) - PROBE_MEMORY_CAP]
         self.save()
 
     def confirm(self, finding: dict) -> None:
