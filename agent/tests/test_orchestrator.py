@@ -242,6 +242,32 @@ def test_out_of_scope_directive_is_rejected(tmp_path):
     assert directives.pending(apex.dir) == []                      # consumed, not left pending
 
 
+def test_is_first_run_true_when_nothing_fingerprinted(tmp_path):
+    from amaterasu.agent.orchestrator import _is_first_run
+    assert _is_first_run(tmp_path / "missing") is True
+    apex = tmp_path / "acme.com"; (apex / "h.acme.com").mkdir(parents=True)
+    (apex / "h.acme.com" / "state.json").write_text(json.dumps({"host": "h.acme.com", "fingerprint": {}}))
+    assert _is_first_run(apex) is True                      # empty fingerprint = not mapped
+    (apex / "h.acme.com" / "state.json").write_text(json.dumps({"host": "h.acme.com", "fingerprint": {"server": {}}}))
+    assert _is_first_run(apex) is False                     # has a real fingerprint
+
+
+def test_main_refuses_wide_tier_on_first_run(tmp_path):
+    from amaterasu.agent.orchestrator import main
+    scope = tmp_path / "scope.txt"; scope.write_text("acme.com\n")
+    rc = main(["acme.com", "--scope", str(scope), "--tier", "all", "--mock",
+               "--out-dir", str(tmp_path / "t")])
+    assert rc == 2                                          # refused before running
+
+
+def test_main_allows_wide_tier_with_override(tmp_path):
+    from amaterasu.agent.orchestrator import main
+    scope = tmp_path / "scope.txt"; scope.write_text("acme.com\n")
+    rc = main(["acme.com", "--scope", str(scope), "--tier", "all", "--mock",
+               "--allow-wide-first-run", "--out-dir", str(tmp_path / "t")])
+    assert rc == 0                                          # override → proceeds (mock)
+
+
 def test_main_real_path_wires_event_log_into_provider(tmp_path, monkeypatch):
     from amaterasu.agent import orchestrator
 

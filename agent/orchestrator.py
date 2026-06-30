@@ -170,6 +170,23 @@ def _instrument_runner(runner_fn, elog, evidence_dir: Path):
     return wrapped
 
 
+def _is_first_run(apex_dir: Path) -> bool:
+    """First run = the engagement has not fingerprinted anything yet. Used to
+    fail-closed against an expensive `--tier all` on a fresh wide-scope program."""
+    apex_dir = Path(apex_dir)
+    if not apex_dir.exists():
+        return True
+    for child in apex_dir.iterdir():
+        sp = child / "state.json"
+        if child.is_dir() and sp.exists():
+            try:
+                if json.loads(sp.read_text(encoding="utf-8")).get("fingerprint"):
+                    return False
+            except (json.JSONDecodeError, OSError):
+                continue
+    return True
+
+
 def resolve_apex_dir(apex_host: str, base: Path = TARGETS_DIR) -> str:
     """Map `apex_host` onto an existing target dir name, or pass it through
     if it's a genuinely new apex. Prevents the orchestrator from silently
@@ -629,6 +646,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         "re-run with --tier internal (or all) to map the rest.")
     p.add_argument("--fingerprint-workers", type=int, default=8,
                    help="max concurrent hosts during the fingerprint phase (default: 8)")
+    p.add_argument("--allow-wide-first-run", action="store_true",
+                   help="permit --tier internal/all on a not-yet-fingerprinted program "
+                        "(default: refuse — core first, widen later, to avoid a huge "
+                        "first-pass token spend).")
     p.add_argument("--egress", default="proxy", choices=["proxy", "direct", "off"],
                    help="egress tier for the deterministic recon/fingerprint tools "
                         "(default: proxy = VPNGate rotation — bring the pool up first with "
@@ -647,6 +668,19 @@ def main(argv: list[str] | None = None) -> int:
     in_scope = _read_scope(args.scope)
     context_text = _read_context(args.scope)
     phases = args.phases.split(",") if args.phases else None
+    out_base = Path(args.out_dir) if args.out_dir else TARGETS_DIR
+
+    # Fail-closed first-run guard: refuse an explicit --tier internal/all on a
+    # program that has not fingerprinted anything yet (core first, widen later —
+    # avoids a huge first-pass token spend). Runs before any provider/container
+    # setup so a refused run is cheap. --tier core and resumed runs are unaffected.
+    if args.tier in ("internal", "all") and not args.allow_wide_first_run:
+        apex_host = resolve_apex_dir(args.apex, out_base)
+        if _is_first_run(out_base / apex_host):
+            print(f"orchestrator: refusing --tier {args.tier} on a first run of "
+                  f"{args.apex} (nothing fingerprinted yet). Run --tier core first, "
+                  f"then widen — or pass --allow-wide-first-run to override.")
+            return 2
 
     if args.mock:
         from amaterasu.agent.provider import FakeProvider
@@ -693,7 +727,6 @@ def main(argv: list[str] | None = None) -> int:
         query_fn = lambda text: rag_query(text, embedder=emb, store=store)
 
     eff_egress = "off" if args.mock else args.egress
-    out_base = Path(args.out_dir) if args.out_dir else TARGETS_DIR
     try:
         apex = run(args.apex, in_scope=in_scope, base=out_base, provider=provider,
                    runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
