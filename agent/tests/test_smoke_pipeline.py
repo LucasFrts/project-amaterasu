@@ -170,3 +170,71 @@ def test_probe_memory_empty_no_block():
     from amaterasu.agent import orchestrator as orch
     body = orch._hunt_body({"url": "https://h/x", "vuln_class": "ssrf"}, [], probe_memory=[])
     assert "ALREADY PROBED" not in body
+
+
+# ---------------------------------------------------------------------------
+# Critical #1 regression: forced-consult re-hunt evidence gate
+# ---------------------------------------------------------------------------
+
+def test_forced_consult_rehunt_evidence_less_rc_not_confirmed(tmp_path):
+    """Evidence-less candidate returned by a forced-consult re-hunt must be gated
+    to hypothesis — NOT promoted to confirmed.
+
+    Pipeline sequence:
+      1. hunt  -> rce WITH request+response   -> gate passes -> add_candidate
+      2. validate -> {"confirmed": false}     -> rejected -> forced consult triggers
+      3. senior -> advice dict                -> cached
+      4. re-hunt (after senior advice) -> rce WITHOUT request/response
+      5. validate for rc -> {"confirmed": true} -> would confirm if gate absent
+
+    Before fix: step-4 rc bypasses gate -> confirmed (BUG).
+    After fix:  step-4 rc hits gate     -> hypothesis, confirmed == [] (CORRECT).
+    """
+    from amaterasu.agent.blackboard import Apex as _Apex
+    from amaterasu.agent.provider import FakeProvider
+    from amaterasu.agent import orchestrator
+
+    HOST = "forced.test.com"
+    APEX_HOST = "test.com"
+    IN_SCOPE = ["*.test.com"]
+
+    # Pre-seed one live subdomain so hunt runs without recon.
+    pre = _Apex(tmp_path / APEX_HOST)
+    pre.add_subdomain(HOST, live=True, tech=[], tier="core")
+    pre.save()
+
+    # Canned replies — FakeProvider pops from front on each .complete() call.
+    hunt1 = (
+        f'```json\n[{{"vuln_class":"rce","poc":"x",'
+        f'"request":"GET / HTTP/1.1\\nHost: {HOST}\\n\\n",'
+        f'"response":"HTTP/1.1 200 uid=0"}}]\n```'
+    )
+    validate1 = '```json\n{"confirmed":false,"severity":"critical","poc":""}\n```'
+    senior_advice = '```json\n{"assessment":"try ;id;","next_step":"add semicolon"}\n```'
+    rehunt_no_evidence = '```json\n[{"vuln_class":"rce","poc":"y"}]\n```'
+    validate2 = '```json\n{"confirmed":true,"severity":"critical","poc":"y"}\n```'
+
+    provider = FakeProvider([hunt1, validate1, senior_advice, rehunt_no_evidence, validate2])
+
+    seed = [{"url": f"https://{HOST}/", "param": "cmd", "vuln_class": "rce",
+             "impact_tier": 0}]
+
+    apex = orchestrator.run(
+        APEX_HOST, in_scope=IN_SCOPE,
+        base=tmp_path,
+        provider=provider,
+        runner_fn=lambda t, x: type("R", (), {"stdout": ""})(),
+        query_fn=lambda t: [],
+        seed_surface=seed,
+        phases=["hunt", "validate"],
+        max_hunts=4,
+    )
+
+    sd = apex.subdomain(HOST)
+    # Evidence-less rc from forced re-hunt must NOT reach confirmed.
+    assert apex.state["confirmed"] == [], (
+        "evidence-less forced-consult rc must not be confirmed (evidence gate bypass)")
+    # It must be demoted to hypothesis instead.
+    hyps = sd.state.get("hypotheses", [])
+    assert any(h.get("vuln_class") == "rce" for h in hyps), (
+        "evidence-less forced-consult rc must land in hypotheses")

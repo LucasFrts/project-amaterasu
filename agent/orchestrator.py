@@ -527,10 +527,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 analyst_cache[ac_key] = fresh_intel
             for intel in fresh_intel:
                 apex.add_intel(intel)
-            # Track combined candidates+hypotheses so hypothesis-only hunt turns
-            # count as progress and don't trip the no-progress guard prematurely.
-            cands_before = (len(sd.state.get("candidates", []))
-                            + len(sd.state.get("hypotheses", [])))
+            cands_before = len(sd.state.get("candidates", []))
             _set_phase("hunt")
             hunts += 1
             host_mem = sd.state.get("probe_memory", [])
@@ -618,6 +615,27 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                               _set_phase, elog)
                         for rc in (redata if isinstance(redata, list) else []):
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
+                                # Gate the re-hunt candidate exactly as the main loop
+                                # does — an evidence-less rc must not bypass the gate.
+                                g = evidence_mod.gate(rc, gate.allows, burp_verify=None)
+                                sd.add_probe_memory({
+                                    "url": item["url"], "param": item.get("param", ""),
+                                    "vuln_class": rc.get("vuln_class", ""),
+                                    "observed": (rc.get("proof_note")
+                                                 or str(rc.get("response", "")))[:120],
+                                    "verdict": g["verdict"]})
+                                elog.emit("evidence", host=sub["host"], phase="hunt",
+                                          detail={"verdict": g["verdict"],
+                                                  "source": g["evidence_source"],
+                                                  "reason": g["reason"],
+                                                  "vuln_class": rc.get("vuln_class")})
+                                if g["verdict"] == "hypothesis":
+                                    sd.add_hypothesis(rc, g)
+                                    elog.emit("hypothesis", host=sub["host"], phase="hunt",
+                                              detail={"vuln_class": rc.get("vuln_class"),
+                                                      "reason": g["reason"]})
+                                    continue
+                                rc["evidence_source"] = g["evidence_source"]
                                 sd.add_candidate(rc)
                                 vr = run_agent("validate", _validate_body(rc), in_scope,
                                                provider=provider, model=pick("validate"),
@@ -644,11 +662,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             elog.emit("pivot", host=sub["host"], phase="hunt",
                       detail={"found": len(new_leads), "accepted": accepted,
                               "depth": lead.depth + 1})
-            # No-progress loop guard: reset on any candidate addition; break when
-            # consecutive failures hit NO_PROGRESS_CAP — stops rate-limit spin.
+            # No-progress loop guard: reset when a real candidate was promoted OR new
+            # in-scope surface was discovered; break when consecutive failures hit
+            # NO_PROGRESS_CAP. Hypothesis-only turns do NOT count as progress.
             made_progress = (bool(hres.get("raw")) and
-                             (len(sd.state.get("candidates", []))
-                              + len(sd.state.get("hypotheses", []))) > cands_before)
+                             (len(sd.state.get("candidates", [])) > cands_before
+                              or accepted > 0))
             if made_progress:
                 no_progress = 0
             else:
