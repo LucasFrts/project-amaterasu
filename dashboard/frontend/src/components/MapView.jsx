@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import ReactFlow, { Background, Controls, MiniMap } from 'reactflow'
 import 'reactflow/dist/style.css'
-import { fetchGraph, openEventStream } from '../api'
+import { fetchGraph, openEventStream, postDirective } from '../api'
 import { applyEvent } from '../graph/patch'
 import { layoutGraph } from '../graph/layout'
 import NodeCard, { NODE_STYLE } from './nodes/NodeCard'
+import SteerForm from './SteerForm'
 
 const nodeTypes = { card: NodeCard }
 const TYPES = Object.keys(NODE_STYLE)
@@ -50,7 +51,7 @@ export default function MapView({ apex }) {
         ))}
       </div>
       <ReactFlow nodes={view.nodes} edges={view.edges} nodeTypes={nodeTypes}
-                 onNodeClick={(_, n) => setSelected(n.data)} fitView minZoom={0.1}>
+                 onNodeClick={(_, n) => setSelected({ ...n.data, id: n.id })} fitView minZoom={0.1}>
         <Background color="#1e293b" gap={20} />
         <MiniMap pannable zoomable className="!bg-slate-900" />
         <Controls />
@@ -63,6 +64,9 @@ export default function MapView({ apex }) {
           <pre className="mt-2 whitespace-pre-wrap text-slate-300 text-xs">
             {JSON.stringify(selected.data, null, 2)}
           </pre>
+          {selected.host && (
+            <SteerForm apex={apex} seedHost={selected.host} sourceNode={selected.id} onSubmit={postDirective} />
+          )}
         </aside>
       )}
     </div>

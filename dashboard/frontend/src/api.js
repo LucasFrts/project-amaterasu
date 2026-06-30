@@ -27,6 +27,14 @@ export async function fetchGraph(apex) {
   return res.json()
 }
 
+export async function postDirective(apex, body) {
+  const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/directives`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  })
+  if (!res.ok) throw new Error(`postDirective failed: ${res.status}`)
+  return res.json()
+}
+
 export function openEventStream(apex, onEvent) {
   const ws = new WebSocket(`ws://localhost:8000/api/targets/${encodeURIComponent(apex)}/stream`)
   ws.onmessage = (msg) => onEvent(JSON.parse(msg.data))
