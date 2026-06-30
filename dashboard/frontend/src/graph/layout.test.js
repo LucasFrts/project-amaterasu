@@ -24,3 +24,26 @@ describe('layoutGraph', () => {
     }
   })
 })
+
+describe('edge semantics', () => {
+  const g = {
+    nodes: [{ id: 'a', type: 'tool_run' }, { id: 'b', type: 'tool_run' }, { id: 'c', type: 'finding' }],
+    edges: [
+      { id: 's', source: 'a', target: 'b', kind: 'sequence' },
+      { id: 'c1', source: 'b', target: 'c', kind: 'causal' },
+    ],
+  }
+  it('labels sequence edges "then" and dashes them', () => {
+    const out = layoutGraph(g, 'dag')
+    const seq = out.edges.find((e) => e.id === 's')
+    expect(seq.label).toBe('then')
+    expect(seq.style.strokeDasharray).toBeDefined()
+    expect(seq.style.stroke).toBe('#0ea5e9')
+  })
+  it('renders causal edges solid violet, no label', () => {
+    const out = layoutGraph(g, 'dag')
+    const ca = out.edges.find((e) => e.id === 'c1')
+    expect(ca.style.stroke).toBe('#7c3aed')
+    expect(ca.label).toBeUndefined()
+  })
+})

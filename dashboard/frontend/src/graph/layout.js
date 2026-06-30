@@ -8,11 +8,20 @@ export function layoutGraph(graph, mode = 'dag') {
     position: { x: 0, y: 0 }, width: W, height: H,
   }))
   const EDGE_STROKE = { containment: '#334155', causal: '#7c3aed', sequence: '#0ea5e9' }
-  const rfEdges = graph.edges.map((e) => ({
-    id: e.id, source: e.source, target: e.target,
-    animated: e.kind === 'causal' || e.kind === 'sequence',
-    style: { stroke: EDGE_STROKE[e.kind] || '#334155' },
-  }))
+  const rfEdges = graph.edges.map((e) => {
+    const stroke = EDGE_STROKE[e.kind] || '#334155'
+    const edge = {
+      id: e.id, source: e.source, target: e.target,
+      animated: e.kind === 'causal' || e.kind === 'sequence',
+      style: { stroke, ...(e.kind === 'sequence' ? { strokeDasharray: '4 3' } : {}) },
+    }
+    if (e.kind === 'sequence') {
+      edge.label = 'then'
+      edge.labelStyle = { fill: '#64748b', fontSize: 9 }
+      edge.labelBgStyle = { fill: '#0f172a' }
+    }
+    return edge
+  })
 
   if (mode === 'force') {
     // Simple deterministic radial spread (no physics dep): host index drives angle.
