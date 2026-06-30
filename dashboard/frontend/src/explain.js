@@ -1,0 +1,69 @@
+// Pure: turn a selected card/node (+ context) into a human narrative. No React,
+// no fetch. All inputs already live in events — nothing is invented.
+const ROLLUP = new Set(['tool_run', 'tool_call', 'llm_call', 'reasoning'])
+
+export function explain(node, { neighbors = {}, subEvents } = {}) {
+  const d = (node && node.detail) || {}
+  const subs = subEvents || node?.subEvents || []
+  const headline = headlineFor(node, d)
+  const lines = []
+  const quotes = []
+  let outcome = ''
+
+  // Milestone rollup (Flow phase card): summarize the collapsed sub-events.
+  if (subs.length) {
+    const tools = subs.filter((e) => ROLLUP.has(e.type))
+      .map((e) => (e.detail && (e.detail.tool || e.detail.name || e.detail.model)) || e.type)
+    if (tools.length) lines.push(`${tools.length} ações: ${[...new Set(tools)].join(', ')}`)
+    const exits = subs.filter((e) => e.detail && e.detail.exit !== undefined && e.detail.exit !== 0)
+    if (exits.length) lines.push(`${exits.length} com exit ≠ 0`)
+    const reason = [...subs].reverse().find((e) => e.type === 'reasoning' && e.detail && e.detail.summary)
+    if (reason) quotes.push(reason.detail.summary)
+    const advice = [...subs].reverse().find((e) => e.type === 'consult' && e.detail && (e.detail.advice || e.detail.reason))
+    if (advice) quotes.push(advice.detail.advice || advice.detail.reason)
+  }
+
+  // Raw Map node: explain position + relation to neighbors.
+  const { prev, next, index, count } = neighbors
+  if (count) {
+    lines.push(`step ${index + 1}/${count}${node.host ? ` em ${node.host}` : ''}${node.phase ? ` (${node.phase})` : ''}`)
+    if (prev) lines.push(`depois de: ${prev.label}`)
+    if (next) lines.push(`antes de: ${next.label}`)
+  }
+
+  // Direct detail for self-contained milestones.
+  switch (node?.type) {
+    case 'finding':
+      outcome = `${d.vuln_class || 'finding'} ${d.confirmed ? '✓ confirmado' : '? não confirmado'}`
+      if (d.severity) lines.push(`severidade: ${d.severity}`)
+      if (d.url) lines.push(d.url)
+      break
+    case 'consult':
+      if (d.advice) quotes.push(d.advice)
+      if (d.reason) lines.push(`motivo: ${d.reason}`)
+      break
+    case 'decision':
+      if (d.reason) lines.push(d.reason)
+      break
+    case 'tool_run':
+      if (d.tool) lines.push(`${d.tool} → exit ${d.exit}`)
+      break
+    default:
+      break
+  }
+  return { headline, lines, quotes, outcome }
+}
+
+function headlineFor(node, d) {
+  if (!node) return ''
+  switch (node.type) {
+    case 'phase': return `${capitalize(node.phase || 'fase')} em ${node.host || ''}`.trim()
+    case 'host': return node.host || node.label || ''
+    case 'recon': return 'Recon iniciado'
+    case 'domains': return node.label || 'Domínios listados'
+    case 'finding': return `${d.vuln_class || 'finding'} ${d.confirmed ? '✓' : '?'}`
+    default: return node.label || node.type || ''
+  }
+}
+
+const capitalize = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s)
