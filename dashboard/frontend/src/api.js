@@ -21,6 +21,12 @@ export async function fetchEvents(apex, { since, type } = {}) {
   return res.json()
 }
 
+export async function fetchGraph(apex) {
+  const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/graph`)
+  if (!res.ok) throw new Error(`fetchGraph failed: ${res.status}`)
+  return res.json()
+}
+
 export function openEventStream(apex, onEvent) {
   const ws = new WebSocket(`ws://localhost:8000/api/targets/${encodeURIComponent(apex)}/stream`)
   ws.onmessage = (msg) => onEvent(JSON.parse(msg.data))

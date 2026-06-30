@@ -33,6 +33,13 @@ def create_app(targets_dir: Path = TARGETS_DIR) -> FastAPI:
     def get_events(apex: str, since: str | None = None, type: str | None = None):
         return reader.get_events(targets_dir, apex, since=since, type=type)
 
+    @app.get("/api/targets/{apex}/graph")
+    def get_graph(apex: str):
+        g = reader.get_graph(targets_dir, apex)
+        if g is None:
+            raise HTTPException(status_code=404, detail="apex not found")
+        return g
+
     @app.websocket("/api/targets/{apex}/stream")
     async def stream_events(websocket: WebSocket, apex: str):
         await websocket.accept()

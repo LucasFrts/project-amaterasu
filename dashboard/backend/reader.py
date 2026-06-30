@@ -6,6 +6,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from amaterasu.agent import graph as graph_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.orchestrator import compute_status
 from amaterasu.agent.telemetry import compute_health, parse_events, host_health, host_phase
@@ -69,6 +70,14 @@ def get_target(targets_dir: Path, apex: str) -> dict | None:
         entry["confirmed"] = host_st.get("confirmed", [])
     state.update(compute_status(Apex(apex_dir)))
     return state
+
+
+def get_graph(targets_dir: Path, apex: str) -> dict | None:
+    apex_dir = targets_dir / apex
+    if not (apex_dir / "state.json").exists():
+        return None
+    records = parse_events(apex_dir / "events.jsonl")
+    return graph_mod.build_graph(records, apex=apex)
 
 
 def get_events(targets_dir: Path, apex: str, *, since: str | None = None,

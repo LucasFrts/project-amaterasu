@@ -91,3 +91,23 @@ def test_websocket_survives_partial_line_write(tmp_path):
 
         msg = ws.receive_json()
         assert msg["type"] == "decision"
+
+
+def test_graph_route(tmp_path):
+    from .test_reader import _make_apex
+    apex_dir = _make_apex(tmp_path, "snapchat.com")
+    (apex_dir / "events.jsonl").write_text(
+        '{"id":"e0","parent":null,"ts":"t","host":"a.t.com","phase":"hunt","type":"finding","detail":{}}\n')
+    app = _build_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/api/targets/snapchat.com/graph")
+    assert r.status_code == 200
+    body = r.json()
+    assert "nodes" in body and "edges" in body
+    assert {n["id"] for n in body["nodes"]} >= {"target:snapchat.com", "host:a.t.com", "e0"}
+
+
+def test_graph_route_404_when_missing(tmp_path):
+    app = _build_app(tmp_path)
+    client = TestClient(app)
+    assert client.get("/api/targets/nope/graph").status_code == 404

@@ -190,3 +190,24 @@ def test_get_events_skips_malformed_lines(tmp_path):
     assert len(events) == 2
     assert events[0]["type"] == "decision"  # newest first
     assert events[1]["type"] == "session_start"
+
+
+# ---------------------------------------------------------------------------
+# Task 7: reader.get_graph
+# ---------------------------------------------------------------------------
+
+def test_get_graph_builds_from_events(tmp_path):
+    import json as _json
+    from amaterasu.dashboard.backend import reader
+    apex = tmp_path / "x"; apex.mkdir()
+    (apex / "state.json").write_text(_json.dumps({"name": "x", "subdomains": []}))
+    (apex / "events.jsonl").write_text(_json.dumps(
+        {"id": "e0", "parent": None, "ts": "t", "host": "api.x", "phase": "hunt",
+         "type": "finding", "detail": {"vuln_class": "xss"}}) + "\n")
+    g = reader.get_graph(tmp_path, "x")
+    assert {n["id"] for n in g["nodes"]} >= {"target:x", "host:api.x", "e0"}
+
+
+def test_get_graph_missing_apex_returns_none(tmp_path):
+    from amaterasu.dashboard.backend import reader
+    assert reader.get_graph(tmp_path, "nope") is None
