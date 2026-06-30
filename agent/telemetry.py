@@ -78,6 +78,23 @@ class EventLog:
         self._heartbeat_thread = None
 
 
+def parse_events(events_path: Path) -> list[dict]:
+    """Read an events.jsonl file and return all records as a list of dicts.
+    Missing file returns []; malformed lines are silently skipped."""
+    path = Path(events_path)
+    if not path.exists():
+        return []
+    records: list[dict] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line:
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    return records
+
+
 def _parse_ts(ts: str) -> datetime:
     return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
 

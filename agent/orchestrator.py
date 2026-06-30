@@ -18,7 +18,8 @@ from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import triage as triage_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (compute_hunt_budget, IMPACT_CLASSES, MAX_HUNTS,
-                                     MODEL_CHEAP, MODEL_HEAVY, MODEL_MID, PHASES,
+                                     MODEL_CHEAP, MODEL_HEAVY, MODEL_MID,
+                                     NO_PROGRESS_CAP, PHASES,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, model_for, thinking_for)
 from amaterasu.agent.dispatch import run_agent
@@ -333,6 +334,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             worklist = [{"url": f"https://{sub['host']}/", "host": sub["host"],
                          "param": "", "vuln_class": "", "seed": None, "case": "root"}]
 
+        no_progress = 0   # consecutive no-progress hunt counter (reset per host)
         for item in worklist:
             key = f"{item.get('url','')}|{item.get('param','')}|{item.get('vuln_class','')}"
             if item.get("case") == "cve":
@@ -350,6 +352,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
             for intel in fresh_intel:
                 apex.add_intel(intel)
+            cands_before = len(sd.state.get("candidates", []))
             _set_phase("hunt")
             hunts += 1
             hres = run_agent("hunt", _hunt_body(item, fresh_intel), in_scope,
@@ -423,6 +426,20 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                               detail={"vuln_class": rc.get("vuln_class"),
                                                       "confirmed": True,
                                                       "severity": vd.get("severity", "unknown")})
+            # No-progress loop guard: reset on any candidate addition; break when
+            # consecutive failures hit NO_PROGRESS_CAP — stops rate-limit spin.
+            made_progress = (bool(hres.get("raw")) and
+                             len(sd.state.get("candidates", [])) > cands_before)
+            if made_progress:
+                no_progress = 0
+            else:
+                no_progress += 1
+                if no_progress >= NO_PROGRESS_CAP:
+                    elog.emit("loop_detected", host=sub["host"], phase="hunt",
+                              detail={"reason": "consecutive_no_progress",
+                                      "consecutive": no_progress,
+                                      "phase": "hunt", "host": sub["host"]})
+                    break
         sd.save()
 
     apex.rollup()

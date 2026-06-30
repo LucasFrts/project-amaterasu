@@ -620,3 +620,76 @@ def test_confirmed_cve_seeds_only_confirmed():
 def test_confirmed_cve_seeds_empty():
     assert _confirmed_cve_seeds([], "h.t.com") == []
     assert _confirmed_cve_seeds([{"cve_id": "X", "verdict": "rejected"}], "h.t.com") == []
+
+
+# ---------------------------------------------------------------------------
+# Task 18: No-progress loop guard
+# ---------------------------------------------------------------------------
+
+def test_worklist_breaks_after_consecutive_no_progress(tmp_path):
+    """Hunt agent always returns empty array (no candidates) — guard must break
+    the worklist after NO_PROGRESS_CAP consecutive no-progress iterations, emit
+    a loop_detected event, and stop well before exhausting all seeded surface
+    items."""
+    from amaterasu.agent.telemetry import parse_events
+    from amaterasu.agent.config import NO_PROGRESS_CAP
+
+    class _EmptyListProvider:
+        """Simulates rate-limited / useless LLM: every call returns an empty
+        JSON array so extract_json yields [] and no candidate is ever added."""
+        def __init__(self):
+            self.calls: list[str] = []
+            self.models: list[str] = []
+
+        def complete(self, prompt, *, model="", max_turns=0, timeout=0,
+                     tools_on=False, thinking=None) -> str:
+            self.calls.append(prompt)
+            self.models.append(model)
+            return "```json\n[]\n```"
+
+    def runner_fn(tool, target):
+        if tool == "subfinder":
+            return _Res("api.t.com\n")
+        return _Res("")
+
+    # 12 distinct surface items — each has a unique (url, param, vuln_class) so
+    # none are skipped as already-tested; 12 >> NO_PROGRESS_CAP so the guard
+    # fires early rather than the worklist just running out.
+    seed_surface = [
+        {"url": f"https://api.t.com/p{i}", "param": f"q{i}",
+         "vuln_class": f"vuln{i}", "impact_tier": 0}
+        for i in range(12)
+    ]
+
+    provider = _EmptyListProvider()
+    apex = run(
+        "t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+        seed_surface=seed_surface,
+        max_hunts=50,                  # high cap so max_hunts doesn't fire first
+        phases=["recon", "hunt"],      # skip triage/validate/report — isolate hunt loop
+    )
+
+    events_path = apex.dir / "events.jsonl"
+    recs = parse_events(events_path)
+
+    loops = [e for e in recs if e["type"] == "loop_detected"]
+    assert loops, "expected a loop_detected event after repeated no-progress hunts"
+
+    loop_detail = loops[0]["detail"]
+    assert loop_detail["reason"] == "consecutive_no_progress"
+    assert loop_detail["phase"] == "hunt"
+    assert loop_detail["consecutive"] == NO_PROGRESS_CAP
+
+    # The guard should have broken the worklist early — far fewer hunt
+    # phase-changes than seeded items (12).
+    hunt_starts = [
+        e for e in recs
+        if e["type"] == "phase_change" and e["detail"].get("new") == "hunt"
+    ]
+    assert len(hunt_starts) < len(seed_surface), (
+        f"guard did not fire early: {len(hunt_starts)} hunt(s) for "
+        f"{len(seed_surface)} surface items"
+    )
+    # Exactly NO_PROGRESS_CAP hunt iterations ran before the break.
+    assert len(hunt_starts) == NO_PROGRESS_CAP

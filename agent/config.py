@@ -46,6 +46,10 @@ MAX_HUNTS = 8
 HUNT_PER_HOST = 2               # unset --max-hunts: hunts allotted per live host
 HUNT_BUDGET_CAP = 40            # …clamped here so a huge program can't run away
 HUNT_TIMEOUT = 600
+# Loop guard: break the worklist after this many consecutive no-progress hunt
+# iterations (empty/error LLM result or no new candidate) — stops rate-limit spin
+# and unproductive churn from silently burning tokens.
+NO_PROGRESS_CAP = 5
 # Vendored under amaterasu/dependencies/ so scope checking has no external dep.
 SCOPE_CHECKER = _PKG / "dependencies" / "scope_checker.py"
 
