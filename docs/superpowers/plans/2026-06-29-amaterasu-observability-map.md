@@ -2402,6 +2402,120 @@ git commit -m "feat(analysis): cost_report — per-phase/host cost, tool frequen
 
 ---
 
+### Task 22: First-run wide-tier guard (fail-closed)
+
+**Files:**
+- Modify: `agent/orchestrator.py` (`_build_parser` add flag; `main` guard; new `_is_first_run`)
+- Test: `agent/tests/test_orchestrator.py`
+
+**Why:** the snapchat run processed `--tier all` on a fresh 380-host program — a known
+expensive mistake (the project rule is: core first, widen later). The CLI default is
+already `core`; this guard stops an *explicit* `--tier all|internal` on a program that
+has not been fingerprinted yet, unless the operator consciously overrides.
+
+**Interfaces:**
+- Produces:
+  - `_is_first_run(apex_dir: Path) -> bool` — True if the apex dir is missing OR no
+    per-host `state.json` under it has a non-empty `fingerprint` (nothing mapped yet).
+  - `--allow-wide-first-run` flag (default False).
+  - `main` returns `2` (refusal, with a clear message) when `tier in {internal, all}` AND
+    `_is_first_run` AND not the override. `--tier core` and resumed engagements are
+    unaffected.
+
+- [ ] **Step 1: Write the failing test**
+
+```python
+# agent/tests/test_orchestrator.py
+import json
+from pathlib import Path
+from amaterasu.agent.orchestrator import _is_first_run, main
+
+def test_is_first_run_true_when_nothing_fingerprinted(tmp_path):
+    assert _is_first_run(tmp_path / "missing") is True
+    apex = tmp_path / "acme.com"; (apex / "h.acme.com").mkdir(parents=True)
+    (apex / "h.acme.com" / "state.json").write_text(json.dumps({"host": "h.acme.com", "fingerprint": {}}))
+    assert _is_first_run(apex) is True                      # empty fingerprint = not mapped
+    (apex / "h.acme.com" / "state.json").write_text(json.dumps({"host": "h.acme.com", "fingerprint": {"server": {}}}))
+    assert _is_first_run(apex) is False                     # has a real fingerprint
+
+def test_main_refuses_wide_tier_on_first_run(tmp_path):
+    scope = tmp_path / "scope.txt"; scope.write_text("acme.com\n")
+    rc = main(["acme.com", "--scope", str(scope), "--tier", "all", "--mock",
+               "--out-dir", str(tmp_path / "t")])
+    assert rc == 2                                          # refused before running
+
+def test_main_allows_wide_tier_with_override(tmp_path):
+    scope = tmp_path / "scope.txt"; scope.write_text("acme.com\n")
+    rc = main(["acme.com", "--scope", str(scope), "--tier", "all", "--mock",
+               "--allow-wide-first-run", "--out-dir", str(tmp_path / "t")])
+    assert rc == 0                                          # override → proceeds (mock)
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/tests/test_orchestrator.py -k "first_run or wide_tier" -v`
+Expected: FAIL — `_is_first_run` / flag / guard missing.
+
+- [ ] **Step 3: Implement**
+
+Add the helper near the other module helpers:
+
+```python
+def _is_first_run(apex_dir: Path) -> bool:
+    """First run = the engagement has not fingerprinted anything yet. Used to
+    fail-closed against an expensive `--tier all` on a fresh wide-scope program."""
+    apex_dir = Path(apex_dir)
+    if not apex_dir.exists():
+        return True
+    for child in apex_dir.iterdir():
+        sp = child / "state.json"
+        if child.is_dir() and sp.exists():
+            try:
+                if json.loads(sp.read_text(encoding="utf-8")).get("fingerprint"):
+                    return False
+            except (json.JSONDecodeError, OSError):
+                continue
+    return True
+```
+
+Add the flag in `_build_parser` (next to `--tier`):
+
+```python
+    p.add_argument("--allow-wide-first-run", action="store_true",
+                   help="permit --tier internal/all on a not-yet-fingerprinted program "
+                        "(default: refuse — core first, widen later, to avoid a huge "
+                        "first-pass token spend).")
+```
+
+In `main`, after `out_base` is computed and before the `run(...)` call, add the guard:
+
+```python
+    if args.tier in ("internal", "all") and not args.allow_wide_first_run:
+        apex_host = resolve_apex_dir(args.apex, out_base)
+        if _is_first_run(out_base / apex_host):
+            print(f"orchestrator: refusing --tier {args.tier} on a first run of "
+                  f"{args.apex} (nothing fingerprinted yet). Run --tier core first, "
+                  f"then widen — or pass --allow-wide-first-run to override.")
+            return 2
+```
+
+> `resolve_apex_dir` and `TARGETS_DIR`/`out_base` already exist in `main`. Place the guard
+> so it runs in both `--mock` and real paths (after `out_base`, before `run`).
+
+- [ ] **Step 4: Run tests**
+
+Run: `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/tests/test_orchestrator.py -v` then `cd /home/lucas/projects/bug-bounty/amaterasu && python3 -m pytest agent/tests -q`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add agent/orchestrator.py agent/tests/test_orchestrator.py
+git commit -m "feat(orchestrator): fail-closed first-run guard against --tier all/internal on fresh programs"
+```
+
+---
+
 ## Self-Review notes (coverage map)
 
 - Spec §1a (status bug) → Task 2. §1b/§1c (id/parent + new event types) → Tasks 1, 3, 4, 5.
