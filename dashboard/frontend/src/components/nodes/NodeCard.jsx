@@ -34,7 +34,7 @@ export function semanticLabel(type, host, d = {}) {
 export default function NodeCard({ data }) {
   const { type, host, active, data: d = {} } = data
   const style = NODE_STYLE[type] || NODE_STYLE.decision
-  const title = semanticLabel(type, host, d)
+  const title = data.label || semanticLabel(type, host, d)
   const ring = active ? 'border-cyan-300 shadow-[0_0_0_2px_rgba(34,211,238,0.5)]' : style.ring
   const dot = active ? `${style.dot} animate-pulse` : style.dot
   const isStructural = type === 'host' || type === 'target'
