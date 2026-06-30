@@ -151,3 +151,22 @@ def test_agent_pivot_is_enqueued_and_hunted(run_pipeline):
     # not merely mentioned in a validate/senior/report prompt.
     hunt_prompts = [p for p in prompts if "# ROLE: hunt\n" in p]
     assert any("/x" in p for p in hunt_prompts)
+
+
+# ---------------------------------------------------------------------------
+# Task 8: per-host probe-memory injection + analyst dedup
+# ---------------------------------------------------------------------------
+
+def test_probe_memory_block_rendered():
+    from amaterasu.agent import orchestrator as orch
+    mem = [{"param": "u", "vuln_class": "ssrf", "observed": "302 to localhost", "verdict": "hypothesis"}]
+    body = orch._hunt_body({"url": "https://h/x", "vuln_class": "ssrf", "param": "u"},
+                           [], probe_memory=mem)
+    assert "ALREADY PROBED ON THIS HOST" in body
+    assert "302 to localhost" in body
+
+
+def test_probe_memory_empty_no_block():
+    from amaterasu.agent import orchestrator as orch
+    body = orch._hunt_body({"url": "https://h/x", "vuln_class": "ssrf"}, [], probe_memory=[])
+    assert "ALREADY PROBED" not in body

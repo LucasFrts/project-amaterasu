@@ -36,7 +36,15 @@ from amaterasu.agent.telemetry import EventLog
 
 
 def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
-               allow_continue: bool = False) -> str:
+               allow_continue: bool = False, probe_memory: list[dict] | None = None) -> str:
+    mem_line = ""
+    if probe_memory:
+        rows = "\n".join(
+            f"- {m.get('param','')}={m.get('vuln_class','')}: "
+            f"{str(m.get('observed',''))[:120]} [{m.get('verdict','')}]"
+            for m in probe_memory[-10:])
+        mem_line = ("# ALREADY PROBED ON THIS HOST (don't repeat — build on these):\n"
+                    f"{rows}\n")
     seed = item.get("seed")
     seed_line = ""
     if seed:
@@ -54,7 +62,8 @@ def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
             '{"status":"continue","carry_forward":"<concise: what you confirmed, '
             'what you ruled out, the exact next request to try>"} and you will '
             "resume with a fresh turn budget. ")
-    return (f"Hunt {item.get('vuln_class')} at {item.get('url')} "
+    return (mem_line +
+            f"Hunt {item.get('vuln_class')} at {item.get('url')} "
             f"(param={item.get('param')}). {seed_line}{carry_line}Intel: {intel}. "
             "Send all requests via mcp__burp and read the full response. "
             "Return a JSON array of candidate findings, each with "
@@ -442,6 +451,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
     max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]))
     hunts = 0
+    analyst_cache: dict[tuple, list] = {}
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
                                        cache_path=apex.dir / "consult-cache.json")
     heavy = model if model else MODEL_HEAVY      # --model override forces senior too
@@ -509,8 +519,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # query is specific instead of empty.
             _set_phase("analyst")
             tech = " ".join(sub.get("tech", []))
-            fresh_intel = analyst_mod.analyze(
-                f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
+            ac_key = (sub["host"], item.get("vuln_class", ""))
+            fresh_intel = analyst_cache.get(ac_key)
+            if fresh_intel is None:
+                fresh_intel = analyst_mod.analyze(
+                    f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
+                analyst_cache[ac_key] = fresh_intel
             for intel in fresh_intel:
                 apex.add_intel(intel)
             # Track combined candidates+hypotheses so hypothesis-only hunt turns
@@ -519,9 +533,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                             + len(sd.state.get("hypotheses", [])))
             _set_phase("hunt")
             hunts += 1
+            host_mem = sd.state.get("probe_memory", [])
             hres = run_hunt(
                 lambda carry: _hunt_body(item, fresh_intel, carry=carry,
-                                         allow_continue=compaction),
+                                         allow_continue=compaction,
+                                         probe_memory=host_mem),
                 in_scope, provider=provider,
                 model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                 max_turns=hunt_max_turns(case=item.get("case"), seed=item.get("seed")),
