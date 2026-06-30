@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { applyEvent } from './patch'
+import { applyEvent, filterInfraNodes, reduceRuntime, RUNTIME0 } from './patch'
 
 const base = { nodes: [{ id: 'host:a.x', type: 'host' }], edges: [] }
 
@@ -19,5 +19,63 @@ describe('applyEvent', () => {
     const once = applyEvent(base, ev)
     const twice = applyEvent(once, ev)
     expect(twice.nodes.filter((n) => n.id === 'e1')).toHaveLength(1)
+  })
+
+  it('never turns infra events into nodes', () => {
+    for (const type of ['session_start', 'session_end', 'phase_change', 'heartbeat']) {
+      const g = applyEvent(base, { id: `x-${type}`, host: 'a.x', type, detail: {} })
+      expect(g).toBe(base)                       // unchanged reference -> no node added
+    }
+  })
+})
+
+describe('filterInfraNodes', () => {
+  it('drops infra nodes and any edge that would dangle', () => {
+    const g = {
+      nodes: [
+        { id: 'host:a.x', type: 'host' },
+        { id: 'e0', type: 'session_start' },
+        { id: 'e1', type: 'phase_change' },
+        { id: 'e2', type: 'tool_run' },
+      ],
+      edges: [
+        { id: 'host:a.x->e2', source: 'host:a.x', target: 'e2' },
+        { id: 'host:a.x->e1', source: 'host:a.x', target: 'e1' },  // -> dropped (e1 gone)
+      ],
+    }
+    const out = filterInfraNodes(g)
+    expect(out.nodes.map((n) => n.id)).toEqual(['host:a.x', 'e2'])
+    expect(out.edges.map((e) => e.id)).toEqual(['host:a.x->e2'])
+  })
+
+  it('tolerates an empty/undefined graph', () => {
+    expect(filterInfraNodes(undefined)).toEqual({ nodes: [], edges: [] })
+  })
+})
+
+describe('reduceRuntime', () => {
+  it('session_start -> running, session_end(done) -> done', () => {
+    const r = reduceRuntime(RUNTIME0, { type: 'session_start' })
+    expect(r.status).toBe('running')
+    expect(reduceRuntime(r, { type: 'session_end', detail: { reason: 'done' } }).status).toBe('done')
+  })
+
+  it('phase_change updates phase + active host', () => {
+    const r = reduceRuntime(RUNTIME0, { type: 'phase_change', phase: 'fingerprint', host: 'a.x' })
+    expect(r).toMatchObject({ phase: 'fingerprint', activeHost: 'a.x' })
+  })
+
+  it('heartbeat bumps beat, sets active host, and wakes an idle run to running', () => {
+    const r = reduceRuntime(RUNTIME0, { type: 'heartbeat', phase: 'hunt', host: 'b.x' })
+    expect(r).toMatchObject({ status: 'running', phase: 'hunt', activeHost: 'b.x', beat: 1 })
+    expect(reduceRuntime(r, { type: 'heartbeat', phase: 'hunt', host: 'b.x' }).beat).toBe(2)
+  })
+
+  it('a work event with a host marks it active', () => {
+    expect(reduceRuntime(RUNTIME0, { type: 'tool_run', host: 'c.x', detail: {} }).activeHost).toBe('c.x')
+  })
+
+  it('limit_hit -> token-exhausted', () => {
+    expect(reduceRuntime(RUNTIME0, { type: 'limit_hit' }).status).toBe('token-exhausted')
   })
 })

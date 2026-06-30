@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import ReactFlow, { Background, Controls, MiniMap } from 'reactflow'
 import 'reactflow/dist/style.css'
-import { fetchGraph, openEventStream, postDirective } from '../api'
-import { applyEvent } from '../graph/patch'
+import { fetchGraph, fetchTarget, openEventStream, postDirective } from '../api'
+import { applyEvent, filterInfraNodes, reduceRuntime, RUNTIME0 } from '../graph/patch'
 import { layoutGraph } from '../graph/layout'
 import NodeCard, { NODE_STYLE } from './nodes/NodeCard'
+import MapStatusBar from './MapStatusBar'
 import SteerForm from './SteerForm'
 
 const nodeTypes = { card: NodeCard }
@@ -12,25 +13,36 @@ const TYPES = Object.keys(NODE_STYLE)
 
 export default function MapView({ apex }) {
   const [graph, setGraph] = useState({ nodes: [], edges: [] })
+  const [runtime, setRuntime] = useState(RUNTIME0)
   const [mode, setMode] = useState('dag')
   const [hidden, setHidden] = useState(() => new Set())
   const [selected, setSelected] = useState(null)
 
   useEffect(() => {
-    fetchGraph(apex).then(setGraph)
-    const ws = openEventStream(apex, (ev) => setGraph((g) => applyEvent(g, ev)))
+    setRuntime(RUNTIME0)
+    fetchGraph(apex).then((g) => setGraph(filterInfraNodes(g)))
+    // Seed the status bar from persisted state so it's right before the first event.
+    fetchTarget(apex).then((t) =>
+      setRuntime((r) => ({ ...r, status: t.status || r.status, phase: t.phase || r.phase }))
+    ).catch(() => {})
+    const ws = openEventStream(apex, (ev) => {
+      setGraph((g) => applyEvent(g, ev))
+      setRuntime((r) => reduceRuntime(r, ev))
+    })
     return () => ws.close()
   }, [apex])
 
   const view = useMemo(() => {
     const filtered = {
-      nodes: graph.nodes.filter((n) => !hidden.has(n.type)),
+      nodes: graph.nodes
+        .filter((n) => !hidden.has(n.type))
+        .map((n) => (n.type === 'host' && n.host === runtime.activeHost ? { ...n, active: true } : n)),
       edges: graph.edges,
     }
     const ids = new Set(filtered.nodes.map((n) => n.id))
     filtered.edges = filtered.edges.filter((e) => ids.has(e.source) && ids.has(e.target))
     return layoutGraph(filtered, mode)
-  }, [graph, mode, hidden])
+  }, [graph, mode, hidden, runtime.activeHost])
 
   const toggle = (t) => setHidden((h) => {
     const next = new Set(h); next.has(t) ? next.delete(t) : next.add(t); return next
@@ -38,7 +50,9 @@ export default function MapView({ apex }) {
 
   return (
     <div className="h-[70vh] w-full border border-slate-800 rounded-lg relative">
-      <div className="absolute z-10 top-2 left-2 flex flex-wrap gap-1 items-center">
+      <div className="absolute z-10 top-2 left-2 right-2 flex flex-wrap gap-2 items-center">
+        <MapStatusBar runtime={runtime} />
+        <span className="flex-1" />
         <button onClick={() => setMode(mode === 'dag' ? 'force' : 'dag')}
                 className="text-xs px-2 py-1 bg-slate-800 rounded">
           {mode === 'dag' ? 'Force' : 'DAG'} layout

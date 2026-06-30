@@ -14,4 +14,12 @@ describe('NodeCard', () => {
     wrap(<NodeCard data={{ type: 'tool_run', host: 'a.x', data: { tool: 'httpx', exit: 0 } }} />)
     expect(screen.getByText(/httpx/)).toBeInTheDocument()
   })
+  it('pulses the dot when the host is active', () => {
+    wrap(<NodeCard data={{ type: 'host', host: 'a.x', active: true, data: {} }} />)
+    expect(screen.getByTestId('node-dot').className).toMatch(/animate-pulse/)
+  })
+  it('does not pulse an inactive host', () => {
+    wrap(<NodeCard data={{ type: 'host', host: 'a.x', data: {} }} />)
+    expect(screen.getByTestId('node-dot').className).not.toMatch(/animate-pulse/)
+  })
 })
