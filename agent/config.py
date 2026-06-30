@@ -55,6 +55,13 @@ HUNT_MAX_TURNS = 40               # full budget: real leads (seed / confirmed-CV
 HUNT_ROOT_MAX_TURNS = 10          # no-signal generic root probe
 HUNT_SUSPECTED_MAX_TURNS = 18     # triage-suspected, low confidence
 HUNT_SUSPECTED_HI_MAX_TURNS = 26  # triage-suspected, confidence >= HUNT_CONF_CUT
+# Intra-session compaction (docs/bounded-hunt-context.md Part B). When on, a hunt's
+# turn budget is spent as a chain of short laps instead of one long session: each
+# lap starts with a near-empty transcript seeded only by a compact carry-forward
+# summary, so transcript growth is bounded to one lap instead of the whole budget.
+# Default OFF until measured on a real run; flip with --compact-hunt.
+HUNT_COMPACTION = False
+HUNT_LAP_MAX_TURNS = 10           # turns per lap when compaction is on
 # Tool-observation cap (DeepSeek path only — we own that tool loop). A single tool
 # result is truncated to head+tail before it is appended to the agent transcript,
 # so a full page/JSON dump can't balloon context every turn regardless of whether

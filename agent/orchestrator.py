@@ -23,25 +23,41 @@ from amaterasu.agent.config import (compute_hunt_budget, IMPACT_CLASSES, MAX_HUN
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, PHASES,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
-                                     TRIAGE_SONNET_CAP, hunt_max_turns,
+                                     TRIAGE_SONNET_CAP, HUNT_COMPACTION,
+                                     HUNT_LAP_MAX_TURNS, hunt_max_turns,
                                      model_for, thinking_for, triage_model_for)
 from amaterasu.agent.dispatch import run_agent
+from amaterasu.agent.hunt_runner import run_hunt
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
 from amaterasu.agent.telemetry import EventLog
 
 
-def _hunt_body(item: dict, intel: list[dict]) -> str:
+def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
+               allow_continue: bool = False) -> str:
     seed = item.get("seed")
     seed_line = ""
     if seed:
         seed_line = (f"TRIAGE LEAD (start here): class={seed.get('vuln_class')} "
                      f"signal={seed.get('signal')!r} evidence={seed.get('evidence')!r}. ")
+    carry_line = ""
+    if carry:
+        carry_line = (f"PRIOR PROGRESS (your own carry-forward from the last session) "
+                      f"— continue from here, do not restart: {carry} ")
+    continue_line = ""
+    if allow_continue:
+        continue_line = (
+            "If you are making progress but need more turns (not stuck — just not "
+            "done), you may instead return a JSON object "
+            '{"status":"continue","carry_forward":"<concise: what you confirmed, '
+            'what you ruled out, the exact next request to try>"} and you will '
+            "resume with a fresh turn budget. ")
     return (f"Hunt {item.get('vuln_class')} at {item.get('url')} "
-            f"(param={item.get('param')}). {seed_line}Intel: {intel}. "
+            f"(param={item.get('param')}). {seed_line}{carry_line}Intel: {intel}. "
             "Send all requests via mcp__burp and read the full response. "
             "Return a JSON array of candidate findings, each with "
             "vuln_class, url, poc, proof_note. "
+            f"{continue_line}"
             "If you get stuck WITH real evidence (a concrete signal + what you tried), "
             "you may instead return a consult request object (see your persona) to ask "
             "the senior specialist for help.")
@@ -218,6 +234,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         event_log: EventLog | None = None,
         egress: str = "off",
         context_text: str = "",
+        compaction: bool = HUNT_COMPACTION,
         vpn_check_fn=None) -> Apex:
     phases = phases or PHASES
     if vpn_check_fn is None:
@@ -472,12 +489,15 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             cands_before = len(sd.state.get("candidates", []))
             _set_phase("hunt")
             hunts += 1
-            hres = run_agent("hunt", _hunt_body(item, fresh_intel), in_scope,
-                             provider=provider,
-                             model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
-                             max_turns=hunt_max_turns(case=item.get("case"), seed=item.get("seed")),
-                             vuln_class=item.get("vuln_class"),
-                             thinking=think("hunt", case=item.get("case"), seed=item.get("seed")))
+            hres = run_hunt(
+                lambda carry: _hunt_body(item, fresh_intel, carry=carry,
+                                         allow_continue=compaction),
+                in_scope, provider=provider,
+                model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
+                max_turns=hunt_max_turns(case=item.get("case"), seed=item.get("seed")),
+                lap_turns=HUNT_LAP_MAX_TURNS, compaction=compaction,
+                vuln_class=item.get("vuln_class"),
+                thinking=think("hunt", case=item.get("case"), seed=item.get("seed")))
             sd.mark_tested(key)
             data = hres["data"]
             if consult_mod.is_consult(data):
@@ -654,6 +674,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--phases", default=None,
                     help="comma list, e.g. recon,fingerprint,triage,hunt,validate,report")
     p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
+    p.add_argument("--compact-hunt", action="store_true",
+                   help="spend each hunt's turn budget as a chain of short laps with a "
+                        "carry-forward summary instead of one long session — bounds the "
+                        "per-hunt context blow-up (docs/bounded-hunt-context.md Part B). "
+                        "Default off.")
     p.add_argument("--mock", action="store_true")
     p.add_argument("--out-dir", default=None,
                    help="parent dir for engagement state (default: targets/). "
@@ -752,7 +777,8 @@ def main(argv: list[str] | None = None) -> int:
                    runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
                    model=args.model, phases=phases, tier=args.tier,
                    fingerprint_workers=args.fingerprint_workers,
-                   egress=eff_egress, context_text=context_text)
+                   egress=eff_egress, context_text=context_text,
+                   compaction=args.compact_hunt or HUNT_COMPACTION)
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)

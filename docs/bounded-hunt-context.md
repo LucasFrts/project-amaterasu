@@ -82,7 +82,20 @@ turn.
 
 ---
 
-## Part B — Intra-session compaction (point 1)
+## Part B — Intra-session compaction (point 1) — ✅ SHIPPED (default off)
+
+Landed in `agent/hunt_runner.py` (`run_hunt` + `extract_carry_forward`), wired
+into the orchestrator hunt dispatch. When on, a hunt's per-case budget is spent
+as `ceil(max_turns / HUNT_LAP_MAX_TURNS)` short laps; between laps the agent
+emits `{"status":"continue","carry_forward":"…"}` and the next lap is seeded with
+only that summary (via `_hunt_body(..., carry=, allow_continue=)`), never the full
+transcript. A candidate list or consult request ends the chain. Provider-agnostic
+(each lap is its own `run_agent` call). Gated by config `HUNT_COMPACTION` (default
+False) / CLI `--compact-hunt`; a budget that fits one lap stays a single session,
+so default behavior is unchanged. **Next: measure input-token delta on a real run
+with `cost_report.py` before defaulting it on.** Original design below.
+
+
 
 **Goal:** cap the transcript-growth term by replacing one long session with a
 short chain of sub-sessions, each seeded with a compact summary instead of the

@@ -1,0 +1,61 @@
+"""Intra-session compaction for the hunt phase (docs/bounded-hunt-context.md B).
+
+A hunt's turn budget is spent either as one long session (compaction off — the
+historical behavior) or as a chain of short laps (compaction on). Each lap is a
+fresh agent session whose transcript starts near-empty, seeded only by a compact
+`carry_forward` summary the agent emits when it wants more turns — so transcript
+growth is bounded to a single lap instead of the whole budget.
+
+The agent signals continuation with a reply object
+`{"status": "continue", "carry_forward": "<what I confirmed / ruled out / next step>"}`.
+A candidate list or a consult request ends the chain immediately.
+"""
+from __future__ import annotations
+
+from math import ceil
+
+from amaterasu.agent.consult import is_consult
+from amaterasu.agent.dispatch import run_agent as _run_agent
+
+
+def extract_carry_forward(data) -> str | None:
+    """Return the carry-forward summary iff the reply is a continuation request
+    (`status == "continue"` with a non-empty `carry_forward`), else None."""
+    if isinstance(data, dict) and data.get("status") == "continue":
+        cf = str(data.get("carry_forward", "")).strip()
+        return cf or None
+    return None
+
+
+def run_hunt(body_fn, in_scope, *, provider, model, max_turns,
+             lap_turns, compaction, vuln_class=None, thinking=None,
+             run_agent=_run_agent) -> dict:
+    """Drive one hunt as either a single session or a compacted lap-chain.
+
+    body_fn(carry) -> the hunt prompt body for a lap; `carry` is None on the first
+    lap and the prior lap's carry-forward summary afterwards. Returns the final
+    lap's run_agent result (same `{"role","raw","data"}` shape) so the orchestrator
+    handles candidates / consults exactly as before.
+
+    A budget that fits one lap (or compaction off) runs as a single session with
+    the full `max_turns` — identical to the pre-compaction path.
+    """
+    if not compaction or max_turns <= lap_turns:
+        return run_agent("hunt", body_fn(None), in_scope, provider=provider,
+                         model=model, max_turns=max_turns, vuln_class=vuln_class,
+                         thinking=thinking)
+
+    laps = ceil(max_turns / lap_turns)
+    carry = None
+    last = None
+    for _ in range(laps):
+        last = run_agent("hunt", body_fn(carry), in_scope, provider=provider,
+                         model=model, max_turns=lap_turns, vuln_class=vuln_class,
+                         thinking=thinking)
+        data = last["data"]
+        if is_consult(data):
+            return last                      # senior path — orchestrator owns it
+        carry = extract_carry_forward(data)
+        if carry is None:
+            return last                      # candidate / terminal reply -> done
+    return last                              # laps exhausted -> return the last reply

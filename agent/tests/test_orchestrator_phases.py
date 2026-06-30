@@ -167,6 +167,32 @@ def test_hunt_dispatch_threads_per_case_turn_budget(tmp_path):
     assert all(t < 40 for t in hunt_turns)
 
 
+def test_compaction_chains_hunt_laps_then_confirms(tmp_path):
+    # With compaction on, a hunt that returns continue->candidate runs as two hunt
+    # dispatches (laps), threading the carry-forward, and still confirms.
+    import json
+    def runner_fn(tool, target):
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""), "katana": _Res(""), "linkfinder": _Res("")}.get(tool, _Res(""))
+    provider = FakeProvider([
+        't ```json\n[{"vuln_class":"ssrf","signal":"u","confidence":0.9,"evidence":"e"}]\n```',
+        'lap1 ```json\n{"status":"continue","carry_forward":"reached /api, ssrf next"}\n```',
+        'lap2 ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p"}]\n```',
+        'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET https://api.t.com/?u=x"}\n```',
+        'r ```json\n{}\n```',
+    ])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "fingerprint", "rank", "triage", "hunt", "validate", "report"],
+               max_hunts=5, compaction=True)
+    hunt_calls = [c for c in provider.calls if "# ROLE: hunt" in c]
+    # a second lap was dispatched, seeded with lap-1's carry-forward summary
+    seeded = [c for c in hunt_calls if "reached /api, ssrf next" in c]
+    assert seeded and "carry-forward" in seeded[0].lower()
+    assert len(apex.state["confirmed"]) == 1            # candidate still confirmed
+
+
 def test_fingerprint_runs_content_discovery_on_core_host(tmp_path):
     # A core-tier reachable host gets ffuf/gau content discovery merged into its
     # endpoint map during fingerprint (the deterministic surface-build the airbnb
