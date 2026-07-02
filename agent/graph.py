@@ -17,6 +17,8 @@ def _label(ev: dict) -> str:
         return f"consult: {d.get('reason', '')}"
     if t == "phase_change":
         return f"phase → {ev.get('phase')}"
+    if t == "triage_batch":
+        return f"group triage ({len(d.get('batch_hosts', []))} hosts)"
     return t or "event"
 
 

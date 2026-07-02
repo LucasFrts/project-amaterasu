@@ -95,3 +95,15 @@ describe('buildStoryline', () => {
     expect(buildStoryline([])).toEqual({ spine: [], lanes: [], edges: [] })
   })
 })
+
+it('collapses a triage_batch event into the enclosing phase card, like llm_call', () => {
+  const events = [
+    { id: 'e0', ts: 't0', host: 'a.x', phase: 'triage', type: 'triage_batch',
+      detail: { batch_hosts: ['a.x'], model: 'deepseek-v4-flash', suspected_count: 0 } },
+  ]
+  const story = buildStoryline(events)
+  const lane = story.lanes.find((l) => l.host === 'a.x')
+  const phaseCard = lane.cards.find((c) => c.type === 'phase' && c.phase === 'triage')
+  expect(phaseCard).toBeTruthy()
+  expect(phaseCard.subEvents.some((e) => e.type === 'triage_batch')).toBe(true)
+})

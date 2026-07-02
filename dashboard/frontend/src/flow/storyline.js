@@ -3,7 +3,7 @@
 // each lane starts with a domain card and flows through one card per phase, with
 // tool/llm/reasoning noise collapsed into the enclosing phase card.
 const INFRA = new Set(['session_start', 'session_end', 'heartbeat'])
-const ROLLUP = new Set(['tool_run', 'tool_call', 'llm_call', 'reasoning'])
+const ROLLUP = new Set(['tool_run', 'tool_call', 'llm_call', 'reasoning', 'triage_batch'])
 const STANDALONE = new Set(['finding', 'decision', 'consult', 'loop_detected', 'limit_hit'])
 
 const tsKey = (e) => e.ts ?? ''

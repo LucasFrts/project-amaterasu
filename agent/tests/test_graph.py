@@ -40,3 +40,14 @@ def test_event_nodes_carry_ts_and_phase():
     assert by_id["e3"]["phase"] == "fingerprint"
     # structural nodes don't need ts but must not crash
     assert by_id["host:api.x"].get("ts") is None
+
+
+def test_triage_batch_label_shows_host_count():
+    events = [
+        {"id": "b1", "parent": "l1", "ts": "t1", "host": "a.x", "phase": "triage",
+         "type": "triage_batch",
+         "detail": {"batch_hosts": ["a.x", "b.x", "c.x"], "model": "ds-flash", "suspected_count": 2}},
+    ]
+    g = build_graph(events, apex="x")
+    node = next(n for n in g["nodes"] if n["id"] == "b1")
+    assert node["label"] == "group triage (3 hosts)"

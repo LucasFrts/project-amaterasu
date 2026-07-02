@@ -92,3 +92,31 @@ describe('explain — phase rollup card with an llm_call sub-event', () => {
     expect(r.quotes).toContain('probing the redirect param')
   })
 })
+
+describe('explain — triage_batch raw node', () => {
+  const node = {
+    type: 'triage_batch', host: 'a.x', phase: 'triage',
+    detail: { batch_hosts: ['a.x', 'b.x', 'c.x'], model: 'deepseek-v4-flash', suspected_count: 1 },
+  }
+  it('lists the host group', () => {
+    const r = explain(node)
+    expect(r.lines.join(' ')).toMatch(/3 hosts/)
+    expect(r.lines.join(' ')).toMatch(/a\.x/)
+    expect(r.lines.join(' ')).toMatch(/b\.x/)
+    expect(r.lines.join(' ')).toMatch(/c\.x/)
+  })
+})
+
+describe('explain — phase rollup card with a triage_batch sub-event', () => {
+  const card = {
+    type: 'phase', host: 'a.x', phase: 'triage', label: 'Triage · 1 ação',
+    detail: {},
+    subEvents: [
+      { type: 'triage_batch', detail: { batch_hosts: ['a.x', 'b.x'], model: 'deepseek-v4-flash', suspected_count: 0 } },
+    ],
+  }
+  it('surfaces the host group on the rollup card', () => {
+    const r = explain(card)
+    expect(r.lines.join(' ')).toMatch(/2 hosts/)
+  })
+})

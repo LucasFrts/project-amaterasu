@@ -10,6 +10,7 @@ export const NODE_STYLE = {
   consult:   { ring: 'border-amber-500',   dot: 'bg-amber-400' },
   finding:   { ring: 'border-emerald-500', dot: 'bg-emerald-400' },
   decision:  { ring: 'border-slate-500',   dot: 'bg-slate-400' },
+  triage_batch: { ring: 'border-amber-600', dot: 'bg-amber-500' },
 }
 
 // Human-readable title per event type. Keep in sync with FlowView tooltips.
@@ -20,6 +21,7 @@ export function semanticLabel(type, host, d = {}) {
     case 'tool_run': return `${d.tool || 'tool'} → exit ${d.exit}`
     case 'tool_call': return `${d.tool || d.name || 'tool call'}`
     case 'llm_call': return `LLM ${d.model || d.phase || 'call'}`
+    case 'triage_batch': return `Group triage (${(d.batch_hosts || []).length} hosts)`
     case 'reasoning': return d.summary || 'reasoning'
     case 'decision': return `decision: ${d.summary || d.choice || ''}`.trim()
     case 'consult': return `consult: ${d.reason || ''}`.trim()

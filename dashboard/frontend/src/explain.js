@@ -33,6 +33,10 @@ export function explain(node, { neighbors = {}, subEvents } = {}) {
     const advice = [...subs].reverse().find((e) => e.type === 'consult' && e.detail && (e.detail.advice || e.detail.reason))
     if (advice) quotes.push(advice.detail.advice || advice.detail.reason)
     for (const e of subs) if (e.type === 'llm_call') pushThoughts(e.detail, lines, quotes)
+    for (const e of subs) if (e.type === 'triage_batch') {
+      const bh = (e.detail && e.detail.batch_hosts) || []
+      lines.push(`grupo de triagem: ${bh.length} hosts (${bh.join(', ')})`)
+    }
   }
 
   // Raw Map node: explain position + relation to neighbors.
@@ -63,6 +67,11 @@ export function explain(node, { neighbors = {}, subEvents } = {}) {
     case 'llm_call':
       pushThoughts(d, lines, quotes)
       break
+    case 'triage_batch': {
+      const bh = d.batch_hosts || []
+      lines.push(`grupo de triagem: ${bh.length} hosts (${bh.join(', ')})`)
+      break
+    }
     default:
       break
   }
