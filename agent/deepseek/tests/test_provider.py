@@ -178,6 +178,62 @@ def test_complete_emits_llm_call_summed(monkeypatch):
     assert calls[0]["phase"] == "hunt"
 
 
+def test_complete_emits_thoughts_on_llm_call(monkeypatch):
+    """complete() attaches the accumulated thoughts_sink to the llm_call event."""
+    log = _RecLog()
+    prov = DeepSeekProvider([], event_log=log)
+
+    def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
+                      usage_sink=None, thoughts_sink=None, **kw):
+        if thoughts_sink is not None:
+            thoughts_sink.append({"text": "checking login", "reasoning": "why",
+                                  "tool_calls": [{"name": "shell", "args": "curl ..."}]})
+        return "result"
+
+    monkeypatch.setattr("amaterasu.agent.deepseek.provider.run_loop", fake_run_loop)
+    prov.complete("hi", model="deepseek-chat")
+    calls = [e for e in log.events if e["type"] == "llm_call"]
+    assert calls[0]["detail"]["thoughts"] == [
+        {"text": "checking login", "reasoning": "why",
+         "tool_calls": [{"name": "shell", "args": "curl ..."}]}]
+
+
+def test_complete_caps_thoughts_to_last_15_turns(monkeypatch):
+    """Only the most recent 15 turns survive onto the llm_call event."""
+    log = _RecLog()
+    prov = DeepSeekProvider([], event_log=log)
+
+    def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
+                      usage_sink=None, thoughts_sink=None, **kw):
+        if thoughts_sink is not None:
+            for i in range(20):
+                thoughts_sink.append({"text": f"turn {i}", "reasoning": "", "tool_calls": []})
+        return "result"
+
+    monkeypatch.setattr("amaterasu.agent.deepseek.provider.run_loop", fake_run_loop)
+    prov.complete("hi", model="deepseek-chat")
+    calls = [e for e in log.events if e["type"] == "llm_call"]
+    thoughts = calls[0]["detail"]["thoughts"]
+    assert len(thoughts) == 15
+    assert thoughts[0]["text"] == "turn 5"    # oldest 5 dropped
+    assert thoughts[-1]["text"] == "turn 19"  # most recent kept
+
+
+def test_complete_thoughts_empty_when_no_tool_calls(monkeypatch):
+    """A plain no-tool-call reply yields thoughts=[] (no synthetic entry)."""
+    log = _RecLog()
+    prov = DeepSeekProvider([], event_log=log)
+
+    def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
+                      usage_sink=None, thoughts_sink=None, **kw):
+        return "result"   # thoughts_sink stays empty — no tool-calling turn happened
+
+    monkeypatch.setattr("amaterasu.agent.deepseek.provider.run_loop", fake_run_loop)
+    prov.complete("hi", model="deepseek-chat")
+    calls = [e for e in log.events if e["type"] == "llm_call"]
+    assert calls[0]["detail"]["thoughts"] == []
+
+
 def test_complete_no_llm_call_on_limit_hit(monkeypatch):
     """When LimitHit is raised, no llm_call event is emitted (only limit_hit)."""
     log = _RecLog()

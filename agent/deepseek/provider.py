@@ -73,7 +73,7 @@ class DeepSeekProvider:
         if self._event_log is not None:
             self._event_log.emit("limit_hit", detail={"marker": marker})
 
-    def _emit_llm_call(self, model: str, usage_sink: list) -> None:
+    def _emit_llm_call(self, model: str, usage_sink: list, thoughts_sink: list) -> None:
         if self._event_log is None:
             return
         in_tok = sum(getattr(u, "prompt_tokens", 0) or 0 for u in usage_sink)
@@ -88,6 +88,7 @@ class DeepSeekProvider:
                 "output_tokens": out_tok,
                 "cost_usd": None,
                 "num_turns": len(usage_sink),
+                "thoughts": thoughts_sink[-15:],
             },
         )
 
@@ -135,12 +136,13 @@ class DeepSeekProvider:
         create_fn = self._make_create_fn(model, tools, thinking)
         messages = [{"role": "user", "content": prompt}]
         usage_sink: list = []
+        thoughts_sink: list = []
         try:
             text = run_loop(create_fn, self._executor, messages,
                             max_turns=max_turns, timeout=timeout,
-                            usage_sink=usage_sink)
+                            usage_sink=usage_sink, thoughts_sink=thoughts_sink)
         except LimitHit as exc:
             self._emit_limit(str(exc))
             return ""
-        self._emit_llm_call(model, usage_sink)
+        self._emit_llm_call(model, usage_sink, thoughts_sink)
         return text
