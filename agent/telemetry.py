@@ -26,6 +26,7 @@ class EventLog:
         self._current_phase: str | None = None
         self._current_host: str | None = None
         self._seq = 0
+        self._last_llm_call_id: str | None = None
         if self.path.exists():
             self._seq = sum(
                 1 for l in self.path.read_text(encoding="utf-8").splitlines() if l.strip()
@@ -43,6 +44,8 @@ class EventLog:
                 with self.path.open("a", encoding="utf-8") as f:
                     f.write(line)
                 self._seq += 1
+                if type == "llm_call":
+                    self._last_llm_call_id = eid
             except OSError as exc:
                 # Telemetry must never be a single point of failure for the hunt
                 # pipeline. Log the error to stdout and continue.
@@ -56,6 +59,12 @@ class EventLog:
             self._current_phase = phase
         if host is not None:
             self._current_host = host
+
+    def last_llm_call_id(self) -> str | None:
+        """Id of the most recently successfully-emitted llm_call event, or None.
+        Used to link a batch triage call's per-host marker events back to the
+        one event that carries the real cost/token numbers."""
+        return self._last_llm_call_id
 
     def start_heartbeat(self, interval: float = HEARTBEAT_INTERVAL) -> None:
         if self._heartbeat_thread is not None:

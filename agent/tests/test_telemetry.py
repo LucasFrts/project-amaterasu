@@ -250,3 +250,21 @@ def test_emit_no_id_collision_after_write_failure(tmp_path, capsys):
     ids = [json.loads(l)["id"] for l in lines]
     assert ids == ["e0", "e1", "e2"], f"Expected monotonic ids, got {ids}"
     assert len(set(ids)) == len(ids), "All ids should be unique"
+
+
+def test_last_llm_call_id_none_before_any_emitted(tmp_path):
+    log = EventLog(tmp_path)
+    assert log.last_llm_call_id() is None
+
+
+def test_last_llm_call_id_tracks_most_recent(tmp_path):
+    log = EventLog(tmp_path)
+    log.emit("phase_change", detail={"old": "recon", "new": "triage"})
+    first = log.emit("llm_call", detail={"model": "x"})
+    assert log.last_llm_call_id() == first
+    log.emit("heartbeat")
+    second = log.emit("llm_call", detail={"model": "y"})
+    assert log.last_llm_call_id() == second
+    # a non-llm_call emitted after the last llm_call must not change the answer
+    log.emit("triage_batch", host="a.x", detail={})
+    assert log.last_llm_call_id() == second
