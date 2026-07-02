@@ -45,6 +45,10 @@ TRIAGE_MAX_TURNS = 3            # fast triage agent — low turn budget (cut fro
                                   # 8: triage was spending its full budget doing
                                   # hunt-style path enumeration instead of a
                                   # light first pass — see 2026-07-02 spec)
+TRIAGE_BATCH_SIZE = 10          # hosts per triage LLM call (was 1 per host)
+TRIAGE_BATCH_MAX_TURNS = 2      # single-shot text analysis; +1 turn margin in
+                                  # case the model attempts a stray tool call
+                                  # despite the no-probing instruction
 MAX_HUNTS = 8
 HUNT_PER_HOST = 2               # unset --max-hunts: hunts allotted per live host
 HUNT_BUDGET_CAP = 40            # …clamped here so a huge program can't run away

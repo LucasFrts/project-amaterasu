@@ -42,6 +42,11 @@ def test_triage_max_turns_is_three():
     assert config.TRIAGE_MAX_TURNS == 3
 
 
+def test_batch_triage_knobs_present():
+    assert config.TRIAGE_BATCH_SIZE == 10
+    assert config.TRIAGE_BATCH_MAX_TURNS == 2
+
+
 def test_model_for_phase_policy():
     from amaterasu.agent.config import (model_for, MODEL_MID, MODEL_CHEAP)
     assert model_for("triage") == MODEL_CHEAP
