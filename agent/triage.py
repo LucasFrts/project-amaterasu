@@ -45,6 +45,11 @@ def _body(host: str, fp: dict, det: list[dict], sector: dict | None = None,
             "confirm in-scope before acting):\n" + cve_leads
         )
     lines.append(
+        "Make AT MOST 2 HTTP requests total (e.g. / and one high-signal path). "
+        "Do NOT enumerate config/internal/admin paths — that is the hunter's "
+        "job, not triage's."
+    )
+    lines.append(
         "Probe lightly (read-only, via Burp), then return the suspected classes "
         "as the JSON array described in your persona."
     )

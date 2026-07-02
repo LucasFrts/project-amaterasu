@@ -41,7 +41,10 @@ SKILLS_DIR = _PKG / "arsenal" / "skills"
 SKILL_BUDGET_CHARS = 6000          # cap inline skill text to bound prompt size
 PHASES = ["recon", "fingerprint", "triage", "cve_analyst", "hunt", "validate", "report"]
 SPECIALIZED_PER_HOST = 3        # Top-N suspected classes hunted per host
-TRIAGE_MAX_TURNS = 8            # fast triage agent — low turn budget
+TRIAGE_MAX_TURNS = 3            # fast triage agent — low turn budget (cut from
+                                  # 8: triage was spending its full budget doing
+                                  # hunt-style path enumeration instead of a
+                                  # light first pass — see 2026-07-02 spec)
 MAX_HUNTS = 8
 HUNT_PER_HOST = 2               # unset --max-hunts: hunts allotted per live host
 HUNT_BUDGET_CAP = 40            # …clamped here so a huge program can't run away

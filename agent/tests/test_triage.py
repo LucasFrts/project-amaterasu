@@ -83,3 +83,10 @@ def test_run_triage_no_cve_block_by_default():
     prov = FakeProvider(['[]'])
     run_triage("api.t.com", fp, in_scope=["*.t.com"], provider=prov)  # cve_leads="" default
     assert "KNOWN-STACK CVEs" not in prov.calls[0]
+
+
+def test_run_triage_caps_request_count_in_prompt():
+    fp = {"server": {"tech": ["nginx"], "cve": []}, "client": {}, "js": {}}
+    provider = FakeProvider(['[]'])
+    run_triage("api.t.com", fp, in_scope=["*.t.com"], provider=provider)
+    assert "AT MOST 2 HTTP requests" in provider.calls[0]

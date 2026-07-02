@@ -36,6 +36,12 @@ def test_new_knobs_present():
     assert isinstance(config.TRIAGE_MAX_TURNS, int) and config.TRIAGE_MAX_TURNS > 0
 
 
+def test_triage_max_turns_is_three():
+    # Cut from 8 -> 3: triage was spending its full budget on hunt-style path
+    # enumeration instead of a light first pass (2026-07-02 spec).
+    assert config.TRIAGE_MAX_TURNS == 3
+
+
 def test_model_for_phase_policy():
     from amaterasu.agent.config import (model_for, MODEL_MID, MODEL_CHEAP)
     assert model_for("triage") == MODEL_CHEAP
