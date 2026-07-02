@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 from amaterasu.agent.deepseek.agent_loop import run_loop
@@ -99,6 +100,57 @@ def test_run_loop_collects_usage_per_turn():
 
 def test_run_loop_usage_sink_none_by_default():
     """When usage_sink is omitted (None), run_loop behaves exactly as before."""
+    scripted = [_Msg(content='```json\n{"ok": true}\n```')]
+    calls = iter(scripted)
+    out = run_loop(lambda m: next(calls), _executor(),
+                   messages=[{"role": "user", "content": "go"}],
+                   max_turns=5, timeout=30)
+    assert '"ok": true' in out
+
+
+def test_run_loop_collects_thoughts_per_turn():
+    """thoughts_sink accumulates one entry per tool-calling turn, with capped fields."""
+    scripted = [
+        _Msg(content="I should check the login form",
+             reasoning_content="the fingerprint shows a login form, testing it first",
+             tool_calls=[_TC("c1", "shell", '{"command": "curl https://api.t.com/login"}')]),
+        _Msg(content='```json\n{"ok": true}\n```'),
+    ]
+    calls = iter(scripted)
+    sink = []
+    out = run_loop(lambda m: next(calls), _executor(),
+                   messages=[{"role": "user", "content": "go"}],
+                   max_turns=5, timeout=30, thoughts_sink=sink)
+    assert '"ok": true' in out
+    assert len(sink) == 1
+    assert sink[0]["text"] == "I should check the login form"
+    assert sink[0]["reasoning"] == "the fingerprint shows a login form, testing it first"
+    assert sink[0]["tool_calls"] == [
+        {"name": "shell", "args": '{"command": "curl https://api.t.com/login"}'}]
+
+
+def test_run_loop_caps_thought_field_lengths():
+    """Each field is truncated to its cap even when the model returns more."""
+    long_text = "x" * 1000
+    long_reasoning = "y" * 3000
+    long_args = json.dumps({"command": "z" * 500})
+    scripted = [
+        _Msg(content=long_text, reasoning_content=long_reasoning,
+             tool_calls=[_TC("c1", "shell", long_args)]),
+        _Msg(content='```json\n{}\n```'),
+    ]
+    calls = iter(scripted)
+    sink = []
+    run_loop(lambda m: next(calls), _executor(),
+             messages=[{"role": "user", "content": "go"}],
+             max_turns=5, timeout=30, thoughts_sink=sink)
+    assert len(sink[0]["text"]) == 400
+    assert len(sink[0]["reasoning"]) == 1500
+    assert len(sink[0]["tool_calls"][0]["args"]) == 200
+
+
+def test_run_loop_thoughts_sink_none_by_default():
+    """When thoughts_sink is omitted, run_loop behaves exactly as before."""
     scripted = [_Msg(content='```json\n{"ok": true}\n```')]
     calls = iter(scripted)
     out = run_loop(lambda m: next(calls), _executor(),
