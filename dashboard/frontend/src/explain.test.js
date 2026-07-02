@@ -43,3 +43,52 @@ describe('explain — finding', () => {
     expect(r.outcome).toMatch(/✓|confirmad/i)
   })
 })
+
+describe('explain — llm_call raw node with thoughts', () => {
+  const node = {
+    type: 'llm_call', host: 'api.x', phase: 'hunt',
+    detail: {
+      model: 'deepseek-v4-pro', input_tokens: 100, output_tokens: 40,
+      thoughts: [
+        { text: 'checking login form', reasoning: 'fingerprint shows a login form, testing it',
+          tool_calls: [{ name: 'shell', args: 'curl https://api.x/login' }] },
+        { text: 'trying sqli payload', reasoning: '',
+          tool_calls: [{ name: 'mcp__burp__send_http1_request', args: "content: 'GET /login?u=1\\' OR 1=1--'" }] },
+      ],
+    },
+  }
+  it('quotes each turn\'s reasoning (falling back to text when reasoning is empty)', () => {
+    const r = explain(node)
+    expect(r.quotes).toContain('fingerprint shows a login form, testing it')
+    expect(r.quotes).toContain('trying sqli payload')   // fallback to text, reasoning was ''
+  })
+  it('lists each tool call as name(args)', () => {
+    const r = explain(node)
+    expect(r.lines.join(' ')).toMatch(/shell\(curl https:\/\/api\.x\/login\)/)
+    expect(r.lines.join(' ')).toMatch(/mcp__burp__send_http1_request\(/)
+  })
+})
+
+describe('explain — llm_call with no thoughts field', () => {
+  it('does not crash on an older event with no thoughts key', () => {
+    const node = { type: 'llm_call', host: 'api.x', detail: { model: 'deepseek-v4-flash' } }
+    const r = explain(node)
+    expect(r.quotes).toEqual([])
+  })
+})
+
+describe('explain — phase rollup card with an llm_call sub-event', () => {
+  const card = {
+    type: 'phase', host: 'api.x', phase: 'hunt', label: 'Hunt · 1 ação',
+    detail: {},
+    subEvents: [
+      { type: 'llm_call', detail: { model: 'deepseek-v4-pro',
+        thoughts: [{ text: 'probing the redirect param', reasoning: '',
+          tool_calls: [{ name: 'shell', args: 'curl -I https://api.x/go?url=1' }] }] } },
+    ],
+  }
+  it('surfaces the sub-event\'s thoughts as quotes on the rollup card', () => {
+    const r = explain(card)
+    expect(r.quotes).toContain('probing the redirect param')
+  })
+})

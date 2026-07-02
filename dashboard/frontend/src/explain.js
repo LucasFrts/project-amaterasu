@@ -2,6 +2,17 @@
 // no fetch. All inputs already live in events — nothing is invented.
 const ROLLUP = new Set(['tool_run', 'tool_call', 'llm_call', 'reasoning'])
 
+// Turn an llm_call's detail.thoughts (per-turn reasoning/text + tool calls)
+// into quotes/lines. Missing/empty thoughts is a no-op — never crashes on
+// an older event or a provider that doesn't capture reasoning_content.
+function pushThoughts(detail, lines, quotes) {
+  for (const t of (detail && detail.thoughts) || []) {
+    const said = t.reasoning || t.text
+    if (said) quotes.push(said)
+    for (const tc of t.tool_calls || []) lines.push(`${tc.name}(${tc.args})`)
+  }
+}
+
 export function explain(node, { neighbors = {}, subEvents } = {}) {
   const d = (node && node.detail) || {}
   const subs = subEvents || node?.subEvents || []
@@ -21,6 +32,7 @@ export function explain(node, { neighbors = {}, subEvents } = {}) {
     if (reason) quotes.push(reason.detail.summary)
     const advice = [...subs].reverse().find((e) => e.type === 'consult' && e.detail && (e.detail.advice || e.detail.reason))
     if (advice) quotes.push(advice.detail.advice || advice.detail.reason)
+    for (const e of subs) if (e.type === 'llm_call') pushThoughts(e.detail, lines, quotes)
   }
 
   // Raw Map node: explain position + relation to neighbors.
@@ -47,6 +59,9 @@ export function explain(node, { neighbors = {}, subEvents } = {}) {
       break
     case 'tool_run':
       if (d.tool) lines.push(`${d.tool} → exit ${d.exit}`)
+      break
+    case 'llm_call':
+      pushThoughts(d, lines, quotes)
       break
     default:
       break
