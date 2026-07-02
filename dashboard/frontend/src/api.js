@@ -21,6 +21,11 @@ export async function fetchEvents(apex, { since, type } = {}) {
   return res.json()
 }
 
+// Absolute URL for a tool_run evidence file (result_ref like "evidence/tool_5.txt").
+export function evidenceUrl(apex, ref) {
+  return `${BASE}/api/targets/${encodeURIComponent(apex)}/evidence/${ref.split('/').map(encodeURIComponent).join('/')}`
+}
+
 export async function fetchGraph(apex) {
   const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/graph`)
   if (!res.ok) throw new Error(`fetchGraph failed: ${res.status}`)

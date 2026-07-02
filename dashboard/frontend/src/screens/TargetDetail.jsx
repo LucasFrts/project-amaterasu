@@ -33,7 +33,7 @@ export default function TargetDetail({ apex, onBack }) {
       {tab === 'Hosts' && <HostsTable subdomains={target.subdomains || []} />}
       {tab === 'Map' && <MapView apex={apex} />}
       {tab === 'Flow' && <FlowView apex={apex} events={events} />}
-      {tab === 'Logs' && <Timeline events={events} />}
+      {tab === 'Logs' && <Timeline events={events} apex={apex} />}
       {tab === 'Findings' && <Findings subdomains={target.subdomains || []} />}
     </div>
   )

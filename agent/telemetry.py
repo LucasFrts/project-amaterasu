@@ -11,6 +11,8 @@ from pathlib import Path
 HEARTBEAT_INTERVAL = 15.0
 CRASH_MULTIPLIER = 2  # crash if last heartbeat is older than this * interval
 
+_UNSET = object()  # sentinel: distinguish "leave host unchanged" from "clear host"
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -52,12 +54,14 @@ class EventLog:
                 print(f"telemetry: failed to write event ({exc}) — continuing")
             return eid
 
-    def note_position(self, *, phase: str | None = None,
-                        host: str | None = None) -> None:
-        """Track current phase/host so heartbeats carry live context."""
+    def note_position(self, *, phase: str | None = None, host=_UNSET) -> None:
+        """Track current phase/host so heartbeats and provider events (llm_call/
+        tool_call read _current_host at emit time) carry live context. Passing
+        host=None explicitly clears it (back to global); omitting host leaves the
+        current host unchanged, so phase-only calls don't wipe it."""
         if phase is not None:
             self._current_phase = phase
-        if host is not None:
+        if host is not _UNSET:
             self._current_host = host
 
     def last_llm_call_id(self) -> str | None:

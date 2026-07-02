@@ -23,7 +23,8 @@ def test_collect_full_server_client_js():
         "nuclei": "[CVE-2023-1234] [http] [high] https://h",
         "katana": "https://h/graphql\nhttps://h/main.js.map\nhttps://evil.com/x",
         "linkfinder": "https://h/api/v1/users\nhttps://h/graphql",
-        "secrets-hunter": "AKIAITOKEN123\n",
+        "leaklens": _j.dumps([
+            {"rule": "aws-access-key", "url": "https://h/main.js", "validation": "valid"}]),
     }
     fp = collect("h", runner_fn=_runner(outputs), in_scope_fn=lambda u: "evil.com" not in u)
     s = fp["server"]
@@ -40,14 +41,14 @@ def test_collect_full_server_client_js():
     assert "https://h/graphql" in eps and "https://h/api/v1/users" in eps   # katana ∪ linkfinder
     assert "https://evil.com/x" not in eps                                  # scope-filtered
     assert "https://h/main.js.map" in fp["js"]["sourcemaps"]
-    assert fp["js"]["secrets"] == ["AKIAITOKEN123"]
+    assert fp["js"]["secrets"] == ["aws-access-key: https://h/main.js [valid]"]
 
 
 def test_collect_skips_deep_js_on_locked_status():
     import json as _j
     hx = {"status_code": 403, "tech": ["Envoy"], "webserver": "envoy"}
     outputs = {"httpx-fp": _j.dumps(hx), "nuclei": "",
-               "katana": "https://h/x", "linkfinder": "https://h/y", "secrets-hunter": "sek"}
+               "katana": "https://h/x", "linkfinder": "https://h/y", "leaklens": "sek"}
     fp = collect("h", runner_fn=_runner(outputs), in_scope_fn=lambda u: True)
     assert fp["server"]["status"] == "403"
     assert fp["js"]["endpoints"] == [] and fp["js"]["secrets"] == []   # deep JS skipped on 403

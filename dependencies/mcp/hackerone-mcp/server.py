@@ -3,20 +3,23 @@
 HackerOne MCP Server — public endpoints only (no auth required).
 
 Provides three tools:
-  - search_disclosed_reports: Search Hacktivity for disclosed reports
-  - get_program_stats: Bounty ranges, response times, resolved counts
-  - get_program_policy: Safe harbor, response SLA, excluded vuln classes
+  - get_program_policy: policy text + structured scopes (excluded classes) [WORKS]
+  - get_program_stats: bounty ranges, response times, resolved counts [WORKS]
+  - search_disclosed_reports: prior-art search [DEGRADED — see note]
 
-This is a lightweight wrapper around HackerOne's public GraphQL API.
-Authenticated endpoints (submit_report, private scope) are deferred.
+Lightweight wrapper around HackerOne's public GraphQL API. Authenticated
+endpoints (submit_report, private scope) are deferred.
 
-Usage (standalone test):
-    python3 mcp/hackerone-mcp/server.py search "ssrf" --limit 5
-    python3 mcp/hackerone-mcp/server.py stats "example-corp"
-    python3 mcp/hackerone-mcp/server.py policy "example-corp"
+NOTE (2026-06-30): HackerOne removed the public `hacktivity_items` GraphQL query,
+so `search_disclosed_reports` can no longer list disclosed reports without auth.
+It now returns a structured notice pointing at the local `rag_search` MCP tool,
+which already indexes 619 writeups + 713 CVEs for prior-art retrieval offline.
 
-MCP integration:
-    Add to .claude/settings.json mcpServers — see config.json.
+Run modes:
+    python3 server.py                      # MCP stdio server (registry default)
+    python3 server.py policy  <handle>     # standalone CLI test
+    python3 server.py stats   <handle>
+    python3 server.py search  <keyword> [--program <handle>] [--limit N]
 """
 
 import json
@@ -86,77 +89,31 @@ def search_disclosed_reports(
     keyword: str = "",
     program: str = "",
     limit: int = 10,
-) -> list[dict]:
-    """Search HackerOne Hacktivity for disclosed reports.
+) -> dict:
+    """Search for disclosed prior-art reports.
+
+    DEGRADED: HackerOne removed the public `hacktivity_items` GraphQL query
+    (auth now required), so this no longer reaches H1. It returns a structured
+    notice steering the caller to the local `rag_search` MCP tool, which indexes
+    619 writeups + 713 CVEs for offline prior-art retrieval.
 
     Args:
         keyword: Search term (vuln type, tech, etc.)
         program: HackerOne program handle (e.g. "shopify")
-        limit: Max results (1-25)
+        limit: Max results (kept for signature stability)
 
     Returns:
-        List of disclosed report summaries.
+        Dict with `unsupported` flag + a `use_instead` pointer and an echo of args.
     """
-    limit = max(1, min(25, limit))
-
-    where_clauses = ['disclosed_at: { _is_null: false }']
-    if keyword:
-        safe_keyword = keyword.replace('"', '\\"')
-        where_clauses.append(
-            f'report: {{ title: {{ _icontains: "{safe_keyword}" }} }}'
-        )
-    if program:
-        safe_program = program.replace('"', '\\"')
-        where_clauses.append(
-            f'team: {{ handle: {{ _eq: "{safe_program}" }} }}'
-        )
-
-    where = ", ".join(where_clauses)
-
-    query = f"""{{
-      hacktivity_items(
-        first: {limit},
-        order_by: {{ field: popular, direction: DESC }},
-        where: {{ {where} }}
-      ) {{
-        nodes {{
-          ... on HacktivityDocument {{
-            report {{
-              title
-              severity_rating
-              disclosed_at
-              url
-              substate
-            }}
-            team {{
-              handle
-              name
-            }}
-          }}
-        }}
-      }}
-    }}"""
-
-    data = _graphql_request(query)
-    nodes = (data.get("data") or {}).get("hacktivity_items", {}).get("nodes", [])
-
-    results = []
-    for node in nodes:
-        report = node.get("report")
-        if not report:
-            continue
-        team = node.get("team") or {}
-        results.append({
-            "title": report.get("title", ""),
-            "severity": (report.get("severity_rating") or "unknown").upper(),
-            "disclosed_at": (report.get("disclosed_at") or "")[:10],
-            "url": report.get("url", ""),
-            "state": report.get("substate", ""),
-            "program": team.get("handle", ""),
-            "program_name": team.get("name", ""),
-        })
-
-    return results
+    return {
+        "unsupported": True,
+        "reason": ("HackerOne's public hacktivity search (hacktivity_items) was "
+                   "removed; disclosed-report listing now requires auth."),
+        "use_instead": "mcp__rag__rag_search",
+        "hint": (f"Call rag_search(query='{keyword or program} disclosed report', "
+                 "k=8) for offline prior-art (writeups + CVEs)."),
+        "query": {"keyword": keyword, "program": program, "limit": limit},
+    }
 
 
 # ─── Tool: get_program_stats ────────────────────────────────────────────────
@@ -171,17 +128,22 @@ def get_program_stats(program: str) -> dict:
         Dict with bounty info, response times, resolved counts.
     """
     safe_program = program.replace('"', '\\"')
+    # Field names follow the current H1 GraphQL `Team` schema (verified
+    # 2026-06-30 via introspection): default_currency/average_time_to_* were
+    # renamed/removed; use currency, average_bounty_*_amount, first_response_time.
     query = f"""{{
       team(handle: "{safe_program}") {{
         name
         handle
         url
         offers_bounties
-        default_currency
+        currency
         base_bounty
         resolved_report_count
-        average_time_to_bounty_awarded
-        average_time_to_first_program_response
+        average_bounty_lower_amount
+        average_bounty_upper_amount
+        first_response_time
+        resolution_time
         launched_at
         state
       }}
@@ -197,11 +159,13 @@ def get_program_stats(program: str) -> dict:
         "name": team.get("name", ""),
         "url": team.get("url", ""),
         "offers_bounties": team.get("offers_bounties", False),
-        "currency": team.get("default_currency", "USD"),
+        "currency": team.get("currency", "USD"),
         "base_bounty": team.get("base_bounty"),
         "resolved_reports": team.get("resolved_report_count"),
-        "avg_days_to_bounty": team.get("average_time_to_bounty_awarded"),
-        "avg_days_to_first_response": team.get("average_time_to_first_program_response"),
+        "avg_bounty_lower": team.get("average_bounty_lower_amount"),
+        "avg_bounty_upper": team.get("average_bounty_upper_amount"),
+        "first_response_time": team.get("first_response_time"),
+        "resolution_time": team.get("resolution_time"),
         "launched_at": (team.get("launched_at") or "")[:10],
         "state": team.get("state", ""),
     }
@@ -262,15 +226,40 @@ def get_program_policy(program: str) -> dict:
     }
 
 
+# ─── MCP server (stdio) ──────────────────────────────────────────────────────
+# Registered lazily so importing this module (CLI use, tests) does not require the
+# `mcp` package. serve_mcp() builds a FastMCP app exposing the 3 functions above.
+
+def build_mcp():
+    """Construct the FastMCP app with the three tools registered."""
+    from mcp.server.fastmcp import FastMCP
+
+    mcp = FastMCP("amaterasu-hackerone")
+    mcp.tool()(get_program_policy)
+    mcp.tool()(get_program_stats)
+    mcp.tool()(search_disclosed_reports)
+    return mcp
+
+
+def registered_tool_names(mcp=None) -> list[str]:
+    """Names of registered MCP tools (used by tests; FastMCP API may vary)."""
+    import asyncio
+    mcp = mcp or build_mcp()
+    return [t.name for t in asyncio.run(mcp.list_tools())]
+
+
+def serve_mcp() -> None:
+    """Run the MCP stdio server (default when invoked with no CLI subcommand)."""
+    build_mcp().run()
+
+
 # ─── CLI interface ───────────────────────────────────────────────────────────
 
 def main():
+    # No subcommand -> act as the MCP stdio server (how the registry launches us).
     if len(sys.argv) < 2:
-        print("Usage:")
-        print("  python3 server.py search <keyword> [--program <handle>] [--limit N]")
-        print("  python3 server.py stats <program>")
-        print("  python3 server.py policy <program>")
-        sys.exit(1)
+        serve_mcp()
+        return
 
     cmd = sys.argv[1]
 

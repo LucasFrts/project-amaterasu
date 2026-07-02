@@ -102,14 +102,21 @@ def scope_check_from_patterns(patterns: list[str]):
 
 
 def _default_exec(parts: list[str], *, container: str = CONTAINER,
-                  env: dict | None = None) -> tuple[int, str, str]:
+                  env: dict | None = None,
+                  timeout: float | None = None) -> tuple[int, str, str]:
     import os
     full = ["docker", "exec"]
     for k, v in (env or {}).items():
         full += ["-e", f"{k}={v}"]
     full += [container] + parts
-    p = subprocess.run(full, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", env={**os.environ})
+    try:
+        p = subprocess.run(full, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
+                           env={**os.environ}, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout if isinstance(exc.stdout, str) else (
+            exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
+        return 124, out, f"timeout after {timeout}s"
     return p.returncode, p.stdout, p.stderr
 
 
@@ -117,19 +124,21 @@ def exec_with_timeout(seconds: float):
     """Return an exec_fn that runs `docker exec [-e ENV] <container> ...` with a
     timeout. Container + env are supplied by the egress planner per call."""
     def _exec(parts: list[str], *, container: str = CONTAINER,
-              env: dict | None = None) -> tuple[int, str, str]:
+              env: dict | None = None,
+              timeout: float | None = None) -> tuple[int, str, str]:
+        eff = timeout if timeout is not None else seconds   # per-tool override wins
         full = ["docker", "exec"]
         for k, v in (env or {}).items():
             full += ["-e", f"{k}={v}"]
         full += [container] + parts
         try:
             p = subprocess.run(full, capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=seconds)
+                                encoding="utf-8", errors="replace", timeout=eff)
             return p.returncode, p.stdout, p.stderr
         except subprocess.TimeoutExpired as exc:
             out = exc.stdout if isinstance(exc.stdout, str) else (
                 exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
-            return 124, out, f"timeout after {seconds}s"
+            return 124, out, f"timeout after {eff}s"
     return _exec
 
 
@@ -173,7 +182,12 @@ def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
                           scope_ok=True, ran=False)
 
     start = time.monotonic()
-    exit_code, out, err = exec_fn(plan.argv, container=plan.container, env=plan.env)
+    # Per-tool timeout override (tools.yaml `timeout:`), passed only when set so
+    # exec_fn fakes without a timeout kwarg stay compatible. Slow scanners (nuclei)
+    # get a longer cap than the global default.
+    extra = {"timeout": tool["timeout"]} if tool.get("timeout") else {}
+    exit_code, out, err = exec_fn(plan.argv, container=plan.container,
+                                  env=plan.env, **extra)
     return ToolResult(tool_name, target, cmd_str, exit_code, stdout=out, stderr=err,
                       duration_s=round(time.monotonic() - start, 3),
                       scope_ok=True, ran=True)

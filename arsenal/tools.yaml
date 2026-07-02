@@ -18,7 +18,10 @@ tools:
   - name: subfinder
     category: recon
     engine: kali
-    invoke: "subfinder -d {target} -silent"
+    # -timeout/-max-time bound it so a slow/blocked source can't hang the recon
+    # phase (default max-time is 10min). Fuller results need provider API keys in
+    # ~/.config/subfinder/provider-config.yaml (chaos, virustotal, etc.).
+    invoke: "subfinder -d {target} -silent -timeout 15 -max-time 1"
     target_arg: target
     scope_required: true
     safety: passive
@@ -115,7 +118,12 @@ tools:
   - name: gau
     category: crawl
     engine: kali
-    invoke: "gau {target}"
+    # Explicit --providers makes results deterministic and documents intent (the
+    # "/root/.gau.toml not found" warning is cosmetic — gau falls back to these
+    # same defaults). --threads + timeout bound it: the archive APIs are slow and
+    # partly unreachable through the rotating proxy, so cap the wait.
+    invoke: "gau {target} --providers wayback,commoncrawl,otx --threads 5"
+    timeout: 90
     target_arg: target
     scope_required: true
     safety: passive
@@ -163,7 +171,12 @@ tools:
   - name: nuclei
     category: vuln-scan
     engine: kali
-    invoke: "nuclei -u {target} -severity critical,high -silent -timeout 5 -retries 1 -rate-limit 150"
+    # -no-interactsh: don't block waiting on OOB callbacks (slow via proxy).
+    # -c 100/-bulk-size 50: more concurrency so the template set fits the cap.
+    # timeout: per-tool exec cap (360s) — overrides the global 180s; nuclei's full
+    # critical/high set against one host through the rotating proxy needs longer.
+    invoke: "nuclei -u {target} -severity critical,high -silent -timeout 5 -retries 1 -rate-limit 150 -no-interactsh -c 100 -bulk-size 50"
+    timeout: 360
     target_arg: target
     scope_required: true
     safety: passive

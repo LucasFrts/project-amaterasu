@@ -1,7 +1,7 @@
 """Deterministic per-host tech fingerprint (server + client + JS). No LLM.
 
 Parses the arsenal runner's httpx-fp (JSON), nuclei, katana, linkfinder and
-secrets-hunter output. Deep-JS tools only run on reachable status (200/3xx) to
+leaklens output. Deep-JS tools only run on reachable status (200/3xx) to
 avoid wasting time on locked internal hosts (403/401).
 """
 from __future__ import annotations
@@ -30,6 +30,41 @@ def _httpx_json(text: str) -> dict:
             except Exception:
                 continue
     return {}
+
+
+def _leaklens_secrets(text: str) -> list[str]:
+    """Parse leaklens `--format json` output into readable secret lines.
+
+    leaklens emits a JSON list (or {"results":[...]}) of matches, each roughly
+    {rule, value/match, file/url/location, validation/validated}. We render one
+    compact line per match. Fully defensive: any shape we don't recognise — or
+    non-JSON line-based output — degrades to non-empty stripped lines, and a parse
+    failure yields []. Never raises (keeps the host fingerprint alive)."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except Exception:
+        # not JSON (older/line-based build) — fall back to raw lines
+        return [ln.strip() for ln in text.splitlines() if ln.strip()]
+    items = data.get("results", data) if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return []
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            out.append(str(it))
+            continue
+        rule = it.get("rule") or it.get("type") or it.get("name") or "secret"
+        loc = (it.get("url") or it.get("file") or it.get("location")
+               or it.get("path") or "")
+        valid = it.get("validation") or it.get("validated") or it.get("status")
+        line = f"{rule}: {loc}".strip().rstrip(":")
+        if valid:
+            line += f" [{valid}]"
+        out.append(line)
+    return out
 
 
 def _versions(tech: list[str], webserver: str) -> dict:
@@ -82,7 +117,7 @@ def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict
     """Build the fingerprint dict for one host using runner_fn(tool, target).
 
     httpx-fp returns JSON (tech/webserver/cdn/headers/status). Status gates the
-    deep-JS tools (katana/linkfinder/secrets-hunter) so locked hosts don't burn
+    deep-JS tools (katana/linkfinder/leaklens) so locked hosts don't burn
     crawl time. With `fuzz_ok` (core-tier, active-scan permitted) a reachable host
     also gets content discovery — ffuf (brute) + gau (historical) — merged into the
     endpoint map so unlinked endpoints surface deterministically, not by hand. All
@@ -131,9 +166,13 @@ def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict
                 if u not in eps:
                     eps.append(u)
         maps = [u for u in eps if u.endswith(".map")]
-        secrets = [ln.strip() for ln in
-                   getattr(runner_fn("secrets-hunter", target), "stdout", "").splitlines()
-                   if ln.strip()]
+        # leaklens is the registered secrets scanner (JSON output). Wrapped so a
+        # leaklens crash/timeout never aborts the whole host fingerprint.
+        try:
+            secrets = _leaklens_secrets(
+                getattr(runner_fn("leaklens", target), "stdout", ""))
+        except Exception:
+            secrets = []
     return {
         "server": server,
         "client": {"frameworks": frameworks, "libs": sorted(set(libs))},

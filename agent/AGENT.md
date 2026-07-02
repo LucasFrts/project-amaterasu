@@ -55,9 +55,10 @@ plugin packaging, fine prompt-tuning.
 hunt/validate agents get MCP tools via `amaterasu/agent/mcp/amaterasu-mcp.json`:
 
 - `rag` — ad-hoc `rag_search` mid-hunt (always available; local python).
-- `hackerone` — program policy + disclosed-report intel (always; public API).
+- `hackerone` — program policy + stats intel (public GraphQL). `get_program_policy`
+  + `get_program_stats` work; `search_disclosed_reports` is degraded (H1 removed the
+  public `hacktivity_items` query) and points callers to `rag_search` for prior-art.
 - `burp` — proxy hands: send/replay requests through Burp (auditable). Optional.
-- `caido` — alternative proxy. Optional.
 
 ### Burp MCP setup (one-time)
 

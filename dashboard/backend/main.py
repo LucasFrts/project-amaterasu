@@ -8,6 +8,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 
 from amaterasu.agent import directives as directives_mod
 from amaterasu.agent.config import TARGETS_DIR
@@ -40,6 +41,19 @@ def create_app(targets_dir: Path = TARGETS_DIR) -> FastAPI:
         if g is None:
             raise HTTPException(status_code=404, detail="apex not found")
         return g
+
+    @app.get("/api/targets/{apex}/evidence/{ref:path}", response_class=PlainTextResponse)
+    def get_evidence(apex: str, ref: str):
+        """Serve a tool_run evidence file (e.g. evidence/tool_5.txt) so the Logs
+        tab can show the exact command + stdout/stderr behind a result_ref.
+        Path-traversal-safe: the resolved path must stay under the apex dir."""
+        apex_dir = (targets_dir / apex).resolve()
+        target = (apex_dir / ref).resolve()
+        if apex_dir not in target.parents and target != apex_dir:
+            raise HTTPException(status_code=403, detail="path escapes apex dir")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="evidence not found")
+        return target.read_text(encoding="utf-8", errors="replace")
 
     @app.post("/api/targets/{apex}/directives")
     def post_directive(apex: str, body: dict):

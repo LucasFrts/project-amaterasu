@@ -22,6 +22,26 @@ def test_build_graph_nodes_and_edges():
     assert ("target:x", "host:api.x", "containment") in edges
 
 
+def test_hosted_llm_and_tool_call_thread_under_host():
+    # Regression: llm_call/tool_call emitted with a real host must get a
+    # host->event containment edge (before the fix _current_host stayed None, so
+    # these floated in a disconnected side column on the Map).
+    events = [
+        {"id": "l1", "parent": None, "ts": "t1", "host": "api.x", "phase": "hunt",
+         "type": "llm_call", "detail": {"model": "ds-pro"}},
+        {"id": "t1", "parent": None, "ts": "t2", "host": "api.x", "phase": "hunt",
+         "type": "tool_call", "detail": {"tool": "rag_search"}},
+    ]
+    g = build_graph(events, apex="x")
+    edges = {(e["source"], e["target"], e["kind"]) for e in g["edges"]}
+    assert ("host:api.x", "l1", "containment") in edges
+    assert ("host:api.x", "t1", "containment") in edges
+    # and they carry the host so the frontend sequenceEdges lane is the host, not GLOBAL
+    by_id = {n["id"]: n for n in g["nodes"]}
+    assert by_id["l1"]["host"] == "api.x"
+    assert by_id["t1"]["host"] == "api.x"
+
+
 def test_build_graph_is_deterministic():
     assert build_graph(EVENTS, apex="x") == build_graph(EVENTS, apex="x")
 

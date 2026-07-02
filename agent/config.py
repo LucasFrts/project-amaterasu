@@ -90,6 +90,25 @@ SCOPE_CHECKER = _PKG / "dependencies" / "scope_checker.py"
 DS_FLASH = "deepseek-v4-flash"   # cheap: fast, thinking off
 DS_PRO   = "deepseek-v4-pro"     # strong default
 
+# USD price per 1M tokens (input, output). The DeepSeek API returns no cost, so we
+# compute it from token usage for the cost telemetry / dashboard. VERIFY these
+# against your current DeepSeek plan and edit — they are best-known defaults, the
+# single source of truth for cost. Unknown models -> cost stays None (not 0).
+LLM_PRICING_PER_1M = {
+    DS_FLASH: (0.07, 0.28),
+    DS_PRO:   (0.28, 0.42),
+}
+
+
+def llm_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float | None:
+    """Token cost in USD for a model, or None if the model isn't priced (so the
+    dashboard shows '—' rather than a misleading $0.0000)."""
+    price = LLM_PRICING_PER_1M.get(model)
+    if price is None:
+        return None
+    in_rate, out_rate = price
+    return (input_tokens or 0) / 1e6 * in_rate + (output_tokens or 0) / 1e6 * out_rate
+
 # Back-compat aliases (existing imports of MODEL_* keep working; values now DeepSeek).
 MODEL_CHEAP = DS_FLASH
 MODEL_MID   = DS_PRO

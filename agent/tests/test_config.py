@@ -3,6 +3,21 @@ import os
 from amaterasu.agent import config
 
 
+def test_llm_cost_usd_priced_model():
+    # deepseek-v4-flash priced at (0.07, 0.28) per 1M tokens.
+    cost = config.llm_cost_usd(config.DS_FLASH, 1_000_000, 1_000_000)
+    assert round(cost, 4) == round(0.07 + 0.28, 4)
+
+
+def test_llm_cost_usd_unknown_model_is_none():
+    assert config.llm_cost_usd("some-unpriced-model", 1000, 1000) is None
+
+
+def test_llm_cost_usd_handles_zero_and_none_tokens():
+    assert config.llm_cost_usd(config.DS_PRO, 0, 0) == 0.0
+    assert config.llm_cost_usd(config.DS_PRO, None, None) == 0.0
+
+
 def test_load_env_populates_without_overriding(tmp_path, monkeypatch):
     env = tmp_path / ".env"
     env.write_text("# comment\n\nDEEPSEEK_API_KEY=sk-from-file\n"

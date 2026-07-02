@@ -44,7 +44,7 @@ python3 -m pytest agent/tests/test_consult.py -k consult_budget  # single test
 
 # autonomous hunt — from the PARENT dir (import root):
 python3 -m amaterasu.agent.orchestrator <apex> --scope <program-dir> \
-    [--phases recon,rank,analyst] [--burp auto|require|off] [--mock] [--model X]
+    [--phases recon,fingerprint,triage,hunt] [--burp auto|require|off] [--mock] [--model X]
 # Provider: DeepSeek is the default (cheap). Put the key in .env (gitignored):
 #   cp .env.example .env   # then edit DEEPSEEK_API_KEY=sk-...
 # Force the old claude path with --provider claude-code.

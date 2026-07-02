@@ -15,6 +15,17 @@ class _Res:
 # Task 3: tool_run instrumentation
 # ---------------------------------------------------------------------------
 
+def test_run_rejects_unknown_phase_names(tmp_path):
+    # A typo'd/invalid --phases value used to silently no-op that stage (e.g. a
+    # missing "report" meant report.md was never written, with no error at all).
+    provider = FakeProvider([])
+
+    with pytest.raises(SystemExit, match="unknown phase name"):
+        run("t.com", in_scope=["*.t.com"], base=tmp_path, provider=provider,
+            runner_fn=lambda tool, target: _Res(""), query_fn=lambda text: [],
+            phases=["recon", "rank", "analyst"])
+
+
 def test_host_of_extracts_hostname():
     from amaterasu.agent.orchestrator import _host_of
     assert _host_of("https://api.x.com/login?a=1") == "api.x.com"
@@ -46,7 +57,9 @@ def test_instrument_runner_emits_tool_run_and_writes_evidence(tmp_path):
     assert rec["detail"]["exit"] == 0
     assert rec["detail"]["duration_ms"] == 1500
     ref = rec["detail"]["result_ref"]
-    assert (tmp_path / ref).read_text() == big                # full output on disk, not in the log
+    body = (tmp_path / ref).read_text()
+    assert big in body                                        # full output on disk, not in the log
+    assert "# command: httpx ..." in body                     # command recorded for debug
     assert "UNIQUE_TAIL" not in json.dumps(rec["detail"])     # only the 200-char summary inline
 
 
@@ -60,7 +73,10 @@ def test_instrument_runner_tolerates_bare_stdout_result(tmp_path):
     assert res.stdout == ""
     rec = [json.loads(l) for l in (tmp_path / "events.jsonl").read_text().splitlines()][-1]
     assert rec["type"] == "tool_run"
-    assert rec["detail"]["result_ref"] is None       # no stdout -> no evidence file
+    # every run is traced now, even empty stdout -> evidence file always written
+    ref = rec["detail"]["result_ref"]
+    assert ref is not None
+    assert "# tool: subfinder" in (tmp_path / ref).read_text()
 
 
 class _Hit:
@@ -846,3 +862,35 @@ def test_worklist_breaks_after_consecutive_no_progress(tmp_path):
     )
     # Exactly NO_PROGRESS_CAP hunt iterations ran before the break.
     assert len(hunt_starts) == NO_PROGRESS_CAP
+
+
+# ---------------------------------------------------------------------------
+# Scope file: in-scope patterns + '!'-prefixed exclusions (deny) parsing
+# ---------------------------------------------------------------------------
+
+def test_read_scope_splits_allow_and_deny(tmp_path):
+    from amaterasu.agent.orchestrator import _read_scope, _read_out_scope
+    from amaterasu.agent.scope_gate import ScopeGate
+
+    prog = tmp_path / "program.txt"
+    prog.write_text(
+        "# comment ignored\n"
+        "*.tiktok.com\n"
+        "www.pangleglobal.com\n"
+        "!usds.tiktok.com\n"
+        "!  usdsjv.tiktok.com  \n",  # whitespace around a deny is stripped
+        encoding="utf-8",
+    )
+
+    in_scope = _read_scope(tmp_path)
+    out_scope = _read_out_scope(tmp_path)
+
+    assert in_scope == ["*.tiktok.com", "www.pangleglobal.com"]
+    assert out_scope == ["usds.tiktok.com", "usdsjv.tiktok.com"]
+
+    # And the gate built from them fails-closed on the carved-out hosts while
+    # still allowing the rest of the wildcard zone.
+    gate = ScopeGate(in_scope, out_scope)
+    assert gate.allows("https://ads.tiktok.com/")
+    assert not gate.allows("https://usds.tiktok.com/")
+    assert not gate.allows("https://usdsjv.tiktok.com/")

@@ -165,13 +165,30 @@ def _host_of(target: str | None) -> str | None:
     return netloc.split("@")[-1].split(":")[0] or None
 
 
+def _tool_evidence_text(*, tool, target, command, exit_code, ran, scope_ok,
+                        duration_ms, stdout, stderr) -> str:
+    """Self-describing evidence record for one tool run: the exact command, how
+    it exited, and BOTH streams. Persisted for every run (even empty/failed) so a
+    tool that returns nothing is still debuggable from the dashboard Logs tab."""
+    return (
+        f"# tool: {tool}\n"
+        f"# target: {target}\n"
+        f"# command: {command}\n"
+        f"# exit: {exit_code}  ran: {ran}  scope_ok: {scope_ok}  "
+        f"duration_ms: {duration_ms}\n"
+        f"# --- STDOUT ({len(stdout)} chars) ---\n{stdout}\n"
+        f"# --- STDERR ({len(stderr)} chars) ---\n{stderr}\n"
+    )
+
+
 def _instrument_runner(runner_fn, elog, evidence_dir: Path):
     """Wrap a (tool, target)->ToolResult callable so every call lands on the
-    timeline as a tool_run event. Full stdout goes to evidence/<n>.txt; the
-    event keeps only a 200-char summary + a relative result_ref. The evidence
-    file is named by a lock-guarded counter (not the event id) so concurrent
-    fingerprint-pool calls can't collide, and result_ref is computed BEFORE the
-    emit so it is part of the persisted record."""
+    timeline as a tool_run event. Every run — including ones that exit non-zero
+    or produce no stdout — writes a full evidence/tool_<n>.txt (command + exit +
+    both streams); the event keeps 200-char stdout/stderr summaries + a relative
+    result_ref. The file is named by a lock-guarded counter (not the event id) so
+    concurrent fingerprint-pool calls can't collide, and result_ref is computed
+    BEFORE the emit so it is part of the persisted record."""
     evidence_dir = Path(evidence_dir)
     counter = {"n": 0}
     lock = threading.Lock()
@@ -179,23 +196,37 @@ def _instrument_runner(runner_fn, elog, evidence_dir: Path):
     def wrapped(tool, target):
         res = runner_fn(tool, target)
         stdout = getattr(res, "stdout", "") or ""
+        stderr = getattr(res, "stderr", "") or ""
         tgt = getattr(res, "target", None) or target
-        ref = None
-        if stdout:
-            with lock:
-                n = counter["n"]
-                counter["n"] += 1
-            evidence_dir.mkdir(parents=True, exist_ok=True)
-            fname = evidence_dir / f"tool_{n}.txt"
-            fname.write_text(stdout, encoding="utf-8")
-            ref = str(fname.relative_to(evidence_dir.parent))
+        exit_code = getattr(res, "exit_code", None)
+        ran = getattr(res, "ran", False)
+        scope_ok = getattr(res, "scope_ok", True)
+        command = getattr(res, "command", "") or ""
+        duration_ms = int(round(getattr(res, "duration_s", 0.0) * 1000))
+
+        with lock:
+            n = counter["n"]
+            counter["n"] += 1
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        fname = evidence_dir / f"tool_{n}.txt"
+        fname.write_text(_tool_evidence_text(
+            tool=getattr(res, "tool", None) or tool, target=tgt, command=command,
+            exit_code=exit_code, ran=ran, scope_ok=scope_ok,
+            duration_ms=duration_ms, stdout=stdout, stderr=stderr),
+            encoding="utf-8")
+        ref = str(fname.relative_to(evidence_dir.parent))
+
         detail = {
             "tool": getattr(res, "tool", None) or tool,
             "target": tgt,
-            "exit": getattr(res, "exit_code", None),
-            "ran": getattr(res, "ran", False),
-            "duration_ms": int(round(getattr(res, "duration_s", 0.0) * 1000)),
+            "command": command,
+            "exit": exit_code,
+            "ran": ran,
+            "scope_ok": scope_ok,
+            "duration_ms": duration_ms,
             "summary": stdout[:200],
+            "stderr_summary": stderr[:200],
+            "stdout_bytes": len(stdout),
             "result_ref": ref,
         }
         elog.emit("tool_run", host=_host_of(tgt),
@@ -255,6 +286,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         compaction: bool = HUNT_COMPACTION,
         vpn_check_fn=None) -> Apex:
     phases = phases or PHASES
+    unknown = [p for p in phases if p not in PHASES]
+    if unknown:
+        raise SystemExit(
+            f"--phases has unknown phase name(s) {unknown!r} — valid phases are "
+            f"{PHASES!r}. A typo here silently no-ops that stage (e.g. a missing "
+            f"'report' means no report.md is ever written).")
     if vpn_check_fn is None:
         from amaterasu.agent.egress_guard import build_vpn_check_fn
         vpn_check_fn = build_vpn_check_fn(egress)
@@ -416,6 +453,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             fp = sd.state.get("fingerprint")
             if not fp:
                 continue
+            elog.note_position(host=sub["host"])   # attribute cve_analyst llm_calls to this host
             candidates = sd.state.get("context_cves", [])
             if not candidates:
                 sd.state["definitive_cves"] = []
@@ -472,6 +510,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                           apex.subdomain(s["host"]).state.get("fingerprint") or {}),
                       reverse=True):
         sd = apex.subdomain(sub["host"])
+        elog.note_position(host=sub["host"])   # attribute hunt/analyst/consult llm_calls to this host
         # Hunt worklist precedence:
         #   1. external seed_surface (back-compat) — hunt the given URLs/params as-is
         #   2. triage-driven suspected classes (Top-N), each seeded with its signal
@@ -693,6 +732,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         sd.save()
 
     apex.rollup()
+    elog.note_position(host=None)   # per-host work done — report llm_calls are global
     if "report" in phases:
         _set_phase("report")
         # No confirmed findings -> there is nothing for the LLM to write up. Skip the
@@ -820,6 +860,7 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["AMATERASU_EGRESS"] = args.egress   # agent-dispatched tools inherit the run's tier
 
     in_scope = _read_scope(args.scope)
+    out_scope = _read_out_scope(args.scope)
     context_text = _read_context(args.scope)
     phases = args.phases.split(",") if args.phases else None
     out_base = Path(args.out_dir) if args.out_dir else TARGETS_DIR
@@ -882,7 +923,7 @@ def main(argv: list[str] | None = None) -> int:
 
     eff_egress = "off" if args.mock else args.egress
     try:
-        apex = run(args.apex, in_scope=in_scope, base=out_base, provider=provider,
+        apex = run(args.apex, in_scope=in_scope, out_scope=out_scope, base=out_base, provider=provider,
                    runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
                    model=args.model, phases=phases, tier=args.tier,
                    fingerprint_workers=args.fingerprint_workers,
@@ -979,7 +1020,7 @@ def find_last_active_apex(base: Path = TARGETS_DIR) -> str | None:
     return candidates[0][1]
 
 
-def _read_scope(scope) -> list[str]:
+def _scope_lines(scope) -> list[str]:
     p = Path(scope)
     if p.is_dir():
         p = p / "program.txt"
@@ -987,6 +1028,20 @@ def _read_scope(scope) -> list[str]:
         return []
     return [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines()
             if ln.strip() and not ln.startswith("#")]
+
+
+def _read_scope(scope) -> list[str]:
+    """In-scope patterns. A leading '!' marks an exclusion (see _read_out_scope),
+    so those lines are dropped here — never treated as allow patterns."""
+    return [ln for ln in _scope_lines(scope) if not ln.startswith("!")]
+
+
+def _read_out_scope(scope) -> list[str]:
+    """Out-of-scope (deny) patterns: lines prefixed with '!'. Fed to the scope
+    gate as exclusions so a broad in-scope wildcard (e.g. '*.tiktok.com') can
+    still fail-closed on carved-out hosts (e.g. '!usds.tiktok.com')."""
+    return [ln[1:].strip() for ln in _scope_lines(scope)
+            if ln.startswith("!") and ln[1:].strip()]
 
 
 def _confirmed_cve_seeds(definitive: list[dict], host: str) -> list[dict]:

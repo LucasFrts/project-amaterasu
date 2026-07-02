@@ -18,30 +18,17 @@ class _Res:
 
 
 def test_phases_subset_skips_llm_phases(tmp_path):
-    # recon,rank,analyst only -> no hunt/validate/report agent calls
+    # recon only -> no hunt/validate/report agent calls
     def runner_fn(tool, target):
         return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
     provider = FakeProvider([])
     seed = [{"url": "https://api.t.com/x", "param": "f", "vuln_class": "lfi", "impact_tier": 0}]
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-               seed_surface=seed, phases=["recon", "rank", "analyst"])
+               seed_surface=seed, phases=["recon"])
     assert provider.calls == []                       # no hunt/validate/report dispatched
     assert "api.t.com" in [s["host"] for s in apex.state["subdomains"]]
     assert not (tmp_path / "t.com" / "report.md").exists()   # report phase skipped
-
-
-def test_phases_excluding_rank_still_no_llm(tmp_path):
-    # rank is an ordering toggle — excluding it must not crash or dispatch LLM
-    def runner_fn(tool, target):
-        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
-    provider = FakeProvider([])
-    seed = [{"url": "https://api.t.com/x", "param": "f", "vuln_class": "lfi", "impact_tier": 0}]
-    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
-               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-               seed_surface=seed, phases=["recon", "analyst"])      # no rank, no hunt
-    assert provider.calls == []
-    assert "api.t.com" in [s["host"] for s in apex.state["subdomains"]]
 
 
 def test_make_provider_claude_code(tmp_path):
@@ -71,7 +58,7 @@ def test_malformed_agent_replies_do_not_crash(tmp_path):
     seed = [{"url": "https://api.t.com/x", "param": "f", "vuln_class": "lfi", "impact_tier": 0}]
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-               seed_surface=seed, phases=["recon", "rank", "hunt", "validate", "report"])
+               seed_surface=seed, phases=["recon", "hunt", "validate", "report"])
     # dict hunt reply coerced to one candidate; str validate reply -> not confirmed
     assert apex.state["confirmed"] == []
     assert (tmp_path / "t.com" / "report.md").exists()
@@ -190,7 +177,7 @@ def test_compaction_chains_hunt_laps_then_confirms(tmp_path):
     ])
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-               phases=["recon", "fingerprint", "rank", "triage", "hunt", "validate", "report"],
+               phases=["recon", "fingerprint", "triage", "hunt", "validate", "report"],
                max_hunts=5, compaction=True)
     hunt_calls = [c for c in provider.calls if "# ROLE: hunt" in c]
     # a second lap was dispatched, seeded with lap-1's carry-forward summary
@@ -433,7 +420,7 @@ def test_hunt_consult_dispatches_senior_and_rehunts(tmp_path):
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
                max_hunts=5,
-               phases=["recon", "fingerprint", "rank", "triage", "hunt", "validate", "report"])
+               phases=["recon", "fingerprint", "triage", "hunt", "validate", "report"])
     # the senior was dispatched on opus, with the enriched packet
     senior_prompt = next(c for c in provider.calls if "# ROLE: senior" in c)
     assert "timing diff on internal host" in senior_prompt     # consult signal carried

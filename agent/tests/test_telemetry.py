@@ -44,6 +44,19 @@ def test_concurrent_emit_never_interleaves(tmp_path):
         assert rec["type"] in {"decision", "heartbeat"}
 
 
+def test_note_position_host_set_kept_and_cleared(tmp_path):
+    log = EventLog(tmp_path)
+    log.note_position(host="api.t.com")
+    assert log._current_host == "api.t.com"
+    # phase-only call must NOT wipe the host (that's the sentinel's whole point)
+    log.note_position(phase="hunt")
+    assert log._current_host == "api.t.com"
+    assert log._current_phase == "hunt"
+    # explicit None clears back to global
+    log.note_position(host=None)
+    assert log._current_host is None
+
+
 def test_health_done_when_session_end_reason_done(tmp_path):
     events = tmp_path / "events.jsonl"
     _write_lines(events, [

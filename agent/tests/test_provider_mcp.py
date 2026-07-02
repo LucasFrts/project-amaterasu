@@ -52,8 +52,10 @@ def test_provider_custom_allowed_tools_drop_burp(monkeypatch, tmp_path):
     assert "mcp__rag__rag_search" in joined
 
 
-def test_bundle_json_declares_four_servers():
+def test_bundle_json_declares_servers():
     # repo-relative, not cwd-relative: agent/tests/ -> agent -> mcp/amaterasu-mcp.json
     bundle = Path(__file__).resolve().parents[1] / "mcp" / "amaterasu-mcp.json"
     data = json.loads(bundle.read_text())
-    assert set(data["mcpServers"]) == {"rag", "hackerone", "burp", "caido"}
+    # caido removed: dead npm pkg (@caido/mcp-server 404), redundant with burp,
+    # and never in DEFAULT_ALLOWED. See agent/AGENT.md.
+    assert set(data["mcpServers"]) == {"rag", "hackerone", "burp"}

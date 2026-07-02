@@ -23,6 +23,32 @@ def test_get_target_404_when_missing(tmp_path):
     assert resp.status_code == 404
 
 
+def test_get_evidence_serves_file(tmp_path):
+    apex_dir = tmp_path / "snapchat.com" / "evidence"
+    apex_dir.mkdir(parents=True)
+    (apex_dir / "tool_0.txt").write_text("# tool: subfinder\nhello\n")
+    client = TestClient(_build_app(tmp_path))
+    resp = client.get("/api/targets/snapchat.com/evidence/evidence/tool_0.txt")
+    assert resp.status_code == 200
+    assert "# tool: subfinder" in resp.text
+
+
+def test_get_evidence_404_when_missing(tmp_path):
+    (tmp_path / "snapchat.com").mkdir()
+    client = TestClient(_build_app(tmp_path))
+    resp = client.get("/api/targets/snapchat.com/evidence/evidence/nope.txt")
+    assert resp.status_code == 404
+
+
+def test_get_evidence_blocks_path_traversal(tmp_path):
+    (tmp_path / "snapchat.com").mkdir()
+    (tmp_path / "secret.txt").write_text("TOP SECRET")
+    client = TestClient(_build_app(tmp_path))
+    resp = client.get("/api/targets/snapchat.com/evidence/../../secret.txt")
+    assert resp.status_code in (403, 404)
+    assert "TOP SECRET" not in resp.text
+
+
 def test_get_target_and_events_roundtrip(tmp_path):
     from .test_reader import _make_apex
     apex_dir = _make_apex(tmp_path, "snapchat.com")
