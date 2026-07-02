@@ -116,6 +116,13 @@ class FakeProvider:
         self.calls: list[str] = []
         self.models: list[str] = []
         self.last_kwargs: dict = {}
+        # Mirrors ClaudeCodeProvider/DeepSeekProvider: orchestrator.run() wires
+        # provider.event_log = elog when the attribute exists and is None (see
+        # orchestrator.py). Emitting an "llm_call" event per dispatch here keeps
+        # --mock/test runs' telemetry shape consistent with real providers, so
+        # things like triage_batch's parent-link (elog.last_llm_call_id()) are
+        # exercisable under FakeProvider too.
+        self.event_log = None
 
     def complete(self, prompt: str, *, model="", max_turns=0, timeout=0,
                  tools_on=False, thinking=None) -> str:
@@ -123,6 +130,11 @@ class FakeProvider:
         self.models.append(model)
         self.last_kwargs = {"model": model, "max_turns": max_turns, "timeout": timeout,
                             "tools_on": tools_on, "thinking": thinking}
+        if self.event_log is not None:
+            self.event_log.emit("llm_call",
+                                host=getattr(self.event_log, "_current_host", None),
+                                phase=getattr(self.event_log, "_current_phase", None),
+                                detail={"model": model})
         if self._responses:
             return self._responses.pop(0)
         return "```json\n{}\n```"

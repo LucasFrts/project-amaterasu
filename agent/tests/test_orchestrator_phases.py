@@ -85,11 +85,13 @@ def test_fingerprint_and_triage_populate_state(tmp_path):
                 "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
                 "nuclei": _Res(""),
                 "katana": _Res("https://api.t.com/graphql\n")}.get(tool, _Res(""))
-    # triage agent reply (one call per host)
-    provider = FakeProvider(['t ```json\n[{"vuln_class":"graphql","signal":"/graphql","confidence":0.7,"evidence":"x"}]\n```'])
+    # batched triage agent reply — one call covers the whole (1-host) chunk
+    provider = FakeProvider(['t ```json\n'
+        '[{"host": "api.t.com", "suspected": '
+        '[{"vuln_class":"graphql","signal":"/graphql","confidence":0.7,"evidence":"x"}]}]\n```'])
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-               phases=["recon", "fingerprint", "rank", "triage"])
+               phases=["recon", "fingerprint", "triage"])
     sd = apex.subdomain("api.t.com")
     assert "nginx" in sd.state["fingerprint"]["server"]["tech"]
     assert [s for s in apex.state["subdomains"] if s["host"] == "api.t.com"][0]["tech"] == ["nginx"]
@@ -105,9 +107,11 @@ def test_specialized_dispatch_uses_suspected_topn_and_seed(tmp_path):
         return {"subfinder": _Res("api.t.com\n"),
                 "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
                 "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
-    # calls in order: triage(host) -> hunt(class1) -> validate -> hunt(class2) -> validate -> report
+    # calls in order: triage(batch) -> hunt(class1) -> validate -> hunt(class2) -> validate -> report
     provider = FakeProvider([
-        't ```json\n[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e1"},{"vuln_class":"idor","signal":"/api/u/1","confidence":0.6,"evidence":"e2"}]\n```',
+        't ```json\n[{"host": "api.t.com", "suspected": '
+        '[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e1"},'
+        '{"vuln_class":"idor","signal":"/api/u/1","confidence":0.6,"evidence":"e2"}]}]\n```',
         'h ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p"}]\n```',
         'v ```json\n{"confirmed": false, "severity": "low", "poc": "p"}\n```',
         'h ```json\n[]\n```',
@@ -116,9 +120,8 @@ def test_specialized_dispatch_uses_suspected_topn_and_seed(tmp_path):
     ])
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-               phases=["recon", "fingerprint", "rank", "triage", "hunt", "validate", "report"],
+               phases=["recon", "fingerprint", "triage", "hunt", "validate", "report"],
                max_hunts=5)
-    # the ssrf hunt prompt carried the persona, the ssrf skill, and the triage seed
     hunt_prompt = next(c for c in provider.calls if "# ROLE: hunt" in c)
     assert "# SKILL: ssrf-hunting" in hunt_prompt
     assert "url param" in hunt_prompt                 # triage signal seeded into body
@@ -150,14 +153,16 @@ def test_hunt_dispatch_threads_per_case_turn_budget(tmp_path):
                 "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
     # triage seeds two suspected classes: hi-confidence ssrf, lo-confidence idor.
     provider = _RecProvider([
-        't ```json\n[{"vuln_class":"ssrf","signal":"u","confidence":0.9,"evidence":"e"},{"vuln_class":"idor","signal":"u","confidence":0.3,"evidence":"e"}]\n```',
+        't ```json\n[{"host": "api.t.com", "suspected": '
+        '[{"vuln_class":"ssrf","signal":"u","confidence":0.9,"evidence":"e"},'
+        '{"vuln_class":"idor","signal":"u","confidence":0.3,"evidence":"e"}]}]\n```',
         'h ```json\n[]\n```',          # ssrf hunt -> no candidate
         'h ```json\n[]\n```',          # idor hunt -> no candidate
         'r ```json\n{}\n```',
     ])
     run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
         provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-        phases=["recon", "fingerprint", "rank", "triage", "hunt", "report"],
+        phases=["recon", "fingerprint", "triage", "hunt", "report"],
         max_hunts=5)
     hunt_turns = [t for role, t in provider.turns_by_role if role == "hunt"]
     # hi-confidence suspected lead gets more turns than the lo-confidence one,
@@ -176,7 +181,8 @@ def test_compaction_chains_hunt_laps_then_confirms(tmp_path):
                 "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
                 "nuclei": _Res(""), "katana": _Res(""), "linkfinder": _Res("")}.get(tool, _Res(""))
     provider = FakeProvider([
-        't ```json\n[{"vuln_class":"ssrf","signal":"u","confidence":0.9,"evidence":"e"}]\n```',
+        't ```json\n[{"host": "api.t.com", "suspected": '
+        '[{"vuln_class":"ssrf","signal":"u","confidence":0.9,"evidence":"e"}]}]\n```',
         'lap1 ```json\n{"status":"continue","carry_forward":"reached /api, ssrf next"}\n```',
         'lap2 ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p","request":"GET / HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET https://api.t.com/?u=x"}\n```',
@@ -241,11 +247,41 @@ def test_triage_no_signal_host_uses_cheap_tier(tmp_path):
         return {"subfinder": _Res("api.t.com\n"),
                 "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": []})),
                 "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
-    provider = FakeProvider(['t ```json\n[]\n```'])
+    provider = FakeProvider(['t ```json\n[{"host": "api.t.com", "suspected": []}]\n```'])
     run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
         provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-        phases=["recon", "fingerprint", "rank", "triage"])
-    assert provider.models == [MODEL_CHEAP]     # the one triage call ran cheap
+        phases=["recon", "fingerprint", "triage"])
+    assert provider.models == [MODEL_CHEAP]     # the one batched triage call ran cheap
+
+
+def test_triage_batches_hosts_and_emits_per_host_batch_event(tmp_path):
+    """3 hosts, TRIAGE_BATCH_SIZE-independent assertion: one triage_batch event
+    per host, all sharing the same parent (the one llm_call id), all sharing
+    the same batch_hosts list."""
+    from amaterasu.agent.provider import FakeProvider
+    from amaterasu.agent.telemetry import parse_events
+    def runner_fn(tool, target):
+        import json
+        hosts_by_target = {"t.com": "a.t.com\nb.t.com\nc.t.com\n"}
+        return {"subfinder": _Res(hosts_by_target.get(target, "")),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
+    provider = FakeProvider(['t ```json\n'
+        '[{"host": "a.t.com", "suspected": []},'
+        '{"host": "b.t.com", "suspected": []},'
+        '{"host": "c.t.com", "suspected": []}]\n```'])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["recon", "fingerprint", "triage"])
+    events = parse_events(apex.dir / "events.jsonl")
+    batch_events = [e for e in events if e["type"] == "triage_batch"]
+    assert {e["host"] for e in batch_events} == {"a.t.com", "b.t.com", "c.t.com"}
+    parents = {e["parent"] for e in batch_events}
+    assert len(parents) == 1 and next(iter(parents)) is not None
+    llm_call_ids = {e["id"] for e in events if e["type"] == "llm_call" and e["phase"] == "triage"}
+    assert parents == llm_call_ids
+    for e in batch_events:
+        assert set(e["detail"]["batch_hosts"]) == {"a.t.com", "b.t.com", "c.t.com"}
 
 
 def test_full_pipeline_no_crash_with_fakes(tmp_path):
@@ -283,7 +319,8 @@ def test_triage_skips_hosts_with_no_fingerprint(tmp_path):
     # discriminator is the call count: only api.t.com (core, fingerprinted) must
     # reach run_triage at all.
     provider = FakeProvider(
-        ['t ```json\n[{"vuln_class":"ssrf","signal":"s","confidence":0.9,"evidence":"e"}]\n```'])
+        ['t ```json\n[{"host": "api.t.com", "suspected": '
+         '[{"vuln_class":"ssrf","signal":"s","confidence":0.9,"evidence":"e"}]}]\n```'])
     apex = run("t.com", in_scope=["*.t.com", "*.zone.net"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
                phases=["recon", "fingerprint", "triage"])
@@ -307,7 +344,8 @@ def test_default_tier_cascade_excludes_internal_from_hunt(tmp_path):
     # fingerprint and must be skipped entirely — proving the cascade actually holds
     # for the hunt loop, not just for triage.
     provider = FakeProvider([
-        't ```json\n[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]\n```',
+        't ```json\n[{"host": "api.t.com", "suspected": '
+        '[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]}]\n```',
         'h ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p"}]\n```',
         'v ```json\n{"confirmed": false, "severity": "low", "poc": "p"}\n```',
         'r ```json\n{}\n```',
@@ -333,7 +371,8 @@ def test_per_phase_models_selected(tmp_path):
     # triage -> suspected ssrf@0.9 (high -> MID hunt); hunt -> 1 cand; validate
     # CONFIRMS (in-scope poc) so the report phase has a finding to write up.
     provider = FakeProvider([
-        't ```json\n[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]\n```',
+        't ```json\n[{"host": "api.t.com", "suspected": '
+        '[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]}]\n```',
         'h ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p","request":"GET / HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET https://api.t.com/?u=x"}\n```',
         'r ```json\n{}\n```',
@@ -380,7 +419,8 @@ def test_hunt_consult_dispatches_senior_and_rehunts(tmp_path):
     # triage -> ssrf@0.9 ; hunt -> CONSULT ; senior -> advice ; continued hunt -> cand ;
     # validate -> confirm ; report
     provider = FakeProvider([
-        't ```json\n[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]\n```',
+        't ```json\n[{"host": "api.t.com", "suspected": '
+        '[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]}]\n```',
         'h ```json\n{"reason":"strong_candidate","host":"api.t.com","vuln_class":"ssrf",'
         '"goal":"prove ssrf","tried":["GET /fetch?url=http://127.0.0.1 -> 200"],'
         '"signal":"timing diff on internal host","blockers":"WAF on raw IP",'
@@ -417,8 +457,9 @@ def test_consult_budget_blocks_second_lead(tmp_path):
     # gets a senior. Provider: triage(2 classes), hunt1->consult, senior, hunt1b->[],
     # hunt2->consult (no budget -> no senior, treated as no candidates), report.
     provider = FakeProvider([
-        't ```json\n[{"vuln_class":"ssrf","signal":"s1","confidence":0.9,"evidence":"e"},'
-        '{"vuln_class":"idor","signal":"s2","confidence":0.8,"evidence":"e"}]\n```',
+        't ```json\n[{"host": "a.t.com", "suspected": '
+        '[{"vuln_class":"ssrf","signal":"s1","confidence":0.9,"evidence":"e"},'
+        '{"vuln_class":"idor","signal":"s2","confidence":0.8,"evidence":"e"}]}]\n```',
         'h ```json\n{"reason":"blocked","host":"a.t.com","vuln_class":"ssrf",'
         '"goal":"g","tried":["t"],"signal":"sig1","blockers":"b","question":"q"}\n```',
         's ```json\n{"assessment":"a","next_steps":[],"tool":"t","stop_if":"x","confidence":0.3}\n```',
@@ -444,7 +485,8 @@ def test_non_impact_reject_does_not_consult(tmp_path):
     # triage -> open-redirect (NOT an impact class); hunt -> candidate; validate rejects.
     # A non-impact rejection must NOT trigger the safety-net consult.
     provider = FakeProvider([
-        't ```json\n[{"vuln_class":"open-redirect","signal":"redir param","confidence":0.9,"evidence":"e"}]\n```',
+        't ```json\n[{"host": "api.t.com", "suspected": '
+        '[{"vuln_class":"open-redirect","signal":"redir param","confidence":0.9,"evidence":"e"}]}]\n```',
         'h ```json\n[{"vuln_class":"open-redirect","url":"https://api.t.com/r","poc":"p","proof_note":"n"}]\n```',
         'v ```json\n{"confirmed": false, "severity": "low", "poc": "p"}\n```',
         'r ```json\n{}\n```',

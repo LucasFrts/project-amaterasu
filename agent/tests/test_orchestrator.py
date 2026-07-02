@@ -379,15 +379,15 @@ def test_triage_caps_sonnet_to_top_n_by_deterministic_confidence(tmp_path):
         provider=provider, runner_fn=lambda *_: None, query_fn=lambda t: [],
         phases=["triage"], max_hunts=0)
 
-    # The pro tier is reserved for hosts that are both in the top signal band AND
-    # clear the signal bar (>= TRIAGE_PRO_SIGNAL_CUT = 0.5). Only h1(0.8), h3(0.7),
-    # h5(0.6), h7(0.5) qualify; weak signals (h9=0.4, h10=0.3) and the zero-signal
-    # hosts all stay cheap — so a wide program of bare hosts can't all run on pro.
-    pro_hosts = {"h1", "h3", "h5", "h7"}
-    by_host = dict(zip([h for h, _ in hosts_fp], provider.models))
-    for host, _ in hosts_fp:
-        expect = MODEL_MID if host in pro_hosts else MODEL_CHEAP
-        assert by_host[host] == expect, f"{host}: {by_host[host]}"
+    # Triage now dispatches one LLM call per TRIAGE_BATCH_SIZE-host chunk (of the
+    # ranked-by-signal list), and the whole chunk shares one model tier (a single
+    # call can only run at one model). Batch 1 = the top 10 by signal score,
+    # which includes h1(0.8) clearing TRIAGE_PRO_SIGNAL_CUT=0.5 -> the whole
+    # batch runs MID. Batch 2 = the two leftover zero-signal hosts -> cheap.
+    # (Batch-level coarsening is the intended tradeoff of batching: a wide
+    # program of bare hosts still can't all run on pro, but weak-signal hosts
+    # riding alongside a strong one in the same batch inherit its tier.)
+    assert provider.models == [MODEL_MID, MODEL_CHEAP]
 
 
 def test_triage_no_signal_hosts_stay_cheap_even_under_cap(tmp_path):
@@ -405,9 +405,10 @@ def test_triage_no_signal_hosts_stay_cheap_even_under_cap(tmp_path):
         provider=provider, runner_fn=lambda *_: None, query_fn=lambda t: [],
         phases=["triage"], max_hunts=0)
 
-    # 10 hosts, all under the cap, but none carry a real deterministic signal ->
-    # all cheap. (Was the airbnb bug: 9 bare hosts all ran on pro.)
-    assert provider.models == [MODEL_CHEAP] * 10
+    # 10 hosts, all under the cap, batched into a single TRIAGE_BATCH_SIZE-host
+    # triage call; none carry a real deterministic signal -> the one batch call
+    # stays cheap. (Was the airbnb bug: 9 bare hosts all ran on pro.)
+    assert provider.models == [MODEL_CHEAP]
 
 
 def test_triage_global_model_override_skips_the_cap(tmp_path):
@@ -425,7 +426,8 @@ def test_triage_global_model_override_skips_the_cap(tmp_path):
         provider=provider, runner_fn=lambda *_: None, query_fn=lambda t: [],
         phases=["triage"], max_hunts=0, model="claude-opus-4-8")
 
-    assert provider.models == ["claude-opus-4-8"] * 12
+    # 12 hosts / TRIAGE_BATCH_SIZE=10 -> 2 batch calls, both forced to the override.
+    assert provider.models == ["claude-opus-4-8"] * 2
 
 
 def test_hunt_not_marked_tested_when_agent_raises(tmp_path):

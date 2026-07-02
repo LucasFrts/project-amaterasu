@@ -25,7 +25,7 @@ from amaterasu.agent.config import (compute_hunt_budget, IMPACT_CLASSES, MAX_HUN
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, PHASES,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
-                                     TRIAGE_SONNET_CAP, HUNT_COMPACTION,
+                                     TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
                                      HUNT_LAP_MAX_TURNS, hunt_max_turns,
                                      model_for, thinking_for, triage_model_for)
 from amaterasu.agent.dispatch import run_agent
@@ -371,25 +371,37 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         ranked = sorted(eligible, key=_triage_score, reverse=True)
         sonnet_hosts = {s["host"] for s in ranked[:TRIAGE_SONNET_CAP]}
 
-        for sub in apex.state["subdomains"]:
-            sd = apex.subdomain(sub["host"])
-            if not sd.state.get("fingerprint"):
-                continue   # no signal yet — host not fingerprinted this run (tier filter)
-            triage_model = triage_model_for(
-                signal_score=_triage_score(sub),
-                in_top=sub["host"] in sonnet_hosts,
-                override=model)
-            fp = sd.state.get("fingerprint", {})
-            context_cves = cve_match_mod.match_cves(fp)
-            sd.state["context_cves"] = context_cves
-            suspected = triage_mod.run_triage(sub["host"], fp,
-                                              in_scope=in_scope, provider=provider,
-                                              model=triage_model,
-                                              context_text=context_text,
-                                              cve_leads=_format_cve_leads(context_cves))
-            sd.set_suspected(suspected)
-            print(f"triage {sub['host']}: model={triage_model} suspected="
-                  f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
+        for i in range(0, len(ranked), TRIAGE_BATCH_SIZE):
+            chunk = ranked[i:i + TRIAGE_BATCH_SIZE]
+            batch_items = []
+            for sub in chunk:
+                sd = apex.subdomain(sub["host"])
+                fp = sd.state.get("fingerprint", {})
+                context_cves = cve_match_mod.match_cves(fp)
+                sd.state["context_cves"] = context_cves
+                batch_items.append({"host": sub["host"], "fp": fp,
+                                    "cve_leads": _format_cve_leads(context_cves)})
+            batch_score = max((_triage_score(sub) for sub in chunk), default=0)
+            in_top = any(item["host"] in sonnet_hosts for item in batch_items)
+            batch_model = triage_model_for(signal_score=batch_score, in_top=in_top, override=model)
+
+            elog.note_position(host=None)   # cross-host batch — no single "current host"
+            results = triage_mod.run_triage_batch(
+                batch_items, in_scope=in_scope, provider=provider,
+                model=batch_model, context_text=context_text)
+
+            batch_hosts = [item["host"] for item in batch_items]
+            llm_call_id = elog.last_llm_call_id()
+            for sub in chunk:
+                sd = apex.subdomain(sub["host"])
+                suspected = results.get(sub["host"], [])
+                sd.set_suspected(suspected)
+                elog.emit("triage_batch", host=sub["host"], phase="triage",
+                          parent=llm_call_id,
+                          detail={"batch_hosts": batch_hosts, "model": batch_model,
+                                  "suspected_count": len(suspected)})
+                print(f"triage {sub['host']}: model={batch_model} suspected="
+                      f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
 
     # cve_analyst: tool-enabled confirmation of the deterministic CVE candidates +
     # the tool playbook -> definitive CVEs (confirmed ones seed the hunt).
