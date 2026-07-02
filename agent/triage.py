@@ -1,7 +1,7 @@
 """Triage stage: deterministic tech signals + a fast analyst agent -> suspected classes."""
 from __future__ import annotations
 
-from amaterasu.agent.config import DEFAULT_MODEL, TRIAGE_MAX_TURNS
+from amaterasu.agent.config import DEFAULT_MODEL, TRIAGE_MAX_TURNS, TRIAGE_BATCH_MAX_TURNS
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.personas import tech_signals
 from amaterasu.agent.sector import detect_sector, SECTOR_MIN_CONFIDENCE
@@ -74,3 +74,79 @@ def run_triage(host: str, fp: dict, *, in_scope: list[str], provider,
         merged.append({"vuln_class": "sector-intel", "signal": sector["sector"],
                        "confidence": sector["confidence"], "evidence": sector["evidence"]})
     return merged
+
+
+def _host_block(host: str, fp: dict, det: list[dict], sector: dict | None,
+                cve_leads: str) -> str:
+    lines = [
+        f"### HOST: {host}",
+        f"FINGERPRINT: {fp}",
+        f"DETERMINISTIC SIGNALS (confirm/drop/extend these): {det}",
+    ]
+    if sector:
+        lines.append(
+            f'SECTOR (detected, confidence {sector["confidence"]:.2f}): {sector["sector"]}. '
+            f'Prioritise rag_search "{sector["sector"]} sector baseline" for compliance/data-class intel.'
+        )
+    if cve_leads:
+        lines.append(
+            "KNOWN-STACK CVEs (B2 intel — prioritise; chase the PoC link, "
+            "confirm in-scope before acting):\n" + cve_leads
+        )
+    return "\n".join(lines)
+
+
+def _batch_body(hosts: list[dict], det_by_host: dict[str, list[dict]],
+                sector_by_host: dict[str, dict | None]) -> str:
+    header = (
+        f"Triage {len(hosts)} hosts from their fingerprints ONLY — no live "
+        "requests in this pass. For each host below, decide the suspected "
+        "vulnerability classes as described in your persona."
+    )
+    blocks = [
+        _host_block(item["host"], item["fp"], det_by_host[item["host"]],
+                    sector_by_host[item["host"]], item.get("cve_leads", ""))
+        for item in hosts
+    ]
+    footer = (
+        f"Return ONE JSON array covering all {len(hosts)} hosts listed above "
+        "(use empty suspected:[] for a host with nothing suspected — never "
+        "omit a host)."
+    )
+    return "\n\n".join([header] + blocks + [footer])
+
+
+def run_triage_batch(hosts: list[dict], *, in_scope: list[str], provider,
+                     model: str = DEFAULT_MODEL, context_text: str = "") -> dict[str, list[dict]]:
+    """hosts: [{"host": str, "fp": dict, "cve_leads": str}, ...], typically
+    len <= TRIAGE_BATCH_SIZE. Returns {host: merged_suspected_list} for every
+    host in the input, in the same order. Deterministic signals and sector
+    detection are computed per host in Python (same logic as run_triage);
+    only the LLM call is batched."""
+    det_by_host: dict[str, list[dict]] = {}
+    sector_by_host: dict[str, dict | None] = {}
+    for item in hosts:
+        det_by_host[item["host"]] = deterministic_signals(item["fp"])
+        hits = [h for h in detect_sector(item["fp"], f"{context_text} {item['host']}")
+                if h["confidence"] >= SECTOR_MIN_CONFIDENCE]
+        sector_by_host[item["host"]] = hits[0] if hits else None
+
+    body = _batch_body(hosts, det_by_host, sector_by_host)
+    res = run_agent("triage_batch", body, in_scope, provider=provider,
+                    model=model, max_turns=TRIAGE_BATCH_MAX_TURNS)
+    raw = res["data"] if isinstance(res["data"], list) else []
+    agent_by_host: dict[str, list[dict]] = {
+        row.get("host"): row.get("suspected", [])
+        for row in raw if isinstance(row, dict) and row.get("host")
+    }
+
+    out: dict[str, list[dict]] = {}
+    for item in hosts:
+        h = item["host"]
+        merged = merge_suspected(det_by_host[h], agent_by_host.get(h, []))
+        sector = sector_by_host[h]
+        if sector:
+            merged.append({"vuln_class": "sector-intel", "signal": sector["sector"],
+                           "confidence": sector["confidence"], "evidence": sector["evidence"]})
+        out[h] = merged
+    return out

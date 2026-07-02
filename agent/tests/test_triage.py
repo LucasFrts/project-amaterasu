@@ -1,4 +1,4 @@
-from amaterasu.agent.triage import deterministic_signals, merge_suspected, run_triage
+from amaterasu.agent.triage import deterministic_signals, merge_suspected, run_triage, run_triage_batch
 from amaterasu.agent.provider import FakeProvider
 
 
@@ -90,3 +90,76 @@ def test_run_triage_caps_request_count_in_prompt():
     provider = FakeProvider(['[]'])
     run_triage("api.t.com", fp, in_scope=["*.t.com"], provider=provider)
     assert "AT MOST 2 HTTP requests" in provider.calls[0]
+
+
+# --- batch triage tests ---
+
+def test_run_triage_batch_merges_per_host():
+    fp_a = {"server": {"tech": ["nginx"], "cve": []}, "client": {}, "js": {}}
+    fp_b = {"server": {"tech": ["nginx"], "cve": []}, "client": {}, "js": {}}
+    provider = FakeProvider(['t ```json\n'
+        '[{"host": "a.t.com", "suspected": '
+        '[{"vuln_class":"idor","signal":"/api/u/1","confidence":0.7,"evidence":"GET /api/u/2 -> 200"}]},'
+        '{"host": "b.t.com", "suspected": []}]\n```'])
+    out = run_triage_batch(
+        [{"host": "a.t.com", "fp": fp_a, "cve_leads": ""},
+         {"host": "b.t.com", "fp": fp_b, "cve_leads": ""}],
+        in_scope=["*.t.com"], provider=provider)
+    assert set(out.keys()) == {"a.t.com", "b.t.com"}
+    a_classes = {s["vuln_class"] for s in out["a.t.com"]}
+    assert "idor" in a_classes and "ssrf" in a_classes   # agent + deterministic (nginx)
+    b_classes = {s["vuln_class"] for s in out["b.t.com"]}
+    assert "ssrf" in b_classes                            # deterministic only, no agent contribution
+    # the batch prompt carried the persona and both hosts
+    assert "AGENT PERSONA (triage_batch)" in provider.calls[0]
+    assert "a.t.com" in provider.calls[0] and "b.t.com" in provider.calls[0]
+
+
+def test_run_triage_batch_host_missing_from_reply_falls_back_to_deterministic():
+    fp_a = {"server": {"tech": ["nginx"], "cve": []}, "client": {}, "js": {}}
+    fp_b = {"server": {"tech": ["nginx"], "cve": []}, "client": {}, "js": {}}
+    # agent reply only covers a.t.com — b.t.com is silently missing
+    provider = FakeProvider(['t ```json\n'
+        '[{"host": "a.t.com", "suspected": '
+        '[{"vuln_class":"idor","signal":"x","confidence":0.7,"evidence":"y"}]}]\n```'])
+    out = run_triage_batch(
+        [{"host": "a.t.com", "fp": fp_a, "cve_leads": ""},
+         {"host": "b.t.com", "fp": fp_b, "cve_leads": ""}],
+        in_scope=["*.t.com"], provider=provider)
+    assert {"a.t.com", "b.t.com"} == set(out.keys())      # both hosts still present
+    assert any(s["vuln_class"] == "idor" for s in out["a.t.com"])
+    assert any(s["vuln_class"] == "ssrf" for s in out["b.t.com"])   # deterministic fallback
+    assert not any(s["vuln_class"] == "idor" for s in out["b.t.com"])  # no agent contribution
+
+
+def test_run_triage_batch_malformed_reply_falls_back_for_every_host():
+    fp_a = {"server": {"tech": ["nginx"], "cve": []}, "client": {}, "js": {}}
+    fp_b = {"server": {"tech": ["nginx"], "cve": []}, "client": {}, "js": {}}
+    provider = FakeProvider(['no json here'])
+    out = run_triage_batch(
+        [{"host": "a.t.com", "fp": fp_a, "cve_leads": ""},
+         {"host": "b.t.com", "fp": fp_b, "cve_leads": ""}],
+        in_scope=["*.t.com"], provider=provider)
+    assert any(s["vuln_class"] == "ssrf" for s in out["a.t.com"])
+    assert any(s["vuln_class"] == "ssrf" for s in out["b.t.com"])
+
+
+def test_run_triage_batch_sector_advisory_still_per_host():
+    fp = {"server": {"tech": ["Cerner"], "cve": []}, "client": {}, "js": {}}
+    provider = FakeProvider(['[]'])
+    out = run_triage_batch(
+        [{"host": "portal.t.com", "fp": fp, "cve_leads": ""}],
+        in_scope=["*.t.com"], provider=provider,
+        context_text="regional hospital patient portal")
+    advisory = [s for s in out["portal.t.com"] if s.get("vuln_class") == "sector-intel"]
+    assert advisory, "expected sector-intel advisory in batch output"
+    assert advisory[0]["signal"] == "healthcare"
+
+
+def test_run_triage_batch_uses_batch_max_turns():
+    from amaterasu.agent.config import TRIAGE_BATCH_MAX_TURNS
+    fp = {"server": {"tech": ["nginx"], "cve": []}, "client": {}, "js": {}}
+    provider = FakeProvider(['[]'])
+    run_triage_batch([{"host": "a.t.com", "fp": fp, "cve_leads": ""}],
+                     in_scope=["*.t.com"], provider=provider)
+    assert provider.last_kwargs["max_turns"] == TRIAGE_BATCH_MAX_TURNS
