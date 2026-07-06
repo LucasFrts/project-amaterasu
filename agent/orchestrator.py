@@ -23,7 +23,7 @@ from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (compute_hunt_budget, IMPACT_CLASSES, MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
-                                     NO_PROGRESS_CAP, PHASES,
+                                     NO_PROGRESS_CAP, PHASES, PROOF_REQUIRED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
                                      HUNT_LAP_MAX_TURNS, hunt_max_turns,
@@ -33,6 +33,7 @@ from amaterasu.agent.hunt_runner import run_hunt
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
 from amaterasu.agent.telemetry import EventLog
+from amaterasu.agent.verdict import parse_verdict, proof_check as _proof_check
 
 
 def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
@@ -67,7 +68,11 @@ def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
             f"(param={item.get('param')}). {seed_line}{carry_line}Intel: {intel}. "
             "Send all requests via mcp__burp and read the full response. "
             "Return a JSON array of candidate findings, each with "
-            "vuln_class, url, poc, proof_note. "
+            "vuln_class, url, poc, proof_note, AND the exact request you sent + the "
+            "response you got (fields `request`, `response`) — a confirmed impact-class "
+            "finding without an attached response cannot be verified. "
+            "When you are certain a lead is dead, return "
+            '{"status":"killed","kill_reason":"<why>"} instead of a weak guess. '
             f"{continue_line}"
             "If you get stuck WITH real evidence (a concrete signal + what you tried), "
             "you may instead return a consult request object (see your persona) to ask "
@@ -614,6 +619,15 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 # Hunter hit a key moment and asked the senior for help.
                 data = _run_consult(item, data, key, apex, sub, sd, ledger, heavy,
                                     in_scope, provider, pick, fresh_intel, _set_phase, elog)
+            verdict = parse_verdict(data)
+            if verdict is not None and verdict["status"] == "killed":
+                sd.mark_tested(key)
+                elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
+                          detail={"outcome": "killed",
+                                  "reason": str(verdict.get("kill_reason") or "agent_killed"),
+                                  "cut_reason": "killed_by_agent", "turns_used": hres.get("turns_used"),
+                                  "lead_key": lk, "vuln_class": item.get("vuln_class")})
+                continue  # dead lead — explicit, no silent no_probe→found=0
             cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
             cands = [c for c in cands if not consult_mod.is_consult(c)]
             responses = []
@@ -621,7 +635,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 if not isinstance(cand, dict):
                     continue
                 responses.append(str(cand.get("response", "")))
-                g = evidence_mod.gate(cand, gate.allows, proof_check=None)
+                vc = str(cand.get("vuln_class", "")).lower()
+                pc = _proof_check if vc in PROOF_REQUIRED else None
+                g = evidence_mod.gate(cand, gate.allows, proof_check=pc)
                 elog.emit("evidence", host=sub["host"], phase="hunt",
                           detail={"verdict": g["verdict"], "source": g["evidence_source"],
                                   "reason": g["reason"], "vuln_class": cand.get("vuln_class"),
@@ -685,7 +701,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
                                 # Gate the re-hunt candidate exactly as the main loop
                                 # does — an evidence-less rc must not bypass the gate.
-                                g = evidence_mod.gate(rc, gate.allows, proof_check=None)
+                                vc = str(rc.get("vuln_class", "")).lower()
+                                pc = _proof_check if vc in PROOF_REQUIRED else None
+                                g = evidence_mod.gate(rc, gate.allows, proof_check=pc)
                                 sd.add_probe_memory({
                                     "url": item["url"], "param": item.get("param", ""),
                                     "vuln_class": rc.get("vuln_class", ""),
