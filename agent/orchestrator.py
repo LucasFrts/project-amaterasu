@@ -546,6 +546,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
     max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]))
     hunts = 0
+    unhunted = 0   # ranked leads left unhunted when the global budget ran out (W4)
     analyst_cache: dict[tuple, list] = {}
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
                                        cache_path=apex.dir / "consult-cache.json")
@@ -582,6 +583,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         else:
             raw_items = [{"url": f"https://{sub['host']}/", "host": sub["host"],
                          "param": "", "vuln_class": "", "seed": None, "case": "root"}]
+
+        # Budget already spent by higher-ranked hosts — this host's ranked leads go
+        # unhunted. Record them so session_end is honest instead of a bare "done".
+        if hunts >= max_hunts:
+            unhunted += sum(1 for r in raw_items if r.get("case") != "root")
+            continue
 
         seed_leads = []
         for _it in raw_items:
@@ -842,7 +849,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 rres["raw"] or _fallback_report(apex.state), encoding="utf-8")
     apex.save()
     elog.stop_heartbeat()
-    elog.emit("session_end", detail={"reason": "done"})
+    reason = "budget_exhausted" if hunts >= max_hunts and unhunted else "done"
+    elog.emit("session_end", detail={"reason": reason, "unhunted": unhunted})
     return apex
 
 
