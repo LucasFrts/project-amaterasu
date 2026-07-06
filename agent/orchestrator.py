@@ -621,7 +621,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 if not isinstance(cand, dict):
                     continue
                 responses.append(str(cand.get("response", "")))
-                g = evidence_mod.gate(cand, gate.allows, burp_verify=None)
+                g = evidence_mod.gate(cand, gate.allows, proof_check=None)
                 elog.emit("evidence", host=sub["host"], phase="hunt",
                           detail={"verdict": g["verdict"], "source": g["evidence_source"],
                                   "reason": g["reason"], "vuln_class": cand.get("vuln_class"),
@@ -685,7 +685,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
                                 # Gate the re-hunt candidate exactly as the main loop
                                 # does — an evidence-less rc must not bypass the gate.
-                                g = evidence_mod.gate(rc, gate.allows, burp_verify=None)
+                                g = evidence_mod.gate(rc, gate.allows, proof_check=None)
                                 sd.add_probe_memory({
                                     "url": item["url"], "param": item.get("param", ""),
                                     "vuln_class": rc.get("vuln_class", ""),

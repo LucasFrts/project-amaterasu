@@ -1,7 +1,7 @@
 """Deterministic evidence gate: a hunt candidate is promoted only if it carries a
 real, in-scope sent request. Otherwise it is demoted to a logged hypothesis — never
 validated, never reported. Hybrid verification: self-reported request/response is
-accepted (tagged `self`) unless a Burp-history verifier is wired and disagrees."""
+accepted (tagged `self`) unless a proof-check is wired and disagrees."""
 from __future__ import annotations
 
 import re
@@ -32,9 +32,10 @@ def request_host(cand: dict) -> Optional[str]:
 
 
 def gate(cand: dict, in_scope_host: Callable[[str], bool], *,
-         burp_verify: Optional[Callable[[str], Optional[bool]]] = None) -> dict:
-    """Classify a candidate. Fail-closed: any error → demote, except a Burp error
-    which means 'verifier down' → fall back to accepting the self-report."""
+         proof_check: Optional[Callable[[dict], Optional[bool]]] = None) -> dict:
+    """Classify a candidate. Fail-closed: no in-scope attached probe → hypothesis.
+    When proof_check is supplied (impact-class), a provably-absent marker demotes;
+    an indeterminate check falls back to accepting the self-report."""
     def out(verdict, source, reason):
         return {"verdict": verdict, "evidence_source": source, "reason": reason}
 
@@ -43,14 +44,14 @@ def gate(cand: dict, in_scope_host: Callable[[str], bool], *,
     host = request_host(cand)
     if not host or not in_scope_host(host):
         return out("hypothesis", "none", "out_of_scope_probe")
-    if burp_verify is not None:
+    if proof_check is not None:
         try:
-            verdict = burp_verify(str(cand.get("request", "")))
+            verdict = proof_check(cand)
         except Exception:
-            verdict = None      # verifier down/error → not a hunt failure
+            verdict = None      # check errored → don't fail the hunt
         if verdict is True:
-            return out("candidate", "burp", "")
+            return out("candidate", "proof", "")
         if verdict is False:
-            return out("hypothesis", "self", "unverified_vs_burp")
-        # verdict is None → verifier unavailable; accept self-report
+            return out("hypothesis", "self", "unverified_vs_proof")
+        # None → indeterminate; accept self-report below
     return out("candidate", "self", "")
