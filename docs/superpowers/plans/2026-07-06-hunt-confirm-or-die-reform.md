@@ -42,7 +42,7 @@
 - Consumes: `elog.emit(type, *, host, phase, detail, parent) -> str` (telemetry.py:37); `worklist.key(lead) -> str` (pivots).
 - Produces: a `hunt_verdict` event `{outcome: "confirmed"|"killed"|"continue"|"capped", reason, cut_reason, turns_used, lead_key, vuln_class}` emitted exactly once per closed lead; `lead_key` added to the `detail` of every `evidence`, `hypothesis`, and `pivot` emit.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # agent/tests/test_hunt_verdict_telemetry.py
@@ -73,12 +73,12 @@ def test_every_closed_lead_has_one_hunt_verdict(tmp_path):
             assert e["detail"]["lead_key"] == lead_key
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python3 -m pytest agent/tests/test_hunt_verdict_telemetry.py -v`
 Expected: PASS on the telemetry-shape assertions (this test only exercises `EventLog`). If it fails, `EventLog` import/path is wrong — fix before proceeding. This test locks the *event contract* the orchestrator must satisfy.
 
-- [ ] **Step 3: Thread `lead_key` + emit `hunt_verdict` in the orchestrator**
+- [x] **Step 3: Thread `lead_key` + emit `hunt_verdict` in the orchestrator**
 
 In `agent/orchestrator.py`, inside the hunt `while` loop, add `lk = key` once after `key = worklist.key(lead)` and include `"lead_key": lk` in the `detail` dicts of the existing `evidence` emit (~609), `hypothesis` emit (~619), and `pivot` emit (~713). After the pivot emit and the no-progress bookkeeping, before the loop continues, emit exactly one verdict:
 
@@ -112,16 +112,16 @@ def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress
     return ("capped", "budget_exhausted")
 ```
 
-- [ ] **Step 4: Add a `turns_used` passthrough (best-effort)**
+- [x] **Step 4: Add a `turns_used` passthrough (best-effort)**
 
 `run_hunt` returns the final `run_agent` result. If the provider result already carries a turn count, surface it as `hres["turns_used"]`; otherwise leave it `None` (the field is diagnostic, not load-bearing). In `hunt_runner.run_hunt`, before each `return last`, set `last.setdefault("turns_used", None)`. Do not fabricate a count.
 
-- [ ] **Step 5: Run the full agent suite**
+- [x] **Step 5: Run the full agent suite**
 
 Run: `python3 -m pytest agent/tests -q`
 Expected: PASS (no regressions; new event is additive).
 
-- [ ] **Step 6: Baseline replay assertion (reproduce the failure before fixing it)**
+- [x] **Step 6: Baseline replay assertion (reproduce the failure before fixing it)**
 
 Add to the test file:
 
@@ -141,7 +141,7 @@ def test_baseline_tiktok_fixture_all_capped(tmp_path):
 Run: `python3 -m pytest agent/tests/test_hunt_verdict_telemetry.py -v`
 Expected: PASS.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add agent/orchestrator.py agent/hunt_runner.py agent/tests/test_hunt_verdict_telemetry.py
@@ -160,7 +160,7 @@ git commit -m "feat(agent): emit hunt_verdict per lead + lead_key chain linkage 
 - Consumes: `parse_events(path) -> list[dict]` (telemetry.py:94); `hunt_verdict` events from Task 1.
 - Produces: `analyze_run(events)` dict gains keys `leads_without_verdict: int` and `capped_mid_investigation: list[str]` (lead_keys whose verdict outcome is `capped` with `cut_reason != "no_progress"`).
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # agent/tests/test_cost_report_verdicts.py
@@ -181,12 +181,12 @@ def test_flags_leads_without_verdict_and_capped_progress():
     assert "b" in out["capped_mid_investigation"]
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python3 -m pytest agent/tests/test_cost_report_verdicts.py -v`
 Expected: FAIL with `KeyError: 'leads_without_verdict'`.
 
-- [ ] **Step 3: Implement the two sections**
+- [x] **Step 3: Implement the two sections**
 
 In `agent/cost_report.py`'s `analyze_run`, after the existing aggregation, add:
 
@@ -205,7 +205,7 @@ In `agent/cost_report.py`'s `analyze_run`, after the existing aggregation, add:
 
 (If `pivot` events pre-date `lead_key`, `closed` is empty and the count is 0 — safe on old fixtures.)
 
-- [ ] **Step 4: Print the sections in `_format`**
+- [x] **Step 4: Print the sections in `_format`**
 
 In `_format`, append:
 
@@ -218,12 +218,12 @@ In `_format`, append:
 
 (Match the existing `_format` structure — if it builds a string differently, follow that; the two headers must appear in output.)
 
-- [ ] **Step 5: Run tests**
+- [x] **Step 5: Run tests**
 
 Run: `python3 -m pytest agent/tests/test_cost_report_verdicts.py -v`
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add agent/cost_report.py agent/tests/test_cost_report_verdicts.py
@@ -245,7 +245,7 @@ git commit -m "feat(agent): cost_report flags leads without verdict + capped mid
   - `parse_verdict(data) -> dict | None` — normalizes an agent reply to `{"status": "confirmed"|"killed"|"continue", ...}`; returns `None` if the reply is not a recognizable verdict (caller falls back to legacy candidate-list handling).
   - `proof_check(cand: dict) -> Optional[bool]` — `True` if the declared `proof_note` marker is present in the attached `response`; `False` if the response is present but the marker is provably absent; `None` if it can't be determined (no/garbled response).
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # agent/tests/test_verdict.py
@@ -276,12 +276,12 @@ def test_proof_required_is_pivot_priority():
     assert "sqli" in PROOF_REQUIRED and "rce" in PROOF_REQUIRED and "ssrf" in PROOF_REQUIRED
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python3 -m pytest agent/tests/test_verdict.py -v`
 Expected: FAIL with `ModuleNotFoundError: amaterasu.agent.verdict`.
 
-- [ ] **Step 3: Add `PROOF_REQUIRED` to config**
+- [x] **Step 3: Add `PROOF_REQUIRED` to config**
 
 In `agent/config.py`, after `PIVOT_PRIORITY_CLASSES` (line ~206):
 
@@ -292,7 +292,7 @@ In `agent/config.py`, after `PIVOT_PRIORITY_CLASSES` (line ~206):
 PROOF_REQUIRED = PIVOT_PRIORITY_CLASSES
 ```
 
-- [ ] **Step 4: Implement `agent/verdict.py`**
+- [x] **Step 4: Implement `agent/verdict.py`**
 
 ```python
 """Three-state hunt verdict + deterministic proof verification.
@@ -344,12 +344,12 @@ def proof_check(cand: dict) -> Optional[bool]:
     return any(m in response for m in markers)
 ```
 
-- [ ] **Step 5: Run tests**
+- [x] **Step 5: Run tests**
 
 Run: `python3 -m pytest agent/tests/test_verdict.py -v`
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add agent/verdict.py agent/config.py agent/tests/test_verdict.py
@@ -368,7 +368,7 @@ git commit -m "feat(agent): 3-state verdict parse + deterministic proof_check (W
 - Consumes: `proof_check(cand) -> Optional[bool]` from Task 3.
 - Produces: `gate(cand, in_scope_host, *, proof_check=None) -> {verdict, evidence_source, reason}`. `verdict` values unchanged (`candidate`/`hypothesis`); new `reason: "unverified_vs_proof"` when `proof_check` returns `False`; `evidence_source: "self_report"` when accepted without a proof check.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # agent/tests/test_evidence.py  (add these)
@@ -402,12 +402,12 @@ def test_no_probe_still_hypothesis():
     assert gate({"vuln_class": "ssrf"}, IN)["reason"] == "no_probe"
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python3 -m pytest agent/tests/test_evidence.py -v`
 Expected: FAIL (`gate()` has no `proof_check` kwarg).
 
-- [ ] **Step 3: Replace the dead `burp_verify` hook with `proof_check`**
+- [x] **Step 3: Replace the dead `burp_verify` hook with `proof_check`**
 
 In `agent/evidence.py`, change the signature and the verification block:
 
@@ -438,12 +438,12 @@ def gate(cand: dict, in_scope_host: Callable[[str], bool], *,
     return out("candidate", "self", "")
 ```
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
 
 Run: `python3 -m pytest agent/tests/test_evidence.py -v`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add agent/evidence.py agent/tests/test_evidence.py
@@ -462,7 +462,7 @@ git commit -m "refactor(agent): evidence.gate uses proof_check over dead burp_ve
 - Consumes: `parse_verdict`, `proof_check`, `PROOF_REQUIRED`; `evidence.gate(..., proof_check=...)`.
 - Produces: a `killed` verdict emits `hunt_verdict{outcome:"killed", reason:kill_reason}` and adds NO candidate; a `confirmed` impact-class candidate is gated with `proof_check`; `continue` is handled by Task 6. The `_lead_outcome` helper from Task 1 now reads the parsed verdict.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # agent/tests/test_orchestrator_verdict.py
@@ -500,12 +500,12 @@ def test_killed_parses():
     assert parse_verdict({"status": "killed", "kill_reason": "no backend"})["status"] == "killed"
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python3 -m pytest agent/tests/test_orchestrator_verdict.py -v`
 Expected: PASS on the pure-function wiring assertions (this test validates the *decision logic* the orchestrator will use). If import fails, fix paths first.
 
-- [ ] **Step 3: Wire the decision into the orchestrator**
+- [x] **Step 3: Wire the decision into the orchestrator**
 
 In `agent/orchestrator.py`, import at top: `from amaterasu.agent.verdict import parse_verdict, proof_check as _proof_check` and `PROOF_REQUIRED` from config. Right after `data = hres["data"]` and the consult check, insert killed-handling before the `cands` extraction:
 
@@ -531,7 +531,7 @@ Then in the `for cand in cands:` loop, replace the gate call:
 
 Apply the identical `proof_check` wiring at the re-hunt gate call (~671).
 
-- [ ] **Step 4: Update `_hunt_body` to demand the verdict schema**
+- [x] **Step 4: Update `_hunt_body` to demand the verdict schema**
 
 In `_hunt_body`, extend the return-instructions so the agent knows the three closing shapes and that `confirmed` needs the attached request+response:
 
@@ -544,12 +544,12 @@ In `_hunt_body`, extend the return-instructions so the agent knows the three clo
             '{"status":"killed","kill_reason":"<why>"} instead of a weak guess. '
 ```
 
-- [ ] **Step 5: Run the agent suite**
+- [x] **Step 5: Run the agent suite**
 
 Run: `python3 -m pytest agent/tests -q`
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add agent/orchestrator.py agent/tests/test_orchestrator_verdict.py
@@ -568,7 +568,7 @@ git commit -m "feat(agent): 3-state verdict in hunt loop — killed is explicit,
 **Interfaces:**
 - Produces: `run_hunt(..., on_lap=None)`. `on_lap(carry: str, lap_index: int) -> bool` is called after each lap that emitted a `continue`; returning `False` stops the chain (no more laps), `True` allows another lap up to `HUNT_LEAD_LAP_CAP`. `HUNT_COMPACTION = True`. `HUNT_LEAD_LAP_CAP: int` caps total laps per lead.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # agent/tests/test_hunt_runner.py  (add)
@@ -611,12 +611,12 @@ def test_lead_lap_cap_bounds_runaway():
     assert ra.calls == 3             # hard ceiling, even though on_lap always True
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python3 -m pytest agent/tests/test_hunt_runner.py -v`
 Expected: FAIL (`run_hunt` has no `on_lap`/`lead_lap_cap`).
 
-- [ ] **Step 3: Add config**
+- [x] **Step 3: Add config**
 
 In `agent/config.py`: change `HUNT_COMPACTION = False` → `HUNT_COMPACTION = True`, and after `HUNT_LAP_MAX_TURNS` add:
 
@@ -626,7 +626,7 @@ HUNT_LEAD_LAP_CAP = 6             # hard ceiling on laps a single promising lead
                                    # extension so it cannot run away (see W3).
 ```
 
-- [ ] **Step 4: Extend `run_hunt`**
+- [x] **Step 4: Extend `run_hunt`**
 
 Rewrite the compacted branch of `agent/hunt_runner.py`:
 
@@ -667,12 +667,12 @@ def run_hunt(body_fn, in_scope, *, provider, model, max_turns,
     return last
 ```
 
-- [ ] **Step 5: Run tests**
+- [x] **Step 5: Run tests**
 
 Run: `python3 -m pytest agent/tests/test_hunt_runner.py -v`
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add agent/config.py agent/hunt_runner.py agent/tests/test_hunt_runner.py
@@ -691,7 +691,7 @@ git commit -m "feat(agent): compaction on + progress-gated lead extension w/ har
 - Consumes: `run_hunt(..., on_lap=...)`; `sd.state` (the per-subdomain blackboard dict, persisted atomically by `sd.save()`).
 - Produces: on each lap the orchestrator persists `sd.state["inflight_hunt"] = {"lead_key": lk, "carry": carry, "lap": i}` and `sd.save()`; on entry to a lead it reads any `inflight_hunt` matching `lk` and seeds the first lap's carry from it, then clears it on lead close.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # agent/tests/test_orchestrator_resume_carry.py
@@ -722,12 +722,12 @@ def test_resume_clears_after_read():
     assert sd.state.get("inflight_hunt") is None
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python3 -m pytest agent/tests/test_orchestrator_resume_carry.py -v`
 Expected: FAIL (`_resume_carry`/`_persist_inflight` undefined).
 
-- [ ] **Step 3: Add the persistence helpers**
+- [x] **Step 3: Add the persistence helpers**
 
 In `agent/orchestrator.py` near the other helpers:
 
@@ -750,7 +750,7 @@ def _resume_carry(sd, lead_key):
     return None
 ```
 
-- [ ] **Step 4: Wire `on_lap` at the `run_hunt` call site**
+- [x] **Step 4: Wire `on_lap` at the `run_hunt` call site**
 
 In the hunt loop, build a progress-gated `on_lap` that persists carry each lap and stops when the lead stops progressing (reuse the existing `made_progress` signal semantics — a lap is progress if it enqueued in-scope surface or produced a candidate; a `continue` with no such signal counts toward the stall cap):
 
@@ -770,17 +770,17 @@ Pass `on_lap=_on_lap` into `run_hunt(...)`. Add a minimal `_last_lap_made_progre
 
 At the top of the per-lead body, seed resume: `resumed = _resume_carry(sd, key)` and, if non-None, pass it as the first-lap carry by having `_hunt_body(..., carry=resumed)` when `carry is None`.
 
-- [ ] **Step 5: Run the agent suite**
+- [x] **Step 5: Run the agent suite**
 
 Run: `python3 -m pytest agent/tests -q`
 Expected: PASS.
 
-- [ ] **Step 6: Mock end-to-end smoke**
+- [x] **Step 6: Mock end-to-end smoke**
 
 Run: `cd /home/lucas/projects/bug-bounty && python3 -m amaterasu.agent.orchestrator example.com --scope amaterasu/targets/example.com --mock --phases recon,fingerprint,triage,hunt`
 Expected: completes; `events.jsonl` contains `hunt_verdict` events; no crash. (If `example.com` scope dir is absent, use `demo.example.com`.)
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add agent/orchestrator.py agent/tests/test_orchestrator_resume_carry.py
@@ -798,7 +798,7 @@ git commit -m "feat(agent): progress-gated lap extension + crash-durable carry r
 **Interfaces:**
 - Produces: `compute_hunt_budget(explicit, live_hosts) -> int` retuned so a large program works its ranked suspected leads instead of stopping at a flat 40. An explicit `--max-hunts` is still honored verbatim.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # agent/tests/test_config_budget.py
@@ -815,12 +815,12 @@ def test_large_program_gets_room_for_hosts_not_flat_40():
     assert b >= 692            # at least one hunt per live host is reachable
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python3 -m pytest agent/tests/test_config_budget.py -v`
 Expected: FAIL (`b == 40`, the old cap).
 
-- [ ] **Step 3: Retune the budget**
+- [x] **Step 3: Retune the budget**
 
 In `agent/config.py`:
 
@@ -846,12 +846,12 @@ def compute_hunt_budget(explicit, live_hosts: int) -> int:
     return max(MAX_HUNTS, live_hosts, min(HUNT_BUDGET_CAP, ceil(live_hosts * HUNT_PER_HOST)))
 ```
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
 
 Run: `python3 -m pytest agent/tests/test_config_budget.py -v`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add agent/config.py agent/tests/test_config_budget.py
@@ -871,7 +871,7 @@ git commit -m "fix(agent): host-aware hunt budget — flat cap of 40 starved lar
 - Consumes: the hunt loop's `hunts`, `max_hunts`, and a count of ranked suspected leads left unhunted.
 - Produces: `session_end` detail `{reason: "done"|"budget_exhausted", unhunted: int}`. `compute_health_from` returns `"done"` for both reasons (the run terminated cleanly) — the `unhunted` count is what the dashboard surfaces; a bare "Done" that hides unhunted leads is the bug being fixed.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 # agent/tests/test_session_end_honesty.py
@@ -890,12 +890,12 @@ def test_done_reason_still_done():
     assert compute_health_from(recs) == "done"
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `python3 -m pytest agent/tests/test_session_end_honesty.py -v`
 Expected: FAIL (`budget_exhausted` currently maps to `"idle"`, per telemetry.py:129).
 
-- [ ] **Step 3: Broaden the terminal-done check**
+- [x] **Step 3: Broaden the terminal-done check**
 
 In `agent/telemetry.py` `compute_health_from`, replace the `session_end` branch:
 
@@ -905,7 +905,7 @@ In `agent/telemetry.py` `compute_health_from`, replace the `session_end` branch:
         return "done" if detail.get("reason") in ("done", "budget_exhausted") else "idle"
 ```
 
-- [ ] **Step 4: Emit the honest `session_end` in the orchestrator**
+- [x] **Step 4: Emit the honest `session_end` in the orchestrator**
 
 Track unhunted ranked leads. Before the final `session_end` emit (~756), compute the remainder — count hosts whose worklist still held ranked (`case in {"seed","suspected","cve"}`) leads when the global `hunts >= max_hunts` break fired. Maintain a counter `unhunted = 0` incremented in the outer host loop when `hunts >= max_hunts` and the host had eligible `raw_items` beyond `root`. Then:
 
@@ -916,12 +916,12 @@ Track unhunted ranked leads. Before the final `session_end` emit (~756), compute
 
 Replace the existing `elog.emit("session_end", detail={"reason": "done"})` at the end of `run()`.
 
-- [ ] **Step 5: Run the agent suite**
+- [x] **Step 5: Run the agent suite**
 
 Run: `python3 -m pytest agent/tests -q`
 Expected: PASS. (If an existing test asserts `session_end` equals exactly `{"reason":"done"}`, update it to accept the new `unhunted` field.)
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add agent/orchestrator.py agent/telemetry.py agent/tests/test_session_end_honesty.py
@@ -940,12 +940,12 @@ git commit -m "feat(agent): honest session_end records unhunted ranked leads (W4
 - Consumes: `session_end.detail.unhunted`; per-host `host_phase` from telemetry.
 - Produces: run header renders `Done (H/T hunted, U unhunted)` where `T` = core hosts, `H` = hosts that reached `hunt`+, `U` = `session_end.unhunted` (or `T-H` if absent). Never a bare "Done" while `U > 0`.
 
-- [ ] **Step 1: Locate the status renderer**
+- [x] **Step 1: Locate the status renderer**
 
 Run: `grep -rn "session_end\|compute_health\|Done" dashboard/ --include=*.js --include=*.jsx --include=*.py | head`
 Read the file that renders the run header status badge.
 
-- [ ] **Step 2: Write the failing test**
+- [x] **Step 2: Write the failing test**
 
 Following the dashboard's existing test style (e.g. `dashboard/frontend/src/components/*.test.jsx`), assert that given a `session_end` with `unhunted: 651` and 27 hosts at `hunt`+ of 692 core, the header text contains `27/692 hunted` and `651 unhunted`. (If the dashboard has no JS test harness for this component, add a small pure helper `formatRunStatus({hunted, total, unhunted})` in the same module and unit-test that helper instead.)
 
@@ -961,12 +961,12 @@ test('done with unhunted shows counts, never bare Done', () => {
 });
 ```
 
-- [ ] **Step 3: Run test to verify it fails**
+- [x] **Step 3: Run test to verify it fails**
 
 Run the dashboard test command (check `dashboard/package.json` scripts — likely `npm test` from `dashboard/frontend`).
 Expected: FAIL (`formatRunStatus` undefined).
 
-- [ ] **Step 4: Implement `formatRunStatus`**
+- [x] **Step 4: Implement `formatRunStatus`**
 
 ```javascript
 // runStatus.js
@@ -979,12 +979,12 @@ export function formatRunStatus({ done, hunted, total, unhunted }) {
 
 Wire it into the run-header component to replace the bare "Done" badge.
 
-- [ ] **Step 5: Run the test**
+- [x] **Step 5: Run the test**
 
 Run the dashboard test command.
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add dashboard/
