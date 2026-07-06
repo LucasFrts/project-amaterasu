@@ -209,7 +209,7 @@ tools:
     scope_required: true
     safety: active
     output: lines
-    requires_confirmation: false
+    requires_confirmation: true
     when_to_use: "On a single suspected parameter showing SQL-error or boolean/time anomalies, to confirm and characterize the injection."
     what_for: "Proof of SQLi (DBMS, injection type, extractable data) — high-impact, high-payout finding."
     avoid_when: "Don't fire site-wide (noisy, WAF/lockout/DB-load risk); point at one suspected param and keep level/risk modest."
