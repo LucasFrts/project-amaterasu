@@ -696,12 +696,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                           detail={"verdict": g["verdict"],
                                                   "source": g["evidence_source"],
                                                   "reason": g["reason"],
-                                                  "vuln_class": rc.get("vuln_class")})
+                                                  "vuln_class": rc.get("vuln_class"),
+                                                  "lead_key": lk})
                                 if g["verdict"] == "hypothesis":
                                     sd.add_hypothesis(rc, g)
                                     elog.emit("hypothesis", host=sub["host"], phase="hunt",
                                               detail={"vuln_class": rc.get("vuln_class"),
-                                                      "reason": g["reason"]})
+                                                      "reason": g["reason"],
+                                                      "lead_key": lk})
                                     continue
                                 rc["evidence_source"] = g["evidence_source"]
                                 sd.add_candidate(rc)
