@@ -50,8 +50,10 @@ TRIAGE_BATCH_MAX_TURNS = 2      # single-shot text analysis; +1 turn margin in
                                   # case the model attempts a stray tool call
                                   # despite the no-probing instruction
 MAX_HUNTS = 8
-HUNT_PER_HOST = 2               # unset --max-hunts: hunts allotted per live host
-HUNT_BUDGET_CAP = 40            # …clamped here so a huge program can't run away
+HUNT_PER_HOST = 3               # leads allotted per live host when --max-hunts unset
+HUNT_BUDGET_CAP = 4000          # global safety ceiling only — compaction (W3) makes
+                                # each hunt cheap, so the real limiter is ranked
+                                # coverage + no-progress, not a tiny flat cap.
 HUNT_TIMEOUT = 600
 # Per-hunt turn budgets. A hunt is one provider subprocess that runs up to N
 # internal turns; each turn re-feeds the agent's growing transcript (incl. full
@@ -232,9 +234,12 @@ def consult_budget(live_hosts: int) -> int:
 
 
 def compute_hunt_budget(explicit, live_hosts: int) -> int:
-    """Effective hunt budget. An explicit --max-hunts is honored verbatim;
-    when unset (None) scale with program size, floored at MAX_HUNTS, capped."""
+    """Effective hunt budget. Explicit --max-hunts honored verbatim; unset scales
+    with program size (>= one hunt per host), floored at MAX_HUNTS, capped for
+    safety. The prior flat cap of 40 starved large programs (96% of tiktok's core
+    hosts never hunted) — the limiter is now ranked coverage + no-progress, not a
+    tiny global count."""
     from math import ceil
     if explicit is not None:
         return explicit
-    return max(MAX_HUNTS, min(HUNT_BUDGET_CAP, ceil(live_hosts * HUNT_PER_HOST)))
+    return max(MAX_HUNTS, live_hosts, min(HUNT_BUDGET_CAP, ceil(live_hosts * HUNT_PER_HOST)))
