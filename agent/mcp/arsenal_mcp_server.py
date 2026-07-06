@@ -11,8 +11,12 @@ import json
 import os
 from datetime import datetime, timezone
 
+from mcp.server.fastmcp import FastMCP
+
 from amaterasu.arsenal.runner import ToolResult, run_tool, resolve_egress
 from amaterasu.agent.deepseek.tools import cap_observation
+
+mcp = FastMCP("amaterasu-arsenal")
 
 # Scanners that emit one finding per stdout line — parse a count + a few top lines.
 _LINE_SCANNERS = {"nuclei", "dalfox", "ffuf"}
@@ -144,3 +148,39 @@ def _run(name: str, target, args, justification: str = "") -> dict:
     res = run_tool(name, target, tuple(eff_args), scope_file=scope_file,
                    confirm=_confirm_allowed(name), egress=resolve_egress(None))
     return _summarize(name, res)
+
+
+def _mcp_name(tool_name: str) -> str:
+    return "arsenal_" + tool_name.replace("-", "_")
+
+
+def _make_tool(tool_name: str, aggressive: bool):
+    if aggressive:
+        # justification is a required positional -> FastMCP marks it `required`, so
+        # the LLM must state why the lead needs an exploit-class tool.
+        def _tool(target: str, justification: str, args: list[str] | None = None) -> dict:
+            return _run(tool_name, target, args, justification=justification)
+        return _tool
+
+    def _tool(target: str, args: list[str] | None = None) -> dict:
+        return _run(tool_name, target, args)
+    return _tool
+
+
+def _register_all() -> None:
+    for name, meta in EXPOSED.items():
+        mcp.add_tool(_make_tool(name, bool(meta.get("aggressive"))),
+                     name=_mcp_name(name), description=meta["description"])
+
+
+_register_all()
+
+
+def registered_tool_names() -> list[str]:
+    """Names of registered MCP tools (tests; FastMCP API may vary)."""
+    import asyncio
+    return [t.name for t in asyncio.run(mcp.list_tools())]
+
+
+if __name__ == "__main__":
+    mcp.run()
