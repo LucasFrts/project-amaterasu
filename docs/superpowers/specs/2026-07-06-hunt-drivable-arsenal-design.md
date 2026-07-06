@@ -1,13 +1,29 @@
 # Hunt-Drivable Arsenal — Design
 
 **Date:** 2026-07-06
-**Status:** Draft (approved for planning)
+**Status:** Planned — implementation plan at `docs/superpowers/plans/2026-07-06-hunt-drivable-arsenal.md`
 **Author:** amaterasu maintainers
 **Split from:** `2026-07-06-hunt-confirm-or-die-reform-design.md` (W4 deferral). That
 spec explicitly deferred this workstream: *"Drivable arsenal — DEFERRED to a
 separate plan … Exposing the arsenal (`arsenal/runner.py`, which runs tools via
 `docker exec`, NOT via MCP) to the hunt agent requires an MCP wrapper around the
 runner — a distinct subsystem."* This is that subsystem.
+
+> **Revision 2026-07-06 — aggressive-tool policy changed (authoritative: the plan).**
+> This spec originally hard-gated aggressive tools behind a human
+> `AMATERASU_ARSENAL_CONFIRM=1` opt-in (off by default). Per an explicit operator
+> directive — *"be permissive AND secure: let the agent use aggressive tools with
+> the right use, when needed"* — the policy is now **permissive-by-default with
+> structural rails**: curated aggressive tools (sqlmap) are registered and callable
+> by default, secured by (1) an **argument policy** that injects safe defaults and
+> **refuses destructive flags** (`--os-shell`/`--dump-all`/`--file-write`/…),
+> (2) a **required `justification`** argument that is audited per call
+> (`arsenal_aggressive` event), (3) the runner's `requires_confirmation` gate as an
+> independent second lock, and (4) an `AMATERASU_ARSENAL_SAFE_MODE=1` escape hatch
+> that reverts to human-in-the-loop. Truly destructive tools (`msfconsole`,
+> upload/file-write) stay hard-excluded from `EXPOSED`. Where the sections below
+> still say "off by default / `AMATERASU_ARSENAL_CONFIRM`", the plan's policy
+> supersedes them.
 
 ## Problem
 
