@@ -185,6 +185,31 @@ def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress
     return ("capped", "budget_exhausted")
 
 
+def _persist_inflight(sd, *, lead_key, carry, lap):
+    """Atomically record (or clear, when lead_key is None) the in-flight hunt so a
+    crash between laps can resume from the last carry-forward instead of scratch."""
+    if lead_key is None:
+        sd.state.pop("inflight_hunt", None)
+    else:
+        sd.state["inflight_hunt"] = {"lead_key": lead_key, "carry": carry, "lap": lap}
+    sd.save()
+
+
+def _resume_carry(sd, lead_key):
+    """Carry-forward to seed a resumed lead's first lap, or None if none matches."""
+    inflight = sd.state.get("inflight_hunt")
+    if isinstance(inflight, dict) and inflight.get("lead_key") == lead_key:
+        return inflight.get("carry")
+    return None
+
+
+def _last_lap_made_progress(sd, cands_before):
+    """Durable lap-progress signal: a candidate was promoted since the lead opened.
+    (Surface-accept progress is captured by the outer `accepted` bookkeeping once
+    the lead closes; mid-chain, candidate growth is the signal on the blackboard.)"""
+    return len(sd.state.get("candidates", [])) > cands_before
+
+
 def _tool_evidence_text(*, tool, target, command, exit_code, ran, scope_ok,
                         duration_ms, stdout, stderr) -> str:
     """Self-describing evidence record for one tool run: the exact command, how
@@ -603,15 +628,31 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             _set_phase("hunt")
             hunts += 1
             host_mem = sd.state.get("probe_memory", [])
+            # Crash-durable carry: if a prior run died mid-chain on this exact lead,
+            # seed the first lap from the persisted carry-forward instead of scratch.
+            resumed = _resume_carry(sd, key)
+            # Progress-gated extension: a 'continue' earns another lap only while the
+            # lead is still promoting candidates; a stall bounded by NO_PROGRESS_CAP
+            # ends the chain. Each lap's carry is persisted for crash resume.
+            stalls = {"n": 0}
+            def _on_lap(carry, i, _sd=sd, _lk=key, _cb=cands_before):
+                _persist_inflight(_sd, lead_key=_lk, carry=carry, lap=i)
+                if _last_lap_made_progress(_sd, _cb):
+                    stalls["n"] = 0
+                    return True
+                stalls["n"] += 1
+                return stalls["n"] < NO_PROGRESS_CAP
             hres = run_hunt(
-                lambda carry: _hunt_body(item, fresh_intel, carry=carry,
-                                         allow_continue=compaction,
-                                         probe_memory=host_mem),
+                lambda carry, _r=resumed: _hunt_body(
+                    item, fresh_intel,
+                    carry=(carry if carry is not None else _r),
+                    allow_continue=compaction, probe_memory=host_mem),
                 in_scope, provider=provider,
                 model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                 max_turns=hunt_max_turns(case=item.get("case"), seed=item.get("seed")),
                 lap_turns=HUNT_LAP_MAX_TURNS, compaction=compaction,
                 vuln_class=item.get("vuln_class"),
+                on_lap=_on_lap,
                 thinking=think("hunt", case=item.get("case"), seed=item.get("seed")))
             sd.mark_tested(key)
             data = hres["data"]
@@ -627,6 +668,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                   "reason": str(verdict.get("kill_reason") or "agent_killed"),
                                   "cut_reason": "killed_by_agent", "turns_used": hres.get("turns_used"),
                                   "lead_key": lk, "vuln_class": item.get("vuln_class")})
+                _persist_inflight(sd, lead_key=None, carry=None, lap=None)
                 continue  # dead lead — explicit, no silent no_probe→found=0
             cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
             cands = [c for c in cands if not consult_mod.is_consult(c)]
@@ -769,6 +811,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                       detail={"outcome": outcome, "reason": cut,
                               "cut_reason": cut, "turns_used": hres.get("turns_used"),
                               "lead_key": lk, "vuln_class": item.get("vuln_class")})
+            _persist_inflight(sd, lead_key=None, carry=None, lap=None)  # lead closed
             if not made_progress and no_progress >= NO_PROGRESS_CAP:
                 elog.emit("loop_detected", host=sub["host"], phase="hunt",
                           detail={"reason": "consecutive_no_progress",
