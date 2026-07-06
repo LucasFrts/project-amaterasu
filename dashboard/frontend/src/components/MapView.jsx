@@ -38,7 +38,9 @@ export default function MapView({ apex }) {
     setRuntime(RUNTIME0)
     fetchGraph(apex).then((g) => setGraph(filterInfraNodes(g)))
     fetchTarget(apex).then((t) =>
-      setRuntime((r) => ({ ...r, status: t.status || r.status, phase: t.phase || r.phase }))
+      setRuntime((r) => ({ ...r, status: t.status || r.status, phase: t.phase || r.phase,
+                           hunted: t.hunted ?? r.hunted, total: t.core_total ?? r.total,
+                           unhunted: t.unhunted ?? r.unhunted }))
     ).catch(() => {})
     const ws = openEventStream(apex, (ev) => {
       setGraph((g) => applyEvent(g, ev, apex))

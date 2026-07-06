@@ -12,6 +12,11 @@ from amaterasu.agent.orchestrator import compute_status
 from amaterasu.agent.telemetry import compute_health, parse_events, host_health, host_phase
 
 
+# A host is "hunted" once its latest phase reaches the hunt loop (the analyst
+# sub-step runs only inside it) or beyond.
+_HUNTED_PHASES = {"analyst", "hunt", "validate", "report"}
+
+
 def _read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -68,6 +73,15 @@ def get_target(targets_dir: Path, apex: str) -> dict | None:
         entry["status"] = host_health(records, entry["host"])
         entry["candidates"] = host_st.get("candidates", [])
         entry["confirmed"] = host_st.get("confirmed", [])
+    # Run coverage for the header: how many core hosts actually reached hunt+, and
+    # how many ranked leads the budget never got to (from the honest session_end).
+    core = [s for s in state.get("subdomains", []) if s.get("tier", "core") == "core"]
+    hunted = sum(1 for s in core if s.get("phase") in _HUNTED_PHASES)
+    state["core_total"] = len(core)
+    state["hunted"] = hunted
+    sess = [r for r in records if r.get("type") == "session_end"]
+    unhunted = (sess[-1].get("detail") or {}).get("unhunted") if sess else None
+    state["unhunted"] = unhunted if unhunted is not None else max(0, len(core) - hunted)
     state.update(compute_status(Apex(apex_dir)))
     return state
 
