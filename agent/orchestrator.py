@@ -165,6 +165,21 @@ def _host_of(target: str | None) -> str | None:
     return netloc.split("@")[-1].split(":")[0] or None
 
 
+def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress):
+    """Deterministic terminal classification of a closed lead → (outcome, cut_reason).
+    W2 later refines 'killed'/'continue'; W1 only needs a faithful baseline that
+    reproduces today's behavior (capped leads that produced no candidate)."""
+    if cands_after > cands_before:
+        return ("confirmed", "candidate_promoted")
+    if isinstance(data, dict) and data.get("status") == "continue":
+        return ("continue", "agent_continue")
+    if isinstance(data, dict) and data.get("status") == "killed":
+        return ("killed", str(data.get("kill_reason") or "agent_killed"))
+    if no_progress:  # stalled without a candidate
+        return ("capped", "no_progress")
+    return ("capped", "budget_exhausted")
+
+
 def _tool_evidence_text(*, tool, target, command, exit_code, ran, scope_ok,
                         duration_ms, stdout, stderr) -> str:
     """Self-describing evidence record for one tool run: the exact command, how
@@ -563,6 +578,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             item = {"url": lead.url, "host": lead.host, "param": lead.param,
                     "vuln_class": lead.vuln_class, "seed": lead.seed, "case": lead.case}
             key = worklist.key(lead)
+            lk = key
             if sd.is_tested(key) or "hunt" not in phases:
                 continue
             # analyst (deterministic RAG) is now a sub-step of hunt — it runs only
@@ -608,7 +624,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 g = evidence_mod.gate(cand, gate.allows, burp_verify=None)
                 elog.emit("evidence", host=sub["host"], phase="hunt",
                           detail={"verdict": g["verdict"], "source": g["evidence_source"],
-                                  "reason": g["reason"], "vuln_class": cand.get("vuln_class")})
+                                  "reason": g["reason"], "vuln_class": cand.get("vuln_class"),
+                                  "lead_key": lk})
                 sd.add_probe_memory({
                     "url": item["url"], "param": item.get("param", ""),
                     "vuln_class": cand.get("vuln_class", ""),
@@ -618,7 +635,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     sd.add_hypothesis(cand, g)
                     elog.emit("hypothesis", host=sub["host"], phase="hunt",
                               detail={"vuln_class": cand.get("vuln_class"),
-                                      "reason": g["reason"]})
+                                      "reason": g["reason"], "lead_key": lk})
                     continue
                 cand["evidence_source"] = g["evidence_source"]
                 sd.add_candidate(cand)
@@ -712,7 +729,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             accepted = sum(worklist.push(nl) for nl in new_leads)
             elog.emit("pivot", host=sub["host"], phase="hunt",
                       detail={"found": len(new_leads), "accepted": accepted,
-                              "depth": lead.depth + 1})
+                              "depth": lead.depth + 1, "lead_key": lk})
             # No-progress loop guard: reset when a real candidate was promoted OR new
             # in-scope surface was discovered; break when consecutive failures hit
             # NO_PROGRESS_CAP. Hypothesis-only turns do NOT count as progress.
@@ -723,12 +740,21 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 no_progress = 0
             else:
                 no_progress += 1
-                if no_progress >= NO_PROGRESS_CAP:
-                    elog.emit("loop_detected", host=sub["host"], phase="hunt",
-                              detail={"reason": "consecutive_no_progress",
-                                      "consecutive": no_progress,
-                                      "phase": "hunt", "host": sub["host"]})
-                    break
+            # --- one terminal verdict per closed lead (W1) ---
+            outcome, cut = _lead_outcome(data, made_progress,
+                                         cands_after=len(sd.state.get("candidates", [])),
+                                         cands_before=cands_before,
+                                         no_progress=no_progress)
+            elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
+                      detail={"outcome": outcome, "reason": cut,
+                              "cut_reason": cut, "turns_used": hres.get("turns_used"),
+                              "lead_key": lk, "vuln_class": item.get("vuln_class")})
+            if not made_progress and no_progress >= NO_PROGRESS_CAP:
+                elog.emit("loop_detected", host=sub["host"], phase="hunt",
+                          detail={"reason": "consecutive_no_progress",
+                                  "consecutive": no_progress,
+                                  "phase": "hunt", "host": sub["host"]})
+                break
         sd.save()
 
     apex.rollup()

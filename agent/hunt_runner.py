@@ -41,9 +41,11 @@ def run_hunt(body_fn, in_scope, *, provider, model, max_turns,
     the full `max_turns` — identical to the pre-compaction path.
     """
     if not compaction or max_turns <= lap_turns:
-        return run_agent("hunt", body_fn(None), in_scope, provider=provider,
+        last = run_agent("hunt", body_fn(None), in_scope, provider=provider,
                          model=model, max_turns=max_turns, vuln_class=vuln_class,
                          thinking=thinking)
+        last.setdefault("turns_used", None)
+        return last
 
     laps = ceil(max_turns / lap_turns)
     carry = None
@@ -54,8 +56,11 @@ def run_hunt(body_fn, in_scope, *, provider, model, max_turns,
                          thinking=thinking)
         data = last["data"]
         if is_consult(data):
+            last.setdefault("turns_used", None)
             return last                      # senior path — orchestrator owns it
         carry = extract_carry_forward(data)
         if carry is None:
+            last.setdefault("turns_used", None)
             return last                      # candidate / terminal reply -> done
+    last.setdefault("turns_used", None)
     return last                              # laps exhausted -> return the last reply
