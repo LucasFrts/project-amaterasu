@@ -68,3 +68,20 @@ def test_proof_check_raises_falls_to_self():
     g = evidence.gate({"request": REQ_IN, "response": "HTTP/1.1 200"}, in_scope,
                       proof_check=boom)
     assert g["verdict"] == "candidate" and g["evidence_source"] == "self"
+
+
+def test_arsenal_evidence_source_tagged():
+    cand = {"vuln_class": "ssrf", "request": REQ_IN,
+            "response": "callback zz9 received from 10.0.0.5",
+            "proof_note": "interactsh callback `zz9`",
+            "evidence_tool": "interactsh-client"}
+    out = evidence.gate(cand, in_scope, proof_check=lambda c: True)
+    assert out["verdict"] == "candidate"
+    assert out["evidence_source"] == "arsenal:interactsh-client"
+
+
+def test_no_evidence_tool_keeps_existing_source():
+    cand = {"vuln_class": "ssrf", "request": REQ_IN, "response": "root:x:0:0",
+            "proof_note": "`root:x:0:0`"}
+    out = evidence.gate(cand, in_scope, proof_check=lambda c: True)
+    assert out["evidence_source"] == "proof"      # unchanged

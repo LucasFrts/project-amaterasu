@@ -44,14 +44,17 @@ def gate(cand: dict, in_scope_host: Callable[[str], bool], *,
     host = request_host(cand)
     if not host or not in_scope_host(host):
         return out("hypothesis", "none", "out_of_scope_probe")
+    ev_tool = str(cand.get("evidence_tool") or "").strip()
+    def _src(default):   # arsenal provenance wins as a LABEL; verdict logic unchanged
+        return f"arsenal:{ev_tool}" if ev_tool else default
     if proof_check is not None:
         try:
             verdict = proof_check(cand)
         except Exception:
             verdict = None      # check errored → don't fail the hunt
         if verdict is True:
-            return out("candidate", "proof", "")
+            return out("candidate", _src("proof"), "")
         if verdict is False:
             return out("hypothesis", "self", "unverified_vs_proof")
         # None → indeterminate; accept self-report below
-    return out("candidate", "self", "")
+    return out("candidate", _src("self"), "")
