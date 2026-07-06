@@ -54,6 +54,26 @@ _SQLMAP_SAFE = ["--batch", "--level=1", "--risk=1"]
 _SQLMAP_DENY = ["--os-shell", "--os-pwn", "--os-cmd", "--file-write", "--file-dest",
                 "--file-read", "--dump-all", "--all", "--sql-shell", "--priv-esc",
                 "--reg-add", "--reg-del"]
+# Enumeration-safe flag allowlist for sqlmap (default-deny: any flag NOT here is
+# refused). Confirm-a-lead + schema enumeration only — NO row-dump, NO arbitrary
+# SQL/OS/file/eval. Values (non-flag tokens like `id` after `-p`) pass through.
+_SQLMAP_ALLOW = {
+    # targeting / request shaping
+    "-p", "--param-del", "--skip", "--skip-static", "--data", "--cookie",
+    "--headers", "--header", "-h", "--user-agent", "-a", "--random-agent",
+    "--referer", "--host", "--method", "--csrf-token", "--csrf-url",
+    # dbms hints / technique / tuning
+    "--dbms", "--technique", "--level", "--risk", "--batch", "--threads",
+    "--delay", "--timeout", "--retries", "--time-sec", "--union-cols",
+    "--union-char", "--tamper", "--prefix", "--suffix", "--string",
+    "--not-string", "--code", "--text-only", "--titles", "--proxy",
+    # enumeration (confirm impact WITHOUT dumping row data)
+    "--current-user", "--current-db", "--hostname", "--is-dba", "--banner",
+    "-b", "--users", "--privileges", "--roles", "--dbs", "--tables",
+    "--columns", "--schema", "--count", "-d", "-t", "-c", "--search",
+    # session / verbosity
+    "-v", "--flush-session", "--fresh-queries", "--parse-errors",
+}
 
 EXPOSED: dict[str, dict] = {
     # confirm-a-lead (non-aggressive: active/passive scanners, no rails needed)
@@ -72,28 +92,40 @@ EXPOSED: dict[str, dict] = {
     "arjun":             {"description": "Discover hidden parameters on a specific endpoint (feeds IDOR/injection).", "aggressive": False, "safe_args": [], "deny_flags": []},
     "linkfinder":        {"description": "Extract endpoints from a specific JS file the agent found.", "aggressive": False, "safe_args": [], "deny_flags": []},
     # aggressive: exploit-class. On by default, railed. `justification` REQUIRED.
-    "sqlmap":            {"description": "Confirm/exploit SQLi on a specific injectable param. Aggressive: pass a `justification` (why this lead needs it). Runs enumeration-safe (--batch --level=1 --risk=1); destructive flags (--os-shell/--dump-all/…) are refused.", "aggressive": True, "safe_args": _SQLMAP_SAFE, "deny_flags": _SQLMAP_DENY},
+    "sqlmap":            {"description": "Confirm/exploit SQLi on a specific injectable param. Aggressive: pass a `justification` (why this lead needs it). Runs enumeration-safe (--batch --level=1 --risk=1); only flags on the enumeration-safe allowlist are permitted (default-deny) — no row-dump, no arbitrary SQL/OS/file/eval.", "aggressive": True, "safe_args": _SQLMAP_SAFE, "deny_flags": _SQLMAP_DENY, "allow_flags": _SQLMAP_ALLOW},
 }
 
 
 def _apply_arg_policy(name: str, args) -> tuple[list[str], str | None]:
-    """For aggressive tools: refuse a destructive flag, else inject safe defaults.
-    Non-aggressive: pass args through. Returns (effective_args, denial_or_None)."""
+    """For aggressive tools: if an `allow_flags` allowlist is present, refuse ANY
+    flag not on it (default-deny); else fall back to refusing `deny_flags`
+    (blocklist). Non-aggressive: pass args through.
+    Returns (effective_args, denial_or_None)."""
     args = list(args or ())
     meta = EXPOSED.get(name, {})
     if not meta.get("aggressive"):
         return args, None
-    lowered = [a.lower() for a in args]
-    for bad in meta.get("deny_flags", []):
-        if any(tok == bad or tok.startswith(bad + "=") for tok in lowered):
-            return args, (f"refused: destructive flag '{bad}' is not permitted for "
-                          f"{name} — this wrapper runs {name} in confirm/enumeration "
-                          "mode only")
+    allow = meta.get("allow_flags")
+    deny = [d.lower() for d in meta.get("deny_flags", [])]
+    for tok in args:
+        low = tok.lower()
+        if not (low.startswith("-") and len(low) > 1 and not low[1].isdigit()):
+            continue  # value token, not a flag
+        flag = low.split("=", 1)[0]
+        if allow is not None:
+            if flag not in allow:
+                return args, (f"refused: flag '{tok}' is not on {name}'s "
+                              "enumeration-safe allowlist — this wrapper runs "
+                              f"{name} in confirm/enumeration mode only (no row-dump, "
+                              "no arbitrary SQL/OS/file/eval)")
+        elif any(flag == d or flag.startswith(d) for d in deny):
+            return args, (f"refused: destructive flag '{tok}' is not permitted "
+                          f"for {name} — confirm/enumeration mode only")
     eff = list(args)
-    present = set(lowered)
+    present = {a.lower() for a in args}
     for sa in meta.get("safe_args", []):
         key = sa.split("=", 1)[0].lower()
-        if sa.lower() not in present and not any(t.split("=", 1)[0] == key for t in lowered):
+        if sa.lower() not in present and not any(t.split("=", 1)[0] == key for t in (a.lower() for a in args)):
             eff.append(sa)
     return eff, None
 

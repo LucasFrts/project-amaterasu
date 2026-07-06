@@ -84,3 +84,38 @@ def test_aggressive_call_is_audited(monkeypatch, tmp_path):
     rec = _j.loads(ev.read_text().splitlines()[-1])
     assert rec["type"] == "arsenal_aggressive" and rec["tool"] == "sqlmap"
     assert rec["justification"] == "confirmed SQLi"
+
+
+def test_sqlmap_allowlist_refuses_destructive_and_exfil_flags(monkeypatch):
+    monkeypatch.setenv("AMATERASU_SCOPE_FILE", "/tmp/scope")
+    for bad_flag in ("--sql-query", "--eval", "--dump", "--dump-table",
+                     "--passwords", "--frobnicate"):
+        called = {"n": 0}
+        monkeypatch.setattr(srv, "run_tool",
+                             lambda *a, **k: called.__setitem__("n", called["n"] + 1))
+        out = srv._run("sqlmap", "https://h/?id=1", [bad_flag, "id"],
+                       justification="try it")
+        assert called["n"] == 0, f"{bad_flag} reached run_tool"
+        assert out["ran"] is False
+        assert "allowlist" in out["raw"].lower() or bad_flag.lstrip("-") in out["raw"].lower()
+
+
+def test_sqlmap_allowlist_permits_enumeration_flags(monkeypatch):
+    monkeypatch.setenv("AMATERASU_SCOPE_FILE", "/tmp/scope")
+    spy = _Spy(_ok("sqlmap")); monkeypatch.setattr(srv, "run_tool", spy)
+    out = srv._run("sqlmap", "https://h/?id=1", ["-p", "id", "--dbs"],
+                   justification="confirmed error-based SQLi on id")
+    ea = list(spy.kw["extra_args"])
+    assert "-p" in ea and "id" in ea and "--dbs" in ea
+    assert "--batch" in ea and "--level=1" in ea and "--risk=1" in ea
+    assert out["ran"] is True
+
+
+def test_sqlmap_allowlist_permits_numeric_looking_value(monkeypatch):
+    monkeypatch.setenv("AMATERASU_SCOPE_FILE", "/tmp/scope")
+    spy = _Spy(_ok("sqlmap")); monkeypatch.setattr(srv, "run_tool", spy)
+    out = srv._run("sqlmap", "https://h/?id=1", ["--time-sec", "5"],
+                   justification="tuning for confirm")
+    ea = list(spy.kw["extra_args"])
+    assert "--time-sec" in ea and "5" in ea
+    assert out["ran"] is True
