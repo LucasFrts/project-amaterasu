@@ -349,6 +349,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     apex.state["scope"] = {"in": in_scope, "out": out_scope or []}
 
     elog = event_log or EventLog(apex.dir)
+    os.environ["AMATERASU_EVENTS_FILE"] = str(apex.dir / "events.jsonl")  # arsenal audit sink
     runner_fn = _instrument_runner(runner_fn, elog, apex.dir / "evidence")
     elog.emit("session_start", detail={"apex": apex_host, "phases": phases, "tier": tier})
     elog.start_heartbeat()
@@ -955,6 +956,7 @@ def main(argv: list[str] | None = None) -> int:
     from amaterasu.agent.config import load_env
     load_env()
     os.environ["AMATERASU_EGRESS"] = args.egress   # agent-dispatched tools inherit the run's tier
+    os.environ["AMATERASU_SCOPE_FILE"] = args.scope  # arsenal-mcp fail-closes without this
 
     in_scope = _read_scope(args.scope)
     out_scope = _read_out_scope(args.scope)

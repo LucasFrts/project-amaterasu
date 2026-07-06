@@ -11,6 +11,10 @@
     "burp": {
       "command": "java",
       "args": ["-jar", "${BURP_MCP_PROXY_JAR}", "--sse-url", "${BURP_MCP_URL:-http://localhost:9876}"]
+    },
+    "arsenal": {
+      "command": "python3",
+      "args": ["-m", "amaterasu.agent.mcp.arsenal_mcp_server"]
     }
   }
 }
