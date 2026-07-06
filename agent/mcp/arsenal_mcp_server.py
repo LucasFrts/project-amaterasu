@@ -39,3 +39,108 @@ def _summarize(name: str, res: ToolResult) -> dict:
         "raw": cap_observation(raw_src),
         "raw_len": len(raw_src),
     }
+
+
+# --- curated exposure table (explicit, deterministic data — auditable at a glance) ---
+# Chosen for "would a hunt agent drive this to confirm/expand a SPECIFIC lead?"
+# Recon/surface + post-exploit + file-write tools are deliberately ABSENT.
+# `aggressive` tools are on by default but railed: safe_args are injected, deny_flags
+# are refused, a justification is required, and each accepted call is audited.
+_SQLMAP_SAFE = ["--batch", "--level=1", "--risk=1"]
+_SQLMAP_DENY = ["--os-shell", "--os-pwn", "--os-cmd", "--file-write", "--file-dest",
+                "--file-read", "--dump-all", "--all", "--sql-shell", "--priv-esc",
+                "--reg-add", "--reg-del"]
+
+EXPOSED: dict[str, dict] = {
+    # confirm-a-lead (non-aggressive: active/passive scanners, no rails needed)
+    "nuclei":            {"description": "Run targeted nuclei templates against ONE url to confirm a fingerprinted CVE/misconfig lead; returns matched-template lines as proof.", "aggressive": False, "safe_args": [], "deny_flags": []},
+    "dalfox":            {"description": "Confirm XSS on a specific param/url — returns the reflected context/PoC.", "aggressive": False, "safe_args": [], "deny_flags": []},
+    "xsstrike":          {"description": "Alternate XSS fuzzer for WAF/context cases dalfox misses.", "aggressive": False, "safe_args": [], "deny_flags": []},
+    "byp4xx":            {"description": "Attempt 403/401 bypass techniques on ONE forbidden path (auth-bypass lead confirmation).", "aggressive": False, "safe_args": [], "deny_flags": []},
+    "jwt_tool":          {"description": "Analyze/attack a captured JWT (alg confusion, weak key) for auth-bypass/ATO.", "aggressive": False, "safe_args": [], "deny_flags": []},
+    "interactsh-client": {"description": "Start an OOB callback listener — the canonical deterministic proof for BLIND ssrf/rce/xxe (did my payload call back).", "aggressive": False, "safe_args": [], "deny_flags": []},
+    "response-differ":   {"description": "Compare a baseline vs a payload response (status/len/time/similarity) — deterministic diff proof.", "aggressive": False, "safe_args": [], "deny_flags": []},
+    "sspp-probe":        {"description": "Probe for server-side prototype pollution (status-510/behavioral tell) on ONE endpoint.", "aggressive": False, "safe_args": [], "deny_flags": []},
+    "cspt-finder":       {"description": "Find client-side path-traversal reflection on ONE url.", "aggressive": False, "safe_args": [], "deny_flags": []},
+    # expand-a-lead
+    "ffuf":              {"description": "Content/endpoint discovery on a promising path (NOT bulk recon — one lead).", "aggressive": False, "safe_args": [], "deny_flags": []},
+    "katana":            {"description": "Crawl ONE app to enumerate endpoints/params for a lead.", "aggressive": False, "safe_args": [], "deny_flags": []},
+    "arjun":             {"description": "Discover hidden parameters on a specific endpoint (feeds IDOR/injection).", "aggressive": False, "safe_args": [], "deny_flags": []},
+    "linkfinder":        {"description": "Extract endpoints from a specific JS file the agent found.", "aggressive": False, "safe_args": [], "deny_flags": []},
+    # aggressive: exploit-class. On by default, railed. `justification` REQUIRED.
+    "sqlmap":            {"description": "Confirm/exploit SQLi on a specific injectable param. Aggressive: pass a `justification` (why this lead needs it). Runs enumeration-safe (--batch --level=1 --risk=1); destructive flags (--os-shell/--dump-all/…) are refused.", "aggressive": True, "safe_args": _SQLMAP_SAFE, "deny_flags": _SQLMAP_DENY},
+}
+
+
+def _apply_arg_policy(name: str, args) -> tuple[list[str], str | None]:
+    """For aggressive tools: refuse a destructive flag, else inject safe defaults.
+    Non-aggressive: pass args through. Returns (effective_args, denial_or_None)."""
+    args = list(args or ())
+    meta = EXPOSED.get(name, {})
+    if not meta.get("aggressive"):
+        return args, None
+    lowered = [a.lower() for a in args]
+    for bad in meta.get("deny_flags", []):
+        if any(tok == bad or tok.startswith(bad + "=") for tok in lowered):
+            return args, (f"refused: destructive flag '{bad}' is not permitted for "
+                          f"{name} — this wrapper runs {name} in confirm/enumeration "
+                          "mode only")
+    eff = list(args)
+    present = set(lowered)
+    for sa in meta.get("safe_args", []):
+        key = sa.split("=", 1)[0].lower()
+        if sa.lower() not in present and not any(t.split("=", 1)[0] == key for t in lowered):
+            eff.append(sa)
+    return eff, None
+
+
+def _confirm_allowed(name: str) -> bool:
+    """Whether _run passes confirm=True. Non-aggressive: always. Aggressive: True by
+    default (vetted, railed); False only under AMATERASU_ARSENAL_SAFE_MODE=1, which
+    reverts to human-in-the-loop (runner refuses with exit 125)."""
+    if not EXPOSED.get(name, {}).get("aggressive"):
+        return True
+    return os.environ.get("AMATERASU_ARSENAL_SAFE_MODE") != "1"
+
+
+def _audit_aggressive(name: str, target, justification: str) -> None:
+    """Best-effort append of an audit record for a heavy call. Never fatal."""
+    path = os.environ.get("AMATERASU_EVENTS_FILE")
+    if not path:
+        return
+    rec = {"type": "arsenal_aggressive", "tool": name, "target": target,
+           "justification": (justification or "")[:200],
+           "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+
+
+def _deny(name: str, reason: str) -> dict:
+    """A structured refusal shaped like a _summarize dict so the agent sees why."""
+    return {"tool": name, "exit_code": 126, "ran": False, "scope_ok": False,
+            "duration_s": 0.0, "finding_count": None, "top": [], "raw": reason,
+            "raw_len": len(reason)}
+
+
+def _run(name: str, target, args, justification: str = "") -> dict:
+    """The single runner call site for every exposed MCP tool. Fail-closed on scope;
+    aggressive tools require a justification and pass the arg policy first."""
+    scope_file = os.environ.get("AMATERASU_SCOPE_FILE")
+    if not scope_file:
+        return _deny(name, "refused: no scope file (AMATERASU_SCOPE_FILE unset) — "
+                           "the wrapper will not run a tool without a scope gate")
+    meta = EXPOSED.get(name, {})
+    if meta.get("aggressive") and not (justification or "").strip():
+        return _deny(name, f"refused: {name} is aggressive — pass a non-empty "
+                           "`justification` describing the lead that needs it")
+    eff_args, denial = _apply_arg_policy(name, args)
+    if denial:
+        return _deny(name, denial)
+    if meta.get("aggressive"):
+        _audit_aggressive(name, target, justification)
+    res = run_tool(name, target, tuple(eff_args), scope_file=scope_file,
+                   confirm=_confirm_allowed(name), egress=resolve_egress(None))
+    return _summarize(name, res)
