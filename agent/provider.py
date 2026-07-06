@@ -34,7 +34,20 @@ def _is_limit_text(text: str) -> bool:
 # request path (auditable); rag_search is ad-hoc retrieval; hackerone is intel.
 DEFAULT_ALLOWED = ["Bash(curl:*)", "Bash(python3:*)", "Bash(jq:*)",
                    "Bash(tooling/browser-use/run.sh:*)",
-                   "mcp__rag__rag_search", "mcp__hackerone__*", "mcp__burp__*"]
+                   "mcp__rag__rag_search", "mcp__hackerone__*", "mcp__burp__*",
+                   # curated arsenal — permissive by design; the server's arg-rails +
+                   # required justification + audit are the security boundary, not
+                   # this list (the DeepSeek path ignores it entirely).
+                   "mcp__arsenal__arsenal_nuclei", "mcp__arsenal__arsenal_dalfox",
+                   "mcp__arsenal__arsenal_xsstrike", "mcp__arsenal__arsenal_byp4xx",
+                   "mcp__arsenal__arsenal_jwt_tool",
+                   "mcp__arsenal__arsenal_interactsh_client",
+                   "mcp__arsenal__arsenal_response_differ",
+                   "mcp__arsenal__arsenal_sspp_probe",
+                   "mcp__arsenal__arsenal_cspt_finder",
+                   "mcp__arsenal__arsenal_ffuf", "mcp__arsenal__arsenal_katana",
+                   "mcp__arsenal__arsenal_arjun", "mcp__arsenal__arsenal_linkfinder",
+                   "mcp__arsenal__arsenal_sqlmap"]
 
 
 class ClaudeCodeProvider:
