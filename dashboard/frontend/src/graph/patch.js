@@ -3,7 +3,8 @@
 // every 15s). Everything else is real work and renders as a card.
 export const INFRA_TYPES = new Set(['session_start', 'session_end', 'phase_change', 'heartbeat'])
 
-export const RUNTIME0 = { status: 'idle', phase: 'init', activeHost: null, beat: 0 }
+export const RUNTIME0 = { status: 'idle', phase: 'init', activeHost: null, beat: 0,
+                          hunted: 0, total: 0, unhunted: 0 }
 
 export function eventToNode(ev) {
   return { id: ev.id, type: ev.type, host: ev.host ?? null, ts: ev.ts ?? null, phase: ev.phase ?? null, data: ev.detail || {} }

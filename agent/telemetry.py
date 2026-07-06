@@ -126,7 +126,9 @@ def compute_health_from(records: list[dict], *, now: datetime | None = None) -> 
 
     if last_type == "session_end":
         detail = last.get("detail") or {}
-        return "done" if detail.get("reason") == "done" else "idle"
+        # Both reasons are a clean terminus — the run finished. `budget_exhausted`
+        # means ranked leads remain (surfaced via detail.unhunted), NOT a crash.
+        return "done" if detail.get("reason") in ("done", "budget_exhausted") else "idle"
 
     if last_type == "limit_hit":
         return "token-exhausted"

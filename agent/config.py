@@ -50,8 +50,10 @@ TRIAGE_BATCH_MAX_TURNS = 2      # single-shot text analysis; +1 turn margin in
                                   # case the model attempts a stray tool call
                                   # despite the no-probing instruction
 MAX_HUNTS = 8
-HUNT_PER_HOST = 2               # unset --max-hunts: hunts allotted per live host
-HUNT_BUDGET_CAP = 40            # …clamped here so a huge program can't run away
+HUNT_PER_HOST = 3               # leads allotted per live host when --max-hunts unset
+HUNT_BUDGET_CAP = 4000          # global safety ceiling only — compaction (W3) makes
+                                # each hunt cheap, so the real limiter is ranked
+                                # coverage + no-progress, not a tiny flat cap.
 HUNT_TIMEOUT = 600
 # Per-hunt turn budgets. A hunt is one provider subprocess that runs up to N
 # internal turns; each turn re-feeds the agent's growing transcript (incl. full
@@ -66,9 +68,14 @@ HUNT_SUSPECTED_HI_MAX_TURNS = 26  # triage-suspected, confidence >= HUNT_CONF_CU
 # turn budget is spent as a chain of short laps instead of one long session: each
 # lap starts with a near-empty transcript seeded only by a compact carry-forward
 # summary, so transcript growth is bounded to one lap instead of the whole budget.
-# Default OFF until measured on a real run; flip with --compact-hunt.
-HUNT_COMPACTION = False
+# Default ON (see W3 / hunt confirm-or-die reform) — measured on real runs;
+# --compact-hunt / compaction=False still available to force the old single-
+# session path.
+HUNT_COMPACTION = True
 HUNT_LAP_MAX_TURNS = 10           # turns per lap when compaction is on
+HUNT_LEAD_LAP_CAP = 6             # hard ceiling on laps a single promising lead may
+                                  # earn via 'continue' — bounds progress-gated
+                                  # extension so it cannot run away (see W3).
 # Tool-observation cap (DeepSeek path only — we own that tool loop). A single tool
 # result is truncated to head+tail before it is appended to the agent transcript,
 # so a full page/JSON dump can't balloon context every turn regardless of whether
@@ -205,6 +212,11 @@ PROBE_MEMORY_CAP = 20        # per-host ring of recent probe records injected in
 # IMPACT_CLASSES with the high-value injection classes a pivot commonly surfaces.
 PIVOT_PRIORITY_CLASSES = IMPACT_CLASSES | frozenset({"idor", "sqli", "ssti", "xxe"})
 
+# Classes whose `confirmed` verdict must pass a deterministic proof-marker check
+# against the agent's attached response (no Python Burp client exists — the check
+# is a pure function over data the agent already captured). See agent/verdict.py.
+PROOF_REQUIRED = PIVOT_PRIORITY_CLASSES
+
 
 def impact_weight(vuln_class) -> float:
     """Priority weight for a lead's class: 1.0 if any class is high-value, else 0.0.
@@ -222,9 +234,12 @@ def consult_budget(live_hosts: int) -> int:
 
 
 def compute_hunt_budget(explicit, live_hosts: int) -> int:
-    """Effective hunt budget. An explicit --max-hunts is honored verbatim;
-    when unset (None) scale with program size, floored at MAX_HUNTS, capped."""
+    """Effective hunt budget. Explicit --max-hunts honored verbatim; unset scales
+    with program size (>= one hunt per host), floored at MAX_HUNTS, capped for
+    safety. The prior flat cap of 40 starved large programs (96% of tiktok's core
+    hosts never hunted) — the limiter is now ranked coverage + no-progress, not a
+    tiny global count."""
     from math import ceil
     if explicit is not None:
         return explicit
-    return max(MAX_HUNTS, min(HUNT_BUDGET_CAP, ceil(live_hosts * HUNT_PER_HOST)))
+    return max(MAX_HUNTS, live_hosts, min(HUNT_BUDGET_CAP, ceil(live_hosts * HUNT_PER_HOST)))

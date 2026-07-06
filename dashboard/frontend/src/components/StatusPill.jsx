@@ -14,9 +14,9 @@ const LABEL_BY_STATUS = {
   'token-exhausted': 'Token limit',
 }
 
-export default function StatusPill({ status }) {
+export default function StatusPill({ status, label: labelOverride }) {
   const color = COLOR_BY_STATUS[status] || 'bg-slate-500'
-  const label = LABEL_BY_STATUS[status] || status
+  const label = labelOverride || LABEL_BY_STATUS[status] || status
   return (
     <span className="inline-flex items-center gap-2 text-sm">
       <span data-testid="status-pill" className={`h-2.5 w-2.5 rounded-full ${color}`} />

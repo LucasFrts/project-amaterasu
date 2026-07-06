@@ -23,7 +23,7 @@ from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (compute_hunt_budget, IMPACT_CLASSES, MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
-                                     NO_PROGRESS_CAP, PHASES,
+                                     NO_PROGRESS_CAP, PHASES, PROOF_REQUIRED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
                                      HUNT_LAP_MAX_TURNS, hunt_max_turns,
@@ -33,6 +33,7 @@ from amaterasu.agent.hunt_runner import run_hunt
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
 from amaterasu.agent.telemetry import EventLog
+from amaterasu.agent.verdict import parse_verdict, proof_check as _proof_check
 
 
 def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
@@ -67,7 +68,11 @@ def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
             f"(param={item.get('param')}). {seed_line}{carry_line}Intel: {intel}. "
             "Send all requests via mcp__burp and read the full response. "
             "Return a JSON array of candidate findings, each with "
-            "vuln_class, url, poc, proof_note. "
+            "vuln_class, url, poc, proof_note, AND the exact request you sent + the "
+            "response you got (fields `request`, `response`) — a confirmed impact-class "
+            "finding without an attached response cannot be verified. "
+            "When you are certain a lead is dead, return "
+            '{"status":"killed","kill_reason":"<why>"} instead of a weak guess. '
             f"{continue_line}"
             "If you get stuck WITH real evidence (a concrete signal + what you tried), "
             "you may instead return a consult request object (see your persona) to ask "
@@ -163,6 +168,46 @@ def _host_of(target: str | None) -> str | None:
         return None
     netloc = urlparse(target).netloc if "//" in target else target
     return netloc.split("@")[-1].split(":")[0] or None
+
+
+def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress):
+    """Deterministic terminal classification of a closed lead → (outcome, cut_reason).
+    W2 later refines 'killed'/'continue'; W1 only needs a faithful baseline that
+    reproduces today's behavior (capped leads that produced no candidate)."""
+    if cands_after > cands_before:
+        return ("confirmed", "candidate_promoted")
+    if isinstance(data, dict) and data.get("status") == "continue":
+        return ("continue", "agent_continue")
+    if isinstance(data, dict) and data.get("status") == "killed":
+        return ("killed", str(data.get("kill_reason") or "agent_killed"))
+    if no_progress:  # stalled without a candidate
+        return ("capped", "no_progress")
+    return ("capped", "budget_exhausted")
+
+
+def _persist_inflight(sd, *, lead_key, carry, lap):
+    """Atomically record (or clear, when lead_key is None) the in-flight hunt so a
+    crash between laps can resume from the last carry-forward instead of scratch."""
+    if lead_key is None:
+        sd.state.pop("inflight_hunt", None)
+    else:
+        sd.state["inflight_hunt"] = {"lead_key": lead_key, "carry": carry, "lap": lap}
+    sd.save()
+
+
+def _resume_carry(sd, lead_key):
+    """Carry-forward to seed a resumed lead's first lap, or None if none matches."""
+    inflight = sd.state.get("inflight_hunt")
+    if isinstance(inflight, dict) and inflight.get("lead_key") == lead_key:
+        return inflight.get("carry")
+    return None
+
+
+def _last_lap_made_progress(sd, cands_before):
+    """Durable lap-progress signal: a candidate was promoted since the lead opened.
+    (Surface-accept progress is captured by the outer `accepted` bookkeeping once
+    the lead closes; mid-chain, candidate growth is the signal on the blackboard.)"""
+    return len(sd.state.get("candidates", [])) > cands_before
 
 
 def _tool_evidence_text(*, tool, target, command, exit_code, ran, scope_ok,
@@ -501,6 +546,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
     max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]))
     hunts = 0
+    unhunted = 0   # ranked leads left unhunted when the global budget ran out (W4)
     analyst_cache: dict[tuple, list] = {}
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
                                        cache_path=apex.dir / "consult-cache.json")
@@ -538,6 +584,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             raw_items = [{"url": f"https://{sub['host']}/", "host": sub["host"],
                          "param": "", "vuln_class": "", "seed": None, "case": "root"}]
 
+        # Budget already spent by higher-ranked hosts — this host's ranked leads go
+        # unhunted. Record them so session_end is honest instead of a bare "done".
+        if hunts >= max_hunts:
+            unhunted += sum(1 for r in raw_items if r.get("case") != "root")
+            continue
+
         seed_leads = []
         for _it in raw_items:
             _param = _it.get("param", "")
@@ -563,6 +615,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             item = {"url": lead.url, "host": lead.host, "param": lead.param,
                     "vuln_class": lead.vuln_class, "seed": lead.seed, "case": lead.case}
             key = worklist.key(lead)
+            lk = key
             if sd.is_tested(key) or "hunt" not in phases:
                 continue
             # analyst (deterministic RAG) is now a sub-step of hunt — it runs only
@@ -582,15 +635,31 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             _set_phase("hunt")
             hunts += 1
             host_mem = sd.state.get("probe_memory", [])
+            # Crash-durable carry: if a prior run died mid-chain on this exact lead,
+            # seed the first lap from the persisted carry-forward instead of scratch.
+            resumed = _resume_carry(sd, key)
+            # Progress-gated extension: a 'continue' earns another lap only while the
+            # lead is still promoting candidates; a stall bounded by NO_PROGRESS_CAP
+            # ends the chain. Each lap's carry is persisted for crash resume.
+            stalls = {"n": 0}
+            def _on_lap(carry, i, _sd=sd, _lk=key, _cb=cands_before):
+                _persist_inflight(_sd, lead_key=_lk, carry=carry, lap=i)
+                if _last_lap_made_progress(_sd, _cb):
+                    stalls["n"] = 0
+                    return True
+                stalls["n"] += 1
+                return stalls["n"] < NO_PROGRESS_CAP
             hres = run_hunt(
-                lambda carry: _hunt_body(item, fresh_intel, carry=carry,
-                                         allow_continue=compaction,
-                                         probe_memory=host_mem),
+                lambda carry, _r=resumed: _hunt_body(
+                    item, fresh_intel,
+                    carry=(carry if carry is not None else _r),
+                    allow_continue=compaction, probe_memory=host_mem),
                 in_scope, provider=provider,
                 model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                 max_turns=hunt_max_turns(case=item.get("case"), seed=item.get("seed")),
                 lap_turns=HUNT_LAP_MAX_TURNS, compaction=compaction,
                 vuln_class=item.get("vuln_class"),
+                on_lap=_on_lap,
                 thinking=think("hunt", case=item.get("case"), seed=item.get("seed")))
             sd.mark_tested(key)
             data = hres["data"]
@@ -598,6 +667,16 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 # Hunter hit a key moment and asked the senior for help.
                 data = _run_consult(item, data, key, apex, sub, sd, ledger, heavy,
                                     in_scope, provider, pick, fresh_intel, _set_phase, elog)
+            verdict = parse_verdict(data)
+            if verdict is not None and verdict["status"] == "killed":
+                sd.mark_tested(key)
+                elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
+                          detail={"outcome": "killed",
+                                  "reason": str(verdict.get("kill_reason") or "agent_killed"),
+                                  "cut_reason": "killed_by_agent", "turns_used": hres.get("turns_used"),
+                                  "lead_key": lk, "vuln_class": item.get("vuln_class")})
+                _persist_inflight(sd, lead_key=None, carry=None, lap=None)
+                continue  # dead lead — explicit, no silent no_probe→found=0
             cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
             cands = [c for c in cands if not consult_mod.is_consult(c)]
             responses = []
@@ -605,10 +684,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 if not isinstance(cand, dict):
                     continue
                 responses.append(str(cand.get("response", "")))
-                g = evidence_mod.gate(cand, gate.allows, burp_verify=None)
+                vc = str(cand.get("vuln_class", "")).lower()
+                pc = _proof_check if vc in PROOF_REQUIRED else None
+                g = evidence_mod.gate(cand, gate.allows, proof_check=pc)
                 elog.emit("evidence", host=sub["host"], phase="hunt",
                           detail={"verdict": g["verdict"], "source": g["evidence_source"],
-                                  "reason": g["reason"], "vuln_class": cand.get("vuln_class")})
+                                  "reason": g["reason"], "vuln_class": cand.get("vuln_class"),
+                                  "lead_key": lk})
                 sd.add_probe_memory({
                     "url": item["url"], "param": item.get("param", ""),
                     "vuln_class": cand.get("vuln_class", ""),
@@ -618,7 +700,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     sd.add_hypothesis(cand, g)
                     elog.emit("hypothesis", host=sub["host"], phase="hunt",
                               detail={"vuln_class": cand.get("vuln_class"),
-                                      "reason": g["reason"]})
+                                      "reason": g["reason"], "lead_key": lk})
                     continue
                 cand["evidence_source"] = g["evidence_source"]
                 sd.add_candidate(cand)
@@ -668,7 +750,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
                                 # Gate the re-hunt candidate exactly as the main loop
                                 # does — an evidence-less rc must not bypass the gate.
-                                g = evidence_mod.gate(rc, gate.allows, burp_verify=None)
+                                vc = str(rc.get("vuln_class", "")).lower()
+                                pc = _proof_check if vc in PROOF_REQUIRED else None
+                                g = evidence_mod.gate(rc, gate.allows, proof_check=pc)
                                 sd.add_probe_memory({
                                     "url": item["url"], "param": item.get("param", ""),
                                     "vuln_class": rc.get("vuln_class", ""),
@@ -679,12 +763,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                           detail={"verdict": g["verdict"],
                                                   "source": g["evidence_source"],
                                                   "reason": g["reason"],
-                                                  "vuln_class": rc.get("vuln_class")})
+                                                  "vuln_class": rc.get("vuln_class"),
+                                                  "lead_key": lk})
                                 if g["verdict"] == "hypothesis":
                                     sd.add_hypothesis(rc, g)
                                     elog.emit("hypothesis", host=sub["host"], phase="hunt",
                                               detail={"vuln_class": rc.get("vuln_class"),
-                                                      "reason": g["reason"]})
+                                                      "reason": g["reason"],
+                                                      "lead_key": lk})
                                     continue
                                 rc["evidence_source"] = g["evidence_source"]
                                 sd.add_candidate(rc)
@@ -712,7 +798,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             accepted = sum(worklist.push(nl) for nl in new_leads)
             elog.emit("pivot", host=sub["host"], phase="hunt",
                       detail={"found": len(new_leads), "accepted": accepted,
-                              "depth": lead.depth + 1})
+                              "depth": lead.depth + 1, "lead_key": lk})
             # No-progress loop guard: reset when a real candidate was promoted OR new
             # in-scope surface was discovered; break when consecutive failures hit
             # NO_PROGRESS_CAP. Hypothesis-only turns do NOT count as progress.
@@ -723,12 +809,22 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 no_progress = 0
             else:
                 no_progress += 1
-                if no_progress >= NO_PROGRESS_CAP:
-                    elog.emit("loop_detected", host=sub["host"], phase="hunt",
-                              detail={"reason": "consecutive_no_progress",
-                                      "consecutive": no_progress,
-                                      "phase": "hunt", "host": sub["host"]})
-                    break
+            # --- one terminal verdict per closed lead (W1) ---
+            outcome, cut = _lead_outcome(data, made_progress,
+                                         cands_after=len(sd.state.get("candidates", [])),
+                                         cands_before=cands_before,
+                                         no_progress=no_progress)
+            elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
+                      detail={"outcome": outcome, "reason": cut,
+                              "cut_reason": cut, "turns_used": hres.get("turns_used"),
+                              "lead_key": lk, "vuln_class": item.get("vuln_class")})
+            _persist_inflight(sd, lead_key=None, carry=None, lap=None)  # lead closed
+            if not made_progress and no_progress >= NO_PROGRESS_CAP:
+                elog.emit("loop_detected", host=sub["host"], phase="hunt",
+                          detail={"reason": "consecutive_no_progress",
+                                  "consecutive": no_progress,
+                                  "phase": "hunt", "host": sub["host"]})
+                break
         sd.save()
 
     apex.rollup()
@@ -753,7 +849,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 rres["raw"] or _fallback_report(apex.state), encoding="utf-8")
     apex.save()
     elog.stop_heartbeat()
-    elog.emit("session_end", detail={"reason": "done"})
+    reason = "budget_exhausted" if hunts >= max_hunts and unhunted else "done"
+    elog.emit("session_end", detail={"reason": reason, "unhunted": unhunted})
     return apex
 
 

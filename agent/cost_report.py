@@ -40,14 +40,25 @@ def analyze_run(events: list[dict]) -> dict:
                        key=lambda e: ((e.get("detail") or {}).get("cost_usd") or 0.0,
                                       (e.get("detail") or {}).get("num_turns") or 0),
                        reverse=True)[:10]
-    return {
+    closed = {e["detail"]["lead_key"] for e in events
+              if e.get("type") == "pivot" and e.get("detail", {}).get("lead_key")}
+    verdicted = {e["detail"]["lead_key"] for e in events
+                 if e.get("type") == "hunt_verdict" and e.get("detail", {}).get("lead_key")}
+    capped_mid = [e["detail"]["lead_key"] for e in events
+                  if e.get("type") == "hunt_verdict"
+                  and e["detail"].get("outcome") == "capped"
+                  and e["detail"].get("cut_reason") != "no_progress"]
+    out = {
         "cost_by_phase": {k: v for k, v in cost_by_phase.items()},
         "cost_by_host": {k: v for k, v in cost_by_host.items()},
         "tool_frequency": {k: v for k, v in tool_freq.items()},
         "loop_incidents": loop_incidents,
         "phase_fanout": dict(phase_fanout),
         "top_calls": top_calls,
+        "leads_without_verdict": len(closed - verdicted),
+        "capped_mid_investigation": capped_mid,
     }
+    return out
 
 
 def _format(report: dict) -> str:
@@ -61,6 +72,10 @@ def _format(report: dict) -> str:
     lines.append("== phase fanout ==")
     for ph, c in sorted(report["phase_fanout"].items(), key=lambda kv: kv[1], reverse=True):
         lines.append(f"  {str(ph):14} {c}")
+    lines.append(f"== leads without verdict: {report['leads_without_verdict']} ==")
+    lines.append(f"== capped mid-investigation: {len(report['capped_mid_investigation'])} ==")
+    for lk in report["capped_mid_investigation"]:
+        lines.append(f"  {lk}")
     return "\n".join(lines)
 
 

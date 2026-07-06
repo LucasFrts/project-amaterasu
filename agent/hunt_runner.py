@@ -29,7 +29,7 @@ def extract_carry_forward(data) -> str | None:
 
 def run_hunt(body_fn, in_scope, *, provider, model, max_turns,
              lap_turns, compaction, vuln_class=None, thinking=None,
-             run_agent=_run_agent) -> dict:
+             on_lap=None, lead_lap_cap=None, run_agent=_run_agent) -> dict:
     """Drive one hunt as either a single session or a compacted lap-chain.
 
     body_fn(carry) -> the hunt prompt body for a lap; `carry` is None on the first
@@ -39,23 +39,41 @@ def run_hunt(body_fn, in_scope, *, provider, model, max_turns,
 
     A budget that fits one lap (or compaction off) runs as a single session with
     the full `max_turns` — identical to the pre-compaction path.
+
+    `on_lap(carry, lap_index) -> bool`, if given, is consulted after every lap that
+    emitted a 'continue': True allows another lap, False stops the chain immediately.
+    Regardless of `on_lap`, the chain never exceeds `lead_lap_cap` (falls back to
+    `HUNT_LEAD_LAP_CAP`) total laps — the hard ceiling that bounds progress-gated
+    extension so a lead can't run away.
     """
     if not compaction or max_turns <= lap_turns:
-        return run_agent("hunt", body_fn(None), in_scope, provider=provider,
+        last = run_agent("hunt", body_fn(None), in_scope, provider=provider,
                          model=model, max_turns=max_turns, vuln_class=vuln_class,
                          thinking=thinking)
+        last.setdefault("turns_used", None)
+        return last
 
-    laps = ceil(max_turns / lap_turns)
+    from amaterasu.agent.config import HUNT_LEAD_LAP_CAP
+    cap = lead_lap_cap if lead_lap_cap is not None else HUNT_LEAD_LAP_CAP
+    base_laps = ceil(max_turns / lap_turns)
     carry = None
     last = None
-    for _ in range(laps):
+    lap = 0
+    while lap < min(base_laps if on_lap is None else cap, cap):
         last = run_agent("hunt", body_fn(carry), in_scope, provider=provider,
                          model=model, max_turns=lap_turns, vuln_class=vuln_class,
                          thinking=thinking)
         data = last["data"]
         if is_consult(data):
+            last.setdefault("turns_used", None)
             return last                      # senior path — orchestrator owns it
         carry = extract_carry_forward(data)
         if carry is None:
+            last.setdefault("turns_used", None)
             return last                      # candidate / terminal reply -> done
+        # a 'continue' was emitted; ask the caller whether to extend
+        if on_lap is not None and not on_lap(carry, lap):
+            break
+        lap += 1
+    last.setdefault("turns_used", None)
     return last                              # laps exhausted -> return the last reply

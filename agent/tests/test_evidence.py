@@ -33,32 +33,38 @@ def test_gate_out_of_scope_probe_demotes():
     assert g["reason"] == "out_of_scope_probe"
 
 
-def test_gate_self_report_accepted_when_no_burp():
+def test_gate_self_report_accepted_when_no_proof_check():
     g = evidence.gate({"request": REQ_IN, "response": "HTTP/1.1 200"}, in_scope)
     assert g == {"verdict": "candidate", "evidence_source": "self", "reason": ""}
 
 
-def test_gate_burp_match():
+def test_proof_check_pass_promotes_with_source():
+    cand = {"vuln_class": "ssrf", "request": REQ_IN, "response": "root:x:0:0",
+            "proof_note": "response contains `root:x:0:0`"}
+    out = evidence.gate(cand, in_scope, proof_check=lambda c: True)
+    assert out["verdict"] == "candidate" and out["evidence_source"] == "proof"
+
+
+def test_proof_check_fail_demotes():
+    cand = {"vuln_class": "ssrf", "request": REQ_IN, "response": "nope",
+            "proof_note": "response contains `root:x:0:0`"}
+    out = evidence.gate(cand, in_scope, proof_check=lambda c: False)
+    assert out["verdict"] == "hypothesis" and out["reason"] == "unverified_vs_proof"
+
+
+def test_proof_check_unknown_accepts_self_report():
+    cand = {"vuln_class": "ssrf", "request": REQ_IN, "response": "x", "proof_note": ""}
+    out = evidence.gate(cand, in_scope, proof_check=lambda c: None)
+    assert out["verdict"] == "candidate" and out["evidence_source"] == "self"
+
+
+def test_no_probe_still_hypothesis():
+    assert evidence.gate({"vuln_class": "ssrf"}, in_scope)["reason"] == "no_probe"
+
+
+def test_proof_check_raises_falls_to_self():
+    def boom(c):
+        raise RuntimeError("proof check down")
     g = evidence.gate({"request": REQ_IN, "response": "HTTP/1.1 200"}, in_scope,
-                      burp_verify=lambda r: True)
-    assert g["verdict"] == "candidate" and g["evidence_source"] == "burp"
-
-
-def test_gate_burp_no_match_demotes():
-    g = evidence.gate({"request": REQ_IN, "response": "HTTP/1.1 200"}, in_scope,
-                      burp_verify=lambda r: False)
-    assert g["verdict"] == "hypothesis" and g["reason"] == "unverified_vs_burp"
-
-
-def test_gate_burp_down_falls_to_self():
-    g = evidence.gate({"request": REQ_IN, "response": "HTTP/1.1 200"}, in_scope,
-                      burp_verify=lambda r: None)
-    assert g["verdict"] == "candidate" and g["evidence_source"] == "self"
-
-
-def test_gate_burp_raises_falls_to_self():
-    def boom(r):
-        raise RuntimeError("burp down")
-    g = evidence.gate({"request": REQ_IN, "response": "HTTP/1.1 200"}, in_scope,
-                      burp_verify=boom)
+                      proof_check=boom)
     assert g["verdict"] == "candidate" and g["evidence_source"] == "self"
