@@ -66,9 +66,14 @@ HUNT_SUSPECTED_HI_MAX_TURNS = 26  # triage-suspected, confidence >= HUNT_CONF_CU
 # turn budget is spent as a chain of short laps instead of one long session: each
 # lap starts with a near-empty transcript seeded only by a compact carry-forward
 # summary, so transcript growth is bounded to one lap instead of the whole budget.
-# Default OFF until measured on a real run; flip with --compact-hunt.
-HUNT_COMPACTION = False
+# Default ON (see W3 / hunt confirm-or-die reform) — measured on real runs;
+# --compact-hunt / compaction=False still available to force the old single-
+# session path.
+HUNT_COMPACTION = True
 HUNT_LAP_MAX_TURNS = 10           # turns per lap when compaction is on
+HUNT_LEAD_LAP_CAP = 6             # hard ceiling on laps a single promising lead may
+                                  # earn via 'continue' — bounds progress-gated
+                                  # extension so it cannot run away (see W3).
 # Tool-observation cap (DeepSeek path only — we own that tool loop). A single tool
 # result is truncated to head+tail before it is appended to the agent transcript,
 # so a full page/JSON dump can't balloon context every turn regardless of whether

@@ -75,3 +75,43 @@ def test_chain_capped_at_ceil_budget_over_lap_turns():
     run_hunt(body_fn, ["*.t.com"], provider=prov, model="m", max_turns=40,
              lap_turns=10, compaction=True)
     assert len(prov.calls) == 4
+
+
+class _Recorder:
+    """Fake run_agent: returns scripted replies in order."""
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = 0
+    def __call__(self, role, body, in_scope, **kw):
+        self.calls += 1
+        return {"role": role, "raw": "", "data": self.replies.pop(0)}
+
+
+def test_extension_stops_when_on_lap_returns_false():
+    # two 'continue' then a candidate; on_lap allows lap 1, denies lap 2
+    replies = [{"status": "continue", "carry_forward": "a"},
+               {"status": "continue", "carry_forward": "b"},
+               [{"vuln_class": "xss"}]]
+    ra = _Recorder(replies)
+    seen = []
+    def on_lap(carry, i):
+        seen.append((carry, i))
+        return i < 1  # allow only the first extension
+    out = run_hunt(lambda c: "body", ["h"], provider=None, model="m",
+                   max_turns=40, lap_turns=10, compaction=True,
+                   on_lap=on_lap, run_agent=ra)
+    # on_lap is consulted after every lap that emitted 'continue' (per the
+    # brief's Interfaces contract): lap 0's reply ("a") earns an extension,
+    # lap 1's reply ("b") is denied one, so the chain stops there — the 3rd
+    # scripted reply (the candidate list) is never reached.
+    assert seen == [("a", 0), ("b", 1)]
+    assert ra.calls == 2             # initial lap + one extension, then stopped
+
+
+def test_lead_lap_cap_bounds_runaway():
+    replies = [{"status": "continue", "carry_forward": str(i)} for i in range(50)]
+    ra = _Recorder(replies)
+    out = run_hunt(lambda c: "body", ["h"], provider=None, model="m",
+                   max_turns=999, lap_turns=10, compaction=True,
+                   on_lap=lambda c, i: True, lead_lap_cap=3, run_agent=ra)
+    assert ra.calls == 3             # hard ceiling, even though on_lap always True

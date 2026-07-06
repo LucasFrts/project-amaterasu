@@ -147,10 +147,16 @@ def test_hunt_dispatch_threads_per_case_turn_budget(tmp_path):
         'h ```json\n[]\n```',          # idor hunt -> no candidate
         'r ```json\n{}\n```',
     ])
+    # Exercises the compaction-OFF (single-session) path: the per-case turn
+    # budget is threaded straight to the provider call. Pinned to
+    # compaction=False because HUNT_COMPACTION now defaults True — under
+    # compaction the budget is spent as HUNT_LAP_MAX_TURNS laps instead, which
+    # is covered by test_compaction_chains_hunt_laps_then_confirms and
+    # test_config.py::test_hunt_max_turns_scales_with_lead_strength.
     run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
         provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
         phases=["recon", "fingerprint", "triage", "hunt", "report"],
-        max_hunts=5)
+        max_hunts=5, compaction=False)
     hunt_turns = [t for role, t in provider.turns_by_role if role == "hunt"]
     # hi-confidence suspected lead gets more turns than the lo-confidence one,
     # and neither gets the full 40-turn budget reserved for real seeds.
