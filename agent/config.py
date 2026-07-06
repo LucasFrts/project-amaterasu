@@ -205,6 +205,11 @@ PROBE_MEMORY_CAP = 20        # per-host ring of recent probe records injected in
 # IMPACT_CLASSES with the high-value injection classes a pivot commonly surfaces.
 PIVOT_PRIORITY_CLASSES = IMPACT_CLASSES | frozenset({"idor", "sqli", "ssti", "xxe"})
 
+# Classes whose `confirmed` verdict must pass a deterministic proof-marker check
+# against the agent's attached response (no Python Burp client exists — the check
+# is a pure function over data the agent already captured). See agent/verdict.py.
+PROOF_REQUIRED = PIVOT_PRIORITY_CLASSES
+
 
 def impact_weight(vuln_class) -> float:
     """Priority weight for a lead's class: 1.0 if any class is high-value, else 0.0.
