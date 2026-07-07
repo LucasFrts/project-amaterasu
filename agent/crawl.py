@@ -5,6 +5,7 @@ testable; the live browser-drive is an injected seam. Param NAMES only — value
 are never stored (secret hygiene)."""
 from __future__ import annotations
 
+import hashlib
 import json as _json
 import re
 from pathlib import Path
@@ -116,6 +117,44 @@ def harvest_instances(records: list[dict], in_scope_fn, *, captured_as: str,
         out.append(inst)
         if len(out) >= cap:
             break
+    return out
+
+
+def _replay_dir(apex_dir, context: str) -> Path:
+    return Path(apex_dir) / "replay" / context
+
+
+def persist_instances(apex_dir, context: str, instances: list[dict]) -> Path:
+    """Write instances to targets/<apex>/replay/<context>/instances.jsonl; the
+    baseline body of each is offloaded to bodies/<hash>.txt and replaced by
+    baseline_body_ref (keeps the jsonl small + bodies addressable for diffing)."""
+    d = _replay_dir(apex_dir, context)
+    bodies = d / "bodies"
+    bodies.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    for inst in instances:
+        rec = dict(inst)
+        body = rec.pop("baseline_body", "") or ""
+        h = hashlib.sha256(
+            f"{rec.get('method','')} {rec.get('url','')}".encode()).hexdigest()[:16]
+        bp = bodies / f"{h}.txt"
+        bp.write_text(body, encoding="utf-8")
+        rec["baseline_body_ref"] = str(bp)
+        lines.append(_json.dumps(rec))
+    p = d / "instances.jsonl"
+    p.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return p
+
+
+def load_instances(apex_dir, context: str) -> list[dict]:
+    p = _replay_dir(apex_dir, context) / "instances.jsonl"
+    if not p.exists():
+        return []
+    out: list[dict] = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line:
+            out.append(_json.loads(line))
     return out
 
 

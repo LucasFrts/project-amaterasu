@@ -79,3 +79,26 @@ def test_harvest_instances_respects_cap():
              "status": 200} for n in range(10)]
     out = crawl.harvest_instances(recs, lambda u: True, captured_as="userA", cap=3)
     assert len(out) == 3
+
+
+def test_persist_and_load_roundtrip(tmp_path):
+    instances = [{
+        "method": "GET", "url": "https://x.test/api/orders/8412",
+        "headers": {"Accept": "application/json"}, "body": None,
+        "endpoint_key": "GET /api/orders/:id ()", "captured_as": "userA",
+        "baseline_status": 200, "baseline_len": 5, "baseline_body": "hello",
+    }]
+    p = crawl.persist_instances(tmp_path, "userA", instances)
+    assert p.exists() and p.name == "instances.jsonl"
+
+    loaded = crawl.load_instances(tmp_path, "userA")
+    assert len(loaded) == 1
+    row = loaded[0]
+    assert row["url"] == "https://x.test/api/orders/8412"
+    assert "baseline_body" not in row                 # body offloaded to disk
+    from pathlib import Path
+    assert Path(row["baseline_body_ref"]).read_text() == "hello"
+
+
+def test_load_instances_absent_returns_empty(tmp_path):
+    assert crawl.load_instances(tmp_path, "nobody") == []
