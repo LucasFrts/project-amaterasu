@@ -340,6 +340,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         egress: str = "off",
         context_text: str = "",
         compaction: bool = HUNT_COMPACTION,
+        session: dict | None = None,
         vpn_check_fn=None) -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES]
@@ -914,14 +915,16 @@ def _make_provider(name: str, *, in_scope, mcp_config, allowed_tools):
 
 
 def _build_runner_fn(run_tool_fn, *, scope_check, exec_fn, egress: str,
-                     allow_bare: bool = False):
+                     allow_bare: bool = False, auth: dict | None = None):
     """The `(tool, target) -> ToolResult` callable the deterministic phases
     (recon/fingerprint) use. Threads the operator-chosen egress tier into every
     tool call — without it run_tool defaults to --egress off and refuses every
-    in-scope target (bare-IP guard), so no external tool ever fires."""
+    in-scope target (bare-IP guard), so no external tool ever fires. Also
+    threads the (optional) authenticated session into every tool call so
+    deterministic phases can hunt as a logged-in user."""
     return lambda tool, target: run_tool_fn(
         tool, target, scope_check=scope_check, exec_fn=exec_fn,
-        egress=egress, allow_bare=allow_bare)
+        egress=egress, allow_bare=allow_bare, auth=auth)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -968,6 +971,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         "container). off=BARE real IP (debug only; refuses real targets — "
                         "host has no VPN). Agent-dispatched tools pick their own tier from "
                         "skill guidance.")
+    p.add_argument("--session", default=None,
+                   help="name of a saved AuthContext (targets/<apex>/sessions/<name>.json) "
+                        "to hunt authenticated; unset = unauthenticated.")
     return p
 
 
@@ -986,6 +992,19 @@ def main(argv: list[str] | None = None) -> int:
     context_text = _read_context(args.scope)
     phases = args.phases.split(",") if args.phases else None
     out_base = Path(args.out_dir) if args.out_dir else TARGETS_DIR
+
+    # Load the (optional) saved AuthContext up front — resolved against the
+    # same apex dir the rest of main()/run() uses — so both the deterministic
+    # runner_fn and the hunt-agent context (Task 4) get the same session.
+    sess = None
+    if args.session:
+        from amaterasu.agent import session as session_mod
+        apex_dir_resolved = out_base / resolve_apex_dir(args.apex, out_base)
+        sess = session_mod.load(apex_dir_resolved, args.session)
+        if sess is None:
+            raise SystemExit(
+                f"--session {args.session!r}: no such session file under "
+                f"targets/{args.apex}/sessions/")
 
     # Fail-closed first-run guard: refuse an explicit --tier internal/all on a
     # program that has not fingerprinted anything yet (core first, widen later —
@@ -1040,7 +1059,8 @@ def main(argv: list[str] | None = None) -> int:
         enum_check = scope_check_from_patterns(enum_allow)
         _timeout_exec = exec_with_timeout(180)
         runner_fn = _build_runner_fn(run_tool, scope_check=enum_check,
-                                     exec_fn=_timeout_exec, egress=args.egress)
+                                     exec_fn=_timeout_exec, egress=args.egress,
+                                     auth=sess)
         query_fn = lambda text: rag_query(text, embedder=emb, store=store)
 
     eff_egress = "off" if args.mock else args.egress
@@ -1050,7 +1070,8 @@ def main(argv: list[str] | None = None) -> int:
                    model=args.model, phases=phases, tier=args.tier,
                    fingerprint_workers=args.fingerprint_workers,
                    egress=eff_egress, context_text=context_text,
-                   compaction=args.compact_hunt or HUNT_COMPACTION)
+                   compaction=args.compact_hunt or HUNT_COMPACTION,
+                   session=sess)
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)
