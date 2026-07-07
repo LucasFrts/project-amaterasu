@@ -57,20 +57,26 @@ _SQLMAP_DENY = ["--os-shell", "--os-pwn", "--os-cmd", "--file-write", "--file-de
 # Enumeration-safe flag allowlist for sqlmap (default-deny: any flag NOT here is
 # refused). Confirm-a-lead + schema enumeration only — NO row-dump, NO arbitrary
 # SQL/OS/file/eval. Values (non-flag tokens like `id` after `-p`) pass through.
+# NOTE: matching is CASE-SENSITIVE (sqlmap's own argparse is). Enumeration
+# targeting shorts are UPPERCASE (-D/-T/-C/-U); the lowercase forms are the
+# dangerous ones and are deliberately absent: -a(--all mass dump), -c(load
+# arbitrary config INI = total bypass), -d(direct DB connect), -t(log HTTP
+# traffic to file = write). --tamper(load arbitrary Python) and --proxy(egress
+# bypass) are also absent.
 _SQLMAP_ALLOW = {
     # targeting / request shaping
     "-p", "--param-del", "--skip", "--skip-static", "--data", "--cookie",
-    "--headers", "--header", "-h", "--user-agent", "-a", "--random-agent",
+    "--headers", "--header", "--user-agent", "--random-agent",
     "--referer", "--host", "--method", "--csrf-token", "--csrf-url",
     # dbms hints / technique / tuning
     "--dbms", "--technique", "--level", "--risk", "--batch", "--threads",
     "--delay", "--timeout", "--retries", "--time-sec", "--union-cols",
-    "--union-char", "--tamper", "--prefix", "--suffix", "--string",
-    "--not-string", "--code", "--text-only", "--titles", "--proxy",
+    "--union-char", "--prefix", "--suffix", "--string",
+    "--not-string", "--code", "--text-only", "--titles",
     # enumeration (confirm impact WITHOUT dumping row data)
     "--current-user", "--current-db", "--hostname", "--is-dba", "--banner",
     "-b", "--users", "--privileges", "--roles", "--dbs", "--tables",
-    "--columns", "--schema", "--count", "-d", "-t", "-c", "--search",
+    "--columns", "--schema", "--count", "-D", "-T", "-C", "-U", "--search",
     # session / verbosity
     "-v", "--flush-session", "--fresh-queries", "--parse-errors",
 }
@@ -111,16 +117,20 @@ def _apply_arg_policy(name: str, args) -> tuple[list[str], str | None]:
         low = tok.lower()
         if not (low.startswith("-") and len(low) > 1 and not low[1].isdigit()):
             continue  # value token, not a flag
-        flag = low.split("=", 1)[0]
         if allow is not None:
+            # CASE-SENSITIVE: sqlmap's argparse is case-sensitive, so the safe
+            # enumeration short -D/-T/-C must NOT match the dangerous -d/-t/-c.
+            flag = tok.split("=", 1)[0]
             if flag not in allow:
                 return args, (f"refused: flag '{tok}' is not on {name}'s "
                               "enumeration-safe allowlist — this wrapper runs "
                               f"{name} in confirm/enumeration mode only (no row-dump, "
                               "no arbitrary SQL/OS/file/eval)")
-        elif any(flag == d or flag.startswith(d) for d in deny):
-            return args, (f"refused: destructive flag '{tok}' is not permitted "
-                          f"for {name} — confirm/enumeration mode only")
+        else:
+            flag = low.split("=", 1)[0]
+            if any(flag == d or flag.startswith(d) for d in deny):
+                return args, (f"refused: destructive flag '{tok}' is not permitted "
+                              f"for {name} — confirm/enumeration mode only")
     eff = list(args)
     present = {a.lower() for a in args}
     for sa in meta.get("safe_args", []):

@@ -89,7 +89,12 @@ def test_aggressive_call_is_audited(monkeypatch, tmp_path):
 def test_sqlmap_allowlist_refuses_destructive_and_exfil_flags(monkeypatch):
     monkeypatch.setenv("AMATERASU_SCOPE_FILE", "/tmp/scope")
     for bad_flag in ("--sql-query", "--eval", "--dump", "--dump-table",
-                     "--passwords", "--frobnicate"):
+                     "--passwords", "--frobnicate",
+                     # code-load / egress-bypass vectors
+                     "--tamper", "--proxy",
+                     # dangerous lowercase shorts that must NOT collide with the
+                     # safe uppercase enumeration targeting flags -D/-T/-C
+                     "-a", "-c", "-d", "-t"):
         called = {"n": 0}
         monkeypatch.setattr(srv, "run_tool",
                              lambda *a, **k: called.__setitem__("n", called["n"] + 1))
@@ -109,6 +114,27 @@ def test_sqlmap_allowlist_permits_enumeration_flags(monkeypatch):
     assert "-p" in ea and "id" in ea and "--dbs" in ea
     assert "--batch" in ea and "--level=1" in ea and "--risk=1" in ea
     assert out["ran"] is True
+
+
+def test_sqlmap_allowlist_case_sensitive_enumeration_shorts(monkeypatch):
+    # -D/-T/-C (enumerate database/table/column, metadata only) are permitted;
+    # their lowercase forms are dangerous and must be refused — proving the match
+    # is case-sensitive and not folding -D onto the allowed-looking -d.
+    monkeypatch.setenv("AMATERASU_SCOPE_FILE", "/tmp/scope")
+    spy = _Spy(_ok("sqlmap")); monkeypatch.setattr(srv, "run_tool", spy)
+    out = srv._run("sqlmap", "https://h/?id=1",
+                   ["-p", "id", "-D", "app", "-T", "users", "-C", "email"],
+                   justification="enumerate schema to confirm impact")
+    ea = list(spy.kw["extra_args"])
+    assert "-D" in ea and "-T" in ea and "-C" in ea
+    assert out["ran"] is True
+
+    called = {"n": 0}
+    monkeypatch.setattr(srv, "run_tool",
+                        lambda *a, **k: called.__setitem__("n", called["n"] + 1))
+    out = srv._run("sqlmap", "https://h/?id=1", ["-d", "mysql://u:p@h/db"],
+                   justification="direct connect")
+    assert called["n"] == 0 and out["ran"] is False
 
 
 def test_sqlmap_allowlist_permits_numeric_looking_value(monkeypatch):
