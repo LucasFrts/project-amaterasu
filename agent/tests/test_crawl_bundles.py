@@ -63,3 +63,34 @@ def test_scan_bundles_swallows_scan_error():
     out = C.scan_bundles_for_secrets(["https://app.t.com/a.js"],
                                      body_fn=lambda u: "code", scan_fn=boom)
     assert out == []
+
+
+# ── 403 bridge live seams (normalizer + scan_fn factory) ─────────────────────
+
+# Real leaklens `scan <dir>` output shape (noseyparker: RuleID/RuleName, no file).
+_NOSEYPARKER = json.dumps([
+    {"RuleID": "np.aws.1", "RuleName": "", "Location": {"Offset": {"Start": 13}},
+     "Snippet": {"Matching": "QUtJQQ=="}}])
+
+
+def test_leaklens_filescan_to_json_normalizes_and_renders():
+    from amaterasu.agent.fingerprint import _leaklens_secrets
+    norm = C.leaklens_filescan_to_json(_NOSEYPARKER, "browser bundle (t.com)")
+    lines = _leaklens_secrets(norm)                      # flows through the existing parser
+    assert lines == ["np.aws.1: browser bundle (t.com)"]
+    assert C.leaklens_filescan_to_json("not json", "x") == "[]"
+
+
+def test_leaklens_scan_fn_writes_bundles_and_normalizes(tmp_path):
+    captured = {}
+
+    def fake_exec(host_dir, container):
+        captured["dir"] = host_dir
+        captured["files"] = sorted(p.name for p in host_dir.glob("*.js"))
+        return _NOSEYPARKER
+
+    scan = C.leaklens_scan_fn(tmp_path / "t.com", host="t.com", exec_fn=fake_exec)
+    out = scan({"https://t.com/a.js": "var k='AKIA';", "https://t.com/b.js": "x"})
+    assert len(captured["files"]) == 2                  # both bodies written to disk
+    from amaterasu.agent.fingerprint import _leaklens_secrets
+    assert _leaklens_secrets(out) == ["np.aws.1: browser bundle (t.com)"]

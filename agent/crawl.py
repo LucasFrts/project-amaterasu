@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json as _json
 import re
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from amaterasu.agent.config import (CRAWL_MAX_DEPTH, CRAWL_PER_PAGE_REQUESTS,
@@ -95,7 +96,7 @@ def crawl_host(host, *, in_scope_fn, driver_fn, max_depth=None, session=None) ->
                 frontier.append((link, d + 1))
 
     return {"host": host, "endpoints": harvest_endpoints(records, in_scope_fn),
-            "routes": routes}
+            "routes": routes, "bundles": collect_js_bundles(records, in_scope_fn)}
 
 
 # ── 403 JS-bundle -> leaklens bridge (SP2 §3.3) ──────────────────────────────
@@ -159,6 +160,29 @@ def merge_bundle_secrets(fp: dict, secrets: list[str]) -> dict:
             merged.append(s)
     js["secrets"] = merged
     return fp
+
+
+def leaklens_filescan_to_json(stdout: str, location: str = "") -> str:
+    """Normalize leaklens `scan <dir>` output (noseyparker schema:
+    RuleID/RuleName/Location, no per-match file provenance) into the dinosn-shape
+    JSON `[{rule,url,validation}]` that fingerprint._leaklens_secrets renders. So a
+    file-scan of browser-captured bundles flows through the same parser as a normal
+    leaklens run. `location` labels every match (the file scan lacks provenance)."""
+    try:
+        data = _json.loads(stdout or "")
+    except Exception:
+        return "[]"
+    if isinstance(data, dict):
+        data = data.get("results") or data.get("matches") or []
+    if not isinstance(data, list):
+        return "[]"
+    out = []
+    for m in data:
+        if not isinstance(m, dict):
+            continue
+        rule = m.get("RuleName") or m.get("RuleID") or m.get("rule") or "secret"
+        out.append({"rule": rule, "url": location, "validation": ""})
+    return _json.dumps(out)
 
 
 # ── endpoint classification + surface conversion (SP2 §3.2) ──────────────────
@@ -404,6 +428,82 @@ class LiveBrowser:
         return False
 
 
+def live_bundle_body_fn(live):
+    """body_fn(url) -> JS source, read from the live browser: find the request for
+    url, dump its response body to a host temp file (responseFilePath avoids
+    inline truncation of big bundles), read it. Falls back to the inline
+    `### Response Body` section. Integration — `live` is a LiveBrowser."""
+    from amaterasu.agent import browser as B
+
+    def body_fn(url):  # pragma: no cover - integration
+        import tempfile
+        txt = live.call("list_network_requests", {"pageSize": CRAWL_PER_PAGE_REQUESTS})
+        reqid = next((r["reqid"] for r in B.parse_network_rows(txt) if r["url"] == url), None)
+        if reqid is None:
+            return ""
+        with tempfile.NamedTemporaryFile(suffix=".js", delete=False) as fh:
+            out = fh.name
+        try:
+            live.call("get_network_request", {"reqid": reqid, "responseFilePath": out})
+            body = Path(out).read_text(encoding="utf-8", errors="replace")
+            if body.strip():
+                return body
+        except Exception:
+            pass
+        finally:
+            try:
+                Path(out).unlink()
+            except Exception:
+                pass
+        return B.parse_response_body(live.call("get_network_request", {"reqid": reqid}))
+
+    return body_fn
+
+
+def _docker_leaklens_scan(host_dir: Path, container: str) -> str:  # pragma: no cover - integration
+    """Copy a dir of browser-captured bundles into the arsenal container and run
+    leaklens over it (leaklens scan accepts a local directory). Returns raw JSON."""
+    import subprocess
+    dest = "/tmp/crawl-bundles"
+    subprocess.run(["docker", "exec", container, "rm", "-rf", dest],
+                   capture_output=True, timeout=30)
+    subprocess.run(["docker", "cp", str(host_dir), f"{container}:{dest}"],
+                   capture_output=True, timeout=60, check=True)
+    proc = subprocess.run(
+        ["docker", "exec", container, "leaklens", "scan", dest,
+         "--format", "json", "--no-update-check"],
+        capture_output=True, timeout=CRAWL_TIMEOUT_S, text=True)
+    return proc.stdout
+
+
+def leaklens_scan_fn(apex_dir, *, host: str = "", container: str = "amaterasu-arsenal",
+                     exec_fn=None):
+    """Build a scan_fn(bodies) for scan_bundles_for_secrets: write the browser-
+    captured bundle bodies to files under apex_dir/.crawl-bundles, run leaklens over
+    that dir (exec_fn, default docker exec into the arsenal container), and normalize
+    the file-scan output into the dinosn JSON _leaklens_secrets renders. This is what
+    lets a 403 apex — whose JS leaklens itself cannot fetch — still be swept."""
+    import hashlib
+
+    exec_fn = exec_fn or _docker_leaklens_scan
+
+    def scan(bodies: dict) -> str:
+        bdir = Path(apex_dir) / ".crawl-bundles"
+        bdir.mkdir(parents=True, exist_ok=True)
+        for old in bdir.glob("*.js"):
+            try:
+                old.unlink()
+            except Exception:
+                pass
+        for url, text in (bodies or {}).items():
+            name = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16] + ".js"
+            (bdir / name).write_text(text, encoding="utf-8")
+        stdout = exec_fn(bdir, container)
+        return leaklens_filescan_to_json(stdout, f"browser bundle ({host or apex_dir})")
+
+    return scan
+
+
 def live_driver(live, in_scope_fn):
     """Map crawl driver actions to chrome-devtools-mcp tool calls on a LiveBrowser.
     `live` needs a `.call(tool, args) -> text` method (LiveBrowser or a fake)."""
@@ -432,12 +532,15 @@ def live_driver(live, in_scope_fn):
 
 
 def crawl_live(host, *, apex, apex_dir, in_patterns, in_scope_fn, session=None,
-               provider=None, flow=False, max_depth=None):  # pragma: no cover - integration
+               provider=None, flow=False, max_depth=None,
+               sweep_secrets=False):  # pragma: no cover - integration
     """End-to-end live crawl of one host: launch the SP1 browser (egress-proxied,
     persistent per-apex profile => authenticated if the operator logged in via
     assisted capture), deterministically crawl + harvest, then optionally run the
-    bounded LLM flow-walk. Returns {host, endpoints, routes}. Auth rides the
-    persistent profile (chrome-devtools-mcp has no per-request cookie tool)."""
+    bounded LLM flow-walk. With sweep_secrets, feed the browser-captured JS bundles
+    through leaklens (closes the 403 secrets gap). Returns {host, endpoints, routes,
+    bundles, secrets}. Auth rides the persistent profile (chrome-devtools-mcp has no
+    per-request cookie tool)."""
     from amaterasu.agent import browser as B
     argv = B.launch_argv(apex, apex_dir, in_patterns, headless=True)
     with LiveBrowser(argv) as live:
@@ -451,4 +554,10 @@ def crawl_live(host, *, apex, apex_dir, in_patterns, in_scope_fn, session=None,
                 if endpoint_key(e) not in seen:
                     seen.add(endpoint_key(e))
                     result["endpoints"].append(e)
+        result["secrets"] = []
+        if sweep_secrets and result.get("bundles"):
+            body_fn = live_bundle_body_fn(live)
+            scan_fn = leaklens_scan_fn(apex_dir, host=host)
+            result["secrets"] = scan_bundles_for_secrets(
+                result["bundles"], body_fn=body_fn, scan_fn=scan_fn)
         return result

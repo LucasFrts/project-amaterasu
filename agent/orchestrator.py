@@ -1225,19 +1225,30 @@ def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] 
     convert them into ranked hunt surface items (seed_surface). Fail-open — any
     browser/crawl error returns None so the hunt still runs on the fingerprint
     surface. The flow-walk (LLM click) is enabled only when authenticated."""
+    import json as _json
     from amaterasu.agent import crawl as crawl_mod
     from amaterasu.agent.scope_gate import ScopeGate
     gate = ScopeGate(in_scope, out_scope or [])
     try:
         result = crawl_mod.crawl_live(
             apex, apex=apex, apex_dir=apex_dir, in_patterns=in_scope,
-            in_scope_fn=gate.allows, session=sess, provider=provider, flow=bool(sess))
+            in_scope_fn=gate.allows, session=sess, provider=provider, flow=bool(sess),
+            sweep_secrets=True)
     except Exception as exc:
         print(f"--crawl: browser crawl failed ({exc!r}); hunting the fingerprint surface only")
         return None
     seed = crawl_mod.endpoints_to_surface(result.get("endpoints", []), apex)
+    secrets = result.get("secrets") or []
+    if secrets:
+        # The 403-bundle -> leaklens sweep: browser-captured JS on a bot-blocked
+        # host, swept for secrets. Persist for the report (gitignored under targets/).
+        try:
+            (Path(apex_dir) / "crawl-secrets.json").write_text(
+                _json.dumps(secrets, indent=2), encoding="utf-8")
+        except Exception:
+            pass
     print(f"--crawl: harvested {len(result.get('endpoints', []))} endpoints, "
-          f"{len(seed)} surface items from {apex}")
+          f"{len(seed)} surface items, {len(secrets)} bundle secrets from {apex}")
     return seed or None
 
 

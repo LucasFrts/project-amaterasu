@@ -54,14 +54,38 @@ hunt agent), while the browser crawl reuses the warmed profile.
 `live` (1), `--crawl` parse + `_crawl_seed_surface` convert + fail-open (3). Full
 agent suite green (489).
 
-## Remaining follow-up (the one unshipped piece)
+## 403 JS-bundle → leaklens bridge — LIVE (2026-07-07)
 
-- **403 JS-bundle → leaklens bridge live wiring.** The deterministic bridge core
-  (`collect_js_bundles`/`scan_bundles_for_secrets`/`merge_bundle_secrets`, SP2
-  slice 3) is done + tested. The live `body_fn` can reuse `LiveBrowser` +
-  `browser.parse_response_body`; the live `scan_fn` (run leaklens over the
-  browser-captured bundle files) needs leaklens local-file input verified against
-  the arsenal container. Not wired here — the crawl→surface→hunt path was the
-  primary payoff. A short integration follow-up.
+Closed. `leaklens scan <dir>` accepts a **local directory** (verified: `leaklens
+scan --help` → "Scan a file, directory, git repository, HTTP(S) URL…"), so the
+browser-captured bundles are swept even though leaklens's own fetch is 403'd.
+
+- **`crawl.live_bundle_body_fn(live)`** — `body_fn(url)`: find the request via
+  `list_network_requests`, dump its response body to a host temp file with
+  `get_network_request(responseFilePath=…)` (avoids inline truncation of big
+  bundles), read it; falls back to the inline `### Response Body`.
+- **`crawl.leaklens_scan_fn(apex_dir, host=…, exec_fn=…)`** — writes the bodies to
+  `apex_dir/.crawl-bundles/*.js`, runs leaklens over the dir (`exec_fn`, default
+  `_docker_leaklens_scan` = `docker cp` + `docker exec … leaklens scan <dir>
+  --format json`), and normalizes.
+- **`crawl.leaklens_filescan_to_json`** — leaklens file-scan output is the
+  noseyparker schema (`RuleID`/`RuleName`, no per-match file provenance), not the
+  dinosn `rule`/`url`/`validation` shape. This normalizes it so it flows through
+  the existing `fingerprint._leaklens_secrets` parser unchanged.
+- **`crawl_live(…, sweep_secrets=True)`** runs the sweep over the harvested
+  `bundles` and returns `secrets`; the orchestrator's `_crawl_seed_surface`
+  enables it and persists `targets/<apex>/crawl-secrets.json` (gitignored).
+
+**Live-verified:** `leaklens_scan_fn` (real `docker exec` into `amaterasu-arsenal`)
+found the AWS key in a browser-captured bundle → parsed to
+`np.aws.1: browser bundle (t.com)`. `crawl_host` now also returns `bundles`.
+
+## Remaining follow-up (minor)
+
+- Merge `result["secrets"]` into the formal fingerprint `js.secrets` / report
+  (crawl runs before `run()`, so today they land in `crawl-secrets.json` + the log,
+  not `fp.js.secrets`).
 - A post-navigate settle/wait (e.g. `wait_for`) before reading `records`, to catch
   late XHR the immediate read misses.
+- Per-bundle secret attribution (leaklens file-scan JSON has no per-match file
+  field; scan-per-file would restore it at N× cost).
