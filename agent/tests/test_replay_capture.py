@@ -19,3 +19,39 @@ def test_is_object_scoped_true_on_ref_param():
 def test_is_object_scoped_false_on_plain_page():
     ep = crawl.to_endpoint({"url": "https://x.test/about", "method": "GET"})
     assert crawl.is_object_scoped(ep) is False
+
+
+def _detail(headers=None, body=None, resp_body=""):
+    def fn(rec):
+        return {"headers": headers or {}, "body": body, "resp_body": resp_body}
+    return fn
+
+
+def test_to_instance_strips_identity_headers_keeps_real_url():
+    rec = {"url": "https://x.test/api/orders/8412", "method": "GET", "status": 200}
+    detail = _detail(headers={"Cookie": "sid=A", "Authorization": "Bearer A",
+                              "Accept": "application/json"},
+                     resp_body='{"id":8412,"owner":"A"}')
+    inst = crawl.to_instance(rec, captured_as="userA", detail_fn=detail)
+    assert inst["url"] == "https://x.test/api/orders/8412"      # real id kept
+    assert "Cookie" not in inst["headers"]                       # identity stripped
+    assert "Authorization" not in inst["headers"]
+    assert inst["headers"]["Accept"] == "application/json"       # neutral kept
+    assert inst["captured_as"] == "userA"
+    assert inst["baseline_status"] == 200
+    assert inst["baseline_len"] == len('{"id":8412,"owner":"A"}')
+    assert inst["baseline_body"] == '{"id":8412,"owner":"A"}'
+    assert inst["endpoint_key"] == "GET /api/orders/:id ()"
+
+
+def test_to_instance_none_on_plain_page():
+    rec = {"url": "https://x.test/about", "method": "GET", "status": 200}
+    assert crawl.to_instance(rec, captured_as="userA") is None
+
+
+def test_to_instance_fail_open_on_detail_error():
+    def boom(rec):
+        raise RuntimeError("browser gone")
+    rec = {"url": "https://x.test/api/orders/8412", "method": "GET", "status": 200}
+    inst = crawl.to_instance(rec, captured_as="userA", detail_fn=boom)
+    assert inst is not None and inst["headers"] == {} and inst["baseline_len"] == 0

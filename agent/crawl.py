@@ -59,6 +59,45 @@ def is_object_scoped(ep: dict) -> bool:
     return any(_is_ref_key(p) for p in (ep.get("params") or []))
 
 
+_IDENTITY_HEADERS = frozenset({"cookie", "authorization", "x-csrf-token",
+                               "x-xsrf-token", "x-auth-token", "x-api-key",
+                               "x-access-token"})
+
+
+def _strip_identity_headers(headers: dict) -> dict:
+    """Drop request headers carrying the capturing identity; they are re-injected
+    from the chosen AuthContext at replay time (SP3 §4.2)."""
+    return {k: v for k, v in (headers or {}).items()
+            if str(k).lower() not in _IDENTITY_HEADERS}
+
+
+def to_instance(rec: dict, *, captured_as: str, detail_fn=None) -> dict | None:
+    """Build a concrete, identity-neutral replay instance from a network record.
+    Returns None unless the endpoint is object-scoped. detail_fn(rec) supplies the
+    real request headers/body + response body; it is fail-open (errors -> empty)."""
+    ep = to_endpoint(rec)
+    if ep is None or not is_object_scoped(ep):
+        return None
+    detail = {}
+    if detail_fn is not None:
+        try:
+            detail = detail_fn(rec) or {}
+        except Exception:
+            detail = {}
+    resp_body = str(detail.get("resp_body", "") or "")
+    return {
+        "method": ep["method"].upper(),
+        "url": ep["url"],
+        "headers": _strip_identity_headers(detail.get("headers") or {}),
+        "body": detail.get("body"),
+        "endpoint_key": endpoint_key_str(ep),
+        "captured_as": captured_as,
+        "baseline_status": ep["status"],
+        "baseline_len": len(resp_body),
+        "baseline_body": resp_body,
+    }
+
+
 def to_endpoint(rec: dict) -> dict | None:
     url = str(rec.get("url", "") or "")
     if not url:
