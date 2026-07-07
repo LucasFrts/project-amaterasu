@@ -551,10 +551,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             sd = apex.subdomain(host)
             suspected = sd.state.get("suspected", [])
             vc = d.get("vuln_class")
-            if vc and not any(s.get("vuln_class") == vc for s in suspected):
-                suspected.insert(0, {"vuln_class": vc, "confidence": 1.0,
-                                     "source": "directive", "hint": d.get("hint")})
-                sd.set_suspected(suspected)
+            if vc:
+                sd.set_suspected(apply_directive_to_suspected(suspected, vc, d.get("hint")))
 
     max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]))
     hunts = 0
@@ -1138,6 +1136,17 @@ def _scope_lines(scope) -> list[str]:
         return []
     return [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines()
             if ln.strip() and not ln.startswith("#")]
+
+
+def apply_directive_to_suspected(suspected, vuln_class, hint):
+    """Return a new suspected list with `vuln_class` promoted to the front at
+    confidence 1.0. If the class is already present (e.g. a cap_gap class past the
+    per-host slice) it is MOVED to the front rather than duplicated; if new it is
+    inserted. This is what lets a directive pull a capped class into the top-N
+    hunt slice."""
+    rest = [s for s in (suspected or []) if s.get("vuln_class") != vuln_class]
+    return [{"vuln_class": vuln_class, "confidence": 1.0,
+             "source": "directive", "hint": hint}] + rest
 
 
 def _read_scope(scope) -> list[str]:
