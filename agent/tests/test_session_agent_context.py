@@ -21,6 +21,19 @@ def test_hunt_body_prepends_session_block_when_session_set():
     assert "AUTHENTICATED SESSION" not in body_no_session
 
 
+def test_hunt_body_with_advice_prepends_session_block_when_session_set():
+    from amaterasu.agent.orchestrator import _hunt_body_with_advice
+    session = {"cookies": {"sid": "abc"}, "headers": {}}
+    item = {"vuln_class": "xss", "url": "https://x/y", "param": "q"}
+    advice = {"assessment": "looks promising", "next_step": "try encoded payload"}
+    body = _hunt_body_with_advice(item, [], advice, session=session)
+    assert "Cookie: sid=abc" in body
+    assert body.startswith("\n# AUTHENTICATED SESSION")
+
+    body_no_session = _hunt_body_with_advice(item, [], advice)
+    assert "AUTHENTICATED SESSION" not in body_no_session
+
+
 def test_event_emit_scrubs_session_values(tmp_path):
     # A finding note containing a session value must be redacted in events.jsonl.
     ctx = {"cookies": {"sid": "SECRET123"}, "headers": {}}

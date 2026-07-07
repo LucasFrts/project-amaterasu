@@ -123,7 +123,9 @@ def _senior_body(item: dict, req: dict, intel: list[dict], fp: dict) -> str:
             "the advice JSON object described in your persona.")
 
 
-def _hunt_body_with_advice(item: dict, intel: list[dict], advice: dict) -> str:
+def _hunt_body_with_advice(item: dict, intel: list[dict], advice: dict, *,
+                            session: dict | None = None) -> str:
+    session_block = _session_context_block(session)
     np = (advice or {}).get("next_probe") if isinstance(advice, dict) else None
     if isinstance(np, dict) and str(np.get("request", "")).strip():
         directive = (f"SENIOR DIRECTIVE — execute this EXACT probe now, then report "
@@ -132,7 +134,7 @@ def _hunt_body_with_advice(item: dict, intel: list[dict], advice: dict) -> str:
                      "Do NOT consult again on this lead — run it or return your candidate. ")
     else:
         directive = f"SENIOR ADVICE (follow this): {advice}. "
-    return directive + _hunt_body(item, intel)
+    return session_block + directive + _hunt_body(item, intel)
 
 
 def _is_impact(vuln_class) -> bool:
@@ -146,7 +148,7 @@ def think(phase, *, case=None, seed=None):
 
 
 def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provider, pick,
-                 intel, set_phase, elog):
+                 intel, set_phase, elog, *, session=None):
     """One senior engagement: gate -> (cached or opus dispatch) -> continued hunt.
     Returns the continued hunt's parsed reply (list of candidates) or [] if blocked.
     `intel` is the calling hunt's fresh RAG hits, not the run's full history."""
@@ -169,7 +171,7 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
               detail={"action": "consult_opus", "reason": req.get("reason"),
                       "vuln_class": item.get("vuln_class")})
     set_phase("hunt")
-    hres = run_agent("hunt", _hunt_body_with_advice(item, intel, advice),
+    hres = run_agent("hunt", _hunt_body_with_advice(item, intel, advice, session=session),
                      in_scope, provider=provider,
                      model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                      vuln_class=item.get("vuln_class"),
@@ -711,7 +713,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             if consult_mod.is_consult(data):
                 # Hunter hit a key moment and asked the senior for help.
                 data = _run_consult(item, data, key, apex, sub, sd, ledger, heavy,
-                                    in_scope, provider, pick, fresh_intel, _set_phase, elog)
+                                    in_scope, provider, pick, fresh_intel, _set_phase, elog,
+                                    session=session)
             verdict = parse_verdict(data)
             if verdict is not None and verdict["status"] == "killed":
                 sd.mark_tested(key)
@@ -790,7 +793,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     if ledger.admit(key, synth):
                         redata = _run_consult(item, synth, key, apex, sub, sd, ledger,
                                               heavy, in_scope, provider, pick, fresh_intel,
-                                              _set_phase, elog)
+                                              _set_phase, elog, session=session)
                         for rc in (redata if isinstance(redata, list) else []):
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
                                 # Gate the re-hunt candidate exactly as the main loop
