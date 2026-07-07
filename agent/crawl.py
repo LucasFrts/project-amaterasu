@@ -12,7 +12,8 @@ from urllib.parse import parse_qs, urlparse
 
 from amaterasu.agent.config import (CRAWL_MAX_DEPTH, CRAWL_PER_PAGE_REQUESTS,
                                     CRAWL_TIMEOUT_S, DS_API_TIMEOUT,
-                                    FLOW_WALK_MAX_CLICKS)
+                                    FLOW_WALK_MAX_CLICKS, MAX_REPLAY_INSTANCES,
+                                    OBJECT_REF_KEYS)
 
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -37,6 +38,25 @@ def endpoint_key(ep: dict) -> tuple:
     return (str(ep.get("method", "")).upper(),
             normalize_path(str(ep.get("path", ""))),
             tuple(sorted(ep.get("params") or [])))
+
+
+def endpoint_key_str(ep: dict) -> str:
+    """Json-safe stable rendering of endpoint_key: 'METHOD /norm/path (p1,p2)'."""
+    method, path, params = endpoint_key(ep)
+    return f"{method} {path} ({','.join(params)})"
+
+
+def _is_ref_key(key: str) -> bool:
+    k = (key or "").lower()
+    return k in OBJECT_REF_KEYS or k == "id" or k.endswith("_id")
+
+
+def is_object_scoped(ep: dict) -> bool:
+    """True when the endpoint carries an object reference: its path took an :id
+    template segment, or it has a ref-looking query/body param."""
+    if ":id" in normalize_path(str(ep.get("path", "") or "")):
+        return True
+    return any(_is_ref_key(p) for p in (ep.get("params") or []))
 
 
 def to_endpoint(rec: dict) -> dict | None:
