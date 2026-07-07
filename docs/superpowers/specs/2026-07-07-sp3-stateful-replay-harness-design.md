@@ -45,8 +45,9 @@ candidates; the **LLM hunt agent decides** and drives follow-up; the existing 7-
 - SP4 assisted co-pilot (live-Chrome attach) — deferred.
 - Autonomous login driver (Producer B) — still deferred; A/B contexts come from
   SP1 assisted capture / warmed `--userDataDir` profiles.
-- Replacing the host-level hunt loop. SP3 adds a case type; it does not change
-  how single-host hunting works.
+- Replacing the host-level hunt loop. SP3 adds a case type and a new `auth_hunt`
+  phase, and gives the standard `hunt` a light anonymous nav pass (§4.9); it does
+  not otherwise change how single-host unauth hunting decides findings.
 
 ## 4. Design
 
@@ -214,10 +215,11 @@ phase** that runs *after* the existing (unauth / host-level) `hunt` phase:
 
 ```
 recon → fingerprint → triage → hunt (unauth)  →  auth_hunt  → validate → report
-                                     │                ▲
-                                     └── feedback edge ┘
-                                     (an unauth item that 401s / needs a session
-                                      is re-tagged authed and picked up by auth_hunt)
+                                  │  ▲               ▲
+                anon nav pass ────┘  └─ feedback edge ┘
+                (§4.9: light         (an unauth item that 401s / needs a session
+                 unauth crawl         is re-tagged authed and picked up by auth_hunt)
+                 feeds hunt)
 ```
 
 `auth_hunt` is a real phase because it **owns a navigation-encompassing flow +
@@ -266,6 +268,37 @@ but precondition-gated: inert + logged when no accounts exist, so it is never
 forgotten yet never fires without creds. Skippable/selectable via `--phases` like
 any phase.
 
+### 4.9 Unauthenticated navigation in the standard `hunt` phase
+
+Navigation is not only for authenticated flows: every site has public endpoints,
+JS-rendered forms (login / signup / search / contact), and unauth screens that the
+deterministic recon/fingerprint miss. The standard (unauth) `hunt` phase gets a
+**light, bounded, anonymous navigation pass** so it captures that value — without
+any login and without touching protected endpoints.
+
+- **Anon nav pass (a `hunt` pre-step).** Run `crawl_live` (SP2) with **no
+  `AuthContext`** (anonymous), bounded by a lighter cap than `auth_hunt`
+  (`CRAWL_UNAUTH_MAX_PAGES`, shallower depth). Harvest public endpoints **and forms**
+  (`<form>` actions + input names, incl. JS-rendered) + JS bundles → `endpoints_to_surface`
+  → the **unauth** worklist (`auth_level:"unauth"`, `source:"crawl"`). The
+  403-JS-bundle → leaklens bridge (SP2) already applies here.
+- **Navigation tool subset in the unauth hunt loop.** The unauth hunt agent gets
+  the **discovery** tools — chrome-devtools-mcp (navigate / click / snapshot /
+  `evaluate_script` for DOM-XSS) — for in-context testing of what it finds. It does
+  **not** get `replay` / `replay_race` (no identity to replay as).
+- **Scope of unauth navigation = unauth vuln classes only:** reflected/DOM XSS,
+  open redirect, SSRF/injection on public params, form-based injection, JS secret
+  leaks, unauth info disclosure. **Explicitly NOT** IDOR / BAC / race / cross-account
+  replay / protected-endpoint access — those require an identity and live only in
+  `auth_hunt` (§4.8).
+- **Default-on but light + fail-open.** The pass runs by default in `hunt`, bounded
+  small (browser cost is real but low at this cap); if the browser/egress is
+  unavailable it is a logged skip, never a hard failure. `--crawl off` disables it.
+
+This reuses SP2's crawl machinery; the SP3-new part is formalizing the anonymous
+pass as a standard `hunt` step (with form discovery) and scoping the unauth agent's
+tool set. The intense, identity-driven navigation stays in `auth_hunt`.
+
 ## 5. Safety (three deterministic layers, extended to replay)
 
 1. **Scope gate** on every replay URL **pre-send** + **post-replay scope audit**
@@ -292,6 +325,7 @@ any phase.
 | `SEQUENCE_MAX_STEPS` | 6 | max steps in an ordered chain |
 | `REPLAY_EXPECTED_MAX_SUCCESS` | 1 | successes above this in a burst = race signal |
 | `AUTH_HUNT_PER_CONTEXT` | 3 | auth-hunt budget floor per live AuthContext (feeds `compute_auth_hunt_budget`) |
+| `CRAWL_UNAUTH_MAX_PAGES` | 15 | page cap for the light anonymous nav pass in the standard `hunt` (§4.9) |
 
 (Constants, not env — same policy as `CRAWL_*`.)
 
@@ -316,6 +350,9 @@ against a real egress-proxied target (SP2 style).
    (autonomy path); shared tagged worklist (`auth_level` / `source`) + the
    unauth→authed feedback edge; `compute_auth_hunt_budget` (separate budget);
    default-but-gated phase selection; validator replay re-run for `replay_case`.
+   Also wires the §4.9 anonymous nav pass into the standard `hunt` (SP2 crawl
+   reuse, no AuthContext + form discovery) and scopes the unauth agent's tool
+   subset (navigation/discovery, no replay).
 
 ## 8. Testing
 
@@ -345,6 +382,10 @@ against a real egress-proxied target (SP2 style).
   without accounts) — not opt-in-only.
 - **Budget**: `auth_hunt` gets a **separate** budget (`compute_auth_hunt_budget`,
   floor per live context), isolated from the unauth hunt budget.
+- **Unauth navigation** (§4.9): the standard `hunt` gets a **light, default-on,
+  fail-open** anonymous nav pass (form + endpoint discovery, `CRAWL_UNAUTH_MAX_PAGES`)
+  and the discovery tool subset — **no** identity-dependent tests (those stay
+  `auth_hunt`).
 
 ## 10. Dependencies / risks
 
