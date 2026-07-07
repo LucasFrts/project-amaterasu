@@ -55,6 +55,8 @@ HUNT_BUDGET_CAP = 4000          # global safety ceiling only — compaction (W3)
                                 # each hunt cheap, so the real limiter is ranked
                                 # coverage + no-progress, not a tiny flat cap.
 HUNT_TIMEOUT = 600
+DS_API_TIMEOUT = 120           # per DeepSeek API request (s); < HUNT_TIMEOUT so the
+MCP_CALL_TIMEOUT = 90          # per MCP tool JSON-RPC read (s); loop deadline stays reachable
 # Per-hunt turn budgets. A hunt is one provider subprocess that runs up to N
 # internal turns; each turn re-feeds the agent's growing transcript (incl. full
 # tool dumps), so input tokens balloon with turn count. Only real leads earn the
