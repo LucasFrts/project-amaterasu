@@ -40,6 +40,20 @@ export async function postDirective(apex, body) {
   return res.json()
 }
 
+export async function fetchCredentials(apex) {
+  const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/credentials`)
+  if (!res.ok) throw new Error(`fetchCredentials failed: ${res.status}`)
+  return res.json()
+}
+
+export async function saveCredentials(apex, creds) {
+  const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/credentials`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(creds),
+  })
+  if (!res.ok) throw new Error(`saveCredentials failed: ${res.status}`)
+  return res.json()
+}
+
 export function openEventStream(apex, onEvent) {
   const ws = new WebSocket(`ws://localhost:8000/api/targets/${encodeURIComponent(apex)}/stream`)
   ws.onmessage = (msg) => onEvent(JSON.parse(msg.data))

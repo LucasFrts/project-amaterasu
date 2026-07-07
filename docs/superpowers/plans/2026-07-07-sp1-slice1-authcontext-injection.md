@@ -1,5 +1,9 @@
 # SP1 Slice 1 — AuthContext Substrate + HTTP-layer Injection (Implementation Plan)
 
+> **STATUS: ✅ COMPLETE (2026-07-07).** All 4 tasks implemented, committed
+> (5717926, 4d0bd48, 9f906a9, c3f28e2 + fix e338105), 18 tests green. Next:
+> Slice 2 (dashboard credential store + session doctor).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Let a run hunt authenticated by loading a per-apex session file and injecting its cookies/headers into every in-scope arsenal-tool request and the hunt agent's requests — with secrets scrubbed from telemetry.
