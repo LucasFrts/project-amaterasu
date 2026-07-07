@@ -7,8 +7,12 @@ import json
 import logging
 import os
 import re
+import select
 import subprocess
+import time
 from typing import Callable
+
+from amaterasu.agent.config import MCP_CALL_TIMEOUT
 
 _log = logging.getLogger(__name__)
 
@@ -36,10 +40,11 @@ def _resolve(token: str, env: dict) -> str | None:
 
 class McpStdioSession:
     """Newline-delimited JSON-RPC over a spawned process' stdio."""
-    def __init__(self, argv: list[str]):
+    def __init__(self, argv: list[str], *, timeout: float = MCP_CALL_TIMEOUT):
         self._proc = subprocess.Popen(argv, stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, text=True, bufsize=1)
         self._id = 0
+        self._timeout = timeout
         self._rpc("initialize", {"protocolVersion": "2024-11-05",
                                  "capabilities": {}, "clientInfo":
                                  {"name": "amaterasu", "version": "1"}})
@@ -50,7 +55,14 @@ class McpStdioSession:
         msg = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params}
         self._proc.stdin.write(json.dumps(msg) + "\n")
         self._proc.stdin.flush()
+        deadline = time.monotonic() + self._timeout
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"MCP rpc '{method}' timed out after {self._timeout}s")
+            ready, _, _ = select.select([self._proc.stdout], [], [], remaining)
+            if not ready:
+                continue                       # loop re-checks remaining -> raises at deadline
             line = self._proc.stdout.readline()
             if not line:
                 return {}

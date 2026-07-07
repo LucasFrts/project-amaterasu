@@ -66,3 +66,54 @@ def test_spawn_failure_skips_server_not_fatal():
 def test_resolve_default_substitution():
     """${X:-fallback} should use fallback when X is not in env."""
     assert _resolve("${X:-fallback}", {}) == "fallback"
+
+
+import os
+import time
+import pytest
+from amaterasu.agent.deepseek.mcp_bridge import McpStdioSession
+
+
+class _StalledProc:
+    """A fake Popen whose stdout never yields a line (blocks like a hung MCP server)."""
+    def __init__(self):
+        r, w = os.pipe()               # nothing is ever written to w
+        self._w = w
+        self.stdout = os.fdopen(r, "r")
+        self.stdin = open(os.devnull, "w")
+    def terminate(self): pass
+    def wait(self, timeout=None): pass
+
+
+def test_rpc_raises_on_stalled_server(monkeypatch):
+    # Bypass __init__'s handshake: construct without spawning, inject the stalled proc.
+    sess = McpStdioSession.__new__(McpStdioSession)
+    sess._proc = _StalledProc()
+    sess._id = 0
+    sess._timeout = 0.2
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        sess._rpc("tools/call", {"name": "x", "arguments": {}})
+    assert time.monotonic() - t0 < 2.0     # returned promptly, did not hang
+
+
+class _ReadyProc:
+    """A fake Popen whose stdout has a well-formed JSON-RPC response ready."""
+    def __init__(self, rfd):
+        self.stdout = os.fdopen(rfd, "r")
+        self.stdin = open(os.devnull, "w")
+    def terminate(self): pass
+    def wait(self, timeout=None): pass
+
+
+def test_rpc_returns_result_when_response_ready():
+    """The _rpc read loop should parse and return a well-formed response immediately."""
+    r, w = os.pipe()
+    os.write(w, b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n')
+    os.close(w)
+    sess = McpStdioSession.__new__(McpStdioSession)
+    sess._proc = _ReadyProc(r)
+    sess._id = 0
+    sess._timeout = 2.0
+    result = sess._rpc("tools/call", {"name": "x", "arguments": {}})
+    assert result == {"ok": True}
