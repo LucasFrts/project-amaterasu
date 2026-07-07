@@ -19,6 +19,8 @@ def _label(ev: dict) -> str:
         return f"phase → {ev.get('phase')}"
     if t == "triage_batch":
         return f"group triage ({len(d.get('batch_hosts', []))} hosts)"
+    if t == "lang_group":
+        return f"+{d.get('variant_count', 0)} lang variants"
     return t or "event"
 
 
