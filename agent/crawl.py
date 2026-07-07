@@ -5,10 +5,12 @@ testable; the live browser-drive is an injected seam. Param NAMES only — value
 are never stored (secret hygiene)."""
 from __future__ import annotations
 
+import json as _json
 import re
 from urllib.parse import parse_qs, urlparse
 
-from amaterasu.agent.config import CRAWL_MAX_DEPTH
+from amaterasu.agent.config import (CRAWL_MAX_DEPTH, DS_API_TIMEOUT,
+                                    FLOW_WALK_MAX_CLICKS)
 
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -229,6 +231,105 @@ def endpoints_to_surface(endpoints: list[dict], host: str) -> list[dict]:
                 "resource": ep.get("resource", ""), "case": "authed-endpoint",
                 "source": "crawl"})
     return out
+
+
+# ── bounded LLM flow-walk (SP2 §3.4) — the one judgment step ──────────────────
+
+_CLICKABLE_ROLES = ("link", "button", "menuitem", "tab")
+_SNAP_LINE = re.compile(r'uid=(\S+)\s+(\w+)\s+"([^"]*)"(?:.*?url="([^"]*)")?')
+_DESTRUCTIVE = ("delete", "remove", "pay", "purchase", "buy", "confirm", "logout",
+                "log out", "sign out", "deactivate", "cancel", "unsubscribe",
+                "transfer", "close account", "send money")
+_UID_RE = re.compile(r'[0-9]+_[0-9]+')
+
+_FLOW_WALK_PROMPT = (
+    "You are mapping an authenticated web app's surface. Below are clickable "
+    "controls (uid role \"label\"). Pick ONLY the ones that navigate DEEPER into "
+    "the authenticated app (account, profile, settings, dashboard, panel, billing "
+    "views) to reveal more API endpoints. Do NOT pick destructive or "
+    "state-changing actions. Reply with ONLY a JSON array of uids, at most {n}.\n\n{listing}")
+
+
+def parse_snapshot_controls(snapshot_text: str) -> list[dict]:
+    """Clickable controls {uid, role, label, url} from a take_snapshot tree. Only
+    link/button/menuitem/tab roles (text/headings excluded)."""
+    out: list[dict] = []
+    for line in (snapshot_text or "").splitlines():
+        m = _SNAP_LINE.search(line)
+        if not m:
+            continue
+        uid, role, label, url = m.group(1), m.group(2).lower(), m.group(3), m.group(4) or ""
+        if role in _CLICKABLE_ROLES:
+            out.append({"uid": uid, "role": role, "label": label, "url": url})
+    return out
+
+
+def is_destructive(label: str) -> bool:
+    low = (label or "").lower()
+    return any(tok in low for tok in _DESTRUCTIVE)
+
+
+def _extract_uids(raw: str) -> list[str]:
+    raw = (raw or "").strip()
+    try:
+        data = _json.loads(raw)
+        if isinstance(data, list):
+            return [str(x) for x in data]
+    except Exception:
+        pass
+    return _UID_RE.findall(raw)
+
+
+def plan_clicks(controls: list[dict], *, provider, max_clicks: int = FLOW_WALK_MAX_CLICKS,
+                model: str = "") -> list[str]:
+    """Ask the LLM which controls to click to reach the authenticated surface.
+    Destructive controls are removed before the LLM sees them; the returned uids
+    are filtered to known non-destructive controls and capped. Fail-open: any
+    provider error -> []."""
+    safe = [c for c in controls if not is_destructive(c.get("label", ""))]
+    if not safe:
+        return []
+    listing = "\n".join(f'{c["uid"]} {c["role"]} "{c["label"]}"' for c in safe)
+    prompt = _FLOW_WALK_PROMPT.format(n=max_clicks, listing=listing)
+    try:
+        raw = provider.complete(prompt, model=model, max_turns=1,
+                                timeout=DS_API_TIMEOUT, tools_on=False)
+    except Exception:
+        return []
+    valid = {c["uid"] for c in safe}
+    out: list[str] = []
+    for u in _extract_uids(raw):
+        if u in valid and u not in out:
+            out.append(u)
+    return out[:max_clicks]
+
+
+def flow_walk(host, *, driver_fn, provider, in_scope_fn, max_clicks=None, model="") -> list[dict]:
+    """LLM-guided nav over the SP1 browser: snapshot the page, let the LLM pick a
+    bounded set of non-destructive, in-scope controls to click, execute them
+    deterministically, and harvest the endpoints each click surfaces. Fail-open:
+    no controls / provider error / empty plan -> []. driver_fn actions:
+    ("snapshot", None)->text; ("click", uid)->None; ("records", None)->list."""
+    cap = FLOW_WALK_MAX_CLICKS if max_clicks is None else max_clicks
+    try:
+        snap = driver_fn("snapshot", None) or ""
+    except Exception:
+        return []
+    controls = parse_snapshot_controls(snap)
+    # scope-gate link targets (a control with a url must be in scope; buttons have none)
+    controls = [c for c in controls if not c.get("url") or in_scope_fn(c["url"])]
+    if not controls:
+        return []
+    uids = plan_clicks(controls, provider=provider, max_clicks=cap, model=model)
+    records: list[dict] = []
+    for uid in uids:
+        try:
+            driver_fn("click", uid)
+            for rec in (driver_fn("records", None) or []):
+                records.append(rec)
+        except Exception:
+            continue
+    return harvest_endpoints(records, in_scope_fn)
 
 
 def _default_driver(session=None, apex=None, apex_dir=None, in_patterns=None):
