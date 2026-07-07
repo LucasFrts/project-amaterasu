@@ -98,6 +98,27 @@ def to_instance(rec: dict, *, captured_as: str, detail_fn=None) -> dict | None:
     }
 
 
+def harvest_instances(records: list[dict], in_scope_fn, *, captured_as: str,
+                      detail_fn=None, cap: int | None = None) -> list[dict]:
+    """Concrete object-scoped instances from network records: in-scope only,
+    deduped by endpoint_key (first instance per key), capped."""
+    cap = MAX_REPLAY_INSTANCES if cap is None else cap
+    seen: set = set()
+    out: list[dict] = []
+    for rec in records or []:
+        url = str(rec.get("url", "") or "")
+        if not url or not in_scope_fn(url):
+            continue
+        inst = to_instance(rec, captured_as=captured_as, detail_fn=detail_fn)
+        if inst is None or inst["endpoint_key"] in seen:
+            continue
+        seen.add(inst["endpoint_key"])
+        out.append(inst)
+        if len(out) >= cap:
+            break
+    return out
+
+
 def to_endpoint(rec: dict) -> dict | None:
     url = str(rec.get("url", "") or "")
     if not url:

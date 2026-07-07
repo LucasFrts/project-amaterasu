@@ -55,3 +55,27 @@ def test_to_instance_fail_open_on_detail_error():
     rec = {"url": "https://x.test/api/orders/8412", "method": "GET", "status": 200}
     inst = crawl.to_instance(rec, captured_as="userA", detail_fn=boom)
     assert inst is not None and inst["headers"] == {} and inst["baseline_len"] == 0
+
+
+def test_harvest_instances_scopes_dedups_caps():
+    recs = [
+        {"url": "https://x.test/api/orders/1", "method": "GET", "status": 200},
+        {"url": "https://x.test/api/orders/2", "method": "GET", "status": 200},  # same key -> dedup
+        {"url": "https://evil.test/api/orders/9", "method": "GET", "status": 200},  # out of scope
+        {"url": "https://x.test/about", "method": "GET", "status": 200},          # not object-scoped
+        {"url": "https://x.test/api/users/7", "method": "GET", "status": 200},
+    ]
+    in_scope = lambda u: "x.test" in u
+    out = crawl.harvest_instances(recs, in_scope, captured_as="userA")
+    keys = {i["endpoint_key"] for i in out}
+    assert keys == {"GET /api/orders/:id ()", "GET /api/users/:id ()"}
+    assert len(out) == 2
+
+
+def test_harvest_instances_respects_cap():
+    # distinct param NAME per record -> distinct endpoint_key, so dedup won't
+    # collapse them and the cap is what bites.
+    recs = [{"url": f"https://x.test/api/orders/{n}?p{n}=1", "method": "GET",
+             "status": 200} for n in range(10)]
+    out = crawl.harvest_instances(recs, lambda u: True, captured_as="userA", cap=3)
+    assert len(out) == 3
