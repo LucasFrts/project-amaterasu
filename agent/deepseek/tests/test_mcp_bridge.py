@@ -95,3 +95,25 @@ def test_rpc_raises_on_stalled_server(monkeypatch):
     with pytest.raises(TimeoutError):
         sess._rpc("tools/call", {"name": "x", "arguments": {}})
     assert time.monotonic() - t0 < 2.0     # returned promptly, did not hang
+
+
+class _ReadyProc:
+    """A fake Popen whose stdout has a well-formed JSON-RPC response ready."""
+    def __init__(self, rfd):
+        self.stdout = os.fdopen(rfd, "r")
+        self.stdin = open(os.devnull, "w")
+    def terminate(self): pass
+    def wait(self, timeout=None): pass
+
+
+def test_rpc_returns_result_when_response_ready():
+    """The _rpc read loop should parse and return a well-formed response immediately."""
+    r, w = os.pipe()
+    os.write(w, b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n')
+    os.close(w)
+    sess = McpStdioSession.__new__(McpStdioSession)
+    sess._proc = _ReadyProc(r)
+    sess._id = 0
+    sess._timeout = 2.0
+    result = sess._rpc("tools/call", {"name": "x", "arguments": {}})
+    assert result == {"ok": True}
