@@ -21,8 +21,8 @@ def test_collect_full_server_client_js():
     outputs = {
         "httpx-fp": _j.dumps(hx),
         "nuclei": "[CVE-2023-1234] [http] [high] https://h",
-        "katana": "https://h/graphql\nhttps://h/main.js.map\nhttps://evil.com/x",
-        "linkfinder": "https://h/api/v1/users\nhttps://h/graphql",
+        "katana": "https://h/graphql\nhttps://h/api/v1/users\nhttps://h/main.js.map\nhttps://evil.com/x",
+        # linkfinder retired from the fingerprint auto-run (SP2 §7) — katana carries harvest
         "leaklens": _j.dumps([
             {"rule": "aws-access-key", "url": "https://h/main.js", "validation": "valid"}]),
     }
@@ -38,7 +38,7 @@ def test_collect_full_server_client_js():
     assert {"name": "react", "version": ""} in fp["client"]["frameworks"]
     assert "jquery" in [f["name"] for f in fp["client"]["frameworks"]]
     eps = fp["js"]["endpoints"]
-    assert "https://h/graphql" in eps and "https://h/api/v1/users" in eps   # katana ∪ linkfinder
+    assert "https://h/graphql" in eps and "https://h/api/v1/users" in eps   # katana harvest
     assert "https://evil.com/x" not in eps                                  # scope-filtered
     assert "https://h/main.js.map" in fp["js"]["sourcemaps"]
     assert fp["js"]["secrets"] == ["aws-access-key: https://h/main.js [valid]"]

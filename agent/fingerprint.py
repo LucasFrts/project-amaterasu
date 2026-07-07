@@ -1,8 +1,9 @@
 """Deterministic per-host tech fingerprint (server + client + JS). No LLM.
 
-Parses the arsenal runner's httpx-fp (JSON), nuclei, katana, linkfinder and
-leaklens output. Deep-JS tools only run on reachable status (200/3xx) to
-avoid wasting time on locked internal hosts (403/401).
+Parses the arsenal runner's httpx-fp (JSON), nuclei, katana and leaklens output.
+Deep-JS tools only run on reachable status (200/3xx) to avoid wasting time on
+locked internal hosts (403/401); a 403 apex's live JS is swept via the SP2
+browser crawl -> leaklens bridge instead.
 """
 from __future__ import annotations
 
@@ -117,7 +118,7 @@ def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict
     """Build the fingerprint dict for one host using runner_fn(tool, target).
 
     httpx-fp returns JSON (tech/webserver/cdn/headers/status). Status gates the
-    deep-JS tools (katana/linkfinder/leaklens) so locked hosts don't burn
+    deep-JS tools (katana/leaklens) so locked hosts don't burn
     crawl time. With `fuzz_ok` (core-tier, active-scan permitted) a reachable host
     also gets content discovery — ffuf (brute) + gau (historical) — merged into the
     endpoint map so unlinked endpoints surface deterministically, not by hand. All
@@ -152,9 +153,6 @@ def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict
     eps, maps, secrets = [], [], []
     if status in DEEP_JS_OK:
         eps = _scope_lines(getattr(runner_fn("katana", target), "stdout", ""), in_scope_fn)
-        for u in _scope_lines(getattr(runner_fn("linkfinder", target), "stdout", ""), in_scope_fn):
-            if u not in eps:
-                eps.append(u)
         if fuzz_ok:
             # Content discovery (active): brute unlinked paths + pull historical
             # URLs, then merge what's in scope into the same endpoint map.

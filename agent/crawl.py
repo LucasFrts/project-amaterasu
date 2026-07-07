@@ -95,6 +95,69 @@ def crawl_host(host, *, in_scope_fn, driver_fn, max_depth=None, session=None) ->
             "routes": routes}
 
 
+# ── 403 JS-bundle -> leaklens bridge (SP2 §3.3) ──────────────────────────────
+
+_JS_BUNDLE_EXT = (".js", ".map", ".mjs")
+
+
+def collect_js_bundles(records: list[dict], in_scope_fn) -> list[str]:
+    """In-scope JS-bundle URLs from network records: resource == script, or a
+    .js/.map/.mjs path. Deduped, first-seen order. These are the live bundles the
+    browser captured even on a 403 host, to feed leaklens (closes the
+    secrets-blind-on-403 gap)."""
+    out: list[str] = []
+    for rec in records or []:
+        url = str(rec.get("url", "") or "")
+        if not url:
+            continue
+        res = (rec.get("resource") or "").lower()
+        path = urlparse(url).path.lower()
+        if (res == "script" or path.endswith(_JS_BUNDLE_EXT)) and in_scope_fn(url) and url not in out:
+            out.append(url)
+    return out
+
+
+def scan_bundles_for_secrets(bundle_urls: list[str], *, body_fn, scan_fn) -> list[str]:
+    """Fetch each bundle body (body_fn(url)->js text, via the browser so a 403
+    host's bundles are still read), scan them with leaklens (scan_fn(bodies)->
+    leaklens JSON stdout), and parse to secret lines via fingerprint._leaklens_secrets.
+    Fail-open: a body/scan error yields no secrets, never raises."""
+    from amaterasu.agent.fingerprint import _leaklens_secrets
+    bodies: dict = {}
+    for u in bundle_urls or []:
+        try:
+            txt = body_fn(u)
+        except Exception:
+            txt = ""
+        if txt:
+            bodies[u] = txt
+    if not bodies:
+        return []
+    try:
+        stdout = scan_fn(bodies)
+    except Exception:
+        return []
+    seen: set = set()
+    out: list[str] = []
+    for line in _leaklens_secrets(stdout):
+        if line not in seen:
+            seen.add(line)
+            out.append(line)
+    return out
+
+
+def merge_bundle_secrets(fp: dict, secrets: list[str]) -> dict:
+    """Fold browser-bundle secret lines into fp['js']['secrets'], deduped, order
+    preserved (existing first)."""
+    js = fp.setdefault("js", {})
+    merged = list(js.get("secrets") or [])
+    for s in secrets or []:
+        if s not in merged:
+            merged.append(s)
+    js["secrets"] = merged
+    return fp
+
+
 # ── endpoint classification + surface conversion (SP2 §3.2) ──────────────────
 
 _STATIC_EXT = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
