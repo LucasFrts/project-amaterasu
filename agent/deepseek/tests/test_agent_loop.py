@@ -1,4 +1,5 @@
 import json
+import time
 from types import SimpleNamespace
 
 from amaterasu.agent.deepseek.agent_loop import run_loop
@@ -157,3 +158,36 @@ def test_run_loop_thoughts_sink_none_by_default():
                    messages=[{"role": "user", "content": "go"}],
                    max_turns=5, timeout=30)
     assert '"ok": true' in out
+
+
+def test_run_loop_deadline_breaks_unterminating_tool_chain():
+    """The wall-clock deadline must stop an infinite tool-calling loop early.
+
+    This test discriminates a working deadline from a broken one:
+    - Without the deadline check, the loop would run all max_turns (~4+ seconds).
+    - With the deadline check (0.1s), it must break far earlier (~few turns).
+    Asserts calls["n"] << max_turns to fail if deadline is removed.
+    """
+    calls = {"n": 0}
+
+    def create_fn(messages):
+        calls["n"] += 1
+        return _Msg(tool_calls=[_TC("c", "shell", '{"command": "curl https://api.t.com/"}')])
+
+    class _SlowExec:
+        def execute(self, name, args):
+            time.sleep(0.02)
+            return "ok"
+        def schemas(self):
+            return []
+
+    t0 = time.monotonic()
+    run_loop(create_fn, _SlowExec(),
+             messages=[{"role": "user", "content": "go"}],
+             max_turns=200, timeout=0.1)
+    elapsed = time.monotonic() - t0
+
+    # Deadline (0.1s) must stop the loop far before max_turns=200.
+    # Without the deadline check, the loop would run all 200 turns (~4s+).
+    assert calls["n"] < 50, f"deadline did not bound the loop: {calls['n']} turns"
+    assert elapsed < 2.0
