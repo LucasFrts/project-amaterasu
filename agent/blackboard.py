@@ -113,8 +113,20 @@ class Apex:
         if any(s["host"] == host for s in self.state["subdomains"]):
             return
         self.state["subdomains"].append(
-            {"host": host, "live": live, "tech": tech, "status": "new", "tier": tier})
+            {"host": host, "live": live, "tech": tech, "status": "new", "tier": tier,
+             "variant_of": None})
         self.save()
+
+    def tag_language_variants(self, apex_host: str) -> dict[str, str]:
+        """Mark language-variant subdomains (pt./de.<apex>) with variant_of=canonical
+        so fingerprint/hunt skip them and only the canonical app is tested. Returns
+        {variant_host: canonical_host}. Idempotent."""
+        from amaterasu.agent.langgroup import group_variants
+        vmap = group_variants({s["host"] for s in self.state["subdomains"]}, apex_host)
+        for s in self.state["subdomains"]:
+            s["variant_of"] = vmap.get(s["host"])
+        self.save()
+        return vmap
 
     def add_intel(self, item: dict) -> None:
         # Dedup on all stable identifying fields so analyst hits (target/ref/source)

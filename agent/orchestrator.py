@@ -390,6 +390,17 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 known_hosts={s["host"] for s in apex.state["subdomains"]})
         for host, host_tier in hosts:
             apex.add_subdomain(host, live=True, tech=[], tier=host_tier)
+        # Group language variants (pt./de.<apex>) under the canonical apex so the
+        # SAME app isn't fingerprinted/hunted N times and doesn't clutter the map.
+        vmap = apex.tag_language_variants(apex_host)
+        if vmap:
+            from collections import Counter
+            for canon, n in Counter(vmap.values()).items():
+                elog.emit("lang_group", host=canon, phase="recon",
+                          detail={"canonical": canon, "variant_count": n,
+                                  "variants": sorted(k for k, v in vmap.items() if v == canon)})
+            print(f"recon: grouped {len(vmap)} language-variant host(s) under "
+                  f"{len(set(vmap.values()))} canonical(s) — hunting the canonical only")
         if not hosts:
             print("orchestrator: recon found 0 in-scope hosts — nothing to rank or "
                   "hunt. (scope patterns? arsenal container down? no egress?)")
@@ -401,6 +412,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         wanted_tiers = {"core", "internal"} if tier == "all" else {tier}
         targets = [s["host"] for s in apex.state["subdomains"]
                    if s.get("tier", "core") in wanted_tiers
+                   and not s.get("variant_of")            # skip language variants
                    and not apex.subdomain(s["host"]).state.get("fingerprint")]
         # Active content discovery (ffuf brute + gau) is reserved for core-tier
         # assets — never the internal wildcard-zone infra (lower value, higher
@@ -565,6 +577,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                       key=lambda s: _host_signal_score(
                           apex.subdomain(s["host"]).state.get("fingerprint") or {}),
                       reverse=True):
+        if sub.get("variant_of"):
+            continue   # language variant — the canonical app is hunted instead
         sd = apex.subdomain(sub["host"])
         elog.note_position(host=sub["host"])   # attribute hunt/analyst/consult llm_calls to this host
         # Hunt worklist precedence:
@@ -1073,7 +1087,11 @@ def compute_status(apex: Apex) -> dict:
     are the three signals the interactive consumer uses to ask the user
     "triage the rest, or dig deeper into core hosts?"."""
     subs = apex.state["subdomains"]
-    core_hosts = {s["host"] for s in subs if s.get("tier", "core") == "core"}
+    # Language variants are grouped under a canonical and never independently
+    # fingerprinted/hunted, so they don't count as core work (else core_done
+    # could never close and core_hosts would report the app N times over).
+    core_hosts = {s["host"] for s in subs
+                  if s.get("tier", "core") == "core" and not s.get("variant_of")}
     fingerprinted_core = [h for h in core_hosts
                            if apex.subdomain(h).state.get("fingerprint")]
     core_done = bool(core_hosts) and len(fingerprinted_core) == len(core_hosts)

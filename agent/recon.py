@@ -9,6 +9,31 @@ Handles three scope shapes in one pass:
 """
 from __future__ import annotations
 
+import re
+
+# Hostname tokens in fetched HTML/JS. Requires at least one dot; labels are DNS-
+# legal. Scope filtering is the caller's job (gate.allows), so this stays broad.
+_HOST_RE = re.compile(
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
+
+
+def hosts_in_text(text: str) -> list[str]:
+    """Hostname candidates referenced in a fetched page body (HTML/JS), de-duped
+    in first-seen order. Decodes the common `\\u002F` / `%2f` slash escapes first
+    so a JSON-embedded link like `"\\u002Fdocs.example.com"` yields the real host
+    `docs.example.com` instead of `u002fdocs.example.com`. Scope filtering is left
+    to the caller — pair with a gate so only in-scope hosts are promoted."""
+    if not text:
+        return []
+    t = text.lower().replace("\\u002f", "/").replace("%2f", "/")
+    seen: set[str] = set()
+    out: list[str] = []
+    for m in _HOST_RE.findall(t):
+        if m not in seen:
+            seen.add(m)
+            out.append(m)
+    return out
+
 
 def _enum_plan(apex_host: str, in_patterns: list[str]) -> tuple[list[str], list[str]]:
     """Return (explicit_hosts, enum_apexes) derived from the scope patterns."""
@@ -75,6 +100,29 @@ def discover(apex_host: str, gate, *, runner_fn, log=None,
         for line in stdout.splitlines():
             add(line, tier)
         say(f"recon: subfinder {ap}: +{len(out) - before} in-scope host(s) (tier={tier})")
+
+    # 3. HTML/JS host discovery — the apex/known hosts' page bodies reference
+    # sibling in-scope hosts (e.g. language subdomains) that passive enumeration
+    # (subfinder) misses. Fetch each with the browser-header'd `fetch` tool and
+    # promote in-scope hostnames. Any fetch failure (tool absent / network) is
+    # skipped so recon never hard-depends on it. `add` scope-gates each candidate.
+    fetched: set[str] = set()
+    for host in [apex_host, *explicit]:
+        h = host.strip().lower()
+        if not h or h in fetched:
+            continue
+        fetched.add(h)
+        try:
+            res = runner_fn("fetch", "https://" + h)
+        except Exception:
+            continue
+        if not getattr(res, "ran", True):
+            continue
+        before = len(out)
+        for cand in hosts_in_text(getattr(res, "stdout", "") or ""):
+            add(cand, "core")
+        if len(out) > before:
+            say(f"recon: html-discovery {h}: +{len(out) - before} in-scope host(s)")
 
     if not out:
         say("recon: WARNING — 0 in-scope hosts discovered. Check scope patterns, "
