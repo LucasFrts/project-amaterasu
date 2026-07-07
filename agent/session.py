@@ -71,3 +71,75 @@ def scrub(text: str, ctx: dict | None) -> str:
         if v:
             out = out.replace(str(v), "<redacted>")
     return out
+
+
+# --- session doctor: liveness / staleness (SP1 §2.1) ---------------------------
+
+import argparse
+import sys
+import urllib.request
+
+from amaterasu.agent.config import TARGETS_DIR
+
+_LOGIN_MARKERS = ("login", "sign in", "log in", "authenticate")
+
+
+def probe_url(ctx: dict) -> str:
+    u = (ctx.get("probe_url") or "").strip()
+    if u:
+        return u
+    return "https://" + (ctx.get("origin_apex") or "").strip().lower() + "/"
+
+
+def _looks_logged_out(body: str) -> bool:
+    low = (body or "").lower()
+    return any(m in low for m in _LOGIN_MARKERS)
+
+
+def session_probe(ctx: dict, runner_fn) -> bool:
+    """True iff the session still reads as logged in: the probe URL returns 200
+    and the body shows no login marker. runner_fn(url, header_args) -> (status, body).
+    Any error => not live (fail closed)."""
+    try:
+        status, body = runner_fn(probe_url(ctx), header_args(ctx))
+    except Exception:
+        return False
+    return status == 200 and not _looks_logged_out(body)
+
+
+def _default_runner():
+    """A real HTTP runner for the CLI. NOTE: this fetches from the host network;
+    route through the egress proxy in a later slice. Kept injectable for tests."""
+    def run(url: str, headers: list[str]):
+        req = urllib.request.Request(url)
+        for h in headers:
+            k, _, v = h.partition(": ")
+            req.add_header(k, v)
+        with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
+            return resp.getcode(), resp.read(4096).decode("utf-8", "replace")
+    return run
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="python3 -m amaterasu.agent.session")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("doctor", help="report LIVE/STALE for each saved session")
+    d.add_argument("apex")
+    args = ap.parse_args(argv)
+    if args.cmd == "doctor":
+        apex_dir = Path(TARGETS_DIR) / args.apex
+        names = list_sessions(apex_dir)
+        if not names:
+            print(f"no sessions under targets/{args.apex}/sessions/")
+            return 0
+        runner = _default_runner()
+        for name in names:
+            ctx = load(apex_dir, name)
+            state = "LIVE" if session_probe(ctx, runner) else "STALE"
+            print(f"{name}: {state}")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
