@@ -102,3 +102,42 @@ def test_persist_and_load_roundtrip(tmp_path):
 
 def test_load_instances_absent_returns_empty(tmp_path):
     assert crawl.load_instances(tmp_path, "nobody") == []
+
+
+def _fake_driver(records, routes=None):
+    routes = routes or []
+    served = {"routes": routes}
+
+    def driver(action, arg):
+        if action == "records":
+            return records
+        if action == "routes":
+            served_routes, served["routes"] = served["routes"], []
+            return served_routes
+        return None
+    return driver
+
+
+def test_crawl_host_returns_records():
+    recs = [{"url": "https://x.test/api/orders/1", "method": "GET", "status": 200}]
+    res = crawl.crawl_host("x.test", in_scope_fn=lambda u: True,
+                           driver_fn=_fake_driver(recs), max_depth=0)
+    assert res["records"] == recs
+
+
+def test_capture_contexts_persists_per_context(tmp_path):
+    recs_a = [{"url": "https://x.test/api/orders/1", "method": "GET", "status": 200}]
+    recs_b = [{"url": "https://x.test/api/orders/2", "method": "GET", "status": 200}]
+    drivers = {"userA": _fake_driver(recs_a), "userB": _fake_driver(recs_b)}
+
+    out = crawl.capture_contexts(
+        "x.test", apex_dir=tmp_path, in_scope_fn=lambda u: "x.test" in u,
+        contexts=["userA", "userB"],
+        driver_factory=lambda ctx: drivers[ctx], max_depth=0)
+
+    assert set(out) == {"userA", "userB"}
+    a = crawl.load_instances(tmp_path, "userA")
+    b = crawl.load_instances(tmp_path, "userB")
+    assert len(a) == 1 and a[0]["captured_as"] == "userA"
+    assert len(b) == 1 and b[0]["captured_as"] == "userB"
+    assert a[0]["url"].endswith("/orders/1") and b[0]["url"].endswith("/orders/2")

@@ -215,7 +215,31 @@ def crawl_host(host, *, in_scope_fn, driver_fn, max_depth=None, session=None) ->
                 frontier.append((link, d + 1))
 
     return {"host": host, "endpoints": harvest_endpoints(records, in_scope_fn),
-            "routes": routes, "bundles": collect_js_bundles(records, in_scope_fn)}
+            "routes": routes, "bundles": collect_js_bundles(records, in_scope_fn),
+            "records": records}
+
+
+def capture_contexts(host: str, *, apex_dir, in_scope_fn, contexts: list[str],
+                     driver_factory, detail_factory=None,
+                     max_depth=None) -> dict:
+    """Drive a per-context crawl of `host` for each named AuthContext and persist
+    its object-scoped request instances (SP3 §4.2 dual-context capture).
+    driver_factory(context) -> driver_fn; detail_factory(context) -> detail_fn (or
+    None). The live per-context browser (own --userDataDir profile) is the injected
+    factory seam. Returns {context: instances_path}. Fail-open per context."""
+    out: dict = {}
+    for ctx in contexts or []:
+        try:
+            driver_fn = driver_factory(ctx)
+            detail_fn = detail_factory(ctx) if detail_factory else None
+            res = crawl_host(host, in_scope_fn=in_scope_fn, driver_fn=driver_fn,
+                             max_depth=max_depth)
+            instances = harvest_instances(res.get("records", []), in_scope_fn,
+                                          captured_as=ctx, detail_fn=detail_fn)
+            out[ctx] = persist_instances(apex_dir, ctx, instances)
+        except Exception as exc:  # fail-open: one bad context never sinks the rest
+            print(f"capture_contexts: context {ctx!r} failed ({exc!r}); skipped")
+    return out
 
 
 # ── 403 JS-bundle -> leaklens bridge (SP2 §3.3) ──────────────────────────────
