@@ -1,0 +1,127 @@
+import json
+from pathlib import Path
+
+from amaterasu.agent import browser as B
+
+
+# ── builders ──────────────────────────────────────────────────────────────────
+
+def test_allowed_url_patterns_from_scope():
+    pats = B.allowed_url_patterns(["t.com", "*.t.com", "!evil.t.com", ""])
+    assert "https://t.com/*" in pats
+    assert "https://*.t.com/*" in pats
+    assert not any("evil" in p for p in pats)          # exclusions dropped
+
+
+def test_launch_argv_has_egress_scope_profile_webrtc(tmp_path):
+    argv = B.launch_argv("t.com", tmp_path / "t.com", ["t.com"],
+                         headless=True, remote_debug_port=9333)
+    joined = " ".join(argv)
+    assert B.CDP_MCP_PIN in joined
+    assert f"--proxyServer={B.BROWSER_PROXY_URL}" in joined
+    assert "--allowedUrlPattern=https://*.t.com/*" in joined
+    assert f"--userDataDir={tmp_path / 't.com' / 'chrome-profile'}" in joined
+    assert "--chromeArg=--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in joined
+    assert "--no-usage-statistics" in joined
+    assert "--headless" in argv
+    assert "--remote-debugging-port=9333" in joined
+
+
+def test_launch_argv_headful_and_no_scope_gate(tmp_path):
+    argv = B.launch_argv("t.com", tmp_path / "t.com", ["t.com"],
+                         headless=False, scope_gate=False)
+    assert "--headless" not in argv
+    assert not any(a.startswith("--allowedUrlPattern") for a in argv)
+
+
+def test_attach_argv():
+    argv = B.attach_argv(9333)
+    assert argv[:2] == ["npx", B.CDP_MCP_PIN]
+    assert "--browserUrl" in argv and "http://127.0.0.1:9333" in argv
+
+
+# ── leak-test ─────────────────────────────────────────────────────────────────
+
+def test_egress_leak_ok():
+    assert B.egress_leak_ok("203.0.113.9", "198.51.100.1") is True
+    assert B.egress_leak_ok("198.51.100.1", "198.51.100.1") is False   # == host
+    assert B.egress_leak_ok("", "198.51.100.1") is False               # empty
+
+
+def test_doctor_cli_ok(capsys, monkeypatch):
+    monkeypatch.setattr(B, "_HOST_IP_FN", lambda: "198.51.100.1")
+    monkeypatch.setattr(B, "_default_browser_ip_fn", lambda apex, apex_dir, pats: "203.0.113.9")
+    rc = B.main(["doctor", "t.com"])
+    assert rc == 0
+    assert "OK" in capsys.readouterr().out
+
+
+def test_doctor_cli_leak(capsys, monkeypatch):
+    monkeypatch.setattr(B, "_HOST_IP_FN", lambda: "198.51.100.1")
+    monkeypatch.setattr(B, "_default_browser_ip_fn", lambda apex, apex_dir, pats: "198.51.100.1")
+    rc = B.main(["doctor", "t.com"])
+    assert rc == 2
+    assert "LEAK" in capsys.readouterr().out
+
+
+# ── capture transform ─────────────────────────────────────────────────────────
+
+def _requests():
+    return [{"url": "https://app.t.com/api/me",
+             "headers": {"cookie": "sid=abc; csrftok=T0K",
+                         "authorization": "Bearer TOK", "x-csrf-token": "csrf1"}},
+            {"url": "https://evil.io/x",
+             "headers": {"cookie": "ad=no", "authorization": "Bearer LEAK"}}]
+
+
+def test_capture_session_builds_authcontext():
+    ctx = B.capture_session(_requests(), name="userA", origin_apex="t.com",
+                            note="manual", created_at="2026-07-07T00:00:00Z")
+    assert ctx["name"] == "userA" and ctx["origin_apex"] == "t.com"
+    assert ctx["cookies"] == {"sid": "abc", "csrftok": "T0K"}   # in-scope Cookie header
+    assert ctx["headers"]["authorization"] == "Bearer TOK"
+    assert ctx["headers"]["x-csrf-token"] == "csrf1"
+    assert "LEAK" not in str(ctx) and "ad" not in ctx["cookies"]  # out-of-scope dropped
+
+
+def test_save_capture_roundtrips(tmp_path):
+    ctx = B.capture_session([], name="userA", origin_apex="t.com",
+                            created_at="2026-07-07T00:00:00Z")
+    from amaterasu.agent import session as S
+    p = B.save_capture(tmp_path / "t.com", ctx)
+    assert p == (tmp_path / "t.com" / "sessions" / "userA.json")
+    assert S.load(tmp_path / "t.com", "userA")["cookies"] == {}
+
+
+# ── chrome-devtools-mcp text parsers ──────────────────────────────────────────
+
+def test_parse_network_list():
+    txt = ("## Network requests\nShowing 1-3 of 3\n"
+           "reqid=2 GET https://t.com/a [200]\n"
+           "reqid=4 GET https://t.com/b [200]\n")
+    assert B.parse_network_list(txt) == [2, 4]
+
+
+def test_parse_network_request_headers():
+    txt = ("## Request https://app.t.com/cookies\nStatus: 200\n"
+           "### Request Headers\n"
+           "- :method:GET\n"
+           "- cookie:sid=abc123; csrftok=T0K\n"
+           "- authorization:Bearer X\n"
+           "### Response Headers\n- date:now\n")
+    got = B.parse_network_request(txt)
+    assert got["url"] == "https://app.t.com/cookies"
+    assert got["headers"]["cookie"] == "sid=abc123; csrftok=T0K"
+    assert got["headers"]["authorization"] == "Bearer X"
+    assert ":method" not in got["headers"]          # pseudo-header dropped
+
+
+# ── MCP registry ──────────────────────────────────────────────────────────────
+
+def test_mcp_registry_has_pinned_chrome():
+    reg = json.loads(
+        (Path(__file__).resolve().parents[1] / "mcp" / "amaterasu-mcp.json").read_text())
+    chrome = reg["mcpServers"]["chrome"]
+    joined = " ".join(chrome["args"])
+    assert B.CDP_MCP_PIN in joined          # pinned
+    assert "@latest" not in joined

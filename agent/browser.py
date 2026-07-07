@@ -1,0 +1,323 @@
+"""Browser layer (SP1 §2.3/§2.4): stand up chrome-devtools-mcp egress-proxied,
+scope-gated, WebRTC-off, leak-tested; capture an authenticated session from a
+real Chrome into an AuthContext.
+
+Pure builders + a capture transform are unit-testable offline. The live paths
+(spawn Chrome / attach / navigate / read network) are behind injectable module
+seams (`_HOST_IP_FN`, `_default_browser_ip_fn`, `_default_extract_fn`, `_now_fn`)
+so the core is tested without a browser; the seams drive chrome-devtools-mcp over
+stdio via the `mcp` client SDK.
+
+Egress: chrome-devtools-mcp launches a LOCAL Chrome on the host (the host has NO
+VPN). It MUST egress through the proxy pool, published on host loopback
+(127.0.0.1:8888 -> haproxy). WebRTC is disabled so a STUN handshake cannot leak
+the real IP past the proxy. A leak-test (`browser doctor`) fails closed."""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlparse
+
+from amaterasu.agent import session as _session
+from amaterasu.arsenal.egress.config import EGRESS_IP_ECHO_URL
+
+CDP_MCP_PIN = "chrome-devtools-mcp@1.5.0"
+
+# The proxy front is haproxy:8888 inside the docker net; for a host-launched
+# Chrome it is published on loopback. Overridable for other topologies.
+BROWSER_PROXY_URL = os.environ.get("AMATERASU_BROWSER_PROXY", "http://127.0.0.1:8888")
+
+_WEBRTC_ARGS = (
+    "--chromeArg=--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--chromeArg=--disable-features=WebRtcHideLocalIpsWithMdns",
+)
+
+_IP_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+
+
+# ── pure builders ─────────────────────────────────────────────────────────────
+
+def _bare_host(pattern: str) -> str:
+    p = (pattern or "").strip()
+    if not p or p.startswith("!"):
+        return ""
+    if "://" in p:
+        p = urlparse(p).hostname or ""
+    p = p.lstrip("*").lstrip(".")
+    return p.rstrip("/").lower()
+
+
+def allowed_url_patterns(in_patterns: list[str]) -> list[str]:
+    """URLPattern globs for --allowedUrlPattern, from the apex scope patterns.
+    A bare apex -> apex + wildcard-subdomain; an already-globbed *.apex -> just
+    the wildcard form. Exclusions (leading '!') and empties are dropped."""
+    out: list[str] = []
+    for raw in in_patterns or []:
+        host = _bare_host(raw)
+        if not host:
+            continue
+        globbed = (raw or "").strip().startswith(("*.", "."))
+        forms = [f"https://*.{host}/*"] if globbed else [f"https://{host}/*", f"https://*.{host}/*"]
+        for pat in forms:
+            if pat not in out:
+                out.append(pat)
+    return out
+
+
+def _profile_dir(apex_dir: Path) -> Path:
+    return Path(apex_dir) / "chrome-profile"
+
+
+def launch_argv(apex: str, apex_dir: Path, in_patterns: list[str], *,
+                headless: bool, remote_debug_port: int | None = None,
+                scope_gate: bool = True) -> list[str]:
+    """Full `npx chrome-devtools-mcp@PIN …` argv: egress via the proxy, persistent
+    per-apex profile, WebRTC off, telemetry off, and (scope_gate) one
+    --allowedUrlPattern per in-scope pattern. NOTE: --allowedUrlPattern needs
+    Chrome 149+; on older Chrome it is inert and the post-nav scope audit remains
+    the active gate."""
+    argv = ["npx", CDP_MCP_PIN,
+            f"--proxyServer={BROWSER_PROXY_URL}",
+            f"--userDataDir={_profile_dir(apex_dir)}",
+            "--no-usage-statistics"]
+    if scope_gate:
+        for pat in allowed_url_patterns(in_patterns):
+            argv.append(f"--allowedUrlPattern={pat}")
+    argv.extend(_WEBRTC_ARGS)
+    if headless:
+        argv.append("--headless")
+    if remote_debug_port:
+        argv.append(f"--remote-debugging-port={remote_debug_port}")
+    return argv
+
+
+def attach_argv(port: int) -> list[str]:
+    """Attach chrome-devtools-mcp to an already-running real Chrome (assisted
+    capture: the operator logged in by hand in that Chrome)."""
+    return ["npx", CDP_MCP_PIN, "--browserUrl", f"http://127.0.0.1:{port}"]
+
+
+# ── egress leak-test ──────────────────────────────────────────────────────────
+
+def egress_leak_ok(browser_ip: str, host_ip: str) -> bool:
+    """True iff the browser's observed exit IP is non-empty AND differs from the
+    host's real IP — i.e. the browser egresses through the proxy, not the host.
+    Fail-closed: empty or equal => leak."""
+    return bool((browser_ip or "").strip()) and (browser_ip or "").strip() != (host_ip or "").strip()
+
+
+def _host_ip() -> str:
+    """The host's own public IP (NO proxy) — the value the browser must NOT show."""
+    with urllib.request.urlopen(EGRESS_IP_ECHO_URL, timeout=15) as resp:  # noqa: S310
+        return _first_ip(resp.read(64).decode("utf-8", "replace"))
+
+
+def _first_ip(text: str) -> str:
+    m = _IP_RE.search(text or "")
+    return m.group(0) if m else ""
+
+
+# ── capture transform (pure) ──────────────────────────────────────────────────
+
+def _in_scope_host(host: str, apex: str) -> bool:
+    host = (host or "").lower().lstrip(".")
+    apex = (apex or "").lower()
+    return bool(apex) and (host == apex or host.endswith("." + apex))
+
+
+_CSRF_PREFIXES = ("x-csrf", "x-xsrf")
+
+
+def _parse_cookie_header(value: str) -> dict:
+    out: dict = {}
+    for pair in (value or "").split(";"):
+        k, _, v = pair.strip().partition("=")
+        if k:
+            out[k] = v
+    return out
+
+
+def capture_session(network_requests: list[dict], *, name: str, origin_apex: str,
+                    note: str = "", created_at: str = "") -> dict:
+    """Build a Slice-1 AuthContext from the browser's captured network requests.
+    Cookies come from the `Cookie:` request header the browser SENT on in-scope
+    requests (this includes HttpOnly auth cookies, which document.cookie cannot
+    read). Auth/CSRF come from Authorization / X-CSRF* request headers. Requests
+    to out-of-scope hosts are ignored entirely (a token for another apex is never
+    captured)."""
+    cookies: dict = {}
+    headers: dict = {}
+    for req in network_requests or []:
+        host = urlparse(req.get("url", "")).hostname or ""
+        if not _in_scope_host(host, origin_apex):
+            continue
+        raw = req.get("headers") or {}
+        low = {str(k).lower(): v for k, v in raw.items()}
+        if "cookie" in low:
+            cookies.update(_parse_cookie_header(low["cookie"]))
+        for k, v in raw.items():
+            kl = str(k).lower()
+            if kl == "authorization" or kl.startswith(_CSRF_PREFIXES):
+                headers[k] = v
+    return {"name": name, "origin_apex": origin_apex, "cookies": cookies,
+            "headers": headers, "created_at": created_at, "note": note}
+
+
+def save_capture(apex_dir: Path, ctx: dict) -> Path:
+    return _session.save(apex_dir, ctx)
+
+
+# ── chrome-devtools-mcp text parsers (for the live seams) ─────────────────────
+
+def parse_network_list(text: str) -> list[int]:
+    """reqids from `list_network_requests` output lines: `reqid=N GET url [200]`."""
+    return [int(x) for x in re.findall(r"reqid=(\d+)\s", text or "")]
+
+
+def parse_network_request(text: str) -> dict:
+    """`{url, headers}` from a `get_network_request` detail block. The header block
+    is `### Request Headers` followed by `- key:value` lines until the next `###`."""
+    url = ""
+    m = re.search(r"^## Request (\S+)", text or "", re.MULTILINE)
+    if m:
+        url = m.group(1)
+    headers: dict = {}
+    in_block = False
+    for line in (text or "").splitlines():
+        if line.strip().lower().startswith("### request headers"):
+            in_block = True
+            continue
+        if in_block:
+            if line.startswith("###"):
+                break
+            if line.startswith("- "):
+                k, _, v = line[2:].partition(":")
+                k = k.strip()
+                if k and not k.startswith(":"):   # drop HTTP/2 pseudo-headers (:method…)
+                    headers[k] = v.strip()
+    return {"url": url, "headers": headers}
+
+
+# ── live seams (mcp SDK -> chrome-devtools-mcp over stdio) ─────────────────────
+
+def _run_mcp(argv: list[str], steps):
+    """Open a stdio MCP session to chrome-devtools-mcp (argv), run the async
+    `steps(session)` coroutine, return its result. Imported lazily so the pure
+    core has no hard dep on the mcp SDK."""
+    import asyncio
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    async def _go():
+        params = StdioServerParameters(command=argv[0], args=argv[1:], env=None)
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                return await steps(session)
+
+    return asyncio.run(_go())
+
+
+def _text_of(result) -> str:
+    return "\n".join(getattr(c, "text", "") for c in getattr(result, "content", []) or [])
+
+
+def _default_browser_ip_fn(apex: str, apex_dir: Path, in_patterns: list[str]) -> str:
+    """Launch a headless proxied Chrome, navigate to the IP echo, return the exit
+    IP the page reports. Spawns a real browser — monkeypatched in unit tests."""
+    argv = launch_argv(apex, apex_dir, in_patterns, headless=True, scope_gate=False)
+
+    async def steps(session):
+        await session.call_tool("navigate_page", {"url": EGRESS_IP_ECHO_URL})
+        r = await session.call_tool(
+            "evaluate_script", {"function": "() => document.body.innerText"})
+        return _first_ip(_text_of(r))
+
+    return _run_mcp(argv, steps)
+
+
+def _default_extract_fn(port: int):
+    """Attach to the operator's real Chrome and read its in-flight network
+    requests (with the Cookie/Authorization headers the browser sent). Returns a
+    list of {url, headers}. Real MCP attach — monkeypatched in unit tests."""
+    argv = attach_argv(port)
+
+    async def steps(session):
+        lst = await session.call_tool("list_network_requests", {"pageSize": 200})
+        reqids = parse_network_list(_text_of(lst))
+        out = []
+        for rid in reqids:
+            det = await session.call_tool("get_network_request", {"reqid": rid})
+            out.append(parse_network_request(_text_of(det)))
+        return out
+
+    return _run_mcp(argv, steps)
+
+
+def _now_fn() -> str:
+    """ISO-8601 UTC stamp. Injectable so capture tests stay deterministic."""
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# Injection seams (monkeypatched in tests).
+_HOST_IP_FN = _host_ip
+
+
+# ── CLI ───────────────────────────────────────────────────────────────────────
+
+def _scope_patterns(apex_dir: Path, apex: str) -> list[str]:
+    from amaterasu.agent.orchestrator import _read_scope
+    scope_file = apex_dir / "00-scope.md"
+    return _read_scope(scope_file) if scope_file.exists() else [apex]
+
+
+def main(argv: list[str] | None = None) -> int:
+    from amaterasu.agent.config import TARGETS_DIR
+    ap = argparse.ArgumentParser(prog="python3 -m amaterasu.agent.browser")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    dr = sub.add_parser("doctor", help="egress leak-test the browser layer for an apex")
+    dr.add_argument("apex")
+
+    cap = sub.add_parser("capture", help="save the operator's logged-in session")
+    cap.add_argument("apex")
+    cap.add_argument("--name", required=True)
+    cap.add_argument("--port", type=int, required=True)
+    cap.add_argument("--note", default="assisted capture")
+
+    args = ap.parse_args(argv)
+    apex_dir = Path(TARGETS_DIR) / args.apex
+
+    if args.cmd == "doctor":
+        pats = _scope_patterns(apex_dir, args.apex)
+        host_ip = _HOST_IP_FN()
+        browser_ip = _default_browser_ip_fn(args.apex, apex_dir, pats)
+        ok = egress_leak_ok(browser_ip, host_ip)
+        print(f"egress: {'OK' if ok else 'LEAK'} (browser={browser_ip or '?'} host={host_ip})")
+        if not ok:
+            print("browser layer DISABLED for this run (host-IP leak; fix egress/proxy)")
+        return 0 if ok else 2
+
+    if args.cmd == "capture":
+        requests = _default_extract_fn(args.port)
+        ctx = capture_session(requests, name=args.name, origin_apex=args.apex,
+                              note=args.note, created_at=_now_fn())
+        p = save_capture(apex_dir, ctx)
+        n_ck, n_hd = len(ctx["cookies"]), len(ctx["headers"])
+        print(f"saved session: {p} ({n_ck} cookies, {n_hd} headers)")
+        if not n_ck and not n_hd:
+            print("WARNING: no in-scope cookies/headers captured — is the browser "
+                  "logged in and did you exercise an authenticated request?")
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

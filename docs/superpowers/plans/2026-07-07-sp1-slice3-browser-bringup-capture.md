@@ -1,5 +1,34 @@
 # SP1 Slice 3 — Browser Layer Bring-up + Assisted Capture (Implementation Plan)
 
+> **STATUS: ✅ IMPLEMENTED + LIVE-VERIFIED (2026-07-07).** Shipped in `agent/browser.py`
+> + `agent/tests/test_browser.py` (12 offline tests) + `chrome` in the MCP registry
+> + `agent/mcp/BROWSER.md`. **Deltas from the plan as written, discovered by probing
+> the real tool/environment:**
+> - **Pin is `chrome-devtools-mcp@1.5.0`** (npm latest), not the placeholder `0.6.0`.
+> - **Flag is `--proxyServer=<url>`** (camelCase; chrome-devtools-mcp passes it to
+>   Chrome as `--proxy-server`), not `--proxy-server`.
+> - **`--allowedUrlPattern` requires Chrome 149+**; the host has Chrome 147, so it is
+>   inert here — the post-nav/post-PoC scope audit stays the active gate. `launch_argv`
+>   still emits it (correct on 149+) behind a `scope_gate` flag; the leak-test launch
+>   passes `scope_gate=False`.
+> - **Browser egress needed an infra fix:** haproxy did NOT publish its port to the
+>   host, so a host-launched Chrome could not reach `haproxy:8888`. Added a
+>   **loopback-only** publish `127.0.0.1:8888:8888` to `arsenal/docker/docker-compose.yml`;
+>   `BROWSER_PROXY_URL` defaults to `http://127.0.0.1:8888` (env-overridable).
+> - **Cookie capture is from the sent `Cookie:` request header** (via
+>   `list_network_requests`/`get_network_request`), NOT a cookie-store tool (none
+>   exists) and NOT `document.cookie` (misses HttpOnly). This captures HttpOnly auth
+>   cookies. So `capture_session(network_requests, *, …)` dropped the separate
+>   `cookies` arg. Text-parsers `parse_network_list`/`parse_network_request` handle
+>   chrome-devtools-mcp's markdown output.
+> - **The two live seams are IMPLEMENTED** (mcp SDK over stdio), not deferred — the
+>   `mcp` client SDK is already installed. **Live-verified:** leak-test = real Chrome
+>   egresses via VPNGate (`219.100.37.233`), not host (`45.182.162.180`); capture =
+>   `sid`/`csrftok` extracted from a real browser's sent Cookie header. The `--browserUrl`
+>   ATTACH path (`_default_extract_fn`) reuses the same parsers but was not itself
+>   live-driven (needs a separately-running debug Chrome); the spawn+parse+capture
+>   chain was. A `browser up --assist` wrapper is the one remaining follow-up.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Stand up the `chrome-devtools-mcp` browser layer — egress-proxied, scope-gated, WebRTC-off, leak-tested — and let the operator capture an authenticated session in a real Chrome that gets written to the Slice-1 `AuthContext` for the HTTP layer to reuse.

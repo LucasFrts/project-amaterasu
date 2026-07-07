@@ -77,6 +77,11 @@ services:
     depends_on: [egress-1, egress-2, egress-3]
     volumes:
       - ./egress/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    # Publish the proxy front ONLY on host loopback so a host-launched Chrome
+    # (chrome-devtools-mcp browser layer, SP1 §2.3) can egress through the pool.
+    # Loopback-bound: never exposed off the host.
+    ports:
+      - "127.0.0.1:8888:8888"
     restart: unless-stopped
 
   # ── Main arsenal: NO host network; default-deny egress except via haproxy ────
