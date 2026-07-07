@@ -57,6 +57,15 @@ HUNT_BUDGET_CAP = 4000          # global safety ceiling only — compaction (W3)
 HUNT_TIMEOUT = 600
 DS_API_TIMEOUT = 120           # per DeepSeek API request (s); < HUNT_TIMEOUT so the
 MCP_CALL_TIMEOUT = 90          # per MCP tool JSON-RPC read (s); loop deadline stays reachable
+
+# SP2 deep-crawl budgets (deterministic; never LLM). See the SP2 design spec §4.
+# Per-run page cap = min(CAP, max(FLOOR, PER_HOST * hosts_in_scope)) — caller computes.
+CRAWL_MAX_PAGES_FLOOR = 20
+CRAWL_MAX_PAGES_PER_HOST = 10
+CRAWL_MAX_PAGES_CAP = 200
+CRAWL_MAX_DEPTH = 3            # link-crawl depth from each host root
+CRAWL_PER_PAGE_REQUESTS = 300  # network-request read cap per navigated page
+CRAWL_TIMEOUT_S = 180         # per-host crawl wall-clock; fail-open (partial harvest fed)
 # Per-hunt turn budgets. A hunt is one provider subprocess that runs up to N
 # internal turns; each turn re-feeds the agent's growing transcript (incl. full
 # tool dumps), so input tokens balloon with turn count. Only real leads earn the

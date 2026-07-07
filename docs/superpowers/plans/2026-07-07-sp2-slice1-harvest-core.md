@@ -1,5 +1,10 @@
 # SP2 Slice 1 — Deterministic Endpoint Harvest Core (Implementation Plan)
 
+> **STATUS: ✅ COMPLETE (2026-07-07).** `agent/crawl.py` + `agent/tests/test_crawl.py`
+> (6 offline tests) + `CRAWL_*` constants in `agent/config.py`. Full agent suite
+> green (460). Live browser-drive seam (`_default_driver`) left as the integration
+> wiring for the next slice. Next: SP2 Slice 2 (worklist feed + ranking).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Harvest the real, in-scope endpoints an authenticated app calls — driving the SP1 browser layer, reading its network panel, normalizing to deduped path-templated `Endpoint` records + a route map — with the live browser-drive behind an injectable seam so the whole core is unit-tested offline.
