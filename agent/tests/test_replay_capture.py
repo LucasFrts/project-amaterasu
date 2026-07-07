@@ -141,3 +141,20 @@ def test_capture_contexts_persists_per_context(tmp_path):
     assert len(a) == 1 and a[0]["captured_as"] == "userA"
     assert len(b) == 1 and b[0]["captured_as"] == "userB"
     assert a[0]["url"].endswith("/orders/1") and b[0]["url"].endswith("/orders/2")
+
+
+def test_capture_contexts_fail_open_skips_broken_context(tmp_path):
+    recs_b = [{"url": "https://x.test/api/orders/2", "method": "GET", "status": 200}]
+
+    def driver_factory(ctx):
+        if ctx == "userA":
+            raise RuntimeError("browser launch failed")
+        return _fake_driver(recs_b)
+
+    out = crawl.capture_contexts(
+        "x.test", apex_dir=tmp_path, in_scope_fn=lambda u: "x.test" in u,
+        contexts=["userA", "userB"], driver_factory=driver_factory, max_depth=0)
+
+    assert set(out) == {"userB"}                       # broken userA skipped
+    assert crawl.load_instances(tmp_path, "userB")     # userB still persisted
+    assert crawl.load_instances(tmp_path, "userA") == []
