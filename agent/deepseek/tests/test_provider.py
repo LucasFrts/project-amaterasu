@@ -298,3 +298,19 @@ def test_sequential_complete_calls_reuse_bridge(tmp_path):
     # Now explicit close
     p.close()
     assert close_calls == [True], "bridge is closed only by explicit provider.close()"
+
+
+def test_build_client_sets_request_timeout(monkeypatch):
+    import amaterasu.agent.deepseek.provider as prov
+    from amaterasu.agent.config import DS_API_TIMEOUT
+    captured = {}
+
+    class _FakeOpenAI:
+        def __init__(self, *a, **kw):
+            captured.update(kw)
+
+    import openai
+    monkeypatch.setattr(openai, "OpenAI", _FakeOpenAI)
+    monkeypatch.setattr(prov, "load_env", lambda: None, raising=False)
+    prov._build_client()
+    assert captured.get("timeout") == DS_API_TIMEOUT
