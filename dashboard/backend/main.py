@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 
+from amaterasu.agent import credentials as credentials_mod
 from amaterasu.agent import directives as directives_mod
 from amaterasu.agent.config import TARGETS_DIR
 from amaterasu.dashboard.backend import reader
@@ -18,7 +19,7 @@ from amaterasu.dashboard.backend import reader
 def create_app(targets_dir: Path = TARGETS_DIR) -> FastAPI:
     app = FastAPI(title="amaterasu dashboard")
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"],
-                       allow_methods=["GET", "POST"], allow_headers=["*"])
+                       allow_methods=["GET", "POST", "PUT"], allow_headers=["*"])
 
     @app.get("/api/targets")
     def get_targets():
@@ -54,6 +55,26 @@ def create_app(targets_dir: Path = TARGETS_DIR) -> FastAPI:
         if not target.is_file():
             raise HTTPException(status_code=404, detail="evidence not found")
         return target.read_text(encoding="utf-8", errors="replace")
+
+    def _apex_dir_safe(apex: str) -> Path:
+        apex_dir = (targets_dir / apex).resolve()
+        if targets_dir.resolve() not in apex_dir.parents:
+            raise HTTPException(status_code=403, detail="path escapes targets dir")
+        return apex_dir
+
+    @app.get("/api/targets/{apex}/credentials")
+    def get_credentials(apex: str):
+        return credentials_mod.load(_apex_dir_safe(apex))
+
+    @app.put("/api/targets/{apex}/credentials")
+    def put_credentials(apex: str, body: dict):
+        apex_dir = _apex_dir_safe(apex)
+        store = credentials_mod.normalize(body)
+        problems = credentials_mod.validate(store)
+        if problems:
+            raise HTTPException(status_code=400, detail=problems)
+        credentials_mod.save(apex_dir, store)
+        return store
 
     @app.post("/api/targets/{apex}/directives")
     def post_directive(apex: str, body: dict):
