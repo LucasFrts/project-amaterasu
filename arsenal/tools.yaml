@@ -61,6 +61,7 @@ tools:
     # httpx's custom dialer ignores *_PROXY env — needs its native flag on the proxy
     # tier or it connects direct and times out (no direct egress). See egress wrapper.
     proxy_flag: "-proxy"
+    header_flag: "-H"
     when_to_use: "On a subdomain/URL list from recon, to find which hosts are live HTTP(S) and grab title, tech stack, and status code in one pass."
     what_for: "A triaged list of live web hosts with tech fingerprints — the entry point for picking what to hunt next."
     avoid_when: "Not a vuln scanner — it only fingerprints; don't expect findings, feed its output to katana/nuclei/ffuf."
@@ -76,6 +77,7 @@ tools:
     safety: passive
     output: json
     proxy_flag: "-proxy"     # see httpx above: ignores *_PROXY env, needs native flag
+    header_flag: "-H"
     requires_confirmation: false
     when_to_use: "Fingerprint phase: one rich JSON probe per live host — tech, server+version, CDN, response headers, status."
     what_for: "Structured per-host fingerprint feeding triage class-mapping and the analyst RAG query (WAF/CDN/version-aware)."
@@ -94,6 +96,7 @@ tools:
     safety: passive
     output: raw
     proxy_flag: "-x"
+    header_flag: "-H"
     requires_confirmation: false
     when_to_use: "Recon host-discovery: fetch a page's raw HTML/JS body to extract referenced in-scope hostnames that passive enumeration misses."
     what_for: "Raw response body for deterministic hostname/endpoint extraction."
@@ -136,6 +139,7 @@ tools:
     scope_required: true
     safety: passive
     output: lines
+    header_flag: "-H"
     requires_confirmation: false
     when_to_use: "On a live web host to actively crawl links, forms, and JS-referenced endpoints into a URL map."
     what_for: "A live endpoint/parameter map for the app — feeds arjun, ffuf, dalfox, and nuclei."
@@ -207,6 +211,7 @@ tools:
     scope_required: true
     safety: passive
     output: lines
+    header_flag: "-H"
     requires_confirmation: false
     when_to_use: "After recon, on a live in-scope host/URL list, to flag known CVEs, default creds, and misconfigs at critical/high severity."
     what_for: "Fast confirmation of known-pattern bugs (exposed panels, CVEs, takeovers) — quick wins before manual hunting."
@@ -235,6 +240,7 @@ tools:
     scope_required: true
     safety: active
     output: lines
+    header_flag: "-H"
     requires_confirmation: true
     when_to_use: "On a single suspected parameter showing SQL-error or boolean/time anomalies, to confirm and characterize the injection."
     what_for: "Proof of SQLi (DBMS, injection type, extractable data) — high-impact, high-payout finding."

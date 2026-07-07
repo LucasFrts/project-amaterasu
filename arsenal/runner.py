@@ -142,15 +142,35 @@ def exec_with_timeout(seconds: float):
     return _exec
 
 
+def _apply_auth(cmd: list, tool: dict, target: str | None, auth: dict | None) -> list:
+    """Append the session's header args (Cookie + custom headers) to a tool's
+    command when auth is set, the tool declares a header_flag, and the target is
+    in the session's apex scope. Otherwise the command is unchanged."""
+    if not auth or not target:
+        return cmd
+    hf = tool.get("header_flag")
+    if not hf:
+        return cmd
+    from amaterasu.agent.session import auth_applies, header_args
+    if not auth_applies(auth, target):
+        return cmd
+    extra: list = []
+    for hval in header_args(auth):
+        extra += [hf, hval]
+    return cmd + extra
+
+
 def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
              confirm: bool = False, *, registry=None, scope_check=None,
-             exec_fn=None, egress: str = "off", allow_bare: bool = False) -> ToolResult:
+             exec_fn=None, egress: str = "off", allow_bare: bool = False,
+             auth: dict | None = None) -> ToolResult:
     from amaterasu.arsenal.egress.wrapper import EgressError, plan_egress
     tools = registry if registry is not None else load_registry()
     tool = index_by_name(tools)[tool_name]          # KeyError on unknown tool
     scope_check = scope_check or _default_scope_check
     exec_fn = exec_fn or _default_exec
     cmd = build_command(tool, target, extra_args)
+    cmd = _apply_auth(cmd, tool, target, auth)
     cmd_str = " ".join(cmd)
 
     if tool.get("scope_required", True):
