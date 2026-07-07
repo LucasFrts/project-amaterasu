@@ -81,6 +81,24 @@ tools:
     what_for: "Structured per-host fingerprint feeding triage class-mapping and the analyst RAG query (WAF/CDN/version-aware)."
     avoid_when: "Not a crawler or vuln scanner; pair with katana/linkfinder for endpoints and nuclei for CVEs."
 
+  - name: fetch
+    category: probe
+    engine: kali
+    # One GET of a page body (browser headers) so recon can mine referenced
+    # in-scope hostnames (e.g. language subdomains the apex HTML links) that
+    # passive subfinder misses. proxy_flag '-x' routes curl through the egress
+    # tier (curl honors it explicitly; the container has no direct egress).
+    invoke: "curl -sL --max-time 25 -H 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' -H 'Accept-Language: en-US,en;q=0.9' {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: raw
+    proxy_flag: "-x"
+    requires_confirmation: false
+    when_to_use: "Recon host-discovery: fetch a page's raw HTML/JS body to extract referenced in-scope hostnames that passive enumeration misses."
+    what_for: "Raw response body for deterministic hostname/endpoint extraction."
+    avoid_when: "Not a scanner or crawler — one GET only; for crawling use katana, for fingerprint use httpx."
+
   - name: dnsx
     category: probe
     engine: kali

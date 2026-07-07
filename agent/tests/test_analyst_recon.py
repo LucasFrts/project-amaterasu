@@ -78,3 +78,52 @@ def test_discover_explicit_hosts_are_core():
     g = ScopeGate(["explicit.t.com"], [])
     subs = discover("t.com", g, runner_fn=fake_runner)
     assert dict(subs)["explicit.t.com"] == "core"
+
+
+def test_hosts_in_text_extracts_dedups_and_decodes_escapes():
+    from amaterasu.agent.recon import hosts_in_text
+    html = ('<a href="https://br.stripchat.com/">br</a> '
+            'json:"\\u002Fdocs.stripchat.com" '
+            'cdn-1.example.net BR.STRIPCHAT.COM')          # dup (case-insensitive)
+    hosts = hosts_in_text(html)
+    assert "br.stripchat.com" in hosts
+    assert "docs.stripchat.com" in hosts                    # / decoded to '/'
+    assert "cdn-1.example.net" in hosts
+    assert hosts.count("br.stripchat.com") == 1             # deduped, lowercased
+    assert "u002fdocs.stripchat.com" not in hosts           # no escape artifact
+
+
+def test_discover_promotes_in_scope_hosts_from_fetched_html():
+    # The apex/known hosts' HTML references sibling in-scope hosts (language
+    # subdomains) that passive subfinder misses; recon fetches + promotes them.
+    class _Res:
+        def __init__(self, out, ran=True): self.stdout, self.ran = out, ran
+    def fake_runner(tool, target):
+        if tool == "subfinder":
+            return _Res("")                                 # passive enum: nothing
+        if tool == "fetch":
+            assert target == "https://t.com"                # fetches the apex
+            return _Res('href="https://br.t.com/" '
+                        '"\\u002Fes.t.com" api.t.com evil.com')
+        return _Res("")
+    g = ScopeGate(["*.t.com", "t.com"], [])
+    subs = discover("t.com", g, runner_fn=fake_runner)
+    hosts = [h for h, _ in subs]
+    assert "br.t.com" in hosts
+    assert "es.t.com" in hosts                              # /-decoded
+    assert "api.t.com" in hosts
+    assert "evil.com" not in hosts                          # out of scope, gate-dropped
+    assert all(t == "core" for _, t in subs)
+
+
+def test_discover_html_fetch_failure_is_skipped():
+    # A fetch tool that is absent / errors must never abort recon.
+    class _Res:
+        def __init__(self, out): self.stdout = out
+    def fake_runner(tool, target):
+        if tool == "fetch":
+            raise RuntimeError("fetch tool not installed")
+        return _Res("api.t.com\n")
+    g = ScopeGate(["*.t.com"], [])
+    subs = discover("t.com", g, runner_fn=fake_runner)      # must not raise
+    assert "api.t.com" in [h for h, _ in subs]              # subfinder path intact
