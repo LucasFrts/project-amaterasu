@@ -11,6 +11,11 @@ services:
       FIREWALL: "on"
       HTTPPROXY: "on"
       HTTPPROXY_LISTENING_ADDRESS: ":8888"
+      # gluetun's default malicious/adult DNS blocklist REFUSES legit bounty
+      # targets (e.g. all *.stripchat.com), silently zeroing recon. This layer
+      # only carries our own authorized traffic to targets we pick, so the
+      # block adds no safety here — off.
+      BLOCK_MALICIOUS: "off"
     volumes:
       - ./egress/ovpn/relay-0.ovpn:/gluetun/relay-0.ovpn:ro
     healthcheck:
@@ -29,6 +34,7 @@ services:
       FIREWALL: "on"
       HTTPPROXY: "on"
       HTTPPROXY_LISTENING_ADDRESS: ":8888"
+      BLOCK_MALICIOUS: "off"
     volumes:
       - ./egress/ovpn/relay-1.ovpn:/gluetun/relay-1.ovpn:ro
 
@@ -41,6 +47,7 @@ services:
       FIREWALL: "on"
       HTTPPROXY: "on"
       HTTPPROXY_LISTENING_ADDRESS: ":8888"
+      BLOCK_MALICIOUS: "off"
     volumes:
       - ./egress/ovpn/relay-2.ovpn:/gluetun/relay-2.ovpn:ro
 
@@ -55,6 +62,7 @@ services:
       VPN_TYPE: wireguard
       WIREGUARD_PRIVATE_KEY: ${PROTONVPN_WIREGUARD_PRIVATE_KEY:-}
       FIREWALL: "on"
+      BLOCK_MALICIOUS: "off"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "https://api.ipify.org"]
       interval: 30s
