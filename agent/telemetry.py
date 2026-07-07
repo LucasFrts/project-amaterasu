@@ -8,6 +8,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from amaterasu.agent.session import scrub as _scrub_session
+
 HEARTBEAT_INTERVAL = 15.0
 CRASH_MULTIPLIER = 2  # crash if last heartbeat is older than this * interval
 
@@ -29,10 +31,17 @@ class EventLog:
         self._current_host: str | None = None
         self._seq = 0
         self._last_llm_call_id: str | None = None
+        self._scrub_ctx: dict | None = None
         if self.path.exists():
             self._seq = sum(
                 1 for l in self.path.read_text(encoding="utf-8").splitlines() if l.strip()
             )
+
+    def set_scrub(self, ctx: dict | None) -> None:
+        """Register the active session (AuthContext) so every event serialized to
+        events.jsonl afterward has session secret values redacted. Never LLM
+        judgment — a pure string-replace over the known cookie/header values."""
+        self._scrub_ctx = ctx
 
     def emit(self, type: str, *, host: str | None = None,
               phase: str | None = None, detail: dict | None = None,
@@ -42,6 +51,8 @@ class EventLog:
             rec = {"id": eid, "parent": parent, "ts": _now(), "host": host,
                    "phase": phase, "type": type, "detail": detail or {}}
             line = json.dumps(rec) + "\n"
+            if self._scrub_ctx:
+                line = _scrub_session(line, self._scrub_ctx)
             try:
                 with self.path.open("a", encoding="utf-8") as f:
                     f.write(line)

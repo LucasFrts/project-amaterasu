@@ -36,8 +36,24 @@ from amaterasu.agent.telemetry import EventLog
 from amaterasu.agent.verdict import parse_verdict, proof_check as _proof_check
 
 
+def _session_context_block(session: dict | None) -> str:
+    """A prompt block telling the hunt agent to send the authenticated session's
+    headers on every request it makes (Burp/MCP), so it acts as the logged-in user."""
+    if not session:
+        return ""
+    from amaterasu.agent.session import header_args
+    hdrs = header_args(session)
+    if not hdrs:
+        return ""
+    lines = "\n".join(f"  {h}" for h in hdrs)
+    return ("\n# AUTHENTICATED SESSION — send these headers on EVERY request "
+            "(you are logged in as this user):\n" + lines + "\n")
+
+
 def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
-               allow_continue: bool = False, probe_memory: list[dict] | None = None) -> str:
+               allow_continue: bool = False, probe_memory: list[dict] | None = None,
+               session: dict | None = None) -> str:
+    session_block = _session_context_block(session)
     mem_line = ""
     if probe_memory:
         rows = "\n".join(
@@ -63,7 +79,8 @@ def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
             '{"status":"continue","carry_forward":"<concise: what you confirmed, '
             'what you ruled out, the exact next request to try>"} and you will '
             "resume with a fresh turn budget. ")
-    return (mem_line +
+    return (session_block +
+            mem_line +
             f"Hunt {item.get('vuln_class')} at {item.get('url')} "
             f"(param={item.get('param')}). {seed_line}{carry_line}Intel: {intel}. "
             "Send all requests via mcp__burp and read the full response. "
@@ -361,6 +378,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     apex.state["scope"] = {"in": in_scope, "out": out_scope or []}
 
     elog = event_log or EventLog(apex.dir)
+    if session:
+        elog.set_scrub(session)
     os.environ["AMATERASU_EVENTS_FILE"] = str(apex.dir / "events.jsonl")  # arsenal audit sink
     runner_fn = _instrument_runner(runner_fn, elog, apex.dir / "evidence")
     elog.emit("session_start", detail={"apex": apex_host, "phases": phases, "tier": tier})
@@ -678,7 +697,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 lambda carry, _r=resumed: _hunt_body(
                     item, fresh_intel,
                     carry=(carry if carry is not None else _r),
-                    allow_continue=compaction, probe_memory=host_mem),
+                    allow_continue=compaction, probe_memory=host_mem,
+                    session=session),
                 in_scope, provider=provider,
                 model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                 max_turns=hunt_max_turns(case=item.get("case"), seed=item.get("seed")),
