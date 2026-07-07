@@ -116,6 +116,28 @@ def test_parse_network_request_headers():
     assert ":method" not in got["headers"]          # pseudo-header dropped
 
 
+def test_parse_network_rows():
+    txt = ("## Network requests\nShowing 1-3 of 3\n"
+           "reqid=2 GET https://t.com/a [200]\n"
+           "reqid=4 POST https://t.com/api/x [201]\n"
+           "reqid=5 GET https://t.com/b.js [200]\n")
+    rows = B.parse_network_rows(txt)
+    assert rows[0] == {"reqid": 2, "method": "GET", "url": "https://t.com/a", "status": 200}
+    assert rows[1]["method"] == "POST" and rows[1]["status"] == 201
+    assert [r["reqid"] for r in rows] == [2, 4, 5]
+
+
+def test_parse_response_body():
+    txt = ("## Request https://t.com/app.js\nStatus: 200\n"
+           "### Request Headers\n- accept:*/*\n"
+           "### Response Headers\n- content-type:application/javascript\n"
+           "### Response Body\nvar API_KEY='AKIA123';\nconsole.log(1)\n")
+    body = B.parse_response_body(txt)
+    assert "AKIA123" in body and "console.log(1)" in body
+    assert "content-type" not in body                # only the body section
+    assert B.parse_response_body("no body here") == ""
+
+
 # ── MCP registry ──────────────────────────────────────────────────────────────
 
 def test_mcp_registry_has_pinned_chrome():

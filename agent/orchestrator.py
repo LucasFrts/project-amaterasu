@@ -997,6 +997,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--session", default=None,
                    help="name of a saved AuthContext (targets/<apex>/sessions/<name>.json) "
                         "to hunt authenticated; unset = unauthenticated.")
+    p.add_argument("--crawl", action="store_true",
+                   help="SP2 deep-crawl: drive the browser (egress-proxied, persistent "
+                        "per-apex profile) to harvest the real authenticated endpoints and "
+                        "seed the hunt surface with them. Needs a warmed/logged-in profile.")
     return p
 
 
@@ -1087,6 +1091,10 @@ def main(argv: list[str] | None = None) -> int:
         query_fn = lambda text: rag_query(text, embedder=emb, store=store)
 
     eff_egress = "off" if args.mock else args.egress
+    crawl_seed = None
+    if getattr(args, "crawl", False) and not args.mock:
+        crawl_seed = _crawl_seed_surface(args.apex, in_scope=in_scope, out_scope=out_scope,
+                                         apex_dir=apex_dir_resolved, provider=provider, sess=sess)
     try:
         apex = run(args.apex, in_scope=in_scope, out_scope=out_scope, base=out_base, provider=provider,
                    runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
@@ -1094,7 +1102,7 @@ def main(argv: list[str] | None = None) -> int:
                    fingerprint_workers=args.fingerprint_workers,
                    egress=eff_egress, context_text=context_text,
                    compaction=args.compact_hunt or HUNT_COMPACTION,
-                   session=sess)
+                   seed_surface=crawl_seed, session=sess)
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)
@@ -1209,6 +1217,28 @@ def apply_directive_to_suspected(suspected, vuln_class, hint):
     rest = [s for s in (suspected or []) if s.get("vuln_class") != vuln_class]
     return [{"vuln_class": vuln_class, "confidence": 1.0,
              "source": "directive", "hint": hint}] + rest
+
+
+def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] | None,
+                        apex_dir: Path, provider, sess) -> list[dict] | None:
+    """SP2 --crawl: drive the browser to harvest the authenticated endpoints and
+    convert them into ranked hunt surface items (seed_surface). Fail-open — any
+    browser/crawl error returns None so the hunt still runs on the fingerprint
+    surface. The flow-walk (LLM click) is enabled only when authenticated."""
+    from amaterasu.agent import crawl as crawl_mod
+    from amaterasu.agent.scope_gate import ScopeGate
+    gate = ScopeGate(in_scope, out_scope or [])
+    try:
+        result = crawl_mod.crawl_live(
+            apex, apex=apex, apex_dir=apex_dir, in_patterns=in_scope,
+            in_scope_fn=gate.allows, session=sess, provider=provider, flow=bool(sess))
+    except Exception as exc:
+        print(f"--crawl: browser crawl failed ({exc!r}); hunting the fingerprint surface only")
+        return None
+    seed = crawl_mod.endpoints_to_surface(result.get("endpoints", []), apex)
+    print(f"--crawl: harvested {len(result.get('endpoints', []))} endpoints, "
+          f"{len(seed)} surface items from {apex}")
+    return seed or None
 
 
 def _read_scope(scope) -> list[str]:

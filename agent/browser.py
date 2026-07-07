@@ -178,6 +178,21 @@ def parse_network_list(text: str) -> list[int]:
     return [int(x) for x in re.findall(r"reqid=(\d+)\s", text or "")]
 
 
+_NET_ROW = re.compile(r"reqid=(\d+)\s+(\w+)\s+(\S+)\s+\[(\d+)\]")
+
+
+def parse_network_rows(text: str) -> list[dict]:
+    """Richer parse of `list_network_requests`: one row per line
+    `reqid=N METHOD url [status]` -> {reqid, method, url, status}. Method + status
+    come straight from the list line, so the crawl needs no per-request detail
+    call for basic endpoint harvest."""
+    out: list[dict] = []
+    for m in _NET_ROW.finditer(text or ""):
+        out.append({"reqid": int(m.group(1)), "method": m.group(2),
+                    "url": m.group(3), "status": int(m.group(4))})
+    return out
+
+
 def parse_network_request(text: str) -> dict:
     """`{url, headers}` from a `get_network_request` detail block. The header block
     is `### Request Headers` followed by `- key:value` lines until the next `###`."""
@@ -200,6 +215,23 @@ def parse_network_request(text: str) -> dict:
                 if k and not k.startswith(":"):   # drop HTTP/2 pseudo-headers (:method…)
                     headers[k] = v.strip()
     return {"url": url, "headers": headers}
+
+
+def parse_response_body(text: str) -> str:
+    """The `### Response Body` section of a `get_network_request` detail block —
+    the JS bundle source the 403-leaklens bridge scans. Everything after the
+    `### Response Body` header to the end (or next `###`)."""
+    out: list[str] = []
+    in_block = False
+    for line in (text or "").splitlines():
+        if line.strip().lower().startswith("### response body"):
+            in_block = True
+            continue
+        if in_block:
+            if line.startswith("### "):
+                break
+            out.append(line)
+    return "\n".join(out).strip()
 
 
 # ── live seams (mcp SDK -> chrome-devtools-mcp over stdio) ─────────────────────

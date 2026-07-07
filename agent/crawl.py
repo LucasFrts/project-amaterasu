@@ -9,7 +9,8 @@ import json as _json
 import re
 from urllib.parse import parse_qs, urlparse
 
-from amaterasu.agent.config import (CRAWL_MAX_DEPTH, DS_API_TIMEOUT,
+from amaterasu.agent.config import (CRAWL_MAX_DEPTH, CRAWL_PER_PAGE_REQUESTS,
+                                    CRAWL_TIMEOUT_S, DS_API_TIMEOUT,
                                     FLOW_WALK_MAX_CLICKS)
 
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
@@ -332,13 +333,122 @@ def flow_walk(host, *, driver_fn, provider, in_scope_fn, max_clicks=None, model=
     return harvest_endpoints(records, in_scope_fn)
 
 
-def _default_driver(session=None, apex=None, apex_dir=None, in_patterns=None):
-    """Live browser seam: drive the SP1 authenticated browser and map crawl
-    actions to chrome-devtools-mcp calls. Integration path — not unit-tested."""
-    from amaterasu.agent import browser as B  # noqa: F401 - imported for the live wiring
+# ── live browser drive (mcp SDK -> chrome-devtools-mcp) ───────────────────────
 
-    def driver(action, arg=None):  # pragma: no cover - integration
-        raise NotImplementedError(
-            "live browser-drive is wired against the SP1 browser MCP session; "
-            "unit tests inject driver_fn. See SP2 slice-2/integration.")
+class LiveBrowser:
+    """A persistent chrome-devtools-mcp session on a background event loop, so the
+    SYNC crawl driver can issue many tool calls against ONE browser (navigate,
+    snapshot, click, network reads). Context manager; opens the browser on enter,
+    tears it down on exit. Integration path — not unit-tested."""
+
+    def __init__(self, argv, *, call_timeout=None):  # pragma: no cover - integration
+        self._argv = argv
+        self._timeout = call_timeout or CRAWL_TIMEOUT_S
+        self._loop = None
+        self._thread = None
+        self._session = None
+        self._ready = None
+        self._stop = None
+        self._err = None
+
+    def __enter__(self):  # pragma: no cover - integration
+        import asyncio
+        import threading
+        self._loop = asyncio.new_event_loop()
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        if not self._ready.wait(120) or self._session is None:
+            raise RuntimeError(f"chrome-devtools-mcp did not start: {self._err}")
+        return self
+
+    def _run(self):  # pragma: no cover - integration
+        import asyncio
+        asyncio.set_event_loop(self._loop)
+        try:
+            self._loop.run_until_complete(self._serve())
+        except Exception as exc:
+            self._err = repr(exc)
+            self._ready.set()
+
+    async def _serve(self):  # pragma: no cover - integration
+        import asyncio
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        params = StdioServerParameters(command=self._argv[0], args=self._argv[1:], env=None)
+        self._stop = asyncio.Event()
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                self._session = session
+                self._ready.set()
+                await self._stop.wait()
+
+    def call(self, name, args):  # pragma: no cover - integration
+        import asyncio
+        fut = asyncio.run_coroutine_threadsafe(self._session.call_tool(name, args), self._loop)
+        res = fut.result(timeout=self._timeout)
+        return "\n".join(getattr(c, "text", "") for c in (res.content or []))
+
+    def __exit__(self, *exc):  # pragma: no cover - integration
+        try:
+            if self._stop is not None:
+                self._loop.call_soon_threadsafe(self._stop.set)
+            if self._thread is not None:
+                self._thread.join(timeout=15)
+        finally:
+            try:
+                self._loop.close()
+            except Exception:
+                pass
+        return False
+
+
+def live_driver(live, in_scope_fn):
+    """Map crawl driver actions to chrome-devtools-mcp tool calls on a LiveBrowser.
+    `live` needs a `.call(tool, args) -> text` method (LiveBrowser or a fake)."""
+    from amaterasu.agent import browser as B
+
+    def driver(action, arg=None):
+        if action == "navigate":
+            live.call("navigate_page", {"url": arg})
+            return None
+        if action == "records":
+            txt = live.call("list_network_requests", {"pageSize": CRAWL_PER_PAGE_REQUESTS})
+            return [{"method": r["method"], "url": r["url"], "status": r["status"],
+                     "resource": ""} for r in B.parse_network_rows(txt)]
+        if action == "routes":
+            snap = live.call("take_snapshot", {})
+            return [c["url"] for c in parse_snapshot_controls(snap)
+                    if c["role"] == "link" and c.get("url") and in_scope_fn(c["url"])]
+        if action == "snapshot":
+            return live.call("take_snapshot", {})
+        if action == "click":
+            live.call("click", {"uid": arg})
+            return None
+        return None
+
     return driver
+
+
+def crawl_live(host, *, apex, apex_dir, in_patterns, in_scope_fn, session=None,
+               provider=None, flow=False, max_depth=None):  # pragma: no cover - integration
+    """End-to-end live crawl of one host: launch the SP1 browser (egress-proxied,
+    persistent per-apex profile => authenticated if the operator logged in via
+    assisted capture), deterministically crawl + harvest, then optionally run the
+    bounded LLM flow-walk. Returns {host, endpoints, routes}. Auth rides the
+    persistent profile (chrome-devtools-mcp has no per-request cookie tool)."""
+    from amaterasu.agent import browser as B
+    argv = B.launch_argv(apex, apex_dir, in_patterns, headless=True)
+    with LiveBrowser(argv) as live:
+        driver = live_driver(live, in_scope_fn)
+        result = crawl_host(host, in_scope_fn=in_scope_fn, driver_fn=driver,
+                            max_depth=max_depth, session=session)
+        if flow and provider is not None:
+            seen = {endpoint_key(e) for e in result["endpoints"]}
+            for e in flow_walk(host, driver_fn=driver, provider=provider,
+                               in_scope_fn=in_scope_fn):
+                if endpoint_key(e) not in seen:
+                    seen.add(endpoint_key(e))
+                    result["endpoints"].append(e)
+        return result

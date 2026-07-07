@@ -81,3 +81,28 @@ def test_crawl_host_drives_and_harvests():
     assert "/api/me" in paths and "/static/app.js" in paths
     assert "https://app.t.com/account" in out["routes"]
     assert ("navigate", "https://app.t.com/account") in calls   # followed the in-scope route
+
+
+def test_live_driver_maps_actions_to_mcp_calls():
+    class FakeLive:
+        def __init__(self):
+            self.calls = []
+
+        def call(self, name, args):
+            self.calls.append((name, args))
+            if name == "list_network_requests":
+                return "reqid=2 GET https://app.t.com/api/me [200]\n"
+            if name == "take_snapshot":
+                return ('uid=1_3 link "Account" url="https://app.t.com/account"\n'
+                        'uid=1_9 link "X" url="https://evil.io/x"\n')
+            return ""
+
+    live = FakeLive()
+    d = C.live_driver(live, _in_scope)
+    assert d("navigate", "https://app.t.com/") is None
+    recs = d("records", None)
+    assert recs[0]["url"] == "https://app.t.com/api/me" and recs[0]["method"] == "GET"
+    assert d("routes", None) == ["https://app.t.com/account"]   # out-of-scope link dropped
+    d("click", "1_3")
+    assert ("navigate_page", {"url": "https://app.t.com/"}) in live.calls
+    assert ("click", {"uid": "1_3"}) in live.calls
