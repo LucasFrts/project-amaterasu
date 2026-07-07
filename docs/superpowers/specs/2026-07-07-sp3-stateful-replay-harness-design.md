@@ -29,9 +29,12 @@ exposed two ways:
 2. **A deterministic sweep hung on the dual-context crawl** (coverage — everything
    the navigation surfaced gets replayed + diffed, fail-open).
 
-It is **not** a standalone "replay phase" firing in a vacuum. The sweep exists only
-behind the navigation flow (dual-context crawl) that feeds it — that is the bar for
-belonging in the pipeline. The same engine backs both entry points.
+The two entry points are unified by a new **`auth_hunt` pipeline phase** (§4.8): the
+deterministic sweep is a *step inside* that phase (its first act is navigation — the
+dual-context crawl), and the tool is what the phase's hunt loop drives. So the
+replay never fires in a vacuum — it lives inside a phase that owns the navigation
+flow + accounts + tests. That is the bar for belonging in the pipeline (a
+navigation-encompassing flow, not a bare test-runner). The same engine backs both.
 
 Confirmation path (per the brainstorm): the deterministic diff **flags and ranks**
 candidates; the **LLM hunt agent decides** and drives follow-up; the existing 7-Q
@@ -184,19 +187,17 @@ documents the trigger (agent drove a page, holds a concrete object-scoped reques
 wants to test cross-access or a race). This is where the agent's page-driving
 autonomy is preserved — it tests in-context, at the moment of judgment.
 
-**Sweep (deterministic coverage).** After the dual-context `crawl_live`,
-`replay.sweep(apex, *, provider, scope_gate, send_fn)`:
+**Sweep (deterministic coverage).** `replay.sweep(apex, *, provider, scope_gate, send_fn)`:
 
 1. loads `instances.jsonl` for each context,
 2. builds the replay matrix (own / cross / unauth per instance),
 3. runs `diff.py`,
-4. emits `replay_case` candidates → `cases_to_surface` → `run(seed_surface=...)`.
+4. emits `replay_case` candidates → `cases_to_surface` → worklist.
 
 **Fail-open**: any capture/replay/diff error yields no candidate, never raises — the
-rest of the run proceeds. The sweep rides the existing `--crawl` flow (a
-`_replay_seed_surface` mirror of SP2's `_crawl_seed_surface`); an explicit
-`--replay off` disables it. It is **not** a standalone phase; it runs only because
-the dual-context crawl produced captures.
+rest of the run proceeds. The sweep is **step 4 of the `auth_hunt` phase** (§4.8) —
+it runs only after that phase's dual-context crawl produced captures, never
+standalone.
 
 ### 4.7 Confirmation path
 
@@ -205,6 +206,65 @@ Flagged candidates (strong + weak) enter the worklist. The **LLM hunt agent**
 follow-up. A promoted candidate then passes the existing **7-Question validator**,
 which **re-runs the replay** (re-testing the flaky signal) before the finding is
 confirmed. Out-of-scope or non-reproducing candidates are killed there.
+
+### 4.8 Pipeline integration — the `auth_hunt` phase
+
+SP3's engine and SP1/SP2's navigation are wired into a new **authenticated hunt
+phase** that runs *after* the existing (unauth / host-level) `hunt` phase:
+
+```
+recon → fingerprint → triage → hunt (unauth)  →  auth_hunt  → validate → report
+                                     │                ▲
+                                     └── feedback edge ┘
+                                     (an unauth item that 401s / needs a session
+                                      is re-tagged authed and picked up by auth_hunt)
+```
+
+`auth_hunt` is a real phase because it **owns a navigation-encompassing flow +
+accounts + tests** — not a bare replay step. Its steps:
+
+1. **Precondition + liveness.** Requires ≥1 `AuthContext` (SP1 cred store +
+   assisted capture). **None → the phase is a logged no-op** (never silently
+   missing). Each context is checked with SP1 `session doctor`
+   (`session_probe` / `_looks_logged_out`); dead ones are skipped/flagged for
+   re-capture. **≥2 live contexts** unlock cross-account IDOR / cross-burst /
+   sequence; **1 context** still runs authenticated surface + the unauth-diff BAC
+   case.
+2. **Dual-context crawl.** `crawl_live` (SP2) once per live context, each with its
+   own persistent `--userDataDir` profile → endpoints + concrete instances (§4.2).
+3. **Seed authenticated surface.** `endpoints_to_surface` (SP2) + object-scoped
+   instances → worklist, impact-ranked.
+4. **Replay sweep.** The §4.6 sweep — matrix + `diff.py` → `replay_case`
+   candidates → worklist.
+5. **Authenticated hunt loop.** The LLM hunt agent works the *authenticated*
+   worklist with the full tool ensemble available in one context:
+   **chrome-devtools-mcp** (navigate / click / snapshot — SP2) + **`replay` /
+   `replay_race`** (SP3) + burp + rag. This is where "the tool speaks to the
+   navigation tools": the agent can navigate to establish state → capture a fresh
+   instance → replay it cross-account, a full chain in one turn. `AuthContext` is
+   injected into every outbound request (SP1 `_build_runner_fn` / `-H`).
+6. **Validate + report.** `replay_case` and authenticated candidates pass the 7-Q
+   validator, which **re-runs the replay** to kill flakes, then report.
+
+**Shared worklist, tagged (not forked).** One blackboard `surface`. Each item
+carries `auth_level: "unauth" | "authed"` and `source: "fingerprint" | "crawl" |
+"replay"`. The `hunt` phase works `unauth` items; `auth_hunt` works `authed` items.
+Ranking, resume (`state.json`), and telemetry stay unified. The **feedback edge**:
+a `hunt`-phase item that comes back needing a session (401/redirect-to-login) is
+re-tagged `authed`, so `auth_hunt` picks it up — the phases chain, not merely
+sequence.
+
+**Separate authenticated budget.** `auth_hunt` computes its **own** hunt budget,
+independent of the unauth `hunt` budget, from the live-context / authed-host count
+(`compute_auth_hunt_budget`, floors ≥1 per live context, same floor discipline as
+`compute_hunt_budget`). This isolates high-impact authenticated testing from unauth
+churn — the unauth hunt cannot starve it, and vice-versa. Impact-first ranking still
+applies *within* the authenticated worklist.
+
+**Phase selection.** `auth_hunt` is in the **default phase list** (after `hunt`),
+but precondition-gated: inert + logged when no accounts exist, so it is never
+forgotten yet never fires without creds. Skippable/selectable via `--phases` like
+any phase.
 
 ## 5. Safety (three deterministic layers, extended to replay)
 
@@ -231,6 +291,7 @@ confirmed. Out-of-scope or non-reproducing candidates are killed there.
 | `MAX_REPLAY_INSTANCES` | 40 | per-host cap on captured instances |
 | `SEQUENCE_MAX_STEPS` | 6 | max steps in an ordered chain |
 | `REPLAY_EXPECTED_MAX_SUCCESS` | 1 | successes above this in a burst = race signal |
+| `AUTH_HUNT_PER_CONTEXT` | 3 | auth-hunt budget floor per live AuthContext (feeds `compute_auth_hunt_budget`) |
 
 (Constants, not env — same policy as `CRAWL_*`.)
 
@@ -248,10 +309,13 @@ against a real egress-proxied target (SP2 style).
    end-to-end over injected seams.
 3. **Race primitives** — `burst`, `cross_burst`, `sequence` (injectable executor;
    LLM-proposed chain reusing flow-walk).
-4. **Entry points + wiring** — MCP `replay`/`replay_race` hands + `idor-replay`
-   skill (autonomy path); `replay.sweep` + `cases_to_surface` +
-   `_replay_seed_surface` on the `--crawl`/`--replay` flow (coverage path);
-   validator replay re-run for `replay_case`.
+4. **`auth_hunt` phase + entry points** — the new authenticated hunt phase (§4.8):
+   precondition/liveness gate, dual-context crawl, seed authed surface,
+   `replay.sweep` + `cases_to_surface`, authenticated hunt loop with the tool
+   ensemble. Includes: MCP `replay`/`replay_race` hands + `idor-replay` skill
+   (autonomy path); shared tagged worklist (`auth_level` / `source`) + the
+   unauth→authed feedback edge; `compute_auth_hunt_budget` (separate budget);
+   default-but-gated phase selection; validator replay re-run for `replay_case`.
 
 ## 8. Testing
 
@@ -273,9 +337,14 @@ against a real egress-proxied target (SP2 style).
 - **Replay engine**: new deterministic module, not the arsenal CLI or Burp.
 - **Confirmation**: deterministic diff flags → LLM hunt agent decides → validator
   re-runs.
-- **Phase vs tool**: shared engine, **two entry points** (mid-hunt tool + crawl-
-  attached sweep). No bare phase.
+- **Phase vs tool**: shared engine, **two entry points** unified by the
+  `auth_hunt` phase (§4.8) — the sweep is a phase step, the tool is used in the
+  phase's hunt loop. No bare phase.
 - **Race primitives**: all three (burst, cross-burst, sequence) in first SP3.
+- **`auth_hunt` in phase list**: **default, precondition-gated** (inert+logged
+  without accounts) — not opt-in-only.
+- **Budget**: `auth_hunt` gets a **separate** budget (`compute_auth_hunt_budget`,
+  floor per live context), isolated from the unauth hunt budget.
 
 ## 10. Dependencies / risks
 
