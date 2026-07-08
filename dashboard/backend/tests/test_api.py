@@ -155,3 +155,31 @@ def test_post_directive_404_missing_apex(tmp_path):
     client = TestClient(app)
     r = client.post("/api/targets/nope/directives", json={"seed_host": "a.x"})
     assert r.status_code == 404
+
+
+def test_get_consults_returns_pairs(tmp_path):
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir()
+    (apex_dir / "state.json").write_text(json.dumps({"name": "t.com", "subdomains": []}))
+    (apex_dir / "consults.jsonl").write_text("\n".join(json.dumps(l) for l in [
+        {"consult_id": "t.com-0", "ts": "2026-07-07T00:00:00Z", "host": "t.com",
+         "deepseek": {"advice": {"assessment": "ds"}}, "fable": {"status": "pending"}},
+        {"consult_id": "t.com-0", "kind": "fable_update",
+         "fable": {"advice": {"assessment": "fb"}, "status": "ok"}},
+    ]) + "\n")
+    client = TestClient(_build_app(tmp_path))
+    res = client.get("/api/targets/t.com/consults")
+    assert res.status_code == 200
+    data = res.json()
+    assert len(data) == 1
+    assert data[0]["fable"]["advice"]["assessment"] == "fb"
+
+
+def test_get_consults_empty_when_absent(tmp_path):
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir()
+    (apex_dir / "state.json").write_text(json.dumps({"name": "t.com", "subdomains": []}))
+    client = TestClient(_build_app(tmp_path))
+    res = client.get("/api/targets/t.com/consults")
+    assert res.status_code == 200
+    assert res.json() == []

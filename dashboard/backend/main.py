@@ -43,6 +43,10 @@ def create_app(targets_dir: Path = TARGETS_DIR) -> FastAPI:
             raise HTTPException(status_code=404, detail="apex not found")
         return g
 
+    @app.get("/api/targets/{apex}/consults")
+    def get_consults(apex: str):
+        return reader.parse_consults(targets_dir, apex)
+
     @app.get("/api/targets/{apex}/evidence/{ref:path}", response_class=PlainTextResponse)
     def get_evidence(apex: str, ref: str):
         """Serve a tool_run evidence file (e.g. evidence/tool_5.txt) so the Logs
