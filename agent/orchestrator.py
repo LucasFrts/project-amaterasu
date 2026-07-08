@@ -11,18 +11,23 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from amaterasu.agent import analyst as analyst_mod
+from amaterasu.agent import auth_hunt as auth_hunt_mod
 from amaterasu.agent import consult as consult_mod
 from amaterasu.agent.consult_shadow import thoughts_to_text as _thoughts_to_text
+from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent import cve_analyst as cve_analyst_mod
 from amaterasu.agent import cve_match as cve_match_mod
 from amaterasu.agent import tool_playbook as tool_playbook_mod
 from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
+from amaterasu.agent import replay as replay_mod
+from amaterasu.agent import session as session_mod
 from amaterasu.agent import triage as triage_mod
 from amaterasu.agent import evidence as evidence_mod
 from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent.blackboard import Apex
-from amaterasu.agent.config import (compute_hunt_budget, IMPACT_CLASSES, MAX_HUNTS,
+from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budget,
+                                     IMPACT_CLASSES, MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, PHASES, PROOF_REQUIRED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
@@ -900,6 +905,69 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 break
         sd.save()
 
+    # auth_hunt (SP3 §4.8): authenticated, multi-account testing. Precondition-gated —
+    # a logged no-op when no live AuthContext exists (never silently missing). Its own
+    # budget (compute_auth_hunt_budget) isolates it from unauth churn.
+    if "auth_hunt" in phases:
+        _set_phase("auth_hunt")
+        ctx_names = session_mod.list_sessions(apex.dir)
+        live_ctxs = _auth_live_contexts(apex.dir, ctx_names) if ctx_names else []
+        if not live_ctxs:
+            print("orchestrator: auth_hunt — no live AuthContext (register + assisted-"
+                  "capture users via the dashboard); phase is a no-op.")
+            elog.emit("auth_hunt_skipped", phase="auth_hunt",
+                      detail={"registered": len(ctx_names), "live": 0})
+        else:
+            send_fn = replay_mod.build_send_fn()
+            capture_factory = crawl_mod.live_capture_factory(
+                apex_host, apex.dir, in_scope, gate.allows)
+
+            def _capture_fn(host, *, contexts):
+                crawl_mod.capture_contexts(
+                    host, apex_dir=apex.dir, in_scope_fn=gate.allows,
+                    contexts=contexts, driver_factory=capture_factory)
+                # capture_contexts persists instances; re-read endpoints per context
+                # for the surface seed (offloaded, cheap).
+                return {c: {"endpoints": crawl_mod.instances_to_endpoints(
+                    crawl_mod.load_instances(apex.dir, c))} for c in contexts}
+
+            auth_budget = compute_auth_hunt_budget(max_hunts, len(live_ctxs))
+            a_hunts = 0
+            for sub in apex.state["subdomains"]:
+                if sub.get("variant_of") or a_hunts >= auth_budget:
+                    continue
+                sd = apex.subdomain(sub["host"])
+                elog.note_position(host=sub["host"])
+                auth_hunt_mod.retag_needs_session(sd)          # feedback edge
+                try:
+                    authed = auth_hunt_mod.build_authed_surface(
+                        sub["host"], apex_dir=apex.dir, scope_gate=gate,
+                        send_fn=send_fn, live_ctxs=live_ctxs,
+                        capture_fn=_capture_fn, sweep_fn=replay_mod.sweep)
+                except Exception as exc:  # fail-open: assembly never sinks the phase
+                    print(f"auth_hunt {sub['host']}: assembly failed ({exc!r}); skipped")
+                    authed = []
+                sd.add_surface(authed)
+                worklist = [it for it in sd.state.get("surface", [])
+                            if it.get("auth_level") == "authed"
+                            and not sd.is_tested(_authed_key(it))]
+                for item in worklist:
+                    if a_hunts >= auth_budget:
+                        break
+                    a_hunts += 1
+                    hres = run_agent(
+                        "auth_hunt", _auth_hunt_body(item, live_ctxs), in_scope,
+                        provider=provider, model=pick("hunt", case=item.get("case")),
+                        vuln_class=item.get("vuln_class"), tools_on=True)
+                    sd.mark_tested(_authed_key(item))
+                    _record_auth_candidates(sd, sub["host"], item, hres, gate, elog)
+                sd.save()
+            if hasattr(capture_factory, "close_all"):
+                capture_factory.close_all()
+            elog.emit("auth_hunt_done", phase="auth_hunt",
+                      detail={"live_contexts": live_ctxs, "hunts": a_hunts,
+                              "budget": auth_budget})
+
     apex.rollup()
     elog.note_position(host=None)   # per-host work done — report llm_calls are global
     if "report" in phases:
@@ -1261,6 +1329,50 @@ def apply_directive_to_suspected(suspected, vuln_class, hint):
     rest = [s for s in (suspected or []) if s.get("vuln_class") != vuln_class]
     return [{"vuln_class": vuln_class, "confidence": 1.0,
              "source": "directive", "hint": hint}] + rest
+
+
+def _auth_live_contexts(apex_dir, ctx_names):  # pragma: no cover - thin live wrapper
+    """Live AuthContext names via SP1 session doctor over a curl runner."""
+    runner = session_mod._default_runner()
+    return auth_hunt_mod.live_auth_contexts(
+        apex_dir, ctx_names, probe_fn=lambda ctx: session_mod.session_probe(ctx, runner))
+
+
+def _auth_hunt_body(item, live_ctxs) -> str:
+    """The authed hunt prompt: the object-scoped lead + the identities available."""
+    return (f"AUTHENTICATED lead on {item.get('host','')}: {item.get('vuln_class','')} "
+            f"at {item.get('url','')} (param {item.get('param','')!r}, "
+            f"case {item.get('case','')}). Logged-in identities: {live_ctxs}. Use the "
+            f"replay / replay_race MCP tools (and chrome-devtools navigation) to test "
+            f"cross-account access and, where state-changing, a race. Report what you "
+            f"OBSERVED as JSON candidates; a single replay is a lead, not a confirmation.")
+
+
+def _authed_key(item) -> str:
+    return "|".join([item.get("url", ""), item.get("param", ""),
+                     item.get("vuln_class", ""), "authed"])
+
+
+def _record_auth_candidates(sd, host, item, hres, gate, elog):
+    """Gate the authed agent's JSON candidates through the evidence gate and persist
+    survivors — same discipline as the unauth hunt loop (evidence.gate -> add_candidate)."""
+    data = hres.get("data")
+    cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+    for cand in cands:
+        if not isinstance(cand, dict):
+            continue
+        vc = str(cand.get("vuln_class", "")).lower()
+        pc = _proof_check if vc in PROOF_REQUIRED else None
+        g = evidence_mod.gate(cand, gate.allows, proof_check=pc)
+        elog.emit("evidence", host=host, phase="auth_hunt",
+                  detail={"verdict": g["verdict"], "source": g["evidence_source"],
+                          "reason": g["reason"], "vuln_class": cand.get("vuln_class"),
+                          "auth_level": "authed"})
+        if g["verdict"] == "hypothesis":
+            sd.add_hypothesis(cand, g)
+            continue
+        cand["evidence_source"] = g["evidence_source"]
+        sd.add_candidate(cand)
 
 
 def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] | None,

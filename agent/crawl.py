@@ -193,6 +193,28 @@ def load_instances(apex_dir, context: str) -> list[dict]:
     return out
 
 
+_EP_KEY_RE = re.compile(r'^(\S+) (\S+) \((.*)\)$')
+
+
+def instances_to_endpoints(instances: list[dict]) -> list[dict]:
+    """Recover Endpoint dicts ({method, path, url, params}) from persisted replay
+    instances — the inverse of to_instance's endpoint_key encoding
+    ('METHOD /norm/path (p1,p2)'). Deterministic + offline: lets the auth_hunt
+    phase re-seed the authed surface from what capture_contexts already
+    persisted, without re-touching the network. Malformed/missing keys are
+    skipped (fail-open, never crashes the surface seed)."""
+    out: list[dict] = []
+    for inst in instances or []:
+        m = _EP_KEY_RE.match(str(inst.get("endpoint_key", "")))
+        if not m:
+            continue
+        method, path, params_s = m.groups()
+        params = [p for p in params_s.split(",") if p]
+        out.append({"method": method, "path": path,
+                    "url": inst.get("url", ""), "params": params})
+    return out
+
+
 def to_endpoint(rec: dict) -> dict | None:
     url = str(rec.get("url", "") or "")
     if not url:

@@ -104,6 +104,40 @@ def test_load_instances_absent_returns_empty(tmp_path):
     assert crawl.load_instances(tmp_path, "nobody") == []
 
 
+def test_instances_to_endpoints_inverts_endpoint_key():
+    instances = [{
+        "method": "GET", "url": "https://x.test/api/orders/8412",
+        "endpoint_key": "GET /api/orders/:id (id)", "captured_as": "userA",
+    }]
+    eps = crawl.instances_to_endpoints(instances)
+    assert eps == [{"method": "GET", "path": "/api/orders/:id",
+                    "url": "https://x.test/api/orders/8412", "params": ["id"]}]
+
+
+def test_instances_to_endpoints_no_params_and_skips_malformed():
+    instances = [
+        {"method": "GET", "url": "https://x.test/about",
+         "endpoint_key": "GET /about ()"},
+        {"method": "GET", "url": "https://x.test/bad", "endpoint_key": ""},
+        {"method": "GET", "url": "https://x.test/missing"},
+    ]
+    eps = crawl.instances_to_endpoints(instances)
+    assert eps == [{"method": "GET", "path": "/about",
+                    "url": "https://x.test/about", "params": []}]
+
+
+def test_instances_to_endpoints_roundtrips_through_capture(tmp_path):
+    # end-to-end: to_instance -> persist -> load -> instances_to_endpoints
+    # recovers the shape endpoints_to_surface expects.
+    rec = {"url": "https://x.test/api/orders/8412", "method": "GET", "status": 200}
+    inst = crawl.to_instance(rec, captured_as="userA")
+    crawl.persist_instances(tmp_path, "userA", [inst])
+    loaded = crawl.load_instances(tmp_path, "userA")
+    eps = crawl.instances_to_endpoints(loaded)
+    assert eps == [{"method": "GET", "path": "/api/orders/:id",
+                    "url": "https://x.test/api/orders/8412", "params": []}]
+
+
 def _fake_driver(records, routes=None):
     routes = routes or []
     served = {"routes": routes}

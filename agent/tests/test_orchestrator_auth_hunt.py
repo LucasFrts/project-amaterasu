@@ -1,0 +1,49 @@
+from amaterasu.agent import orchestrator as O
+from amaterasu.agent import auth_hunt as AH
+from amaterasu.agent.provider import FakeProvider
+
+
+def _bootstrap_apex(tmp_path, host="h.test"):
+    """A minimal Apex with one fingerprinted host, ready for the auth_hunt phase."""
+    base = tmp_path / "targets"
+    apex = O.Apex(base / host)
+    apex.add_subdomain(host, live=True, tech=["nginx"], tier="core")
+    sd = apex.subdomain(host)
+    sd.set_fingerprint({"server": {"cve": []}, "js": {"endpoints": []}, "client": {}})
+    apex.save()
+    return base, host
+
+
+def test_auth_hunt_noop_without_live_contexts(tmp_path, monkeypatch, capsys):
+    base, host = _bootstrap_apex(tmp_path)
+    monkeypatch.setattr(AH.session_mod, "list_sessions", lambda apex_dir: [])
+    prov = FakeProvider()
+    O.run(host, in_scope=[host], base=base, provider=prov,
+          runner_fn=lambda *a, **k: {"exit_code": 0, "raw": ""},
+          query_fn=lambda *a, **k: [], phases=["auth_hunt"])
+    # inert: no authed agent dispatched
+    assert not any("# ROLE: auth_hunt" in c for c in prov.calls)
+    assert "auth_hunt" in capsys.readouterr().out
+
+
+def test_auth_hunt_seeds_authed_surface_and_dispatches(tmp_path, monkeypatch):
+    base, host = _bootstrap_apex(tmp_path)
+    monkeypatch.setattr(AH.session_mod, "list_sessions", lambda apex_dir: ["userA", "userB"])
+    monkeypatch.setattr(O, "_auth_live_contexts",
+                        lambda apex_dir, names: ["userA", "userB"])
+    # avoid any real egress/network attempt from build_send_fn's leak verification
+    monkeypatch.setattr(O.replay_mod, "build_send_fn", lambda *a, **k: (lambda *a2, **k2: {}))
+    monkeypatch.setattr(O.auth_hunt_mod, "build_authed_surface",
+                        lambda host, **k: [{"url": f"https://{host}/api/orders/8",
+                                            "host": host, "param": "8",
+                                            "vuln_class": "idor", "case": "replay_case",
+                                            "source": "replay", "auth_level": "authed",
+                                            "impact_tier": 1, "rank_boost": 3}])
+    prov = FakeProvider(['```json\n{"vuln_class":"idor","response":"","proof_note":""}\n```'])
+    O.run(host, in_scope=[host], base=base, provider=prov,
+          runner_fn=lambda *a, **k: {"exit_code": 0, "raw": ""},
+          query_fn=lambda *a, **k: [], phases=["auth_hunt"])
+    assert any("# ROLE: auth_hunt" in c for c in prov.calls)
+    sd = O.Apex(base / host).subdomain(host)
+    assert any(it.get("auth_level") == "authed"
+               for it in sd.state.get("surface", []))
