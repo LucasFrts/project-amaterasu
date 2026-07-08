@@ -73,3 +73,31 @@ def test_cross_burst_alternates_two_identities():
     # even idx -> A, odd idx -> B (guards the closure late-binding bug too)
     assert seen == ["sid=A", "sid=B", "sid=A", "sid=B"]
     assert v["mode"] == "cross-burst" and v["successes"] == 4 and v["signal"] is True
+
+
+def test_sequence_flags_anomaly_when_expected_deny_succeeds():
+    steps = [{"instance": GET_INST, "identity": CTX_A},
+             {"instance": GET_INST, "identity": CTX_A, "expect_deny": True}]
+    v = replay.sequence(steps, scope_gate=ScopeGate(["x.test"]), send_fn=_always(200))
+    assert v["mode"] == "sequence" and v["signal"] is True
+    assert v["steps"][1]["anomaly"] is True and v["confidence"] == "strong"
+
+
+def test_sequence_no_anomaly_when_expected_deny_is_denied():
+    steps = [{"instance": GET_INST, "identity": CTX_A, "expect_deny": True}]
+    v = replay.sequence(steps, scope_gate=ScopeGate(["x.test"]), send_fn=_always(403))
+    assert v["signal"] is False and v["steps"][0]["anomaly"] is False
+
+
+def test_sequence_respects_max_steps():
+    steps = [{"instance": GET_INST, "identity": CTX_A} for _ in range(10)]
+    v = replay.sequence(steps, scope_gate=ScopeGate(["x.test"]), send_fn=_always(200),
+                        max_steps=3)
+    assert len(v["steps"]) == 3
+
+
+def test_sequence_destructive_step_refused_is_not_anomaly():
+    steps = [{"instance": POST_INST, "identity": CTX_A, "expect_deny": True}]
+    v = replay.sequence(steps, scope_gate=ScopeGate(["x.test"]), send_fn=_always(200))
+    assert v["steps"][0]["refused"] == "destructive-needs-confirm"
+    assert v["steps"][0]["anomaly"] is False and v["signal"] is False

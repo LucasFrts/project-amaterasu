@@ -143,3 +143,26 @@ def cross_burst(instance, *, owner_identity, other_identity, scope_gate, send_fn
     return _race_verdict("cross-burst", n=n, successes=successes,
                          expected_max=expected_max, signal=successes > expected_max,
                          results=results)
+
+
+def sequence(steps: list, *, scope_gate, send_fn, confirm=False,
+             max_steps=None) -> dict:
+    """Replay an ordered chain to exploit a state transition (business logic).
+    Each step is {instance, identity, expect_deny}. Executed in order, bounded by
+    max_steps. A step marked expect_deny that returns 2xx is an anomaly — a gate
+    that should have blocked it didn't. The chain is LLM-proposed (flow-walk, slice
+    4); the engine executes it deterministically."""
+    max_steps = SEQUENCE_MAX_STEPS if max_steps is None else max_steps
+    out: list = []
+    for step in (steps or [])[:max_steps]:
+        resp = replay(step["instance"], identity=step.get("identity"),
+                      scope_gate=scope_gate, send_fn=send_fn, confirm=confirm) or {}
+        expect_deny = bool(step.get("expect_deny"))
+        anomaly = expect_deny and _is_success(resp)
+        out.append({"status": resp.get("status"), "refused": resp.get("refused"),
+                    "expect_deny": expect_deny, "anomaly": anomaly})
+    signal = any(s["anomaly"] for s in out)
+    return {"vuln_class": "race", "mode": "sequence", "steps": out, "signal": signal,
+            "confidence": "strong" if signal else "none",
+            "why": ("a step expected to be denied returned success "
+                    "(state-transition flaw)" if signal else "no sequence anomaly")}
