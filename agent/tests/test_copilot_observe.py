@@ -52,6 +52,21 @@ def test_observe_harvests_authcontext_only_from_in_scope():
     assert out["authcontext_saved"] == "copilot"
 
 
+def test_observe_redacts_query_string_secret_from_surface_url():
+    secret = "a" * 48                                       # 48 chars -> _looks_secret True
+    rows = [{"reqid": 9, "method": "GET",
+             "url": f"https://h.test/reset?access_token={secret}", "status": 200}]
+    details = {9: {"url": f"https://h.test/reset?access_token={secret}", "headers": {}}}
+    out = copilot.observe_once(
+        _FakeBackend(rows, details), in_scope_fn=_in_scope, origin_apex="h.test",
+        apex_dir="/t/apex", save_fn=lambda apex_dir, ctx: None)
+    assert len(out["surface"]) == 1
+    url = out["surface"][0]["url"]
+    assert secret not in url                                # token redacted, not leaked
+    assert out["surface"][0]["in_scope"] is True             # endpoint still tracked
+    assert "/reset" in url
+
+
 def test_observe_no_save_when_no_session():
     rows = [{"reqid": 5, "method": "GET", "url": "https://h.test/pub", "status": 200}]
     details = {5: {"url": "https://h.test/pub", "headers": {}}}   # no cookie/auth

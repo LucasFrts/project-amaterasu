@@ -32,6 +32,7 @@ def observe_once(backend, *, in_scope_fn, origin_apex, apex_dir,
             continue
         seen.add(key)
         ep["in_scope"] = bool(in_scope_fn(ep["url"]))
+        ep["url"] = crawl_mod._redact_query_creds(ep["url"])
         surface.append(ep)
         if ep["in_scope"]:
             try:
