@@ -47,3 +47,27 @@ def test_auth_hunt_seeds_authed_surface_and_dispatches(tmp_path, monkeypatch):
     sd = O.Apex(base / host).subdomain(host)
     assert any(it.get("auth_level") == "authed"
                for it in sd.state.get("surface", []))
+
+
+def test_unauth_hunt_skips_authed_surface_on_resume(tmp_path, monkeypatch):
+    """Regression: a resumed run must not re-hunt auth_hunt-persisted surface items
+    with the unauth persona. Simulates state.json left over from a prior
+    auth_hunt phase: surface already contains an authed-tagged replay lead and
+    NO matching unauth item. The unauth hunt loop (phases=["hunt"]) must not
+    dispatch a hunt-role agent against it."""
+    base, host = _bootstrap_apex(tmp_path)
+    sd = O.Apex(base / host).subdomain(host)
+    sd.add_surface([{"url": f"https://{host}/api/orders/8", "host": host,
+                      "param": "8", "vuln_class": "idor", "case": "replay_case",
+                      "source": "replay", "auth_level": "authed",
+                      "impact_tier": 1, "rank_boost": 3}])
+    # Only the generic root hunt (fingerprint present, no seeded/suspected leads
+    # once the authed item is filtered out) should ever be dispatched.
+    prov = FakeProvider(['{"status":"killed","kill_reason":"no signal"}'])
+    O.run(host, in_scope=[host], base=base, provider=prov,
+          runner_fn=lambda *a, **k: {"exit_code": 0, "raw": ""},
+          query_fn=lambda *a, **k: [], phases=["hunt"])
+    hunt_calls = [c for c in prov.calls if "# ROLE: hunt" in c]
+    assert not any("orders/8" in c or "idor" in c for c in hunt_calls), (
+        "unauth hunt loop dispatched a hunt-role agent against an authed "
+        "surface item — it must be reserved for auth_hunt")

@@ -644,7 +644,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         if seed_surface:
             sd.add_surface([s for s in seed_surface
                             if (s.get("host") or _url_host(s["url"])) == sub["host"]])
-        seeded = sd.state.get("surface", [])
+        seeded = [s for s in sd.state.get("surface", [])
+                  if s.get("auth_level", "unauth") != "authed"]
         if not seeded and not sd.state.get("fingerprint"):
             continue   # internal-tier host deferred this run (no seed, no fingerprint -> no hunt)
         suspected = [s for s in sd.state.get("suspected", [])
