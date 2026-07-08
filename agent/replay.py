@@ -247,3 +247,19 @@ def sweep(apex_dir, *, owner_ctx: str, other_ctx: str, scope_gate, send_fn,
         except Exception as exc:  # fail-open: one bad instance never sinks the sweep
             print(f"sweep: instance {inst.get('url','?')} failed ({exc!r}); skipped")
     return cases
+
+
+def cases_to_surface(cases: list, host: str) -> list[dict]:
+    """Map replay_case candidates to blackboard surface items (SP3 §4.6). auth_level
+    'authed' + source 'replay' tag them so auth_hunt works them; strong -> top boost."""
+    out: list[dict] = []
+    for c in cases or []:
+        strong = c.get("confidence") == "strong"
+        out.append({"url": c.get("url", ""), "host": host,
+                    "param": c.get("ref", "") or "",
+                    "vuln_class": c.get("vuln_class", "idor"),
+                    "method": c.get("method", "GET"), "case": "replay_case",
+                    "source": "replay", "auth_level": "authed",
+                    "confidence": c.get("confidence", "weak"), "impact_tier": 1,
+                    "rank_boost": 3 if strong else 1, "why": c.get("why", "")})
+    return out

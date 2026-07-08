@@ -81,3 +81,35 @@ def test_sweep_no_burst_without_confirm(tmp_path):
                          scope_gate=ScopeGate(["x.test"]), send_fn=_broken_access_send(),
                          confirm=False, burst_fn=lambda i: called.append(1))
     assert called == []                                        # confirm=False -> no burst
+
+
+def test_cases_to_surface_shape():
+    cases = [{"type": "replay_case", "vuln_class": "idor", "method": "GET",
+              "url": "https://x.test/api/orders/8412", "ref": "8412",
+              "confidence": "strong", "why": "B saw A's order"}]
+    items = replay.cases_to_surface(cases, "x.test")
+    assert len(items) == 1
+    it = items[0]
+    assert it["url"] == "https://x.test/api/orders/8412"
+    assert it["host"] == "x.test" and it["param"] == "8412"
+    assert it["vuln_class"] == "idor" and it["case"] == "replay_case"
+    assert it["source"] == "replay" and it["auth_level"] == "authed"
+    assert it["impact_tier"] == 1 and it["rank_boost"] == 3   # strong -> top boost
+
+
+def test_cases_to_surface_weak_lower_boost():
+    cases = [{"type": "replay_case", "vuln_class": "bac", "method": "GET",
+              "url": "https://x.test/a/1", "ref": "1", "confidence": "weak", "why": ""}]
+    assert replay.cases_to_surface(cases, "x.test")[0]["rank_boost"] == 1
+
+
+def test_sweep_no_burst_for_idempotent_method(tmp_path):
+    # GET is idempotent -> must NOT be bursted even with burst_fn + confirm=True.
+    session_mod.save(tmp_path, A); session_mod.save(tmp_path, B)
+    crawl.persist_instances(tmp_path, "userA", [INST_A])   # INST_A is a GET
+    crawl.persist_instances(tmp_path, "userB", [])
+    called = []
+    replay.sweep(tmp_path, owner_ctx="userA", other_ctx="userB",
+                 scope_gate=ScopeGate(["x.test"]), send_fn=_broken_access_send(),
+                 confirm=True, burst_fn=lambda i: called.append(1))
+    assert called == []                                    # idempotent -> no burst
