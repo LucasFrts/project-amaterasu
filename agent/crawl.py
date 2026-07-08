@@ -74,6 +74,20 @@ def _strip_identity_headers(headers: dict, extra=None) -> dict:
     return {k: v for k, v in (headers or {}).items() if str(k).lower() not in deny}
 
 
+_HEXDASH = set("0123456789abcdefABCDEF-")
+
+
+def _looks_secret(v: str) -> bool:
+    """A query value that looks like a credential (long opaque token), NOT a short
+    id or a hex UUID object-ref. len>=40 always; 24-39 only if it has non-hex chars
+    (base64/JWT-ish), so a 32/36-char hex UUID ref is kept."""
+    if len(v) < 24:
+        return False
+    if len(v) >= 40:
+        return True
+    return any(c not in _HEXDASH for c in v)
+
+
 def _redact_query_creds(url: str) -> str:
     """Replace well-known auth query-param VALUES with <redacted> so secrets never
     land on disk. Object/share refs (id, ref, token) are kept for IDOR replay."""
@@ -83,7 +97,7 @@ def _redact_query_creds(url: str) -> str:
     changed = False
     pairs = []
     for k, v in parse_qsl(parsed.query, keep_blank_values=True):
-        if v and k.lower() in REDACT_QUERY_KEYS:
+        if v and (k.lower() in REDACT_QUERY_KEYS or _looks_secret(v)):
             pairs.append((k, "<redacted>"))
             changed = True
         else:

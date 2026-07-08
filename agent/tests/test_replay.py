@@ -99,5 +99,6 @@ def test_matrix_to_classify_flags_strong_idor():
     verdicts = diff.classify(instance=INST, baseline_body=OWNER_BODY,
                              cross=m["cross"], unauth=m["unauth"])
     classes = {v["vuln_class"]: v for v in verdicts}
-    assert classes["idor"]["confidence"] == "strong"   # B saw A's object
+    # matrix has no own-object baseline -> caps at weak (still a flagged idor lead).
+    assert classes["idor"]["confidence"] == "weak"     # B saw A's object
     assert "bac" not in classes                         # unauth was denied

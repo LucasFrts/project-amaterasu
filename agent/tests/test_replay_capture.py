@@ -203,3 +203,10 @@ def test_to_instance_redacts_query_cred_in_stored_url():
            "status": 200}
     inst = crawl.to_instance(rec, captured_as="userA")
     assert "DEADBEEF" not in inst["url"]
+
+
+def test_redact_query_creds_value_shape():
+    keep = "https://x.test/a?ref=550e8400-e29b-41d4-a716-446655440000&id=5"
+    assert crawl._redact_query_creds(keep) == keep          # UUID ref + short id kept
+    secret = "https://x.test/a?bearer=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abcDEF"
+    assert "eyJhbGci" not in crawl._redact_query_creds(secret)  # long opaque token redacted

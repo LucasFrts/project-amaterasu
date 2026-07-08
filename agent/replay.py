@@ -227,7 +227,8 @@ def sweep(apex_dir, *, owner_ctx: str, other_ctx: str, scope_gate, send_fn,
             baseline = _read_baseline(inst)
             cross = replay(inst, identity=other_auth, scope_gate=scope_gate,
                            send_fn=send_fn, confirm=confirm)
-            unauth = replay(inst, identity=None, scope_gate=scope_gate, send_fn=send_fn)
+            unauth = replay(inst, identity=None, scope_gate=scope_gate,
+                            send_fn=send_fn, confirm=confirm)
             paired = other_idx.get(inst.get("endpoint_key"))
             own_other = _read_baseline(paired) if paired else None
             for v in diff_mod.classify(instance=inst, baseline_body=baseline,

@@ -40,7 +40,9 @@ def test_classify_strong_idor_cross_sees_owner_object():
     assert len(out) == 1
     v = out[0]
     assert v["vuln_class"] == "idor" and v["replay_as"] == "cross"
-    assert v["confidence"] == "strong" and v["owner_token_present"] is True
+    # single-request (no own-object baseline) caps at weak — strong needs the
+    # different-owner confirmation the dual-context sweep supplies.
+    assert v["confidence"] == "weak" and v["owner_token_present"] is True
 
 
 def test_classify_none_when_cross_denied():
@@ -100,7 +102,8 @@ def test_classify_own_object_control_kills_false_idor():
     out = diff.classify(instance=inst, baseline_body=owner_base, cross=cross,
                         own_other_body=b_own)
     idor = [v for v in out if v["vuln_class"] == "idor"]
-    assert idor == [] or idor[0]["confidence"] == "none"  # not a real cross-access
+    # own-object control caps to weak (LLM reviews) rather than auto-dropping.
+    assert idor and idor[0]["confidence"] == "weak"
 
 
 def test_classify_strong_idor_survives_when_differs_from_own():
@@ -114,3 +117,9 @@ def test_classify_strong_idor_survives_when_differs_from_own():
     idor = [v for v in out if v["vuln_class"] == "idor"]
     assert idor and idor[0]["confidence"] == "strong"
     assert idor[0]["differs_from_own"] is True
+
+
+def test_owner_tokens_excludes_redaction_placeholder():
+    inst = {"url": "https://x.test/a/8412?sig=%3Credacted%3E"}
+    assert "<redacted>" not in diff.owner_tokens(inst)
+    assert "8412" in diff.owner_tokens(inst)

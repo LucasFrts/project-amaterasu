@@ -55,7 +55,7 @@ def owner_tokens(instance: dict) -> set:
     # and are not owner-unique; require a min length. The full different-owner check
     # is the slice-4 own-object comparison. (Content-length delta, a 4th spec signal,
     # is intentionally not used yet — body_similarity is the slice-2 proxy.)
-    return {t for t in toks if len(t) >= OWNER_TOKEN_MIN_LEN}
+    return {t for t in toks if len(t) >= OWNER_TOKEN_MIN_LEN and t != "<redacted>"}
 
 
 def _why(conf, replay_as, vuln_class, status, sim, token):
@@ -74,17 +74,21 @@ def _score(instance, baseline_body, resp, toks, *, replay_as, vuln_class,
     sim = body_similarity(baseline_body, body)
     token_present = any(t in body for t in toks)
     ok = 200 <= status < 300 and status not in DENY_STATUS
-    # own-object control (cross only): if the response looks like the replayer's OWN
-    # object, it isn't cross-access. differs_from_own None = no baseline to compare.
     differs_from_own = None
     if replay_as == "cross" and own_other_body is not None:
         differs_from_own = body_similarity(body, own_other_body) < BODY_SIM_THRESHOLD
-    if ok and sim >= BODY_SIM_THRESHOLD and token_present and differs_from_own is not False:
+    if ok and sim >= BODY_SIM_THRESHOLD and token_present:
         conf = "strong"
-    elif ok and (sim >= BODY_SIM_THRESHOLD or token_present) and differs_from_own is not False:
+    elif ok and (sim >= BODY_SIM_THRESHOLD or token_present):
         conf = "weak"
     else:
         conf = "none"
+    # own-object control (cross only): a "strong" cross verdict requires POSITIVE
+    # different-owner confirmation. No paired baseline (None) or a cross that looks
+    # like the replayer's own object (False) caps it at "weak" — a genuine lead still
+    # reaches the LLM but is never auto-promoted to strong. (spec §4.3)
+    if replay_as == "cross" and conf == "strong" and differs_from_own is not True:
+        conf = "weak"
     return {"vuln_class": vuln_class, "replay_as": replay_as, "confidence": conf,
             "replay_status": status, "body_sim": round(sim, 3),
             "owner_token_present": token_present, "differs_from_own": differs_from_own,
