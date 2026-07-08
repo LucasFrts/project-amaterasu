@@ -5,12 +5,14 @@ an injected send_fn seam — no network here (egress is the send_fn's job, wired
 slice 4)."""
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from amaterasu.agent import crawl as crawl_mod, diff as diff_mod, session as session_mod
 from amaterasu.agent.config import (MAX_REPLAY_INSTANCES, NON_IDEMPOTENT_METHODS,
                                      RACE_BURST_N, RACE_TIMEOUT,
-                                     REPLAY_EXPECTED_MAX_SUCCESS, SEQUENCE_MAX_STEPS)
+                                     REPLAY_EXPECTED_MAX_SUCCESS, REPLAY_HTTP_TIMEOUT,
+                                     REPLAY_MAX_CONCURRENCY, SEQUENCE_MAX_STEPS)
 
 
 def _inject_identity(headers: dict, identity) -> dict:
@@ -73,9 +75,14 @@ def _default_executor(shots: list, *, timeout) -> list:
     WHOLE batch; return results in submission order (exception or timeout -> None).
     The injected seam so tests stay deterministic."""
     from concurrent.futures import ThreadPoolExecutor, wait
-    ex = ThreadPoolExecutor(max_workers=max(1, len(shots)))
+    def _guarded(s):
+        def g():
+            with _CONCURRENCY:
+                return s()
+        return g
+    ex = ThreadPoolExecutor(max_workers=_worker_count(len(shots)))
     try:
-        futs = [ex.submit(s) for s in shots]
+        futs = [ex.submit(_guarded(s)) for s in shots]
         wait(futs, timeout=timeout)            # whole-batch deadline
         out: list = []
         for f in futs:
@@ -176,6 +183,72 @@ def sequence(steps: list, *, scope_gate, send_fn, confirm=False,
             "confidence": "strong" if signal else "none",
             "why": ("a step expected to be denied returned success "
                     "(state-transition flaw)" if signal else "no sequence anomaly")}
+
+
+# ── SP3 §4.6 real egress transport ────────────────────────────────────────────
+
+def _default_proxy_url() -> str:
+    from amaterasu.agent import browser as B
+    return B.BROWSER_PROXY_URL
+
+
+def _httpx_send(proxy_url, timeout):
+    def fn(method, url, headers, body):
+        import httpx
+        content = body.encode() if isinstance(body, str) else body
+        with httpx.Client(proxy=proxy_url, timeout=timeout, verify=True,
+                          follow_redirects=False) as c:
+            r = c.request(method.upper(), url, headers=(headers or None),
+                          content=content)
+            return {"status": r.status_code, "headers": dict(r.headers), "body": r.text}
+    return fn
+
+
+def _default_ip_fn(proxy_url, timeout):
+    def fn():
+        import httpx
+        from amaterasu.agent import browser as B
+        from amaterasu.arsenal.egress.config import EGRESS_IP_ECHO_URL
+        with httpx.Client(proxy=proxy_url, timeout=timeout) as c:
+            proxy_ip = B._first_ip(c.get(EGRESS_IP_ECHO_URL).text)
+        return proxy_ip, B._host_ip()
+    return fn
+
+
+def build_send_fn(*, proxy_url=None, timeout=None, http_fn=None, ip_fn=None,
+                  verify_egress=True):
+    """A send_fn(method,url,headers,body)->{status,headers,body} routed through the
+    egress proxy. FAIL-CLOSED: if the proxy's exit IP can't be verified different
+    from the host IP, every call is refused ({"status":0,"refused":"egress-leak"}).
+    http_fn/ip_fn are injected seams (default httpx)."""
+    proxy_url = proxy_url or _default_proxy_url()
+    timeout = REPLAY_HTTP_TIMEOUT if timeout is None else timeout
+    http_fn = http_fn or _httpx_send(proxy_url, timeout)
+    if verify_egress:
+        from amaterasu.agent.browser import egress_leak_ok
+        try:
+            proxy_ip, host_ip = (ip_fn or _default_ip_fn(proxy_url, timeout))()
+        except Exception:
+            proxy_ip = host_ip = ""
+        if not egress_leak_ok(proxy_ip, host_ip):
+            def _refuse(method, url, headers, body):
+                return {"status": 0, "headers": {}, "body": "", "refused": "egress-leak"}
+            return _refuse
+
+    def send_fn(method, url, headers, body):
+        try:
+            return http_fn(method, url, headers, body)
+        except Exception as exc:
+            return {"status": 0, "headers": {}, "body": "",
+                    "refused": f"send-error:{exc!r}"[:120]}
+    return send_fn
+
+
+def _worker_count(n: int) -> int:
+    return min(max(1, n), REPLAY_MAX_CONCURRENCY)
+
+
+_CONCURRENCY = threading.BoundedSemaphore(REPLAY_MAX_CONCURRENCY)
 
 
 # ── SP3 §4.6 replay sweep ─────────────────────────────────────────────────────
