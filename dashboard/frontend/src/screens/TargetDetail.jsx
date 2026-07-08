@@ -8,6 +8,7 @@ import Findings from '../components/Findings'
 import MapView from '../components/MapView'
 import FlowView from '../components/FlowView'
 import Credentials from './Credentials'
+import Consults from './Consults'
 
 export default function TargetDetail({ apex, onBack }) {
   const [target, setTarget] = useState(null)
@@ -30,12 +31,13 @@ export default function TargetDetail({ apex, onBack }) {
         <h2 className="text-2xl font-semibold">{target.name}</h2>
         <StatusPill status={target.status} />
       </div>
-      <Tabs tabs={['Hosts', 'Map', 'Flow', 'Logs', 'Findings', 'Credentials']} active={tab} onChange={setTab} />
+      <Tabs tabs={['Hosts', 'Map', 'Flow', 'Logs', 'Findings', 'Consults', 'Credentials']} active={tab} onChange={setTab} />
       {tab === 'Hosts' && <HostsTable subdomains={target.subdomains || []} />}
       {tab === 'Map' && <MapView apex={apex} />}
       {tab === 'Flow' && <FlowView apex={apex} events={events} />}
       {tab === 'Logs' && <Timeline events={events} apex={apex} />}
       {tab === 'Findings' && <Findings subdomains={target.subdomains || []} />}
+      {tab === 'Consults' && <Consults apex={apex} />}
       {tab === 'Credentials' && <Credentials apex={apex} />}
     </div>
   )

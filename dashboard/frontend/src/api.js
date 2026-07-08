@@ -32,6 +32,12 @@ export async function fetchGraph(apex) {
   return res.json()
 }
 
+export async function fetchConsults(apex) {
+  const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/consults`)
+  if (!res.ok) throw new Error(`fetchConsults failed: ${res.status}`)
+  return res.json()
+}
+
 export async function postDirective(apex, body) {
   const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/directives`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
