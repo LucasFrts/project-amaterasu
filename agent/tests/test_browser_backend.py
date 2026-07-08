@@ -1,0 +1,58 @@
+from amaterasu.agent.browser_backend import CDPBackend
+
+
+class _FakeLive:
+    """Records (tool, args) and returns canned chrome-devtools-mcp text."""
+    def __init__(self, texts):
+        self.texts = texts
+        self.calls = []
+
+    def call(self, name, args):
+        self.calls.append((name, args))
+        return self.texts.get(name, "")
+
+
+_NET_TEXT = ("reqid=1 GET https://h.test/api/orders/8 [200]\n"
+             "reqid=2 POST https://h.test/api/pay [201]\n")
+_DETAIL_TEXT = ("## Request https://h.test/api/orders/8\n"
+                "### Request Headers\n"
+                "- Cookie: sid=abc\n"
+                "- Authorization: Bearer xyz\n"
+                "### Response Body\n{}\n")
+
+
+def test_observe_network_parses_rows():
+    b = CDPBackend(_FakeLive({"list_network_requests": _NET_TEXT}))
+    rows = b.observe_network()
+    assert [r["reqid"] for r in rows] == [1, 2]
+    assert rows[0]["method"] == "GET" and rows[0]["url"] == "https://h.test/api/orders/8"
+
+
+def test_get_request_returns_url_and_headers():
+    b = CDPBackend(_FakeLive({"get_network_request": _DETAIL_TEXT}))
+    d = b.get_request(1)
+    assert d["url"] == "https://h.test/api/orders/8"
+    assert d["headers"]["Cookie"] == "sid=abc" and d["headers"]["Authorization"] == "Bearer xyz"
+
+
+def test_get_request_passes_reqid_to_tool():
+    live = _FakeLive({"get_network_request": _DETAIL_TEXT})
+    CDPBackend(live).get_request(7)
+    assert live.calls == [("get_network_request", {"reqid": 7})]
+
+
+def test_snapshot_dom_calls_take_snapshot():
+    live = _FakeLive({"take_snapshot": "TREE"})
+    assert CDPBackend(live).snapshot_dom() == "TREE"
+    assert live.calls == [("take_snapshot", {})]
+
+
+def test_drive_methods_route_to_right_tools_but_are_slice2():
+    live = _FakeLive({})
+    b = CDPBackend(live)
+    b.navigate("https://h.test/x")
+    b.click("uid-9")
+    b.evaluate("() => 1")
+    assert live.calls == [("navigate_page", {"url": "https://h.test/x"}),
+                          ("click", {"uid": "uid-9"}),
+                          ("evaluate_script", {"function": "() => 1"})]

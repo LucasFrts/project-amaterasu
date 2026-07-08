@@ -1,0 +1,55 @@
+"""The browser abstraction (SP4 §3). ALL co-pilot logic talks to BrowserBackend,
+never to chrome-devtools-mcp directly, so the backend is swappable later
+(Lightpanda headless / Burp traffic source). Only CDPBackend is built now."""
+from __future__ import annotations
+
+from typing import Protocol
+
+from amaterasu.agent import browser as B
+
+_NET_PAGE_SIZE = 200
+
+
+class BrowserBackend(Protocol):
+    # read-only observation (always available)
+    def observe_network(self, since=None) -> list[dict]: ...   # [{reqid,method,url,status}]
+    def get_request(self, ref) -> dict: ...                    # {url, headers}
+    def snapshot_dom(self) -> str: ...                         # a11y/DOM tree text
+    # driving (Slice 2 — only while the caller holds the control lock)
+    def navigate(self, url: str) -> None: ...
+    def click(self, uid: str) -> None: ...
+    def evaluate(self, script: str) -> str: ...
+    # lifecycle
+    def close(self) -> None: ...
+
+
+class CDPBackend:
+    """chrome-devtools-mcp implementation over a LiveBrowser-like `.call(tool,args)`."""
+
+    def __init__(self, live):
+        self._live = live
+
+    # ── read-only (exercised in Slice 1) ──────────────────────────────────────
+    def observe_network(self, since=None) -> list[dict]:
+        txt = self._live.call("list_network_requests", {"pageSize": _NET_PAGE_SIZE})
+        return B.parse_network_rows(txt)
+
+    def get_request(self, ref) -> dict:
+        return B.parse_network_request(self._live.call("get_network_request", {"reqid": ref}))
+
+    def snapshot_dom(self) -> str:
+        return self._live.call("take_snapshot", {})
+
+    # ── driving (defined for Slice 2 — NO Slice-1 caller invokes these) ────────
+    def navigate(self, url: str) -> None:
+        self._live.call("navigate_page", {"url": url})
+
+    def click(self, uid: str) -> None:
+        self._live.call("click", {"uid": uid})
+
+    def evaluate(self, script: str) -> str:
+        return self._live.call("evaluate_script", {"function": script})
+
+    def close(self) -> None:
+        # LiveBrowser owns its own lifecycle (context manager); nothing to close here.
+        return None
