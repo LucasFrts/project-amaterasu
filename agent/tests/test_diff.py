@@ -19,10 +19,12 @@ def test_body_similarity_one_empty_is_zero():
     assert diff.body_similarity("", '{"a":1}') == 0.0
 
 
-def test_owner_tokens_from_path_id_and_query_ref():
-    inst = {"url": "https://x.test/api/orders/8412?order_id=77"}
+def test_owner_tokens_keeps_long_ids_drops_short():
+    inst = {"url": "https://x.test/api/orders/8412?order_id=7731"}
     toks = diff.owner_tokens(inst)
-    assert "8412" in toks and "77" in toks
+    assert "8412" in toks and "7731" in toks
+    # a too-short ref is not owner-unique (avoids coincidental-collision false positives)
+    assert diff.owner_tokens({"url": "https://x.test/a/5?ref=42"}) == set()
 
 
 def _inst():
@@ -73,3 +75,16 @@ def test_classify_both_cross_and_unauth():
     resp = {"status": 200, "body": BASE}
     out = diff.classify(instance=_inst(), baseline_body=BASE, cross=resp, unauth=resp)
     assert {v["vuln_class"] for v in out} == {"idor", "bac"}
+
+
+def test_classify_short_ref_collision_not_strong():
+    # high body-sim (only the owner name differs) AND ref 42 appears in the body,
+    # but 42/9 are too short to be owner-unique -> must NOT reach strong.
+    inst = {"url": "https://x.test/api/orders/9?ref=42", "baseline_status": 200}
+    base = ('{"id":9,"owner":"alice","total":42,"city":"paris",'
+            '"status":"open","note":"hello world foo bar"}')
+    cross = {"status": 200, "body": base.replace("alice", "bob")}   # different owner
+    out = diff.classify(instance=inst, baseline_body=base, cross=cross)
+    idor = [v for v in out if v["vuln_class"] == "idor"]
+    assert idor and idor[0]["confidence"] != "strong"
+    assert idor[0]["owner_token_present"] is False

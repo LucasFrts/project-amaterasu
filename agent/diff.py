@@ -6,7 +6,7 @@ import json as _json
 import re
 from urllib.parse import parse_qs, urlparse
 
-from amaterasu.agent.config import BODY_SIM_THRESHOLD, DENY_STATUS
+from amaterasu.agent.config import BODY_SIM_THRESHOLD, DENY_STATUS, OWNER_TOKEN_MIN_LEN
 
 _TOKEN = re.compile(r"[A-Za-z0-9_]+")
 
@@ -51,7 +51,11 @@ def owner_tokens(instance: dict) -> set:
         for v in vals:
             if v:
                 toks.add(v)
-    return {t for t in toks if len(t) >= 2}
+    # Short values (a 2-3 digit id, ?ref=42) collide with unrelated numeric fields
+    # and are not owner-unique; require a min length. The full different-owner check
+    # is the slice-4 own-object comparison. (Content-length delta, a 4th spec signal,
+    # is intentionally not used yet — body_similarity is the slice-2 proxy.)
+    return {t for t in toks if len(t) >= OWNER_TOKEN_MIN_LEN}
 
 
 def _why(conf, replay_as, vuln_class, status, sim, token):

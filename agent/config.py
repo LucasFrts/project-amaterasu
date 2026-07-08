@@ -77,6 +77,7 @@ MAX_REPLAY_INSTANCES = 40      # per-host cap on captured object-scoped instance
 BODY_SIM_THRESHOLD = 0.85       # Jaccard cutoff for "response body matches baseline"
 DENY_STATUS = frozenset({401, 403, 404})   # a proper access denial
 NON_IDEMPOTENT_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
+OWNER_TOKEN_MIN_LEN = 4         # a shorter ref isn't owner-unique enough to prove cross-access
 
 # Per-hunt turn budgets. A hunt is one provider subprocess that runs up to N
 # internal turns; each turn re-feeds the agent's growing transcript (incl. full
