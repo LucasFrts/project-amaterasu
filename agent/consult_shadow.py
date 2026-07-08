@@ -6,7 +6,10 @@ from __future__ import annotations
 
 import json
 import subprocess
-import time
+import threading
+import time as _time
+from datetime import datetime, timezone
+from pathlib import Path
 
 from amaterasu.agent.dispatch import extract_json
 from amaterasu.agent.provider import _matched_marker
@@ -99,7 +102,7 @@ def run_fable_senior(body, *, model, mcp_config, allowed_tools, in_scope,
     failure (subprocess error, timeout, usage/auth limit, error result,
     non-JSON) returns status='error' with advice={} and whatever text we got."""
     run_fn = run_fn or default_run_fn
-    start = time.monotonic()
+    start = _time.monotonic()
     stub = {"advice": {}, "reasoning": "", "raw": "", "model": model,
             "latency_ms": 0, "cost_usd": None, "status": "error"}
     try:
@@ -107,10 +110,10 @@ def run_fable_senior(body, *, model, mcp_config, allowed_tools, in_scope,
                      allowed_tools=allowed_tools, max_turns=max_turns,
                      timeout=timeout)
     except Exception:
-        stub["latency_ms"] = int(round((time.monotonic() - start) * 1000))
+        stub["latency_ms"] = int(round((_time.monotonic() - start) * 1000))
         return stub
     parsed = parse_stream_json(raw)
-    stub["latency_ms"] = int(round((time.monotonic() - start) * 1000))
+    stub["latency_ms"] = int(round((_time.monotonic() - start) * 1000))
     stub["raw"] = parsed["result"] or raw[:2000]
     stub["reasoning"] = parsed["reasoning"]
     stub["cost_usd"] = parsed["cost_usd"]
@@ -123,3 +126,91 @@ def run_fable_senior(body, *, model, mcp_config, allowed_tools, in_scope,
     stub["advice"] = advice if isinstance(advice, dict) else {}
     stub["status"] = "ok"
     return stub
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_consults_records(records: list[dict]) -> list[dict]:
+    """Merge a consults.jsonl record stream into paired dicts, keyed by
+    consult_id, ordered by the DS record's ts. A `fable_update` overlays its
+    `fable` onto the base record's fable half."""
+    base: dict[str, dict] = {}
+    for rec in records:
+        cid = rec.get("consult_id")
+        if not cid:
+            continue
+        if rec.get("kind") == "fable_update":
+            if cid in base:
+                base[cid]["fable"] = rec.get("fable", base[cid].get("fable", {}))
+        else:
+            base[cid] = dict(rec)
+    return sorted(base.values(), key=lambda r: r.get("ts", ""))
+
+
+class ShadowRunner:
+    """Owns consults.jsonl (append lock) + the background Fable threads.
+
+    submit() writes the DeepSeek half immediately and spawns a daemon thread
+    that runs the Fable senior and appends the fable_update. Nothing here can
+    raise into the hunt: the worker wraps everything and records status=error."""
+
+    def __init__(self, consults_path, *, model="claude-fable-5", mcp_config=None,
+                 allowed_tools=None, in_scope=None, timeout=600, run_fn=None):
+        self.path = Path(consults_path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.model = model
+        self.mcp_config = mcp_config
+        self.allowed_tools = allowed_tools if allowed_tools is not None else SHADOW_ALLOWED
+        self.in_scope = in_scope or []
+        self.timeout = timeout
+        self.run_fn = run_fn
+        self._lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._counter = 0
+
+    def _append(self, record: dict) -> None:
+        line = json.dumps(record) + "\n"
+        with self._lock:
+            try:
+                with self.path.open("a", encoding="utf-8") as f:
+                    f.write(line)
+            except OSError as exc:
+                print(f"consult_shadow: append failed ({exc}) — continuing")
+
+    def submit(self, *, host, url, vuln_class, body, request, context, deepseek) -> str:
+        with self._lock:
+            n = self._counter
+            self._counter += 1
+        consult_id = f"{host}-{n}"
+        self._append({
+            "consult_id": consult_id, "ts": _now_iso(), "host": host, "url": url,
+            "vuln_class": vuln_class, "request": request, "context": context,
+            "deepseek": deepseek, "fable": {"status": "pending"},
+        })
+
+        def _worker():
+            try:
+                fable = run_fable_senior(
+                    body, model=self.model, mcp_config=self.mcp_config,
+                    allowed_tools=self.allowed_tools, in_scope=self.in_scope,
+                    timeout=self.timeout, run_fn=self.run_fn)
+            except Exception:  # defense in depth — run_fable_senior already guards
+                fable = {"advice": {}, "reasoning": "", "raw": "",
+                         "model": self.model, "status": "error"}
+            self._append({"consult_id": consult_id, "kind": "fable_update",
+                          "fable": fable})
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        self._threads.append(t)
+        return consult_id
+
+    def join(self, timeout: float = 120.0) -> None:
+        """Best-effort drain at run teardown. Still-running threads leave their
+        record at fable.status='pending' (the panel shows it as pending)."""
+        deadline = _time.monotonic() + timeout
+        for t in list(self._threads):
+            remaining = max(0.0, deadline - _time.monotonic())
+            t.join(timeout=remaining)

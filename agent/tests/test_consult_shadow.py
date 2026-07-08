@@ -130,3 +130,68 @@ def test_run_fable_senior_run_fn_raises_is_error():
                            in_scope=[], run_fn=fake_run)
     assert out["status"] == "error"
     assert out["advice"] == {}
+
+
+from pathlib import Path
+from amaterasu.agent.consult_shadow import ShadowRunner, parse_consults_records
+
+
+def _read_lines(p):
+    import json as _j
+    return [_j.loads(l) for l in Path(p).read_text().splitlines() if l.strip()]
+
+
+def test_shadow_runner_writes_ds_half_then_fable_update(tmp_path):
+    cp = tmp_path / "consults.jsonl"
+    def fake_run(body, *, model, mcp_config, allowed_tools, max_turns, timeout):
+        import json as _j
+        return _j.dumps({"type": "result", "is_error": False,
+                         "result": "```json\n{\"assessment\":\"fb\"}\n```",
+                         "total_cost_usd": 0.02}) + "\n"
+    r = ShadowRunner(cp, model="claude-fable-5", run_fn=fake_run)
+    cid = r.submit(host="api.t.com", url="https://api.t.com/x", vuln_class="ssrf",
+                   body="consult body", request={"reason": "blocked"},
+                   context={"fingerprint": {}, "triage_seed": None, "rag_intel": []},
+                   deepseek={"advice": {"assessment": "ds"}, "reasoning": "ds why",
+                             "raw": "ds raw", "model": "deepseek-v4-pro",
+                             "latency_ms": None, "cost_usd": None})
+    r.join(timeout=5.0)
+    recs = _read_lines(cp)
+    ds = [x for x in recs if x.get("kind") != "fable_update"][0]
+    fu = [x for x in recs if x.get("kind") == "fable_update"][0]
+    assert ds["consult_id"] == cid
+    assert ds["host"] == "api.t.com" and ds["vuln_class"] == "ssrf"
+    assert ds["deepseek"]["advice"]["assessment"] == "ds"
+    assert ds["fable"]["status"] == "pending"
+    assert fu["consult_id"] == cid
+    assert fu["fable"]["advice"]["assessment"] == "fb"
+    assert fu["fable"]["status"] == "ok"
+
+
+def test_parse_consults_records_merges_by_consult_id():
+    recs = [
+        {"consult_id": "c1", "ts": "2026-07-07T00:00:01Z", "host": "a",
+         "deepseek": {"advice": {"x": 1}}, "fable": {"status": "pending"}},
+        {"consult_id": "c1", "kind": "fable_update",
+         "fable": {"advice": {"y": 2}, "status": "ok"}},
+        {"consult_id": "c0", "ts": "2026-07-07T00:00:00Z", "host": "b",
+         "deepseek": {"advice": {}}, "fable": {"status": "pending"}},
+    ]
+    pairs = parse_consults_records(recs)
+    assert [p["consult_id"] for p in pairs] == ["c0", "c1"]     # sorted by ts
+    c1 = [p for p in pairs if p["consult_id"] == "c1"][0]
+    assert c1["fable"]["status"] == "ok"
+    assert c1["fable"]["advice"]["y"] == 2
+
+
+def test_shadow_runner_fable_failure_isolated(tmp_path):
+    cp = tmp_path / "consults.jsonl"
+    def boom(body, *, model, mcp_config, allowed_tools, max_turns, timeout):
+        raise RuntimeError("no network")
+    r = ShadowRunner(cp, run_fn=boom)
+    r.submit(host="h", url="u", vuln_class="idor", body="b",
+             request={}, context={}, deepseek={"advice": {}})
+    r.join(timeout=5.0)
+    recs = _read_lines(cp)
+    fu = [x for x in recs if x.get("kind") == "fable_update"][0]
+    assert fu["fable"]["status"] == "error"
