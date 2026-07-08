@@ -314,3 +314,15 @@ def test_build_client_sets_request_timeout(monkeypatch):
     monkeypatch.setattr(prov, "load_env", lambda: None, raising=False)
     prov._build_client()
     assert captured.get("timeout") == DS_API_TIMEOUT
+
+
+def test_complete_records_last_thoughts_and_cost(monkeypatch):
+    # inject a fake shell_exec so construction never touches docker
+    prov = DeepSeekProvider(["t.com"], shell_exec=lambda *a, **k: ("", 0))
+    # Inject a create_fn that returns one final (no-tool) message.
+    monkeypatch.setattr(prov, "_make_create_fn",
+                        lambda model, tools, thinking: (lambda messages: _Msg("```json\n{}\n```")))
+    monkeypatch.setattr(prov._executor, "schemas", lambda: [])
+    text = prov.complete("hi", model="deepseek-v4-pro")
+    assert isinstance(prov.last_thoughts, list)
+    assert hasattr(prov, "last_cost_usd")
