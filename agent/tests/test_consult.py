@@ -252,3 +252,35 @@ def test_run_consult_submits_shadow(tmp_path):
 def test_run_consult_no_shadow_writes_nothing(tmp_path):
     apex_dir = _consult_call_args(tmp_path, None)
     assert not (apex_dir / "consults.jsonl").exists()
+
+
+def test_run_consult_shadow_submit_failure_never_breaks_hunt(tmp_path):
+    """The hard invariant: a shadow whose submit() raises (e.g. thread
+    exhaustion) must NOT propagate into the hunt — _run_consult swallows it
+    and still returns the continued-hunt result."""
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir(parents=True)
+    provider = _FakeProvider([
+        "```json\n{\"assessment\":\"ds\"}\n```",   # senior
+        "```json\n[]\n```",                          # continued hunt
+    ])
+    apex = orch.Apex(apex_dir)
+    apex.add_subdomain("t.com", live=True, tech=[], tier="core")
+    sd = apex.subdomain("t.com")
+    sd.state["fingerprint"] = {}
+    sd.save()
+    ledger = orch.consult_mod.ConsultLedger(1, cache_path=apex_dir / "cc.json")
+    item = {"url": "https://t.com/x", "vuln_class": "ssrf", "seed": None, "case": "root"}
+    req = {"reason": "blocked", "signal": "s", "tried": ["x"],
+           "host": "t.com", "vuln_class": "ssrf"}
+    elog = orch.EventLog(apex_dir)
+
+    class _BoomShadow:
+        def submit(self, **kw):
+            raise RuntimeError("can't start new thread")
+
+    out = orch._run_consult(item, req, "lead-1", apex, {"host": "t.com"}, sd, ledger,
+                            "deepseek-v4-pro", ["t.com"], provider,
+                            (lambda phase, **kw: "deepseek-v4-pro"), [],
+                            (lambda p: None), elog, shadow=_BoomShadow())
+    assert out == []   # hunt completed normally despite the shadow blowing up

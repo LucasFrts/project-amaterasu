@@ -198,7 +198,8 @@ class ShadowRunner:
                     timeout=self.timeout, run_fn=self.run_fn)
             except Exception:  # defense in depth — run_fable_senior already guards
                 fable = {"advice": {}, "reasoning": "", "raw": "",
-                         "model": self.model, "status": "error"}
+                         "model": self.model, "latency_ms": 0, "cost_usd": None,
+                         "status": "error"}
             self._append({"consult_id": consult_id, "kind": "fable_update",
                           "fable": fable})
 

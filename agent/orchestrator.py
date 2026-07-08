@@ -160,8 +160,9 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
     advice = cached
     if advice is None:
         set_phase("senior")
-        sres = run_agent("senior", _senior_body(item, req, intel,
-                                                sd.state.get("fingerprint", {})),
+        fp = sd.state.get("fingerprint", {})
+        senior_body = _senior_body(item, req, intel, fp)
+        sres = run_agent("senior", senior_body,
                          in_scope, provider=provider, model=heavy,
                          vuln_class=item.get("vuln_class"),
                          thinking=think("consult"))
@@ -172,19 +173,23 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
             # A/B side-car: run the Fable senior on the SAME input in a bg thread
             # and record both replies for comparison. Never feeds back into the
             # hunt; only fires on a real (cache-miss) dispatch, where sres exists.
-            fp = sd.state.get("fingerprint", {})
-            ds_cost = getattr(provider, "last_cost_usd", None)
-            ds_reasoning = _thoughts_to_text(getattr(provider, "last_thoughts", None))
-            shadow.submit(
-                host=sub["host"], url=item.get("url"),
-                vuln_class=item.get("vuln_class"),
-                body=_senior_body(item, req, intel, fp),
-                request=req,
-                context={"fingerprint": fp, "triage_seed": item.get("seed"),
-                         "rag_intel": intel},
-                deepseek={"advice": advice, "reasoning": ds_reasoning,
-                          "raw": sres.get("raw", ""), "model": heavy,
-                          "latency_ms": None, "cost_usd": ds_cost})
+            # The whole submit is wrapped: not even a thread-start failure or an
+            # unserializable payload may break the live hunt (the hard invariant).
+            try:
+                ds_cost = getattr(provider, "last_cost_usd", None)
+                ds_reasoning = _thoughts_to_text(getattr(provider, "last_thoughts", None))
+                shadow.submit(
+                    host=sub["host"], url=item.get("url"),
+                    vuln_class=item.get("vuln_class"),
+                    body=senior_body,
+                    request=req,
+                    context={"fingerprint": fp, "triage_seed": item.get("seed"),
+                             "rag_intel": intel},
+                    deepseek={"advice": advice, "reasoning": ds_reasoning,
+                              "raw": sres.get("raw", ""), "model": heavy,
+                              "latency_ms": None, "cost_usd": ds_cost})
+            except Exception as exc:   # never let the side-car break the hunt
+                print(f"consult_shadow: submit failed ({exc}) — hunt unaffected")
     elog.emit("decision", host=sub["host"], phase="senior",
               detail={"action": "consult_opus", "reason": req.get("reason"),
                       "vuln_class": item.get("vuln_class")})
