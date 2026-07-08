@@ -27,7 +27,7 @@ from amaterasu.agent import evidence as evidence_mod
 from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budget,
-                                     IMPACT_CLASSES, MAX_HUNTS,
+                                     CRAWL_UNAUTH_MAX_PAGES, IMPACT_CLASSES, MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, PHASES, PROOF_REQUIRED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
@@ -388,7 +388,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         context_text: str = "",
         compaction: bool = HUNT_COMPACTION,
         session: dict | None = None,
-        vpn_check_fn=None, consult_shadow=None) -> Apex:
+        vpn_check_fn=None, consult_shadow=None,
+        crawl_anon: bool = False) -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES]
     if unknown:
@@ -631,6 +632,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         if sub.get("variant_of"):
             continue   # language variant — the canonical app is hunted instead
         sd = apex.subdomain(sub["host"])
+        if crawl_anon and not sub.get("variant_of"):
+            sd.add_surface(_anon_nav_seed(
+                sub["host"], apex_dir=apex.dir, in_scope=in_scope,
+                out_scope=out_scope, provider=provider))
         elog.note_position(host=sub["host"])   # attribute hunt/analyst/consult llm_calls to this host
         # Hunt worklist precedence:
         #   1. external seed_surface (back-compat) — hunt the given URLs/params as-is
@@ -1214,7 +1219,8 @@ def main(argv: list[str] | None = None) -> int:
                    egress=eff_egress, context_text=context_text,
                    compaction=args.compact_hunt or HUNT_COMPACTION,
                    seed_surface=crawl_seed, session=sess,
-                   consult_shadow=consult_shadow)
+                   consult_shadow=consult_shadow,
+                   crawl_anon=bool(getattr(args, "crawl", False)) and not args.mock)
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)
@@ -1422,6 +1428,28 @@ def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] 
     print(f"--crawl: harvested {len(result.get('endpoints', []))} endpoints, "
           f"{len(seed)} surface items, {len(secrets)} bundle secrets from {apex}")
     return seed or None
+
+
+def _anon_nav_seed(host, *, apex_dir, in_scope, out_scope, provider) -> list[dict]:
+    """SP3 §4.9 anonymous nav pass: a light, bounded, no-login crawl of one host so
+    the standard hunt phase captures public endpoints + JS-rendered forms the
+    deterministic recon misses. Tagged unauth/source:crawl — NO identity tests
+    (those are auth_hunt). Fail-open: any browser/egress error returns []."""
+    from amaterasu.agent.scope_gate import ScopeGate
+    gate = ScopeGate(in_scope, out_scope or [])
+    try:
+        result = crawl_mod.crawl_live(
+            host, apex=host, apex_dir=apex_dir, in_patterns=in_scope,
+            in_scope_fn=gate.allows, session=None, provider=provider,
+            flow=False, max_depth=CRAWL_UNAUTH_MAX_PAGES, sweep_secrets=True)
+    except Exception as exc:
+        print(f"hunt: anon nav pass on {host} failed ({exc!r}); fingerprint surface only")
+        return []
+    items = crawl_mod.endpoints_to_surface(result.get("endpoints", []), host)
+    for it in items:
+        it["auth_level"] = "unauth"
+        it["source"] = "crawl"
+    return items
 
 
 def _read_scope(scope) -> list[str]:
