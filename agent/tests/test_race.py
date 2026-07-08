@@ -101,3 +101,15 @@ def test_sequence_destructive_step_refused_is_not_anomaly():
     v = replay.sequence(steps, scope_gate=ScopeGate(["x.test"]), send_fn=_always(200))
     assert v["steps"][0]["refused"] == "destructive-needs-confirm"
     assert v["steps"][0]["anomaly"] is False and v["signal"] is False
+
+
+def test_default_executor_bounds_whole_batch_timeout():
+    import time
+    # one fast shot, one that sleeps well past the batch timeout -> the slow shot's
+    # slot is None (not waited on), order preserved, and the call returns promptly.
+    started = time.monotonic()
+    out = replay._default_executor(
+        [lambda: "fast", lambda: (time.sleep(0.5), "slow")[1]], timeout=0.05)
+    elapsed = time.monotonic() - started
+    assert out[0] == "fast" and out[1] is None      # slow shot timed out -> None
+    assert elapsed < 0.4                            # whole batch bounded, not 0.5+

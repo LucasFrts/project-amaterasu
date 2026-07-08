@@ -67,18 +67,26 @@ def _is_success(resp) -> bool:
 
 
 def _default_executor(shots: list, *, timeout) -> list:
-    """Run each 0-arg callable in `shots` concurrently; return results in submission
-    order (exception -> None). The injected seam so tests stay deterministic."""
-    from concurrent.futures import ThreadPoolExecutor
-    out: list = []
-    with ThreadPoolExecutor(max_workers=max(1, len(shots))) as ex:
+    """Run each 0-arg callable in `shots` concurrently, bounded by `timeout` for the
+    WHOLE batch; return results in submission order (exception or timeout -> None).
+    The injected seam so tests stay deterministic."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    ex = ThreadPoolExecutor(max_workers=max(1, len(shots)))
+    try:
         futs = [ex.submit(s) for s in shots]
+        wait(futs, timeout=timeout)            # whole-batch deadline
+        out: list = []
         for f in futs:
-            try:
-                out.append(f.result(timeout=timeout))
-            except Exception:
-                out.append(None)
-    return out
+            if f.done() and not f.cancelled():
+                try:
+                    out.append(f.result())
+                except Exception:
+                    out.append(None)
+            else:
+                out.append(None)               # timed out / not started
+        return out
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
 
 def _statuses(results) -> list:
