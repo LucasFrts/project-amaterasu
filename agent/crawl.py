@@ -9,12 +9,13 @@ import hashlib
 import json as _json
 import re
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 
 from amaterasu.agent.config import (CRAWL_MAX_DEPTH, CRAWL_PER_PAGE_REQUESTS,
                                     CRAWL_TIMEOUT_S, DS_API_TIMEOUT,
                                     FLOW_WALK_MAX_CLICKS, MAX_REPLAY_INSTANCES,
-                                    OBJECT_REF_KEYS)
+                                    OBJECT_REF_KEYS, REDACT_QUERY_KEYS)
+from amaterasu.agent import session as session_mod
 
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -65,14 +66,33 @@ _IDENTITY_HEADERS = frozenset({"cookie", "authorization", "x-csrf-token",
                                "x-access-token"})
 
 
-def _strip_identity_headers(headers: dict) -> dict:
+def _strip_identity_headers(headers: dict, extra=None) -> dict:
     """Drop request headers carrying the capturing identity; they are re-injected
-    from the chosen AuthContext at replay time (SP3 §4.2)."""
-    return {k: v for k, v in (headers or {}).items()
-            if str(k).lower() not in _IDENTITY_HEADERS}
+    from the chosen AuthContext at replay time (SP3 §4.2). `extra` = additional
+    header NAMES to strip (e.g. an AuthContext's own bespoke auth header)."""
+    deny = set(_IDENTITY_HEADERS) | {str(e).lower() for e in (extra or ())}
+    return {k: v for k, v in (headers or {}).items() if str(k).lower() not in deny}
 
 
-def to_instance(rec: dict, *, captured_as: str, detail_fn=None) -> dict | None:
+def _redact_query_creds(url: str) -> str:
+    """Replace well-known auth query-param VALUES with <redacted> so secrets never
+    land on disk. Object/share refs (id, ref, token) are kept for IDOR replay."""
+    parsed = urlparse(url or "")
+    if not parsed.query:
+        return url
+    changed = False
+    pairs = []
+    for k, v in parse_qsl(parsed.query, keep_blank_values=True):
+        if v and k.lower() in REDACT_QUERY_KEYS:
+            pairs.append((k, "<redacted>"))
+            changed = True
+        else:
+            pairs.append((k, v))
+    return urlunparse(parsed._replace(query=urlencode(pairs))) if changed else url
+
+
+def to_instance(rec: dict, *, captured_as: str, detail_fn=None,
+                extra_strip=None) -> dict | None:
     """Build a concrete, identity-neutral replay instance from a network record.
     Returns None unless the endpoint is object-scoped. detail_fn(rec) supplies the
     real request headers/body + response body; it is fail-open (errors -> empty)."""
@@ -88,8 +108,8 @@ def to_instance(rec: dict, *, captured_as: str, detail_fn=None) -> dict | None:
     resp_body = str(detail.get("resp_body", "") or "")
     return {
         "method": ep["method"].upper(),
-        "url": ep["url"],
-        "headers": _strip_identity_headers(detail.get("headers") or {}),
+        "url": _redact_query_creds(ep["url"]),
+        "headers": _strip_identity_headers(detail.get("headers") or {}, extra_strip),
         "body": detail.get("body"),
         "endpoint_key": endpoint_key_str(ep),
         "captured_as": captured_as,
@@ -100,7 +120,7 @@ def to_instance(rec: dict, *, captured_as: str, detail_fn=None) -> dict | None:
 
 
 def harvest_instances(records: list[dict], in_scope_fn, *, captured_as: str,
-                      detail_fn=None, cap: int | None = None) -> list[dict]:
+                      detail_fn=None, cap: int | None = None, extra_strip=None) -> list[dict]:
     """Concrete object-scoped instances from network records: in-scope only,
     deduped by endpoint_key (first instance per key), capped."""
     cap = MAX_REPLAY_INSTANCES if cap is None else cap
@@ -110,7 +130,8 @@ def harvest_instances(records: list[dict], in_scope_fn, *, captured_as: str,
         url = str(rec.get("url", "") or "")
         if not url or not in_scope_fn(url):
             continue
-        inst = to_instance(rec, captured_as=captured_as, detail_fn=detail_fn)
+        inst = to_instance(rec, captured_as=captured_as, detail_fn=detail_fn,
+                           extra_strip=extra_strip)
         if inst is None or inst["endpoint_key"] in seen:
             continue
         seen.add(inst["endpoint_key"])
@@ -232,10 +253,13 @@ def capture_contexts(host: str, *, apex_dir, in_scope_fn, contexts: list[str],
         try:
             driver_fn = driver_factory(ctx)
             detail_fn = detail_factory(ctx) if detail_factory else None
+            ctx_obj = session_mod.load(apex_dir, ctx) or {}
+            extra = list((ctx_obj.get("headers") or {}).keys())
             res = crawl_host(host, in_scope_fn=in_scope_fn, driver_fn=driver_fn,
                              max_depth=max_depth)
             instances = harvest_instances(res.get("records", []), in_scope_fn,
-                                          captured_as=ctx, detail_fn=detail_fn)
+                                          captured_as=ctx, detail_fn=detail_fn,
+                                          extra_strip=extra)
             out[ctx] = persist_instances(apex_dir, ctx, instances)
         except Exception as exc:  # fail-open: one bad context never sinks the rest
             print(f"capture_contexts: context {ctx!r} failed ({exc!r}); skipped")

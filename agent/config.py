@@ -72,6 +72,9 @@ FLOW_WALK_MAX_CLICKS = 8       # SP2 §4: max clicks per LLM flow-walk plan (per
 OBJECT_REF_KEYS = ("id", "uuid", "guid", "ref", "token", "order", "account",
                    "user", "uid", "key", "object", "file", "doc")
 MAX_REPLAY_INSTANCES = 40      # per-host cap on captured object-scoped instances
+REDACT_QUERY_KEYS = frozenset({"access_token", "id_token", "refresh_token", "sig",
+                               "signature", "hmac", "apikey", "api_key", "auth",
+                               "password", "passwd", "secret"})
 
 # ── SP3 §4.3 replay + diff ───────────────────────────────────────────────────
 BODY_SIM_THRESHOLD = 0.85       # Jaccard cutoff for "response body matches baseline"

@@ -179,3 +179,27 @@ def test_persist_distinct_endpoint_keys_no_body_collision(tmp_path):
     refs = {r["endpoint_key"]: Path(r["baseline_body_ref"]).read_text() for r in loaded}
     assert refs["POST /api/orders/:id (a)"] == "AA"
     assert refs["POST /api/orders/:id (b)"] == "BB"   # not clobbered
+
+
+def test_redact_query_creds_redacts_secrets_keeps_refs():
+    u = "https://x.test/api/orders/5?access_token=SEKRET&id=5&ref=abc"
+    out = crawl._redact_query_creds(u)
+    assert "SEKRET" not in out
+    assert "access_token=%3Credacted%3E" in out or "access_token=<redacted>" in out
+    assert "id=5" in out and "ref=abc" in out          # object refs kept
+
+
+def test_to_instance_strips_extra_auth_header():
+    rec = {"url": "https://x.test/api/orders/8412", "method": "GET", "status": 200}
+    detail = _detail(headers={"X-Tenant-Token": "T", "Accept": "application/json"})
+    inst = crawl.to_instance(rec, captured_as="userA", detail_fn=detail,
+                             extra_strip={"X-Tenant-Token"})
+    assert "X-Tenant-Token" not in inst["headers"]
+    assert inst["headers"]["Accept"] == "application/json"
+
+
+def test_to_instance_redacts_query_cred_in_stored_url():
+    rec = {"url": "https://x.test/api/orders/8412?sig=DEADBEEF", "method": "GET",
+           "status": 200}
+    inst = crawl.to_instance(rec, captured_as="userA")
+    assert "DEADBEEF" not in inst["url"]
