@@ -86,12 +86,14 @@ def build_context(role: str, vuln_class=None) -> str:
 
     inline: list[str] = []
     name_only: list[str] = []
-    if role == "hunt":
+    if role in ("hunt", "auth_hunt"):
         sd = skill_dir_for(_first_mappable(vuln_class))
         if sd:
             inline.append(sd)
-        else:
+        elif role == "hunt":
             name_only = _HUNT_DEFAULTS
+        if role == "auth_hunt":
+            inline.append("idor-replay")   # always teach the replay MCP tool
     elif role in _ROLE_SKILL:
         inline.append(_ROLE_SKILL[role])
 

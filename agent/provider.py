@@ -35,6 +35,10 @@ def _is_limit_text(text: str) -> bool:
 DEFAULT_ALLOWED = ["Bash(curl:*)", "Bash(python3:*)", "Bash(jq:*)",
                    "Bash(tooling/browser-use/run.sh:*)",
                    "mcp__rag__rag_search", "mcp__hackerone__*", "mcp__burp__*",
+                   # SP3 authenticated hunt: replay/replay_race (justification-railed
+                   # in the server) + chrome-devtools navigation. Shared list; the
+                   # unauth/authed split is persona-scoped (see slice-4c plan).
+                   "mcp__replay__replay", "mcp__replay__replay_race", "mcp__chrome__*",
                    # curated arsenal — permissive by design; the server's arg-rails +
                    # required justification + audit are the security boundary, not
                    # this list (the DeepSeek path ignores it entirely).
