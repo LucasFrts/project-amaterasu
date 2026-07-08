@@ -11,26 +11,40 @@ from mcp.server.fastmcp import FastMCP
 
 from amaterasu.agent import replay as replay_mod
 from amaterasu.agent import session as session_mod
-from amaterasu.agent.config import NON_IDEMPOTENT_METHODS
+from amaterasu.agent.config import NON_IDEMPOTENT_METHODS, RACE_BURST_N
 from amaterasu.agent.scope_gate import ScopeGate
 
 mcp = FastMCP("amaterasu-replay")
 
+_VALID_MODES = ("burst", "cross")
+
 
 def _scope_gate() -> ScopeGate:
-    pats = [p.strip() for p in os.environ.get("AMATERASU_SCOPE", "").split(",")
-            if p.strip()]
-    return ScopeGate(pats)          # empty -> denies everything (fail-closed)
+    # Read the SAME scope-file env the orchestrator sets (AMATERASU_SCOPE_FILE),
+    # mirroring arsenal-mcp. Unset -> empty gate -> denies everything (fail-closed).
+    # A comma-pattern env would have silently denied every host in a real run.
+    scope_file = os.environ.get("AMATERASU_SCOPE_FILE")
+    if not scope_file:
+        return ScopeGate([])
+    from amaterasu.agent.orchestrator import _read_scope, _read_out_scope
+    return ScopeGate(_read_scope(scope_file), _read_out_scope(scope_file))
 
 
 def _apex_dir() -> str:
     return os.environ.get("AMATERASU_APEX_DIR", "")
 
 
-def _identity(name: str):
+def _resolve_identity(name: str):
+    """(ctx_or_None, refusal_or_None). "none"/empty -> explicit unauth (None, None).
+    A NAMED identity that can't be loaded REFUSES rather than silently degrading to
+    unauth — a cross-account test that quietly ran as nobody would misattribute its
+    result (false IDOR negative / bogus baseline)."""
     if not name or name == "none":
-        return None
-    return session_mod.load(_apex_dir(), name)
+        return None, None
+    ctx = session_mod.load(_apex_dir(), name)
+    if ctx is None:
+        return None, {"refused": f"unknown-identity:{name}"}
+    return ctx, None
 
 
 def _bounded(resp: dict) -> dict:
@@ -47,11 +61,17 @@ def _replay(url, method="GET", as_identity="none", headers=None, body=None,
     mutating = method.upper() in NON_IDEMPOTENT_METHODS
     if mutating and not justification.strip():
         return {"refused": "mutating-needs-justification"}
+    ident, err = _resolve_identity(as_identity)
+    if err:
+        return err
     inst = {"method": method, "url": url, "headers": headers or {}, "body": body}
     send_fn = replay_mod.build_send_fn()
-    resp = replay_mod.replay(inst, identity=_identity(as_identity),
+    # confirm keys off the justification (not a re-derived method check), so the
+    # replay engine's OWN destructive gate stays a real second line of defense:
+    # a mutating request still refuses at the engine if no justification reached it.
+    resp = replay_mod.replay(inst, identity=ident,
                              scope_gate=_scope_gate(), send_fn=send_fn,
-                             confirm=mutating)
+                             confirm=bool(justification.strip()))
     return _bounded(resp)
 
 
@@ -59,15 +79,25 @@ def _replay_race(url, method, justification, mode="burst", n=None,
                  as_identity="none", other_identity="none", headers=None, body=None):
     if not justification.strip():
         return {"refused": "race-needs-justification"}
+    if mode not in _VALID_MODES:
+        return {"refused": f"bad-mode:{mode}"}   # else an invalid mode silently ran a burst
+    if n is not None:
+        n = max(1, min(int(n), RACE_BURST_N))    # bound the burst -> no unbounded-N DoS
+    owner, err = _resolve_identity(as_identity)
+    if err:
+        return err
     inst = {"method": method, "url": url, "headers": headers or {}, "body": body}
     gate = _scope_gate()
     send_fn = replay_mod.build_send_fn()
     if mode == "cross":
-        v = replay_mod.cross_burst(inst, owner_identity=_identity(as_identity),
-                                   other_identity=_identity(other_identity),
+        other, err = _resolve_identity(other_identity)
+        if err:
+            return err
+        v = replay_mod.cross_burst(inst, owner_identity=owner,
+                                   other_identity=other,
                                    scope_gate=gate, send_fn=send_fn, n=n, confirm=True)
     else:
-        v = replay_mod.burst(inst, identity=_identity(as_identity), scope_gate=gate,
+        v = replay_mod.burst(inst, identity=owner, scope_gate=gate,
                              send_fn=send_fn, n=n, confirm=True)
     v.pop("statuses", None)          # bound output
     return v

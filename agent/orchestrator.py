@@ -406,6 +406,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     if session:
         elog.set_scrub(session)
     os.environ["AMATERASU_EVENTS_FILE"] = str(apex.dir / "events.jsonl")  # arsenal audit sink
+    os.environ["AMATERASU_APEX_DIR"] = str(apex.dir)  # replay-mcp loads AuthContexts from here
     runner_fn = _instrument_runner(runner_fn, elog, apex.dir / "evidence")
     elog.emit("session_start", detail={"apex": apex_host, "phases": phases, "tier": tier})
     elog.start_heartbeat()

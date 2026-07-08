@@ -29,3 +29,37 @@ def test_race_without_justification_refused_no_network(monkeypatch):
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("no net")))
     out = srv._replay_race(url="https://x.test/a", method="POST", justification="")
     assert out["refused"] == "race-needs-justification"
+
+
+def test_named_identity_missing_refused_no_network(monkeypatch):
+    # a named identity that can't be loaded must REFUSE, not silently run as unauth.
+    monkeypatch.setattr(srv.session_mod, "load", lambda apex_dir, name: None)
+    monkeypatch.setattr(srv.replay_mod, "build_send_fn",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no net")))
+    out = srv._replay(url="https://x.test/a", as_identity="userB")  # GET, no justification
+    assert out["refused"] == "unknown-identity:userB"
+
+
+def test_race_bad_mode_refused_no_network(monkeypatch):
+    monkeypatch.setattr(srv.replay_mod, "build_send_fn",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no net")))
+    out = srv._replay_race(url="https://x.test/a", method="POST",
+                           justification="lead", mode="sideways")
+    assert out["refused"] == "bad-mode:sideways"
+
+
+def test_race_n_clamped_to_burst_cap(monkeypatch):
+    from amaterasu.agent.config import RACE_BURST_N
+    seen = {}
+
+    def _fake_burst(inst, *, identity, scope_gate, send_fn, n, confirm):
+        seen["n"] = n
+        return {"signal": False, "statuses": [200]}
+
+    monkeypatch.setattr(srv.replay_mod, "build_send_fn", lambda *a, **k: (lambda *x: {}))
+    monkeypatch.setattr(srv, "_scope_gate", lambda: None)
+    monkeypatch.setattr(srv.replay_mod, "burst", _fake_burst)
+    out = srv._replay_race(url="https://x.test/a", method="POST",
+                           justification="lead", n=9999)
+    assert seen["n"] == RACE_BURST_N
+    assert "statuses" not in out          # output stays bounded

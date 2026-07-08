@@ -88,7 +88,9 @@ RACE_TIMEOUT = 10               # seconds, whole burst
 REPLAY_EXPECTED_MAX_SUCCESS = 1  # successes above this in a burst = race signal
 SEQUENCE_MAX_STEPS = 6          # max steps in an ordered chain
 REPLAY_HTTP_TIMEOUT = 20        # seconds, per replayed request through the egress proxy
-REPLAY_MAX_CONCURRENCY = 8      # global cap on simultaneous replay threads
+REPLAY_MAX_CONCURRENCY = RACE_BURST_N   # MUST be >= RACE_BURST_N: a race needs all N
+                                        # shots in flight at once; a smaller cap silently
+                                        # throttles the window -> race false negatives.
 
 # Per-hunt turn budgets. A hunt is one provider subprocess that runs up to N
 # internal turns; each turn re-feeds the agent's growing transcript (incl. full
