@@ -5,6 +5,9 @@ this slice. Live paths (Chrome spawn, MCP attach, the observe loop) are seams;
 observe/suggest/leak-gate logic is pure + offline-tested."""
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from amaterasu.agent import browser as B
 from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent import rank as rank_mod
@@ -79,3 +82,95 @@ def _enrich(cards, *, provider, query_fn):
     for c in cards:
         c["why"] = hint or c["vuln_class"]
     return cards
+
+
+def launch_operator_browser(apex, apex_dir, in_patterns, *, port=9223,
+                            spawn_fn=None, leak_check_fn) -> int:
+    """Spawn the operator's HEADFUL Chrome (egress proxy + remote-debug `port`) and
+    GATE on the egress leak-test (safety §5.1). RAISES RuntimeError if the browser
+    egresses the host IP — no leak-verified browser, no attach. spawn_fn is the live
+    seam (real Chrome launch); leak_check_fn()->bool is injected (real = browser exit
+    IP != host IP via egress_leak_ok)."""
+    (spawn_fn or _default_spawn)(apex, apex_dir, in_patterns, port)
+    if not leak_check_fn():
+        raise RuntimeError(
+            "copilot: operator browser egress LEAK — refusing to attach. The browser "
+            "must exit through the proxy, not the host IP. Check the egress mesh "
+            "(arsenal/docker/egress-up.sh) and BROWSER_PROXY.")
+    return port
+
+
+def _default_spawn(apex, apex_dir, in_patterns, port):  # pragma: no cover - integration
+    """Real headful Chrome spawn for the operator (egress-proxied, remote-debug on
+    `port`). The operator logs in / passes bot-check by hand in this window."""
+    import subprocess
+    argv = B.launch_argv(apex, apex_dir, in_patterns, headless=False,
+                         remote_debug_port=port)
+    subprocess.Popen(argv)
+
+
+def write_copilot_snapshot(apex_dir, surface, cards, *, now_fn=None) -> Path:
+    """Persist the dashboard-facing co-pilot snapshot (surface + advisory cards). NEVER
+    includes cookies/tokens — the AuthContext is stored separately + gitignored."""
+    ts = (now_fn or _now)()
+    p = Path(apex_dir) / "copilot.json"
+    p.write_text(json.dumps({"surface": surface, "cards": cards, "ts": ts}, indent=2),
+                 encoding="utf-8")
+    return p
+
+
+def _now() -> str:  # pragma: no cover - trivial wall-clock
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run(apex, apex_dir, in_patterns, *, in_scope_fn, origin_apex, provider=None,
+        query_fn=None, port=9223, iterations=None):  # pragma: no cover - integration
+    """The live co-pilot loop: attach to the operator's Chrome, then repeatedly
+    observe (read-only) → suggest → write the snapshot. Read-only this slice."""
+    from amaterasu.agent.browser_backend import CDPBackend
+    argv = B.attach_argv(port)
+    with crawl_mod.LiveBrowser(argv) as live:
+        backend = CDPBackend(live)
+        i = 0
+        while iterations is None or i < iterations:
+            obs = observe_once(backend, in_scope_fn=in_scope_fn,
+                               origin_apex=origin_apex, apex_dir=apex_dir)
+            cards = suggest(obs["surface"], provider=provider, query_fn=query_fn)
+            write_copilot_snapshot(apex_dir, obs["surface"], cards)
+            i += 1
+
+
+def main(argv=None):  # pragma: no cover - CLI wiring
+    import argparse
+    from amaterasu.agent.config import TARGETS_DIR
+    from amaterasu.agent.scope_gate import ScopeGate
+    from amaterasu.agent.orchestrator import _read_scope, _read_out_scope, resolve_apex_dir
+    ap = argparse.ArgumentParser(prog="python3 -m amaterasu.agent.copilot")
+    ap.add_argument("apex")
+    ap.add_argument("--scope", required=True)
+    ap.add_argument("--port", type=int, default=9223)
+    args = ap.parse_args(argv)
+    apex_dir = Path(TARGETS_DIR) / resolve_apex_dir(args.apex)
+    in_scope = _read_scope(args.scope)
+    gate = ScopeGate(in_scope, _read_out_scope(args.scope))
+    # Live bring-up: leak-gated spawn, then attach + loop. The operator logs in here.
+    # NOTE (task-4 reconciliation): browser.py has no "read the ALREADY-ATTACHED
+    # browser's exit IP through `port`" helper (no `_browser_exit_ip` / `_browser_ip`).
+    # The only real leak-test primitives are `egress_leak_ok(browser_ip, host_ip)`,
+    # `_host_ip()`, and `_default_browser_ip_fn(apex, apex_dir, in_patterns)` — the
+    # same trio `browser.py`'s own `doctor` subcommand uses (it launches its OWN
+    # headless proxied Chrome to sample the exit IP rather than reading the
+    # operator's headful one on `port`). We reuse that exact real path here.
+    from amaterasu.agent import browser as _B
+    def _leak_check():
+        browser_ip = _B._default_browser_ip_fn(args.apex, apex_dir, in_scope)
+        return _B.egress_leak_ok(browser_ip, _B._host_ip())
+    launch_operator_browser(args.apex, apex_dir, in_scope, port=args.port,
+                            leak_check_fn=_leak_check)
+    run(args.apex, apex_dir, in_scope, in_scope_fn=gate.allows,
+        origin_apex=args.apex, port=args.port)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()
