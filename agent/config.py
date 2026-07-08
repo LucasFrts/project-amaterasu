@@ -92,6 +92,10 @@ REPLAY_MAX_CONCURRENCY = RACE_BURST_N   # MUST be >= RACE_BURST_N: a race needs 
                                         # shots in flight at once; a smaller cap silently
                                         # throttles the window -> race false negatives.
 
+# ── SP3 §4.8 authenticated-hunt budget ────────────────────────────────────────
+AUTH_HUNT_PER_CONTEXT = 4       # authed hunts allotted per live AuthContext
+CRAWL_UNAUTH_MAX_PAGES = 8      # anon nav pass in the standard hunt phase (§4.9) — light
+
 # Per-hunt turn budgets. A hunt is one provider subprocess that runs up to N
 # internal turns; each turn re-feeds the agent's growing transcript (incl. full
 # tool dumps), so input tokens balloon with turn count. Only real leads earn the
@@ -280,3 +284,17 @@ def compute_hunt_budget(explicit, live_hosts: int) -> int:
     if explicit is not None:
         return explicit
     return max(MAX_HUNTS, live_hosts, min(HUNT_BUDGET_CAP, ceil(live_hosts * HUNT_PER_HOST)))
+
+
+def compute_auth_hunt_budget(explicit, live_contexts: int) -> int:
+    """Authenticated-hunt budget, INDEPENDENT of the unauth hunt budget (§4.8), so
+    unauth churn can't starve high-impact authenticated testing. 0 live contexts ->
+    0 (the phase is inert). Floors at >=1 per live context; explicit override honored
+    verbatim; capped by HUNT_BUDGET_CAP for safety."""
+    from math import ceil
+    if explicit is not None:
+        return explicit
+    n = max(0, live_contexts)
+    if n == 0:
+        return 0
+    return min(HUNT_BUDGET_CAP, max(n, ceil(n * AUTH_HUNT_PER_CONTEXT)))
