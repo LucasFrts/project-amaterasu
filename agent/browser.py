@@ -68,13 +68,14 @@ def allowed_url_patterns(in_patterns: list[str]) -> list[str]:
     return out
 
 
-def _profile_dir(apex_dir: Path) -> Path:
-    return Path(apex_dir) / "chrome-profile"
+def _profile_dir(apex_dir: Path, context: str | None = None) -> Path:
+    base = Path(apex_dir) / "chrome-profile"
+    return base / context if context else base
 
 
 def launch_argv(apex: str, apex_dir: Path, in_patterns: list[str], *,
                 headless: bool, remote_debug_port: int | None = None,
-                scope_gate: bool = True) -> list[str]:
+                scope_gate: bool = True, context: str | None = None) -> list[str]:
     """Full `npx chrome-devtools-mcp@PIN …` argv: egress via the proxy, persistent
     per-apex profile, WebRTC off, telemetry off, and (scope_gate) one
     --allowedUrlPattern per in-scope pattern. NOTE: --allowedUrlPattern needs
@@ -82,7 +83,7 @@ def launch_argv(apex: str, apex_dir: Path, in_patterns: list[str], *,
     the active gate."""
     argv = ["npx", CDP_MCP_PIN,
             f"--proxyServer={BROWSER_PROXY_URL}",
-            f"--userDataDir={_profile_dir(apex_dir)}",
+            f"--userDataDir={_profile_dir(apex_dir, context)}",
             "--no-usage-statistics"]
     if scope_gate:
         for pat in allowed_url_patterns(in_patterns):

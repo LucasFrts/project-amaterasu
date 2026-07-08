@@ -742,3 +742,29 @@ def crawl_live(host, *, apex, apex_dir, in_patterns, in_scope_fn, session=None,
             result["secrets"] = scan_bundles_for_secrets(
                 result["bundles"], body_fn=body_fn, scan_fn=scan_fn)
         return result
+
+
+def live_capture_factory(apex, apex_dir, in_patterns, in_scope_fn):  # pragma: no cover - integration
+    """driver_factory(context) -> a live crawl driver bound to that context's OWN
+    persistent Chrome profile, so each AuthContext crawls as its own logged-in user
+    (chrome-devtools-mcp has no per-request cookie tool; auth rides the profile).
+    For capture_contexts (SP3 §4.2). Call factory.close_all() when the sweep is done.
+    Precondition: the operator warmed each context's profile via assisted capture."""
+    from amaterasu.agent import browser as B
+    browsers = []
+
+    def factory(context):
+        argv = B.launch_argv(apex, apex_dir, in_patterns, headless=True, context=context)
+        live = LiveBrowser(argv)
+        live.__enter__()
+        browsers.append(live)
+        return live_driver(live, in_scope_fn)
+
+    def close_all():
+        for b in browsers:
+            try:
+                b.__exit__(None, None, None)
+            except Exception:
+                pass
+    factory.close_all = close_all
+    return factory
