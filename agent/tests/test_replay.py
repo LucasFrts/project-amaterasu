@@ -1,10 +1,13 @@
-from amaterasu.agent import replay
+from amaterasu.agent import replay, diff
 from amaterasu.agent.scope_gate import ScopeGate
 
+CTX_A = {"name": "userA", "cookies": {"sid": "A"}, "headers": {},
+         "origin_apex": "x.test"}
 CTX_B = {"name": "userB", "cookies": {"sid": "B"}, "headers": {},
          "origin_apex": "x.test"}
 INST = {"method": "GET", "url": "https://x.test/api/orders/8412",
         "headers": {"Accept": "application/json"}, "body": None}
+OWNER_BODY = '{"id": 8412, "owner": "alice"}'
 
 
 def _recorder():
@@ -64,3 +67,37 @@ def test_replay_refuses_out_of_scope_host_header():
                         send_fn=send_fn)
     assert out.get("refused") == "out-of-scope-host-header"
     assert seen == {}
+
+
+def _idor_send_fn():
+    # broken access control: any authenticated request returns A's object;
+    # unauthenticated is denied.
+    def send_fn(method, url, headers, body):
+        if "Cookie" in headers:
+            return {"status": 200, "headers": {}, "body": OWNER_BODY}
+        return {"status": 403, "headers": {}, "body": "forbidden"}
+    return send_fn
+
+
+def test_replay_matrix_runs_three_identities():
+    calls = []
+
+    def send_fn(method, url, headers, body):
+        calls.append(headers.get("Cookie"))
+        return {"status": 200, "headers": {}, "body": "b"}
+    m = replay.replay_matrix(INST, owner_identity=CTX_A, other_identity=CTX_B,
+                             scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
+    assert set(m) == {"own", "cross", "unauth"}
+    assert sorted(c for c in calls if c) == ["sid=A", "sid=B"]  # own+cross authed
+    assert calls.count(None) == 1                               # unauth ran once
+
+
+def test_matrix_to_classify_flags_strong_idor():
+    m = replay.replay_matrix(INST, owner_identity=CTX_A, other_identity=CTX_B,
+                             scope_gate=ScopeGate(["x.test"]),
+                             send_fn=_idor_send_fn())
+    verdicts = diff.classify(instance=INST, baseline_body=OWNER_BODY,
+                             cross=m["cross"], unauth=m["unauth"])
+    classes = {v["vuln_class"]: v for v in verdicts}
+    assert classes["idor"]["confidence"] == "strong"   # B saw A's object
+    assert "bac" not in classes                         # unauth was denied

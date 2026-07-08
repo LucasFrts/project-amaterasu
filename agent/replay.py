@@ -38,3 +38,18 @@ def replay(instance: dict, *, identity, scope_gate, send_fn,
     if host_hdr and not scope_gate.allows(host_hdr):
         return {"refused": "out-of-scope-host-header", "host": host_hdr}
     return dict(send_fn(method, url, headers, instance.get("body")) or {})
+
+
+def replay_matrix(instance: dict, *, owner_identity, other_identity, scope_gate,
+                  send_fn, confirm: bool = False) -> dict:
+    """3-way replay of one instance (SP3 §4.3): own (owner_identity), cross
+    (other_identity), unauth (None). A None identity slot yields None for that key;
+    unauth always runs. Feed the result to diff.classify with the owner baseline."""
+    def _r(idc):
+        return replay(instance, identity=idc, scope_gate=scope_gate,
+                      send_fn=send_fn, confirm=confirm)
+    return {
+        "own": _r(owner_identity) if owner_identity else None,
+        "cross": _r(other_identity) if other_identity else None,
+        "unauth": _r(None),
+    }
