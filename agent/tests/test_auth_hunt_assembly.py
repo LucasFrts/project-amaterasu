@@ -59,3 +59,48 @@ def test_retag_needs_session_flips_login_walled_items():
     assert n == 1 and sd.state["surface"][0]["auth_level"] == "authed"
     assert sd.state["surface"][0]["source"] == "feedback"
     assert sd.saved
+
+
+class _SD:
+    def __init__(self, surface):
+        self.state = {"surface": surface}
+        self.saved = False
+
+    def save(self):
+        self.saved = True
+
+
+def test_merge_authed_surface_promotes_colliding_item_in_place():
+    unauth = {"url": "https://h/x", "param": "1", "vuln_class": "idor",
+              "auth_level": "unauth"}
+    sd = _SD([unauth])
+    authed = {"url": "https://h/x", "param": "1", "vuln_class": "idor",
+              "auth_level": "authed", "source": "replay", "rank_boost": 3,
+              "confidence": "strong"}
+
+    n = auth_hunt.merge_authed_surface(sd, [authed])
+
+    assert n == 1
+    assert len(sd.state["surface"]) == 1          # promoted, not duplicated
+    merged = sd.state["surface"][0]
+    assert merged is unauth                        # promoted in place
+    assert merged["auth_level"] == "authed"
+    assert merged["source"] == "replay"
+    assert merged["rank_boost"] == 3
+    assert merged["confidence"] == "strong"
+    assert sd.saved
+
+
+def test_merge_authed_surface_appends_noncolliding_item():
+    existing = {"url": "https://h/x", "param": "1", "vuln_class": "idor",
+                "auth_level": "unauth"}
+    sd = _SD([existing])
+    new_item = {"url": "https://h/y", "param": "2", "vuln_class": "bac",
+                "auth_level": "authed", "source": "crawl"}
+
+    n = auth_hunt.merge_authed_surface(sd, [new_item])
+
+    assert n == 1
+    assert len(sd.state["surface"]) == 2
+    assert sd.state["surface"][1] is new_item
+    assert sd.saved

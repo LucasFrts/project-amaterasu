@@ -947,7 +947,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 except Exception as exc:  # fail-open: assembly never sinks the phase
                     print(f"auth_hunt {sub['host']}: assembly failed ({exc!r}); skipped")
                     authed = []
-                sd.add_surface(authed)
+                auth_hunt_mod.merge_authed_surface(sd, authed)
                 worklist = [it for it in sd.state.get("surface", [])
                             if it.get("auth_level") == "authed"
                             and not sd.is_tested(_authed_key(it))]
@@ -1331,9 +1331,25 @@ def apply_directive_to_suspected(suspected, vuln_class, hint):
              "source": "directive", "hint": hint}] + rest
 
 
+def _egress_probe_runner(send_fn):
+    """A session-probe runner routed through the leak-guarded egress send_fn (NOT the
+    bare host network — the host has no VPN). If egress leaks, build_send_fn's send_fn
+    refuses -> status 0 -> the context reads as not-live (fail-closed)."""
+    def run(url, header_args):
+        headers = {}
+        for h in header_args or []:
+            k, _, v = h.partition(": ")
+            if k:
+                headers[k] = v
+        resp = send_fn("GET", url, headers, None) or {}
+        return resp.get("status", 0) or 0, str(resp.get("body", "") or "")
+    return run
+
+
 def _auth_live_contexts(apex_dir, ctx_names):  # pragma: no cover - thin live wrapper
-    """Live AuthContext names via SP1 session doctor over a curl runner."""
-    runner = session_mod._default_runner()
+    """Live AuthContext names via SP1 session doctor over the egress-proxied
+    transport (the host has no VPN; egress is the only IP cover)."""
+    runner = _egress_probe_runner(replay_mod.build_send_fn())
     return auth_hunt_mod.live_auth_contexts(
         apex_dir, ctx_names, probe_fn=lambda ctx: session_mod.session_probe(ctx, runner))
 

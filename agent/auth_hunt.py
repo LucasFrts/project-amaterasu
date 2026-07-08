@@ -72,6 +72,41 @@ def build_authed_surface(host, *, apex_dir, scope_gate, send_fn, live_ctxs,
     return rank_mod.rank_surface(_dedup(items))
 
 
+_PROMOTE_FIELDS = ("source", "impact_tier", "rank_boost", "confidence",
+                    "captured_as", "why", "method")
+
+
+def merge_authed_surface(sd, authed_items: list[dict]) -> int:
+    """Merge authed surface items into sd, PROMOTING an existing (url,param,
+    vuln_class) match in place rather than dropping it. Apex.add_surface dedups
+    on that same key WITHOUT considering auth_level, so a same-endpoint authed
+    item would otherwise be silently discarded whenever an unauth item for that
+    endpoint already exists (e.g. from unauth hunt/crawl that never hit a login
+    wall) — defeating the whole point of the authed sweep (cross-account IDOR/BAC
+    on endpoints reachable both unauth and authed). Returns the count of items
+    added-or-promoted; saves only if something changed."""
+    surface = sd.state.setdefault("surface", [])
+    index = {(it.get("url", ""), it.get("param", ""), it.get("vuln_class", "")): it
+             for it in surface}
+    n = 0
+    for it in authed_items or []:
+        key = (it.get("url", ""), it.get("param", ""), it.get("vuln_class", ""))
+        existing = index.get(key)
+        if existing is None:
+            surface.append(it)
+            index[key] = it
+            n += 1
+            continue
+        existing["auth_level"] = "authed"
+        for f in _PROMOTE_FIELDS:
+            if f in it:
+                existing[f] = it[f]
+        n += 1
+    if n:
+        sd.save()
+    return n
+
+
 def retag_needs_session(sd) -> int:
     """Feedback edge (§4.8): an unauth surface item whose probe_memory shows a
     login wall / 401 is re-tagged authed so auth_hunt picks it up. Returns the count
