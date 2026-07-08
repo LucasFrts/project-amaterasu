@@ -52,3 +52,50 @@ def owner_tokens(instance: dict) -> set:
             if v:
                 toks.add(v)
     return {t for t in toks if len(t) >= 2}
+
+
+def _why(conf, replay_as, vuln_class, status, sim, token):
+    if conf == "none":
+        return f"{replay_as} properly denied (status {status})"
+    who = "an unauthenticated request" if replay_as == "unauth" else "the other account"
+    tok = "owner-unique token present" if token else "owner token NOT present"
+    return (f"{who} got status {status}, body sim {sim:.2f} vs owner baseline, "
+            f"{tok} -> {vuln_class} ({conf})")
+
+
+def _score(instance, baseline_body, resp, toks, *, replay_as, vuln_class):
+    status = int(resp.get("status", 0) or 0)
+    body = str(resp.get("body", "") or "")
+    sim = body_similarity(baseline_body, body)
+    token_present = any(t in body for t in toks)
+    ok = 200 <= status < 300 and status not in DENY_STATUS
+    if ok and sim >= BODY_SIM_THRESHOLD and token_present:
+        conf = "strong"
+    elif ok and (sim >= BODY_SIM_THRESHOLD or token_present):
+        conf = "weak"
+    else:
+        conf = "none"
+    return {"vuln_class": vuln_class, "replay_as": replay_as, "confidence": conf,
+            "replay_status": status, "body_sim": round(sim, 3),
+            "owner_token_present": token_present,
+            "baseline_status": int(instance.get("baseline_status", 0) or 0),
+            "why": _why(conf, replay_as, vuln_class, status, sim, token_present)}
+
+
+def classify(*, instance: dict, baseline_body: str, cross: dict | None = None,
+             unauth: dict | None = None) -> list[dict]:
+    """Deterministic 3-way IDOR/BAC verdicts for one captured instance. baseline_body
+    = the owner's own response body. cross/unauth = response records {status, body}
+    (None = not run). Returns candidate verdicts (confidence != none), most-severe
+    first is the caller's concern."""
+    toks = owner_tokens(instance)
+    out: list[dict] = []
+    for replay_as, resp, vuln_class in (("cross", cross, "idor"),
+                                        ("unauth", unauth, "bac")):
+        if not resp:
+            continue
+        v = _score(instance, baseline_body, resp, toks,
+                   replay_as=replay_as, vuln_class=vuln_class)
+        if v["confidence"] != "none":
+            out.append(v)
+    return out
