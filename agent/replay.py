@@ -118,3 +118,28 @@ def burst(instance, *, identity, scope_gate, send_fn, n=None, executor=None,
     return _race_verdict("burst", n=n, successes=successes,
                          expected_max=expected_max, signal=successes > expected_max,
                          results=results)
+
+
+def cross_burst(instance, *, owner_identity, other_identity, scope_gate, send_fn,
+                n=None, executor=None, confirm=False, expected_max=None,
+                timeout=None) -> dict:
+    """N concurrent copies alternating owner/other identity — a race that needs two
+    accounts (e.g. two users claiming one limited resource). Even shots use the
+    owner, odd shots the other; same >expected_max success signal."""
+    n = RACE_BURST_N if n is None else n
+    expected_max = REPLAY_EXPECTED_MAX_SUCCESS if expected_max is None else expected_max
+    timeout = RACE_TIMEOUT if timeout is None else timeout
+    executor = _default_executor if executor is None else executor
+
+    def _mk(idc):
+        # idc bound per-shot (default arg) so the executor can't late-bind it
+        def shot(idc=idc):
+            return replay(instance, identity=idc, scope_gate=scope_gate,
+                          send_fn=send_fn, confirm=confirm)
+        return shot
+    shots = [_mk(owner_identity if i % 2 == 0 else other_identity) for i in range(n)]
+    results = executor(shots, timeout=timeout)
+    successes = sum(1 for r in results if _is_success(r))
+    return _race_verdict("cross-burst", n=n, successes=successes,
+                         expected_max=expected_max, signal=successes > expected_max,
+                         results=results)

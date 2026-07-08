@@ -50,3 +50,26 @@ def test_burst_destructive_without_confirm_refuses_all():
                      send_fn=_always(200), n=3, executor=_seq_executor)
     assert v["successes"] == 0 and v["signal"] is False
     assert v["statuses"] == ["refused", "refused", "refused"]
+
+
+CTX_B = {"name": "userB", "cookies": {"sid": "B"}, "headers": {},
+         "origin_apex": "x.test"}
+
+
+def _cookie_recorder():
+    seen = []
+
+    def send_fn(method, url, headers, body):
+        seen.append(headers.get("Cookie"))
+        return {"status": 200, "headers": {}, "body": ""}
+    return send_fn, seen
+
+
+def test_cross_burst_alternates_two_identities():
+    send_fn, seen = _cookie_recorder()
+    v = replay.cross_burst(GET_INST, owner_identity=CTX_A, other_identity=CTX_B,
+                           scope_gate=ScopeGate(["x.test"]), send_fn=send_fn,
+                           n=4, executor=_seq_executor)
+    # even idx -> A, odd idx -> B (guards the closure late-binding bug too)
+    assert seen == ["sid=A", "sid=B", "sid=A", "sid=B"]
+    assert v["mode"] == "cross-burst" and v["successes"] == 4 and v["signal"] is True
