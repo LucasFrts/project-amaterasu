@@ -88,3 +88,29 @@ def test_classify_short_ref_collision_not_strong():
     idor = [v for v in out if v["vuln_class"] == "idor"]
     assert idor and idor[0]["confidence"] != "strong"
     assert idor[0]["owner_token_present"] is False
+
+
+def test_classify_own_object_control_kills_false_idor():
+    # cross returns a 200 body that matches BOTH the owner baseline AND the OTHER
+    # user's own object -> it's B seeing its own thing, not A's. Must be downgraded.
+    inst = {"url": "https://x.test/api/orders/8412", "baseline_status": 200}
+    owner_base = '{"id":8412,"owner":"alice","total":99,"note":"hello world"}'
+    b_own = owner_base                                   # A and B objects look identical
+    cross = {"status": 200, "body": b_own}
+    out = diff.classify(instance=inst, baseline_body=owner_base, cross=cross,
+                        own_other_body=b_own)
+    idor = [v for v in out if v["vuln_class"] == "idor"]
+    assert idor == [] or idor[0]["confidence"] == "none"  # not a real cross-access
+
+
+def test_classify_strong_idor_survives_when_differs_from_own():
+    # cross matches A's object AND differs from B's own object -> genuine IDOR.
+    inst = {"url": "https://x.test/api/orders/8412", "baseline_status": 200}
+    owner_base = '{"id":8412,"owner":"alice","total":99}'
+    b_own = '{"id":5001,"owner":"bob","total":7}'         # B's own object is different
+    cross = {"status": 200, "body": owner_base}
+    out = diff.classify(instance=inst, baseline_body=owner_base, cross=cross,
+                        own_other_body=b_own)
+    idor = [v for v in out if v["vuln_class"] == "idor"]
+    assert idor and idor[0]["confidence"] == "strong"
+    assert idor[0]["differs_from_own"] is True

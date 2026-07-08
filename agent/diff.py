@@ -67,39 +67,47 @@ def _why(conf, replay_as, vuln_class, status, sim, token):
             f"{tok} -> {vuln_class} ({conf})")
 
 
-def _score(instance, baseline_body, resp, toks, *, replay_as, vuln_class):
+def _score(instance, baseline_body, resp, toks, *, replay_as, vuln_class,
+           own_other_body=None):
     status = int(resp.get("status", 0) or 0)
     body = str(resp.get("body", "") or "")
     sim = body_similarity(baseline_body, body)
     token_present = any(t in body for t in toks)
     ok = 200 <= status < 300 and status not in DENY_STATUS
-    if ok and sim >= BODY_SIM_THRESHOLD and token_present:
+    # own-object control (cross only): if the response looks like the replayer's OWN
+    # object, it isn't cross-access. differs_from_own None = no baseline to compare.
+    differs_from_own = None
+    if replay_as == "cross" and own_other_body is not None:
+        differs_from_own = body_similarity(body, own_other_body) < BODY_SIM_THRESHOLD
+    if ok and sim >= BODY_SIM_THRESHOLD and token_present and differs_from_own is not False:
         conf = "strong"
-    elif ok and (sim >= BODY_SIM_THRESHOLD or token_present):
+    elif ok and (sim >= BODY_SIM_THRESHOLD or token_present) and differs_from_own is not False:
         conf = "weak"
     else:
         conf = "none"
     return {"vuln_class": vuln_class, "replay_as": replay_as, "confidence": conf,
             "replay_status": status, "body_sim": round(sim, 3),
-            "owner_token_present": token_present,
+            "owner_token_present": token_present, "differs_from_own": differs_from_own,
             "baseline_status": int(instance.get("baseline_status", 0) or 0),
             "why": _why(conf, replay_as, vuln_class, status, sim, token_present)}
 
 
 def classify(*, instance: dict, baseline_body: str, cross: dict | None = None,
-             unauth: dict | None = None) -> list[dict]:
+             unauth: dict | None = None, own_other_body=None) -> list[dict]:
     """Deterministic 3-way IDOR/BAC verdicts for one captured instance. baseline_body
     = the owner's own response body. cross/unauth = response records {status, body}
-    (None = not run). Returns candidate verdicts (confidence != none), most-severe
-    first is the caller's concern."""
+    (None = not run). own_other_body = the OTHER identity's OWN captured baseline at
+    the same endpoint (or None). Returns candidate verdicts (confidence != none),
+    most-severe first is the caller's concern."""
     toks = owner_tokens(instance)
     out: list[dict] = []
     for replay_as, resp, vuln_class in (("cross", cross, "idor"),
                                         ("unauth", unauth, "bac")):
         if not resp:
             continue
-        v = _score(instance, baseline_body, resp, toks,
-                   replay_as=replay_as, vuln_class=vuln_class)
+        oob = own_other_body if replay_as == "cross" else None
+        v = _score(instance, baseline_body, resp, toks, replay_as=replay_as,
+                   vuln_class=vuln_class, own_other_body=oob)
         if v["confidence"] != "none":
             out.append(v)
     return out
