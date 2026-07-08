@@ -1,0 +1,31 @@
+import amaterasu.agent.mcp.replay_mcp_server as srv
+
+
+def test_tools_registered():
+    names = set(srv.registered_tool_names())
+    assert "replay" in names and "replay_race" in names
+
+
+def test_replay_race_requires_justification_in_schema():
+    import asyncio
+    tools = {t.name: t for t in asyncio.run(srv.mcp.list_tools())}
+    schema = tools["replay_race"].inputSchema
+    assert "justification" in schema.get("required", [])
+
+
+def test_mutating_replay_without_justification_refused_no_network(monkeypatch):
+    # a POST without justification must refuse BEFORE build_send_fn (no network).
+    # Test the plain impl (_replay) — always callable regardless of how FastMCP
+    # wraps the decorated tool.
+    def _boom(*a, **k):
+        raise AssertionError("build_send_fn must not be called")
+    monkeypatch.setattr(srv.replay_mod, "build_send_fn", _boom)
+    out = srv._replay(url="https://x.test/a", method="POST", justification="")
+    assert out["refused"] == "mutating-needs-justification"
+
+
+def test_race_without_justification_refused_no_network(monkeypatch):
+    monkeypatch.setattr(srv.replay_mod, "build_send_fn",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no net")))
+    out = srv._replay_race(url="https://x.test/a", method="POST", justification="")
+    assert out["refused"] == "race-needs-justification"
