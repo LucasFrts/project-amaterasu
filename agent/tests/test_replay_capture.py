@@ -158,3 +158,24 @@ def test_capture_contexts_fail_open_skips_broken_context(tmp_path):
     assert set(out) == {"userB"}                       # broken userA skipped
     assert crawl.load_instances(tmp_path, "userB")     # userB still persisted
     assert crawl.load_instances(tmp_path, "userA") == []
+
+
+def test_persist_distinct_endpoint_keys_no_body_collision(tmp_path):
+    # same (method,url), different body-param names -> distinct endpoint_key ->
+    # must NOT share one body file (baseline-overwrite bug).
+    from pathlib import Path
+    insts = [
+        {"method": "POST", "url": "https://x.test/api/orders/5", "headers": {},
+         "body": None, "endpoint_key": "POST /api/orders/:id (a)",
+         "captured_as": "userA", "baseline_status": 200, "baseline_len": 2,
+         "baseline_body": "AA"},
+        {"method": "POST", "url": "https://x.test/api/orders/5", "headers": {},
+         "body": None, "endpoint_key": "POST /api/orders/:id (b)",
+         "captured_as": "userA", "baseline_status": 200, "baseline_len": 2,
+         "baseline_body": "BB"},
+    ]
+    crawl.persist_instances(tmp_path, "userA", insts)
+    loaded = crawl.load_instances(tmp_path, "userA")
+    refs = {r["endpoint_key"]: Path(r["baseline_body_ref"]).read_text() for r in loaded}
+    assert refs["POST /api/orders/:id (a)"] == "AA"
+    assert refs["POST /api/orders/:id (b)"] == "BB"   # not clobbered

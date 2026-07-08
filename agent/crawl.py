@@ -135,8 +135,8 @@ def persist_instances(apex_dir, context: str, instances: list[dict]) -> Path:
     for inst in instances:
         rec = dict(inst)
         body = rec.pop("baseline_body", "") or ""
-        h = hashlib.sha256(
-            f"{rec.get('method','')} {rec.get('url','')}".encode()).hexdigest()[:16]
+        key = rec.get("endpoint_key") or f"{rec.get('method','')} {rec.get('url','')}"
+        h = hashlib.sha256(str(key).encode()).hexdigest()[:16]
         bp = bodies / f"{h}.txt"
         bp.write_text(body, encoding="utf-8")
         rec["baseline_body_ref"] = str(bp)
