@@ -5,6 +5,11 @@ into the hunt; every failure is recorded, never raised."""
 from __future__ import annotations
 
 import json
+import subprocess
+import time
+
+from amaterasu.agent.dispatch import extract_json
+from amaterasu.agent.provider import _matched_marker
 
 # Read-only senior hands ONLY. The shadow must never send attack traffic, so it
 # gets rag_search + burp(read) + file reads — never the arsenal attack tools.
@@ -76,3 +81,45 @@ def build_command(body: str, *, model: str, mcp_config, allowed_tools: list[str]
         cmd += ["--mcp-config", str(mcp_config), "--strict-mcp-config",
                 "--allowedTools", ",".join(allowed_tools)]
     return cmd
+
+
+def default_run_fn(body, *, model, mcp_config, allowed_tools, max_turns, timeout) -> str:
+    """Run the Fable senior subprocess and return stdout. May raise subprocess
+    errors, timeout, etc. — the caller (`run_fable_senior`) handles all failures."""
+    cmd = build_command(body, model=model, mcp_config=mcp_config,
+                        allowed_tools=allowed_tools, max_turns=max_turns)
+    p = subprocess.run(cmd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=timeout)
+    return p.stdout or ""
+
+
+def run_fable_senior(body, *, model, mcp_config, allowed_tools, in_scope,
+                     timeout: int = 600, max_turns: int = 30, run_fn=None) -> dict:
+    """Dispatch the Fable senior and normalize the reply. Never raises: any
+    failure (subprocess error, timeout, usage/auth limit, error result,
+    non-JSON) returns status='error' with advice={} and whatever text we got."""
+    run_fn = run_fn or default_run_fn
+    start = time.monotonic()
+    stub = {"advice": {}, "reasoning": "", "raw": "", "model": model,
+            "latency_ms": 0, "cost_usd": None, "status": "error"}
+    try:
+        raw = run_fn(body, model=model, mcp_config=mcp_config,
+                     allowed_tools=allowed_tools, max_turns=max_turns,
+                     timeout=timeout)
+    except Exception:
+        stub["latency_ms"] = int(round((time.monotonic() - start) * 1000))
+        return stub
+    parsed = parse_stream_json(raw)
+    stub["latency_ms"] = int(round((time.monotonic() - start) * 1000))
+    stub["raw"] = parsed["result"] or raw[:2000]
+    stub["reasoning"] = parsed["reasoning"]
+    stub["cost_usd"] = parsed["cost_usd"]
+    # Usage/auth/limit notice — never parse as advice.
+    if _matched_marker(parsed["result"]) or _matched_marker(raw):
+        return stub
+    if parsed["is_error"]:
+        return stub
+    advice = extract_json(parsed["result"])
+    stub["advice"] = advice if isinstance(advice, dict) else {}
+    stub["status"] = "ok"
+    return stub
