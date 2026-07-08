@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 from amaterasu.agent import analyst as analyst_mod
 from amaterasu.agent import consult as consult_mod
+from amaterasu.agent.consult_shadow import thoughts_to_text as _thoughts_to_text
 from amaterasu.agent import cve_analyst as cve_analyst_mod
 from amaterasu.agent import cve_match as cve_match_mod
 from amaterasu.agent import tool_playbook as tool_playbook_mod
@@ -148,7 +149,7 @@ def think(phase, *, case=None, seed=None):
 
 
 def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provider, pick,
-                 intel, set_phase, elog, *, session=None):
+                 intel, set_phase, elog, *, session=None, shadow=None):
     """One senior engagement: gate -> (cached or opus dispatch) -> continued hunt.
     Returns the continued hunt's parsed reply (list of candidates) or [] if blocked.
     `intel` is the calling hunt's fresh RAG hits, not the run's full history."""
@@ -167,6 +168,23 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
         advice = sres["data"] if isinstance(sres["data"], dict) else {}
         ledger.record(key)
         ledger.cache_put(req, advice)
+        if shadow is not None:
+            # A/B side-car: run the Fable senior on the SAME input in a bg thread
+            # and record both replies for comparison. Never feeds back into the
+            # hunt; only fires on a real (cache-miss) dispatch, where sres exists.
+            fp = sd.state.get("fingerprint", {})
+            ds_cost = getattr(provider, "last_cost_usd", None)
+            ds_reasoning = _thoughts_to_text(getattr(provider, "last_thoughts", None))
+            shadow.submit(
+                host=sub["host"], url=item.get("url"),
+                vuln_class=item.get("vuln_class"),
+                body=_senior_body(item, req, intel, fp),
+                request=req,
+                context={"fingerprint": fp, "triage_seed": item.get("seed"),
+                         "rag_intel": intel},
+                deepseek={"advice": advice, "reasoning": ds_reasoning,
+                          "raw": sres.get("raw", ""), "model": heavy,
+                          "latency_ms": None, "cost_usd": ds_cost})
     elog.emit("decision", host=sub["host"], phase="senior",
               detail={"action": "consult_opus", "reason": req.get("reason"),
                       "vuln_class": item.get("vuln_class")})
@@ -360,7 +378,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         context_text: str = "",
         compaction: bool = HUNT_COMPACTION,
         session: dict | None = None,
-        vpn_check_fn=None) -> Apex:
+        vpn_check_fn=None, consult_shadow=None) -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES]
     if unknown:
@@ -714,7 +732,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 # Hunter hit a key moment and asked the senior for help.
                 data = _run_consult(item, data, key, apex, sub, sd, ledger, heavy,
                                     in_scope, provider, pick, fresh_intel, _set_phase, elog,
-                                    session=session)
+                                    session=session, shadow=consult_shadow)
             verdict = parse_verdict(data)
             if verdict is not None and verdict["status"] == "killed":
                 sd.mark_tested(key)
@@ -793,7 +811,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     if ledger.admit(key, synth):
                         redata = _run_consult(item, synth, key, apex, sub, sd, ledger,
                                               heavy, in_scope, provider, pick, fresh_intel,
-                                              _set_phase, elog, session=session)
+                                              _set_phase, elog, session=session,
+                                              shadow=consult_shadow)
                         for rc in (redata if isinstance(redata, list) else []):
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
                                 # Gate the re-hunt candidate exactly as the main loop
@@ -897,6 +916,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 rres["raw"] or _fallback_report(apex.state), encoding="utf-8")
     apex.save()
     elog.stop_heartbeat()
+    if consult_shadow is not None:
+        consult_shadow.join(timeout=120.0)
     reason = "budget_exhausted" if hunts >= max_hunts and unhunted else "done"
     elog.emit("session_end", detail={"reason": reason, "unhunted": unhunted})
     return apex
@@ -1001,6 +1022,14 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="SP2 deep-crawl: drive the browser (egress-proxied, persistent "
                         "per-apex profile) to harvest the real authenticated endpoints and "
                         "seed the hunt surface with them. Needs a warmed/logged-in profile.")
+    p.add_argument("--consult-shadow", action="store_true",
+                   help="A/B side-car: on every real consult, also run a Claude Fable "
+                        "senior on the SAME input in a background thread and record both "
+                        "replies to targets/<apex>/consults.jsonl for side-by-side "
+                        "comparison (dashboard Consults tab). Never feeds back into the "
+                        "hunt. Off by default.")
+    p.add_argument("--consult-shadow-model", default="claude-fable-5",
+                   help="model id for the consult shadow senior (default claude-fable-5).")
     return p
 
 
@@ -1045,6 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
                   f"then widen — or pass --allow-wide-first-run to override.")
             return 2
 
+    consult_shadow = None
     if args.mock:
         from amaterasu.agent.provider import FakeProvider
         provider, runner_fn, query_fn = FakeProvider([]), (lambda t, x: _Empty()), (lambda t: [])
@@ -1076,6 +1106,13 @@ def main(argv: list[str] | None = None) -> int:
                    if pf["burp"] == "on" or not t.startswith("mcp__burp")]
         provider = _make_provider(args.provider, in_scope=in_scope,
                                   mcp_config=bundle, allowed_tools=allowed)
+        if args.consult_shadow:
+            from amaterasu.agent.consult_shadow import ShadowRunner
+            apex_dir_shadow = out_base / resolve_apex_dir(args.apex, out_base)
+            consult_shadow = ShadowRunner(
+                apex_dir_shadow / "consults.jsonl",
+                model=args.consult_shadow_model, mcp_config=bundle,
+                allowed_tools=None, in_scope=in_scope)
         emb, store = Embedder(), Store()
         # Bug #3: recon must be able to enumerate a wildcard zone ("*.x.net") by
         # querying its apex ("x.net"). The strict hunt gate (scope_file) denies the
@@ -1102,7 +1139,8 @@ def main(argv: list[str] | None = None) -> int:
                    fingerprint_workers=args.fingerprint_workers,
                    egress=eff_egress, context_text=context_text,
                    compaction=args.compact_hunt or HUNT_COMPACTION,
-                   seed_surface=crawl_seed, session=sess)
+                   seed_surface=crawl_seed, session=sess,
+                   consult_shadow=consult_shadow)
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)
