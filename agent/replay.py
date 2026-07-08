@@ -6,7 +6,9 @@ slice 4)."""
 from __future__ import annotations
 
 from amaterasu.agent import session as session_mod
-from amaterasu.agent.config import NON_IDEMPOTENT_METHODS
+from amaterasu.agent.config import (NON_IDEMPOTENT_METHODS, RACE_BURST_N,
+                                     RACE_TIMEOUT, REPLAY_EXPECTED_MAX_SUCCESS,
+                                     SEQUENCE_MAX_STEPS)
 
 
 def _inject_identity(headers: dict, identity) -> dict:
@@ -53,3 +55,66 @@ def replay_matrix(instance: dict, *, owner_identity, other_identity, scope_gate,
         "cross": _r(other_identity) if other_identity else None,
         "unauth": _r(None),
     }
+
+
+# ── SP3 §4.5 race / concurrency primitives ───────────────────────────────────
+
+def _is_success(resp) -> bool:
+    """A non-refused 2xx response counts as a race success."""
+    if not resp or resp.get("refused"):
+        return False
+    return 200 <= int(resp.get("status", 0) or 0) < 300
+
+
+def _default_executor(shots: list, *, timeout) -> list:
+    """Run each 0-arg callable in `shots` concurrently; return results in submission
+    order (exception -> None). The injected seam so tests stay deterministic."""
+    from concurrent.futures import ThreadPoolExecutor
+    out: list = []
+    with ThreadPoolExecutor(max_workers=max(1, len(shots))) as ex:
+        futs = [ex.submit(s) for s in shots]
+        for f in futs:
+            try:
+                out.append(f.result(timeout=timeout))
+            except Exception:
+                out.append(None)
+    return out
+
+
+def _statuses(results) -> list:
+    out = []
+    for r in results:
+        r = r or {}
+        out.append("refused" if r.get("refused") else r.get("status"))
+    return out
+
+
+def _race_verdict(mode, *, n, successes, expected_max, signal, results) -> dict:
+    return {"vuln_class": "race", "mode": mode, "n": n, "successes": successes,
+            "expected_max": expected_max, "signal": signal,
+            "confidence": "strong" if signal else "none",
+            "statuses": _statuses(results),
+            "why": (f"{successes}/{n} concurrent {mode} requests succeeded "
+                    f"(expected <= {expected_max}) -> "
+                    + ("race window" if signal else "no race"))}
+
+
+def burst(instance, *, identity, scope_gate, send_fn, n=None, executor=None,
+          confirm=False, expected_max=None, timeout=None) -> dict:
+    """Fire N concurrent copies of one captured request as `identity` and flag a
+    race when more than `expected_max` succeed (double-spend / coupon reuse). Each
+    copy routes through replay() (scope + destructive gates apply; a mutating burst
+    needs confirm=True). Concurrency is the injected executor seam."""
+    n = RACE_BURST_N if n is None else n
+    expected_max = REPLAY_EXPECTED_MAX_SUCCESS if expected_max is None else expected_max
+    timeout = RACE_TIMEOUT if timeout is None else timeout
+    executor = _default_executor if executor is None else executor
+
+    def shot():
+        return replay(instance, identity=identity, scope_gate=scope_gate,
+                      send_fn=send_fn, confirm=confirm)
+    results = executor([shot] * n, timeout=timeout)
+    successes = sum(1 for r in results if _is_success(r))
+    return _race_verdict("burst", n=n, successes=successes,
+                         expected_max=expected_max, signal=successes > expected_max,
+                         results=results)

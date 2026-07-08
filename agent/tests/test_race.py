@@ -1,0 +1,52 @@
+from amaterasu.agent import replay
+from amaterasu.agent.scope_gate import ScopeGate
+
+CTX_A = {"name": "userA", "cookies": {"sid": "A"}, "headers": {},
+         "origin_apex": "x.test"}
+GET_INST = {"method": "GET", "url": "https://x.test/api/claim/8412",
+            "headers": {}, "body": None}
+POST_INST = {**GET_INST, "method": "POST"}
+
+
+def _seq_executor(shots, *, timeout):
+    # deterministic: run each shot in order, no real threads
+    return [s() for s in shots]
+
+
+def _always(status):
+    def send_fn(method, url, headers, body):
+        return {"status": status, "headers": {}, "body": ""}
+    return send_fn
+
+
+def _first_ok_then_429():
+    state = {"n": 0}
+
+    def send_fn(method, url, headers, body):
+        state["n"] += 1
+        return {"status": 200 if state["n"] == 1 else 429, "headers": {}, "body": ""}
+    return send_fn
+
+
+def test_default_executor_runs_all_in_order():
+    assert replay._default_executor([lambda: 1, lambda: 2, lambda: 3], timeout=2) == [1, 2, 3]
+
+
+def test_burst_signals_when_more_than_one_success():
+    v = replay.burst(GET_INST, identity=CTX_A, scope_gate=ScopeGate(["x.test"]),
+                     send_fn=_always(200), n=3, executor=_seq_executor)
+    assert v["vuln_class"] == "race" and v["mode"] == "burst"
+    assert v["successes"] == 3 and v["signal"] is True and v["confidence"] == "strong"
+
+
+def test_burst_no_signal_when_rate_limited_to_one():
+    v = replay.burst(GET_INST, identity=CTX_A, scope_gate=ScopeGate(["x.test"]),
+                     send_fn=_first_ok_then_429(), n=3, executor=_seq_executor)
+    assert v["successes"] == 1 and v["signal"] is False and v["confidence"] == "none"
+
+
+def test_burst_destructive_without_confirm_refuses_all():
+    v = replay.burst(POST_INST, identity=CTX_A, scope_gate=ScopeGate(["x.test"]),
+                     send_fn=_always(200), n=3, executor=_seq_executor)
+    assert v["successes"] == 0 and v["signal"] is False
+    assert v["statuses"] == ["refused", "refused", "refused"]

@@ -79,6 +79,12 @@ DENY_STATUS = frozenset({401, 403, 404})   # a proper access denial
 NON_IDEMPOTENT_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 OWNER_TOKEN_MIN_LEN = 4         # a shorter ref isn't owner-unique enough to prove cross-access
 
+# ── SP3 §4.5 race / concurrency primitives ───────────────────────────────────
+RACE_BURST_N = 20               # copies per burst
+RACE_TIMEOUT = 10               # seconds, whole burst
+REPLAY_EXPECTED_MAX_SUCCESS = 1  # successes above this in a burst = race signal
+SEQUENCE_MAX_STEPS = 6          # max steps in an ordered chain
+
 # Per-hunt turn budgets. A hunt is one provider subprocess that runs up to N
 # internal turns; each turn re-feeds the agent's growing transcript (incl. full
 # tool dumps), so input tokens balloon with turn count. Only real leads earn the
