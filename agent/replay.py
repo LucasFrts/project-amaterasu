@@ -5,10 +5,12 @@ an injected send_fn seam — no network here (egress is the send_fn's job, wired
 slice 4)."""
 from __future__ import annotations
 
-from amaterasu.agent import session as session_mod
-from amaterasu.agent.config import (NON_IDEMPOTENT_METHODS, RACE_BURST_N,
-                                     RACE_TIMEOUT, REPLAY_EXPECTED_MAX_SUCCESS,
-                                     SEQUENCE_MAX_STEPS)
+from pathlib import Path
+
+from amaterasu.agent import crawl as crawl_mod, diff as diff_mod, session as session_mod
+from amaterasu.agent.config import (MAX_REPLAY_INSTANCES, NON_IDEMPOTENT_METHODS,
+                                     RACE_BURST_N, RACE_TIMEOUT,
+                                     REPLAY_EXPECTED_MAX_SUCCESS, SEQUENCE_MAX_STEPS)
 
 
 def _inject_identity(headers: dict, identity) -> dict:
@@ -174,3 +176,74 @@ def sequence(steps: list, *, scope_gate, send_fn, confirm=False,
             "confidence": "strong" if signal else "none",
             "why": ("a step expected to be denied returned success "
                     "(state-transition flaw)" if signal else "no sequence anomaly")}
+
+
+# ── SP3 §4.6 replay sweep ─────────────────────────────────────────────────────
+
+def _read_baseline(inst) -> str:
+    if not inst:
+        return ""
+    if inst.get("baseline_body") is not None:
+        return str(inst["baseline_body"])
+    ref = inst.get("baseline_body_ref")
+    if ref:
+        try:
+            return Path(ref).read_text(encoding="utf-8")
+        except Exception:
+            return ""
+    return ""
+
+
+def _first_ref(inst) -> str:
+    return next(iter(sorted(diff_mod.owner_tokens(inst))), "")
+
+
+def _to_case(inst, v) -> dict:
+    return {"type": "replay_case", "vuln_class": v["vuln_class"], "method": inst["method"],
+            "url": inst["url"], "ref": _first_ref(inst),
+            "captured_as": inst.get("captured_as"), "replay_as": v["replay_as"],
+            "baseline_status": v.get("baseline_status"), "replay_status": v.get("replay_status"),
+            "body_sim": v.get("body_sim"), "owner_token_present": v.get("owner_token_present"),
+            "confidence": v["confidence"],
+            "evidence_refs": [inst["baseline_body_ref"]] if inst.get("baseline_body_ref") else [],
+            "why": v.get("why", "")}
+
+
+def sweep(apex_dir, *, owner_ctx: str, other_ctx: str, scope_gate, send_fn,
+          confirm: bool = False, burst_fn=None, cap: int | None = None) -> list[dict]:
+    """Deterministic replay sweep (one direction: owner_ctx -> other_ctx). For each
+    of owner_ctx's captured instances, replay as other_ctx (cross) + unauth, use
+    other_ctx's own captured baseline at the same endpoint as the own-object control,
+    classify, and emit a replay_case per verdict. A non-idempotent method is bursted
+    only when burst_fn is given AND confirm=True. Fail-open per instance; capped."""
+    cap = MAX_REPLAY_INSTANCES if cap is None else cap
+    owner_insts = crawl_mod.load_instances(apex_dir, owner_ctx)
+    other_insts = crawl_mod.load_instances(apex_dir, other_ctx)
+    other_idx = {i.get("endpoint_key"): i for i in other_insts}
+    other_auth = session_mod.load(apex_dir, other_ctx)
+    cases: list[dict] = []
+    for inst in owner_insts[:cap]:
+        try:
+            baseline = _read_baseline(inst)
+            cross = replay(inst, identity=other_auth, scope_gate=scope_gate,
+                           send_fn=send_fn, confirm=confirm)
+            unauth = replay(inst, identity=None, scope_gate=scope_gate, send_fn=send_fn)
+            paired = other_idx.get(inst.get("endpoint_key"))
+            own_other = _read_baseline(paired) if paired else None
+            for v in diff_mod.classify(instance=inst, baseline_body=baseline,
+                                       cross=cross, unauth=unauth,
+                                       own_other_body=own_other):
+                cases.append(_to_case(inst, v))
+            if (burst_fn and confirm
+                    and str(inst.get("method", "")).upper() in NON_IDEMPOTENT_METHODS):
+                rv = burst_fn(inst)
+                if rv and rv.get("signal"):
+                    cases.append({"type": "replay_case", "vuln_class": "race",
+                                  "method": inst["method"], "url": inst["url"],
+                                  "ref": _first_ref(inst), "captured_as": inst.get("captured_as"),
+                                  "replay_as": rv.get("mode", "burst"),
+                                  "confidence": rv.get("confidence", "strong"),
+                                  "evidence_refs": [], "why": rv.get("why", "")})
+        except Exception as exc:  # fail-open: one bad instance never sinks the sweep
+            print(f"sweep: instance {inst.get('url','?')} failed ({exc!r}); skipped")
+    return cases
