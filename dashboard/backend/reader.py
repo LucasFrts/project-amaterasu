@@ -113,6 +113,18 @@ def parse_consults(targets_dir: Path, apex: str) -> list[dict]:
     return parse_consults_records(records)
 
 
+def parse_copilot(targets_dir: Path, apex: str) -> dict:
+    """The SP4 co-pilot snapshot (surface + advisory cards). Empty dict shape when
+    the co-pilot hasn't written one yet."""
+    path = targets_dir / apex / "copilot.json"
+    if not path.exists():
+        return {"surface": [], "cards": []}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {"surface": [], "cards": []}
+
+
 def get_events(targets_dir: Path, apex: str, *, since: str | None = None,
                type: str | None = None) -> list[dict]:
     events_file = targets_dir / apex / "events.jsonl"

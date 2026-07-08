@@ -183,3 +183,27 @@ def test_get_consults_empty_when_absent(tmp_path):
     res = client.get("/api/targets/t.com/consults")
     assert res.status_code == 200
     assert res.json() == []
+
+
+def test_get_copilot_returns_snapshot(tmp_path):
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir()
+    (apex_dir / "state.json").write_text(json.dumps({"name": "t.com", "subdomains": []}))
+    (apex_dir / "copilot.json").write_text(json.dumps(
+        {"surface": [{"url": "https://t.com/x", "in_scope": True}],
+         "cards": [{"vuln_class": "idor", "url": "https://t.com/x"}], "ts": "T"}))
+    client = TestClient(_build_app(tmp_path))
+    res = client.get("/api/targets/t.com/copilot")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["cards"][0]["vuln_class"] == "idor"
+
+
+def test_get_copilot_empty_when_absent(tmp_path):
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir()
+    (apex_dir / "state.json").write_text(json.dumps({"name": "t.com", "subdomains": []}))
+    client = TestClient(_build_app(tmp_path))
+    res = client.get("/api/targets/t.com/copilot")
+    assert res.status_code == 200
+    assert res.json() == {"surface": [], "cards": []}

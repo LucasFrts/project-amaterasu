@@ -38,6 +38,12 @@ export async function fetchConsults(apex) {
   return res.json()
 }
 
+export async function fetchCopilot(apex) {
+  const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/copilot`)
+  if (!res.ok) throw new Error(`fetchCopilot failed: ${res.status}`)
+  return res.json()
+}
+
 export async function postDirective(apex, body) {
   const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/directives`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
