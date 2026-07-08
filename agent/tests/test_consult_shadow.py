@@ -195,3 +195,17 @@ def test_shadow_runner_fable_failure_isolated(tmp_path):
     recs = _read_lines(cp)
     fu = [x for x in recs if x.get("kind") == "fable_update"][0]
     assert fu["fable"]["status"] == "error"
+
+
+def test_shadow_runner_submit_never_raises_on_unserializable_payload(tmp_path):
+    cp = tmp_path / "consults.jsonl"
+    r = ShadowRunner(cp, run_fn=lambda **kw: '{"type":"result","is_error":false,"result":"","total_cost_usd":0.0}\n')
+    # context carries a set() — not JSON-serializable by default
+    r.submit(host="h", url="u", vuln_class="idor", body="b",
+             request={"reason": "blocked"},
+             context={"weird": {1, 2, 3}},   # a set
+             deepseek={"advice": {}})
+    r.join(timeout=5.0)
+    recs = _read_lines(cp)
+    ds = [x for x in recs if x.get("kind") != "fable_update"][0]
+    assert ds["host"] == "h"   # record written, no exception raised

@@ -171,7 +171,7 @@ class ShadowRunner:
         self._counter = 0
 
     def _append(self, record: dict) -> None:
-        line = json.dumps(record) + "\n"
+        line = json.dumps(record, default=str) + "\n"
         with self._lock:
             try:
                 with self.path.open("a", encoding="utf-8") as f:
