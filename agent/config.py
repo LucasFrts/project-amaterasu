@@ -262,6 +262,7 @@ IMPACT_CLASSES = frozenset({"rce", "ssrf", "auth-bypass", "mfa-bypass",
 # --- Act/observe/decide hunt loop -------------------------------------------
 PIVOT_DEPTH_CAP = 2          # max hops a pivot chain may grow from an original seed
 PROBE_MEMORY_CAP = 20        # per-host ring of recent probe records injected into hunts
+THEORY_MAX_SPAWN = 3         # max concrete leads a single Strategist reflection may spawn
 # Classes that sort a lead to the front of the worklist (impact-first). Superset of
 # IMPACT_CLASSES with the high-value injection classes a pivot commonly surfaces.
 PIVOT_PRIORITY_CLASSES = IMPACT_CLASSES | frozenset({"idor", "sqli", "ssti", "xxe"})

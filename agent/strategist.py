@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 from amaterasu.agent.config import (MODEL_HEAVY, RECALL_K,
                                      STRATEGIST_FLOOR_SECONDS,
+                                     THEORY_MAX_SPAWN,
                                      strategist_budget)
 from amaterasu.agent.dispatch import run_agent as _default_run_agent
 from amaterasu.agent.memory.record import MemoryRecord
@@ -28,24 +29,37 @@ class TargetTheory:
     hypotheses: list[dict] = field(default_factory=list)
     strategy: dict = field(default_factory=dict)
     impact_bet: dict = field(default_factory=dict)
+    next_leads: list[dict] = field(default_factory=list)
 
     @classmethod
     def from_reply(cls, data) -> "TargetTheory | None":
         if not isinstance(data, dict):
             return None
-        if not any(k in data for k in ("hypotheses", "strategy", "impact_bet")):
+        if not any(k in data for k in ("hypotheses", "strategy", "impact_bet", "next_leads")):
             return None
         hyps = data.get("hypotheses")
         strat = data.get("strategy")
         bet = data.get("impact_bet")
+        raw_leads = data.get("next_leads")
+        leads = [x for x in raw_leads if isinstance(x, dict)][:THEORY_MAX_SPAWN] \
+            if isinstance(raw_leads, list) else []
         return cls(
             hypotheses=hyps if isinstance(hyps, list) else [],
             strategy=strat if isinstance(strat, dict) else {},
             impact_bet=bet if isinstance(bet, dict) else {},
+            next_leads=leads,
         )
 
     def _focus(self) -> str:
         return str(self.strategy.get("focus_class", "")).strip()
+
+    def boost_class(self) -> str:
+        return str(self.strategy.get("focus_class", "")).strip()
+
+    def drop_classes(self) -> set[str]:
+        dp = self.strategy.get("deprioritized", [])
+        return {str(c).strip().lower() for c in dp if str(c).strip()} \
+            if isinstance(dp, list) else set()
 
     def briefing(self) -> str:
         focus = self._focus()
@@ -156,9 +170,11 @@ def reflect_body(host: str, digest: str, recall_hits: list[dict]) -> str:
         '{"hypotheses":[{"claim":str,"evidence_for":str,"evidence_against":str,'
         '"confidence":number,"next_move":str}],'
         '"strategy":{"focus_class":str,"why":str,"deprioritized":[str]},'
-        '"impact_bet":{"claim":str,"needs_to_confirm":str}}\n'
+        '"impact_bet":{"claim":str,"needs_to_confirm":str},'
+        '"next_leads":[{"host":str,"url":str,"param":str,"vuln_class":str,"why":str}]}\n'
         "Pick ONE focus_class the hunter should pursue next and the impact_bet worth "
-        "proving. Be concrete and short."
+        "proving. In next_leads, name at most a few CONCRETE probes to hunt next — each "
+        "may target ANY in-scope host you already have evidence for. Be concrete and short."
     )
 
 
