@@ -26,7 +26,9 @@ def record_for_event(evt: dict) -> MemoryRecord | None:
     etype = str(evt.get("type", ""))
     if etype in _SKIP_TYPES:
         return None
-    detail = evt.get("detail") or {}
+    detail = evt.get("detail")
+    if not isinstance(detail, dict):
+        detail = {}
     host = evt.get("host") or ""
     ts = evt.get("ts") or ""
     eid = str(evt.get("id", ""))
@@ -38,7 +40,7 @@ def record_for_event(evt: dict) -> MemoryRecord | None:
     # claim = the stable identifying summary; text = the fuller narrative line.
     claim = _detail_str(detail, "reason", "action", "kill_reason", "note",
                         "claim") or etype
-    text = json.dumps({"type": etype, **detail}, default=str, sort_keys=True)[:800]
+    text = json.dumps({**detail, "type": etype}, default=str, sort_keys=True)[:800]
     return MemoryRecord(host=host, vuln_class=vuln_class, kind=etype,
                         claim=claim, text=text, ts=ts, source_event_id=eid)
 
