@@ -160,6 +160,20 @@ def _apply_auth(cmd: list, tool: dict, target: str | None, auth: dict | None) ->
     return cmd + extra
 
 
+def _apply_roe_header(cmd: list, tool: dict) -> list:
+    """Append the program's mandatory ROE header (`HackerOne: <handle>` from
+    HACKERONE_HANDLE) to a tool's command when the tool declares a header_flag.
+    No handle set, or no header_flag -> command unchanged."""
+    hf = tool.get("header_flag")
+    if not hf:
+        return cmd
+    from amaterasu.agent.roe import roe_header_args
+    extra: list = []
+    for hval in roe_header_args():
+        extra += [hf, hval]
+    return cmd + extra
+
+
 def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
              confirm: bool = False, *, registry=None, scope_check=None,
              exec_fn=None, egress: str = "off", allow_bare: bool = False,
@@ -171,6 +185,7 @@ def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
     exec_fn = exec_fn or _default_exec
     cmd = build_command(tool, target, extra_args)
     cmd = _apply_auth(cmd, tool, target, auth)
+    cmd = _apply_roe_header(cmd, tool)
     cmd_str = " ".join(cmd)
 
     if tool.get("scope_required", True):

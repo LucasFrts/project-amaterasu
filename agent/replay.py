@@ -8,7 +8,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from amaterasu.agent import crawl as crawl_mod, diff as diff_mod, session as session_mod
+from amaterasu.agent import crawl as crawl_mod, diff as diff_mod, roe as roe_mod, session as session_mod
 from amaterasu.agent.config import (MAX_REPLAY_INSTANCES, NON_IDEMPOTENT_METHODS,
                                      RACE_BURST_N, RACE_TIMEOUT,
                                      REPLAY_EXPECTED_MAX_SUCCESS, REPLAY_HTTP_TIMEOUT,
@@ -236,6 +236,9 @@ def build_send_fn(*, proxy_url=None, timeout=None, http_fn=None, ip_fn=None,
             return _refuse
 
     def send_fn(method, url, headers, body):
+        # ROE: stamp the program's mandatory identifying header on every request
+        # (roe_headers() is {} for programs that don't mandate one).
+        headers = {**(headers or {}), **roe_mod.roe_headers()}
         try:
             return http_fn(method, url, headers, body)
         except Exception as exc:
