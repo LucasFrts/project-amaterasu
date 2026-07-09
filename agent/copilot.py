@@ -19,31 +19,32 @@ from amaterasu.agent.dispatch import extract_json
 
 
 def observe_once(backend, *, in_scope_fn, origin_apex, apex_dir,
-                 session_name="copilot", save_fn=None) -> dict:
-    """One read-only observation pass over the operator's live session. Returns the
-    scope-tagged surface (dedup by endpoint_key, KEEPS out-of-scope tagged) and
-    harvests the AuthContext from IN-SCOPE requests only (persisted iff non-empty).
-    backend is a BrowserBackend; save_fn defaults to browser.save_capture."""
-    rows = backend.observe_network() or []
+                 session_name="copilot", save_fn=None, extra_sources=None) -> dict:
+    """One read-only observation pass merging the primary backend + any extra
+    TrafficSources (SP4 §4 Burp redundancy). Scope-tagged surface (dedup by
+    endpoint_key ACROSS sources, out-of-scope kept-and-tagged); AuthContext harvested
+    from the in-scope requests of ANY source (per-source detail fetch, since reqid
+    namespaces differ). Persisted iff non-empty."""
     seen: set = set()
     surface: list[dict] = []
     detail_reqs: list[dict] = []
-    for r in rows:
-        ep = crawl_mod.to_endpoint(r)
-        if ep is None:
-            continue
-        key = crawl_mod.endpoint_key(ep)
-        if key in seen:
-            continue
-        seen.add(key)
-        ep["in_scope"] = bool(in_scope_fn(ep["url"]))
-        ep["url"] = crawl_mod._redact_query_creds(ep["url"])
-        surface.append(ep)
-        if ep["in_scope"]:
-            try:
-                detail_reqs.append(backend.get_request(r.get("reqid")))
-            except Exception:
-                pass          # one bad detail never sinks the observation
+    for source in [backend, *(extra_sources or [])]:
+        for r in source.observe_network() or []:
+            ep = crawl_mod.to_endpoint(r)
+            if ep is None:
+                continue
+            key = crawl_mod.endpoint_key(ep)
+            if key in seen:
+                continue
+            seen.add(key)
+            ep["in_scope"] = bool(in_scope_fn(ep["url"]))
+            ep["url"] = crawl_mod._redact_query_creds(ep["url"])
+            surface.append(ep)
+            if ep["in_scope"]:
+                try:
+                    detail_reqs.append(source.get_request(r.get("reqid")))
+                except Exception:
+                    pass          # one bad detail never sinks the observation
     ctx = B.capture_session(detail_reqs, name=session_name, origin_apex=origin_apex)
     saved = None
     if ctx.get("cookies") or ctx.get("headers"):
