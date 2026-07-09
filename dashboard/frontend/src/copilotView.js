@@ -8,3 +8,9 @@ export function summarize(snapshot) {
     cards,
   }
 }
+
+// Pure banner label for the current control-lock holder.
+export function driverLabel(control) {
+  const holder = (control && control.holder) || 'operator'
+  return holder === 'agent' ? 'AGENT DRIVING — hands off' : 'YOU HAVE CONTROL'
+}

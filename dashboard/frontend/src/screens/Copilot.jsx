@@ -1,20 +1,32 @@
 import { useEffect, useState } from 'react'
-import { fetchCopilot } from '../api'
-import { summarize } from '../copilotView'
+import { fetchCopilot, fetchCopilotControl, putCopilotControl } from '../api'
+import { summarize, driverLabel } from '../copilotView'
 
 export default function Copilot({ apex }) {
   const [snap, setSnap] = useState({ surface: [], cards: [] })
+  const [control, setControl] = useState({ holder: 'operator' })
   useEffect(() => {
     const load = () => fetchCopilot(apex).then(setSnap).catch(() => {})
     load()
     const id = setInterval(load, 4000)
     return () => clearInterval(id)
   }, [apex])
+  useEffect(() => {
+    if (!apex) return
+    fetchCopilotControl(apex).then(setControl).catch(() => {})
+  }, [apex])
 
   const v = summarize(snap)
+  const flip = (holder) => putCopilotControl(apex, holder).then(setControl).catch(() => {})
 
   return (
     <div className="p-4">
+      <div className={`copilot-banner mb-4 p-3 rounded border ${control.holder === 'agent' ? 'border-amber-500 text-amber-400' : 'border-slate-700 text-slate-200'}`}>
+        <b>{driverLabel(control)}</b>
+        <button className="ml-4 px-2 py-1 border border-slate-600 rounded text-sm" onClick={() => flip('agent')}>Give control</button>
+        <button className="ml-2 px-2 py-1 border border-slate-600 rounded text-sm" onClick={() => flip('operator')}>Take control</button>
+      </div>
+
       <p className="text-slate-400 text-sm mb-4">
         {v.inScopeCount} in-scope · {v.outScopeCount} out-of-scope endpoints observed
       </p>

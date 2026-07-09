@@ -131,19 +131,28 @@ def _now() -> str:  # pragma: no cover - trivial wall-clock
 
 
 def run(apex, apex_dir, in_patterns, *, in_scope_fn, origin_apex, provider=None,
-        query_fn=None, port=9223, iterations=None):  # pragma: no cover - integration
-    """The live co-pilot loop: attach to the operator's Chrome, then repeatedly
-    observe (read-only) → suggest → write the snapshot. Read-only this slice."""
+        query_fn=None, port=9223, iterations=None, scope_gate=None,
+        goal="hunt the authenticated surface for IDOR/BAC/logic"):  # pragma: no cover - integration
+    """The live co-pilot loop: attach to the operator's Chrome, then repeatedly either
+    (a) DRIVE — when the control lock is held by the agent, run the bounded
+    `drive_loop` and hand control back to the operator when it stops — or
+    (b) OBSERVE (Slice 1) — read-only observe → suggest → write the snapshot."""
     from amaterasu.agent.browser_backend import CDPBackend
     argv = B.attach_argv(port)
     with crawl_mod.LiveBrowser(argv) as live:
         backend = CDPBackend(live)
         i = 0
         while iterations is None or i < iterations:
-            obs = observe_once(backend, in_scope_fn=in_scope_fn,
-                               origin_apex=origin_apex, apex_dir=apex_dir)
-            cards = suggest(obs["surface"], provider=provider, query_fn=query_fn)
-            write_copilot_snapshot(apex_dir, obs["surface"], cards)
+            if ctl_mod.agent_holds(apex_dir):
+                drive_loop(backend, apex_dir=apex_dir, in_scope_fn=in_scope_fn,
+                           origin_apex=origin_apex, scope_gate=scope_gate,
+                           provider=provider, goal=goal)
+                ctl_mod.set_holder(apex_dir, "operator")   # hand back when the drive ends
+            else:
+                obs = observe_once(backend, in_scope_fn=in_scope_fn,
+                                   origin_apex=origin_apex, apex_dir=apex_dir)
+                cards = suggest(obs["surface"], provider=provider, query_fn=query_fn)
+                write_copilot_snapshot(apex_dir, obs["surface"], cards)
             i += 1
 
 
@@ -156,6 +165,7 @@ def main(argv=None):  # pragma: no cover - CLI wiring
     ap.add_argument("apex")
     ap.add_argument("--scope", required=True)
     ap.add_argument("--port", type=int, default=9223)
+    ap.add_argument("--goal", default="hunt the authenticated surface for IDOR/BAC/logic")
     args = ap.parse_args(argv)
     apex_dir = Path(TARGETS_DIR) / resolve_apex_dir(args.apex)
     in_scope = _read_scope(args.scope)
@@ -175,7 +185,7 @@ def main(argv=None):  # pragma: no cover - CLI wiring
     launch_operator_browser(args.apex, apex_dir, in_scope, port=args.port,
                             leak_check_fn=_leak_check)
     run(args.apex, apex_dir, in_scope, in_scope_fn=gate.allows,
-        origin_apex=args.apex, port=args.port)
+        origin_apex=args.apex, port=args.port, scope_gate=gate, goal=args.goal)
 
 
 if __name__ == "__main__":  # pragma: no cover

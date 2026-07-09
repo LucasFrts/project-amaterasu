@@ -51,6 +51,20 @@ def create_app(targets_dir: Path = TARGETS_DIR) -> FastAPI:
     def get_copilot(apex: str):
         return reader.parse_copilot(targets_dir, apex)
 
+    @app.get("/api/targets/{apex}/copilot/control")
+    def get_copilot_control(apex: str):
+        _apex_dir_safe(apex)
+        return reader.read_copilot_control(targets_dir, apex)
+
+    @app.put("/api/targets/{apex}/copilot/control")
+    def put_copilot_control(apex: str, body: dict):
+        from amaterasu.agent import copilot_control as ctl
+        apex_dir = _apex_dir_safe(apex)
+        try:
+            return ctl.set_holder(apex_dir, body.get("holder"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     @app.get("/api/targets/{apex}/evidence/{ref:path}", response_class=PlainTextResponse)
     def get_evidence(apex: str, ref: str):
         """Serve a tool_run evidence file (e.g. evidence/tool_5.txt) so the Logs

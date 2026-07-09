@@ -44,6 +44,20 @@ export async function fetchCopilot(apex) {
   return res.json()
 }
 
+export async function fetchCopilotControl(apex) {
+  const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/copilot/control`)
+  if (!res.ok) throw new Error(`fetchCopilotControl failed: ${res.status}`)
+  return res.json()
+}
+
+export async function putCopilotControl(apex, holder) {
+  const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/copilot/control`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ holder }),
+  })
+  if (!res.ok) throw new Error(`putCopilotControl failed: ${res.status}`)
+  return res.json()
+}
+
 export async function postDirective(apex, body) {
   const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/directives`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),

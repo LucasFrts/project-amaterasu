@@ -125,6 +125,12 @@ def parse_copilot(targets_dir: Path, apex: str) -> dict:
         return {"surface": [], "cards": []}
 
 
+def read_copilot_control(targets_dir: Path, apex: str) -> dict:
+    """The SP4 co-pilot control-lock state for the dashboard driver banner."""
+    from amaterasu.agent import copilot_control as ctl
+    return ctl.read_control(Path(targets_dir) / apex)
+
+
 def get_events(targets_dir: Path, apex: str, *, since: str | None = None,
                type: str | None = None) -> list[dict]:
     events_file = targets_dir / apex / "events.jsonl"

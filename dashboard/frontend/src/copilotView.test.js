@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { summarize } from './copilotView'
+import { summarize, driverLabel } from './copilotView'
 
 describe('summarize', () => {
   it('counts in/out of scope and passes cards through', () => {
@@ -18,5 +18,13 @@ describe('summarize', () => {
 
   it('tolerates an empty snapshot', () => {
     expect(summarize({})).toEqual({ inScopeCount: 0, outScopeCount: 0, cards: [] })
+  })
+})
+
+describe('driverLabel', () => {
+  it('labels agent vs operator', () => {
+    expect(driverLabel({ holder: 'agent' })).toMatch(/AGENT DRIVING/)
+    expect(driverLabel({ holder: 'operator' })).toMatch(/YOU HAVE CONTROL/)
+    expect(driverLabel(undefined)).toMatch(/YOU HAVE CONTROL/)
   })
 })
