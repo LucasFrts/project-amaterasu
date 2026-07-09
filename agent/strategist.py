@@ -188,6 +188,19 @@ class Strategist:
     def current_briefing(self) -> str:
         return self.current_theory.briefing() if self.current_theory else ""
 
+    def consult(self, consult_fn, *args, **kwargs):
+        """Own the senior-consult invocation (spec §3.6) WITHOUT changing its
+        gating, shadow side-car, or result. The Strategist delegates to the
+        existing _run_consult and returns its candidates verbatim; it only records
+        that a consult happened so a later reflection can weigh the dead-end."""
+        result = consult_fn(*args, **kwargs)
+        try:
+            self._last_consult = {"n": getattr(self, "_consult_count", 0) + 1}
+            self._consult_count = self._last_consult["n"]
+        except Exception:
+            pass
+        return result
+
     def reflect(self, host, sd_state, *, trigger, lead_key, app_fingerprint=""):
         try:
             digest = state_digest(sd_state)

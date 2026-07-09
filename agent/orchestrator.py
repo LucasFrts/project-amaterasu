@@ -794,10 +794,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             sd.mark_tested(key)
             data = hres["data"]
             if consult_mod.is_consult(data):
-                # Hunter hit a key moment and asked the senior for help.
-                data = _run_consult(item, data, key, apex, sub, sd, ledger, heavy,
-                                    in_scope, provider, pick, fresh_intel, _set_phase, elog,
-                                    session=session, shadow=consult_shadow)
+                # Hunter hit a key moment and asked the senior for help. The
+                # Strategist owns the invocation (spec §3.6) but does not change
+                # consult gating / shadow / ledger.
+                _consult_call = lambda: _run_consult(
+                    item, data, key, apex, sub, sd, ledger, heavy, in_scope,
+                    provider, pick, fresh_intel, _set_phase, elog,
+                    session=session, shadow=consult_shadow)
+                data = strategist.consult(_consult_call) if strategist else _consult_call()
             verdict = parse_verdict(data)
             if verdict is not None and verdict["status"] == "killed":
                 sd.mark_tested(key)
@@ -876,10 +880,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                              "blockers": "validator could not confirm",
                              "question": "is this real and how do I prove it?"}
                     if ledger.admit(key, synth):
-                        redata = _run_consult(item, synth, key, apex, sub, sd, ledger,
-                                              heavy, in_scope, provider, pick, fresh_intel,
-                                              _set_phase, elog, session=session,
-                                              shadow=consult_shadow)
+                        _forced_call = lambda: _run_consult(
+                            item, synth, key, apex, sub, sd, ledger, heavy,
+                            in_scope, provider, pick, fresh_intel, _set_phase, elog,
+                            session=session, shadow=consult_shadow)
+                        redata = strategist.consult(_forced_call) if strategist else _forced_call()
                         for rc in (redata if isinstance(redata, list) else []):
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
                                 # Gate the re-hunt candidate exactly as the main loop
