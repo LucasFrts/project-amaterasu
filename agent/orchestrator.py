@@ -38,7 +38,7 @@ from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.hunt_runner import run_hunt
 from amaterasu.agent.memory.run_context import RunContext
 from amaterasu.agent.memory.live import build_run_memory
-from amaterasu.agent.memory.writer import NullMemoryWriter
+from amaterasu.agent.memory.writer import MemoryWriter, NullMemoryWriter
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
 from amaterasu.agent.telemetry import EventLog
@@ -61,7 +61,7 @@ def _session_context_block(session: dict | None) -> str:
 
 def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
                allow_continue: bool = False, probe_memory: list[dict] | None = None,
-               session: dict | None = None) -> str:
+               session: dict | None = None, briefing: str = "") -> str:
     # Retrieval-first (spec §4): no probe_memory dump, no raw intel dump. The
     # hunter PULLS what it needs. `intel`/`probe_memory` are accepted for call-site
     # compatibility but no longer rendered — analyst hits + prior probes are in
@@ -93,6 +93,7 @@ def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
         "- mcp__rag__rag_search(\"<tech + vuln_class + context>\") — which CVEs / "
         "writeups apply here? build the payload FROM the hit, then validate.\n")
     return (session_block +
+            (briefing + "\n" if briefing else "") +
             f"Hunt {item.get('vuln_class')} at {item.get('url')} "
             f"(param={item.get('param')}). {seed_line}{carry_line}"
             + pull_line +
@@ -397,7 +398,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         session: dict | None = None,
         vpn_check_fn=None, consult_shadow=None,
         crawl_anon: bool = False, browser_driver: str = "agent-browser",
-        memory_writer=None) -> Apex:
+        memory_writer=None, strategist=None) -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES]
     if unknown:
@@ -645,6 +646,15 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
                                        cache_path=apex.dir / "consult-cache.json")
     heavy = model if model else MODEL_HEAVY      # --model override forces senior too
+    if strategist is None and isinstance(memory_writer, MemoryWriter):
+        from amaterasu.agent.strategist import Strategist, StrategistLedger
+        from amaterasu.agent.memory.live import build_recall_stores
+        _rs, _ts = build_recall_stores(apex.dir, run_ctx.run_id)
+        strategist = Strategist(
+            provider=provider, in_scope=in_scope, run_store=_rs, target_store=_ts,
+            memory_writer=memory_writer, model=heavy,
+            ledger=StrategistLedger(len(apex.state["subdomains"])),
+            elog=elog, thinking=think("consult"))
     for sub in sorted(apex.state["subdomains"],
                       key=lambda s: _host_signal_score(
                           apex.subdomain(s["host"]).state.get("fingerprint") or {}),
@@ -710,6 +720,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             seed_leads, is_tested=sd.is_tested, in_scope=gate.allows)
 
         no_progress = 0   # consecutive no-progress hunt counter (reset per host)
+
+        def _reflect(trigger, lead_key, _sd=sd, _host=sub["host"]):
+            if strategist is None or not trigger:
+                return
+            strategist.reflect(_host, _sd.state, trigger=trigger, lead_key=lead_key,
+                               app_fingerprint=str((_sd.state.get("fingerprint") or {})
+                                                   .get("app_fingerprint", "")))
+
         while hunts < max_hunts:
             lead = worklist.pop()
             if lead is None:
@@ -764,7 +782,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     item, fresh_intel,
                     carry=(carry if carry is not None else _r),
                     allow_continue=compaction, probe_memory=host_mem,
-                    session=session),
+                    session=session,
+                    briefing=(strategist.current_briefing() if strategist else "")),
                 in_scope, provider=provider,
                 model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                 max_turns=hunt_max_turns(case=item.get("case"), seed=item.get("seed")),
@@ -775,10 +794,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             sd.mark_tested(key)
             data = hres["data"]
             if consult_mod.is_consult(data):
-                # Hunter hit a key moment and asked the senior for help.
-                data = _run_consult(item, data, key, apex, sub, sd, ledger, heavy,
-                                    in_scope, provider, pick, fresh_intel, _set_phase, elog,
-                                    session=session, shadow=consult_shadow)
+                # Hunter hit a key moment and asked the senior for help. The
+                # Strategist owns the invocation (spec §3.6) but does not change
+                # consult gating / shadow / ledger.
+                _consult_call = lambda: _run_consult(
+                    item, data, key, apex, sub, sd, ledger, heavy, in_scope,
+                    provider, pick, fresh_intel, _set_phase, elog,
+                    session=session, shadow=consult_shadow)
+                data = strategist.consult(_consult_call) if strategist else _consult_call()
             verdict = parse_verdict(data)
             if verdict is not None and verdict["status"] == "killed":
                 sd.mark_tested(key)
@@ -789,6 +812,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                   "lead_key": lk, "vuln_class": item.get("vuln_class")})
                 _persist_inflight(sd, lead_key=None, carry=None, lap=None)
                 mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
+                _reflect("impact_killed" if _is_impact(item.get("vuln_class")) else "probe_interval", lk)
                 continue  # dead lead — explicit, no silent no_probe→found=0
             cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
             cands = [c for c in cands if not consult_mod.is_consult(c)]
@@ -856,10 +880,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                              "blockers": "validator could not confirm",
                              "question": "is this real and how do I prove it?"}
                     if ledger.admit(key, synth):
-                        redata = _run_consult(item, synth, key, apex, sub, sd, ledger,
-                                              heavy, in_scope, provider, pick, fresh_intel,
-                                              _set_phase, elog, session=session,
-                                              shadow=consult_shadow)
+                        _forced_call = lambda: _run_consult(
+                            item, synth, key, apex, sub, sd, ledger, heavy,
+                            in_scope, provider, pick, fresh_intel, _set_phase, elog,
+                            session=session, shadow=consult_shadow)
+                        redata = strategist.consult(_forced_call) if strategist else _forced_call()
                         for rc in (redata if isinstance(redata, list) else []):
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
                                 # Gate the re-hunt candidate exactly as the main loop
@@ -934,6 +959,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                               "lead_key": lk, "vuln_class": item.get("vuln_class")})
             _persist_inflight(sd, lead_key=None, carry=None, lap=None)  # lead closed
             mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
+            _reflect("impact_promoted" if len(sd.state.get("candidates", [])) > cands_before
+                     else "probe_interval", lk)
             if not made_progress and no_progress >= NO_PROGRESS_CAP:
                 elog.emit("loop_detected", host=sub["host"], phase="hunt",
                           detail={"reason": "consecutive_no_progress",
