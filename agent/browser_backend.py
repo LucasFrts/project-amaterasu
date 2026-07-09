@@ -24,6 +24,14 @@ class BrowserBackend(Protocol):
     def close(self) -> None: ...
 
 
+class TrafficSource(Protocol):
+    """The read-only traffic half of a backend (SP4 §4). CDPBackend and
+    AgentBrowserBackend already satisfy it; BurpBackend implements ONLY this (Burp is
+    a traffic source, not a driver). Lets the co-pilot merge several sources."""
+    def observe_network(self, since=None) -> list[dict]: ...   # [{reqid,method,url,status}]
+    def get_request(self, ref) -> dict: ...                    # {url, headers}
+
+
 class CDPBackend:
     """chrome-devtools-mcp implementation over a LiveBrowser-like `.call(tool,args)`."""
 
@@ -96,3 +104,22 @@ class AgentBrowserBackend:
 
     def close(self) -> None:
         return None
+
+
+class BurpBackend:
+    """A read-only TrafficSource over Burp's proxy history (SP4 §4 redundant channel).
+    Thin adapter over injected seams — history_fn() -> [{reqid,method,url,status}] and
+    detail_fn(reqid) -> {url,headers} — that ALREADY return the normalized shapes. The
+    real Burp-MCP SSE calls + Burp-history format normalization are the deferred
+    live-wiring seam (the Burp MCP Server output format is not known here), NOT a
+    speculative parser. No driving methods: Burp is a source, never a driver."""
+
+    def __init__(self, history_fn, detail_fn):
+        self._history_fn = history_fn
+        self._detail_fn = detail_fn
+
+    def observe_network(self, since=None) -> list[dict]:
+        return list(self._history_fn() or [])
+
+    def get_request(self, ref) -> dict:
+        return self._detail_fn(ref) or {"url": "", "headers": {}}
