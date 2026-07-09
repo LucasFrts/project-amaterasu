@@ -257,6 +257,22 @@ def ensure_container(mode: str = "off") -> bool:
     return _container_running()
 
 
+def agent_browser_status(version_fn=None) -> str:
+    """One-line health string for agent-browser presence (arsenal doctor).
+    agent-browser runs on the HOST (it is the browser driver), not in the Kali
+    container — so this checks the host binary, not a docker exec."""
+    def _default():
+        import subprocess
+        return subprocess.run(["agent-browser", "--version"],
+                              capture_output=True, text=True, timeout=10).stdout.strip()
+    version_fn = version_fn or _default
+    try:
+        v = version_fn()
+        return f"agent-browser: present ({v})" if v else "agent-browser: MISSING (npm i -g agent-browser)"
+    except Exception:
+        return "agent-browser: MISSING (npm i -g agent-browser)"
+
+
 def doctor() -> int:
     up = ensure_container("off")
     print(f"container {CONTAINER}: {'UP' if up else 'DOWN'}")
@@ -271,6 +287,7 @@ def doctor() -> int:
             if r.returncode != 0:
                 missing.append(t["name"])
     print(f"registry tools missing in container: {missing or 'none'}")
+    print(agent_browser_status())
     return 0
 
 
