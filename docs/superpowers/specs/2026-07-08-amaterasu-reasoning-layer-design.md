@@ -30,19 +30,54 @@ is retrieval-mediated.
 
 ### What exists today (baseline)
 
+> Verified against `main` on 2026-07-09 (heads: SP4 co-pilot slice-3, browser
+> driver-swap). Anything below that a slice assumes MUST be re-checked against
+> code, not this list.
+
 - **Blackboard** (`agent/blackboard.py`, `state.json` per host): `surface`,
   `fingerprint`, `suspected`, `tested`, `candidates`, `hypotheses`, `probe_memory`
-  (ring cap 10), `confirmed`, `inflight_hunt`. Deterministic structured truth.
+  (ring cap `PROBE_MEMORY_CAP` in `config.py`, currently 10), `confirmed`,
+  `inflight_hunt`. Deterministic structured truth.
+- **Persistence layout — NO run-id today.** State lives per **apex**:
+  `targets/<apex>/state.json`, `targets/<apex>/<host>/state.json`,
+  `targets/<apex>/events.jsonl`, `consult-cache.json`, `consults.jsonl`. A run is
+  **resumable and reuses the same apex dir** (the phase machine + `inflight_hunt`
+  resume in place); `events.jsonl` is appended across resumes. There is **no run
+  boundary primitive** — `RunMemory`'s "reset each run" (§2.1) has nothing to key
+  on yet. Slice 1 must introduce a run-id / run marker (see Slice-1 plan).
 - **Hunter** (`agent/orchestrator.py` `_hunt_body`): each lead is a near-fresh spawn
   seeded with triage seed + `probe_memory[-10]` + `carry_forward` + full `intel`.
-  Little cross-lead memory; no evolving target theory.
-- **Consult** (`agent/consult.py` + senior role): *reactive* only — fires when the
-  hunter is stuck WITH evidence. Budget-bounded (`ConsultLedger`), situation cache.
+  Little cross-lead memory; no evolving target theory. Note `intel` is **triple-use**
+  — it also feeds `_senior_body` (consult) and `_hunt_body_with_advice`; dropping the
+  hunter dump (§4) must not starve the senior path.
+- **Consult** (`agent/consult.py` + senior role, driven by `_run_consult` in
+  `orchestrator.py`): *reactive* only — fires when the hunter is stuck WITH evidence.
+  Budget-bounded (`ConsultLedger`), situation cache.
+- **Consult shadow A/B** (`agent/consult_shadow.py`, `ShadowRunner`): on every real
+  (cache-miss) senior dispatch, `_run_consult(shadow=…)` also runs a `claude-fable-5`
+  senior on the SAME input in a daemon thread and appends both sides to
+  `targets/<apex>/consults.jsonl`. Read-only hands only; never feeds back into the
+  hunt; every failure swallowed. **The Strategist (§3.6) must WRAP `_run_consult`,
+  not replace it — this side-car + `ConsultLedger` gating stay intact.**
 - **RAG** (`rag/`): `bge-small` + Chroma; feeds `Apex.intel` (writeups + CVEs), today
-  injected as the `intel` list in the prompt.
-- **Events**: `events.jsonl` already drives `agent/graph.py` and `agent/cost_report.py`.
-- **Replay/diff**: `agent/replay.py` (`replay_matrix` own/cross/unauth) + `agent/diff.py`
-  (`classify` → deterministic IDOR/BAC verdict).
+  injected as the `intel` list in the prompt. MCP tool is
+  `mcp__rag__rag_search(query, k, impact)` — §4.2's `intel_search` is an alias to
+  add, not an existing name.
+- **Events**: `events.jsonl` (`agent/telemetry.py` `EventLog`) already drives
+  `agent/graph.py` and `agent/cost_report.py`. `MemoryWriter` (§2.3) reads this same
+  stream and MUST be defensive: unknown/new event kinds → skip, never crash.
+- **Second writers (SP4).** `agent/copilot.py`, `agent/crawl.py`, the `TrafficSource`
+  protocol + `BurpBackend`, and `agent/browser.py` also write surface to the
+  blackboard and emit events (dashboard co-pilot path). Memory ingestion cannot assume
+  the orchestrator is the only producer.
+- **Chrome MCP (`chrome` in `agent/mcp/amaterasu-mcp.json`)** is reachable by the hunt
+  agent and currently leaks the real host IP (no `--proxyServer`/WebRTC-off; host has
+  no VPN). The retrieval-first hunter (§4) adds autonomy — it MUST NOT steer to
+  chrome-driven validation until that leak is fixed.
+- **Replay/diff**: `agent/replay.py` (`replay_matrix(instance, *, owner_identity,
+  other_identity, scope_gate, send_fn, confirm)` → own/cross/unauth) + `agent/diff.py`
+  (`classify(*, instance, baseline_body, cross, unauth, own_other_body)` → deterministic
+  IDOR/BAC verdict list).
 
 ### Non-goals
 

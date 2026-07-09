@@ -20,6 +20,10 @@
       "command": "python3",
       "args": ["-m", "amaterasu.agent.mcp.replay_mcp_server"]
     },
+    "memory": {
+      "command": "python3",
+      "args": ["-m", "amaterasu.agent.mcp.memory_mcp_server"]
+    },
     "chrome": {
       "command": "npx",
       "args": ["chrome-devtools-mcp@1.5.0", "--no-usage-statistics"],

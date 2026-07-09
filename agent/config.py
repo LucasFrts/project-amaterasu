@@ -34,6 +34,15 @@ def load_env(path: Path = ENV_FILE) -> None:
             os.environ[key] = val
 
 TARGETS_DIR = _PKG / "targets"
+
+# --- Reasoning-layer memory (Slice 1) ---
+RUN_MEMORY_DIRNAME = "run-memory"
+TARGET_MEMORY_DIRNAME = "memory"
+RUN_MEMORY_COLLECTION = "run_memory"
+TARGET_MEMORY_COLLECTION = "target_memory"
+RECALL_K = 6                  # top-k returned by a recall
+MEMORY_STALE_DAYS = 30        # a TargetMemory hit older than this may be flagged stale
+
 # Specialized agent personas (role .md) + A2 hunting skills, injected into the
 # prompt so each dispatched agent gets its persona + the matching skill context.
 ROLES_DIR = _PKG / "agent" / "roles"
