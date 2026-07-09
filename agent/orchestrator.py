@@ -36,6 +36,8 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      model_for, thinking_for, triage_model_for)
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.hunt_runner import run_hunt
+from amaterasu.agent.memory.run_context import RunContext
+from amaterasu.agent.memory.live import build_run_memory
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
 from amaterasu.agent.telemetry import EventLog
@@ -389,7 +391,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         compaction: bool = HUNT_COMPACTION,
         session: dict | None = None,
         vpn_check_fn=None, consult_shadow=None,
-        crawl_anon: bool = False, browser_driver: str = "agent-browser") -> Apex:
+        crawl_anon: bool = False, browser_driver: str = "agent-browser",
+        memory_writer=None) -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES]
     if unknown:
@@ -413,8 +416,19 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         elog.set_scrub(session)
     os.environ["AMATERASU_EVENTS_FILE"] = str(apex.dir / "events.jsonl")  # arsenal audit sink
     os.environ["AMATERASU_APEX_DIR"] = str(apex.dir)  # replay-mcp loads AuthContexts from here
+    # Slice-2: mint a run-id + export it so the memory MCP server (and the DeepSeek
+    # bridge that spawns it) resolves this run's RunMemory. Then build the live
+    # writer unless a caller injected one (tests / --mock). Fail-safe: (None,None)
+    # → hunt runs exactly as before.
+    run_ctx = RunContext.begin(apex.dir, resume=apex.state.get("phase") not in (None, "init"))
+    os.environ["AMATERASU_RUN_ID"] = run_ctx.run_id
+    run_store = None
+    if memory_writer is None:
+        run_store, memory_writer = build_run_memory(apex.dir, run_ctx.run_id)
     runner_fn = _instrument_runner(runner_fn, elog, apex.dir / "evidence")
     elog.emit("session_start", detail={"apex": apex_host, "phases": phases, "tier": tier})
+    elog.emit("run_memory", detail={"run_id": run_ctx.run_id,
+                                    "enabled": memory_writer is not None})
     elog.start_heartbeat()
     if hasattr(provider, "event_log") and provider.event_log is None:
         provider.event_log = elog
