@@ -51,3 +51,6 @@ dependencies/audit-sources/
 .superpowers/
 
 arsenal/docker/egress/
+
+# VS Code extension build artifacts
+*.vsix
