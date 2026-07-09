@@ -188,6 +188,8 @@ def _copilot_loop(backend, *, apex_dir, in_scope_fn, origin_apex, scope_gate,
                   provider, query_fn, goal, iterations):  # pragma: no cover - integration
     """The shared observe/drive loop body, factored out of run() so both the
     agent-browser and chrome-devtools driver paths share the same loop."""
+    burp = burp_source_if_ready()          # None unless Burp is up + configured
+    extra = [s for s in [burp] if s]
     i = 0
     while iterations is None or i < iterations:
         if ctl_mod.agent_holds(apex_dir):
@@ -197,7 +199,8 @@ def _copilot_loop(backend, *, apex_dir, in_scope_fn, origin_apex, scope_gate,
             ctl_mod.set_holder(apex_dir, "operator")   # hand back when the drive ends
         else:
             obs = observe_once(backend, in_scope_fn=in_scope_fn,
-                               origin_apex=origin_apex, apex_dir=apex_dir)
+                               origin_apex=origin_apex, apex_dir=apex_dir,
+                               extra_sources=extra)
             cards = suggest(obs["surface"], provider=provider, query_fn=query_fn)
             write_copilot_snapshot(apex_dir, obs["surface"], cards)
         i += 1
@@ -401,3 +404,35 @@ def drive_loop(backend, *, apex_dir, in_scope_fn, origin_apex, scope_gate, provi
             return {"steps": steps, "visited": visited, "stopped": "out-of-scope-nav",
                     "log": log}
     # unreachable
+
+
+def burp_source_if_ready(*, burp_url=None, history_fn=None, detail_fn=None,
+                         ready_fn=None) -> "object | None":
+    """A BurpBackend TrafficSource when Burp is reachable+configured, else None (the
+    co-pilot simply runs without the redundant channel). ready_fn defaults to
+    preflight.burp_ready; history_fn/detail_fn default to the live Burp-MCP seam."""
+    from amaterasu.agent.browser_backend import BurpBackend
+    ready = ready_fn or (lambda: _burp_ready(burp_url))
+    if not ready():
+        return None
+    if history_fn is None or detail_fn is None:
+        history_fn, detail_fn = _burp_live_fns(burp_url)
+    return BurpBackend(history_fn, detail_fn)
+
+
+def _burp_ready(burp_url) -> bool:  # pragma: no cover - thin live wrapper
+    import os
+    from amaterasu.agent import preflight
+    url = burp_url or os.environ.get("BURP_MCP_URL", "http://localhost:9876")
+    return preflight.burp_ready(url)
+
+
+def _burp_live_fns(burp_url):  # pragma: no cover - deferred live seam
+    """The real Burp-MCP SSE history/detail readers, normalized to the co-pilot's
+    {reqid,method,url,status} / {url,headers} shapes. DEFERRED live-wiring: connect to
+    the Burp MCP SSE endpoint, call its proxy-history + request-detail tools, and map
+    Burp's output format (unknown in this repo) into those shapes. Finalized in the
+    Slice-3 live smoke, mirroring how SP1/SP2 wired their live browser seams."""
+    raise NotImplementedError(
+        "Burp live traffic seam — wire the Burp MCP SSE proxy-history reader here "
+        "(deferred to the live smoke; see the slice-3 plan).")
