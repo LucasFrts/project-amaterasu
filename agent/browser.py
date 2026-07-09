@@ -26,6 +26,7 @@ from amaterasu.agent import session as _session
 from amaterasu.arsenal.egress.config import EGRESS_IP_ECHO_URL
 
 CDP_MCP_PIN = "chrome-devtools-mcp@1.5.0"
+AB_PIN = "agent-browser"  # npm-global; pin the version in install_tools.sh per spike AB_PIN
 
 # The proxy front is haproxy:8888 inside the docker net; for a host-launched
 # Chrome it is published on loopback. Overridable for other topologies.
@@ -100,6 +101,17 @@ def attach_argv(port: int) -> list[str]:
     """Attach chrome-devtools-mcp to an already-running real Chrome (assisted
     capture: the operator logged in by hand in that Chrome)."""
     return ["npx", CDP_MCP_PIN, "--browserUrl", f"http://127.0.0.1:{port}"]
+
+
+def ab_mcp_argv(port: int, *, tools: str = "all") -> list[str]:
+    """agent-browser MCP server (stdio) attached to OUR Chrome via --cdp (D1).
+    `tools` selects the tool profile ('all' = full surface for hunting)."""
+    return [AB_PIN, "mcp", "--tools", tools, "--cdp", str(port)]
+
+
+def ab_cli_argv(port: int, *subcmd: str) -> list[str]:
+    """agent-browser one-shot CLI attached via --cdp (fallback transport + HAR opt-in)."""
+    return [AB_PIN, "--cdp", str(port), *subcmd]
 
 
 # ── egress leak-test ──────────────────────────────────────────────────────────
