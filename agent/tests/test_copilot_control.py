@@ -14,6 +14,16 @@ def test_grant_and_revoke_roundtrip(tmp_path):
     assert ctl.agent_holds(tmp_path) is False
 
 
+def test_valid_but_non_dict_json_fails_safe(tmp_path):
+    """FIX 4: json.loads on a non-dict JSON value (list/null/str/number) must not
+    crash the drive loop with AttributeError on .get('holder') — fail-safe to
+    operator, same as absent/corrupt."""
+    p = tmp_path / "copilot-control.json"
+    p.write_text("[]", encoding="utf-8")
+    assert ctl.read_control(tmp_path)["holder"] == "operator"
+    assert ctl.agent_holds(tmp_path) is False
+
+
 def test_bad_holder_rejected(tmp_path):
     try:
         ctl.set_holder(tmp_path, "somebody")

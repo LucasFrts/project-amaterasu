@@ -21,6 +21,8 @@ def read_control(apex_dir) -> dict:
         data = json.loads(p.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return {"holder": "operator", "ts": ""}
+    if not isinstance(data, dict):
+        return {"holder": "operator", "ts": ""}
     holder = data.get("holder")
     if holder not in _HOLDERS:                 # unknown -> fail-safe to operator
         return {"holder": "operator", "ts": data.get("ts", "")}

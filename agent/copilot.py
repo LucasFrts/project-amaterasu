@@ -192,7 +192,7 @@ if __name__ == "__main__":  # pragma: no cover
     main()
 
 
-_ACTIONS = ("navigate", "click", "evaluate", "replay", "done")
+_ACTIONS = ("navigate", "click", "replay", "done")
 
 
 def decide_action(snapshot, surface, goal, *, provider, model=None) -> dict:
@@ -202,8 +202,8 @@ def decide_action(snapshot, surface, goal, *, provider, model=None) -> dict:
     prompt = (
         "You are driving an operator's authenticated browser to hunt one goal. "
         "Return ONE next action as JSON, nothing else. Schema: "
-        '{"action":"navigate|click|evaluate|replay|done", "url":"<for navigate>", '
-        '"uid":"<snapshot uid for click>", "script":"<for evaluate>", '
+        '{"action":"navigate|click|replay|done", "url":"<for navigate>", '
+        '"uid":"<snapshot uid for click>", '
         '"instance":{"method","url","headers","body"}, "identity":"<session name for replay>", '
         '"mode":"burst|cross (replay_race only)", "why":"<one line>"}. '
         'Use "done" when the goal is met or you are stuck.\n\n'
@@ -231,7 +231,9 @@ def gate_action(action, *, scope_gate) -> tuple:
     if kind == "replay":
         url = str((action.get("instance") or {}).get("url", "") or "")
         return (scope_gate.allows(url), "out-of-scope" if not scope_gate.allows(url) else "")
-    if kind in ("click", "evaluate", "done"):
+    if kind == "evaluate":
+        return (False, "evaluate-disabled")
+    if kind in ("click", "done"):
         return (True, "")
     return (False, "unknown-action")
 
@@ -274,8 +276,7 @@ def execute_action(action, backend, *, apex_dir, scope_gate, send_fn=None) -> di
             ok = any(s != "refused" for s in statuses)
             return {"action": kind, "ok": ok, "landed_url": landed, "result": res}
         res = replay_mod.replay(inst, identity=identity, scope_gate=scope_gate,
-                                send_fn=sf, confirm=str(inst.get("method", "GET")).upper()
-                                not in ("GET", "HEAD"))
+                                send_fn=sf, confirm=bool(action.get("confirm")))
         return {"action": kind, "ok": not (res or {}).get("refused"),
                 "landed_url": landed, "result": res}
     return {"action": "done", "ok": True, "landed_url": "", "result": None}
@@ -328,6 +329,13 @@ def drive_loop(backend, *, apex_dir, in_scope_fn, origin_apex, scope_gate, provi
         if landed:
             visited.append(landed)
         log.append(result)
+        page_changing = action.get("action") in ("navigate", "click")
+        if page_changing and not current:
+            # Fail-closed: a page-changing action left the current URL unparseable
+            # (error page, download, about:blank, snapshot drift) -> we cannot
+            # confirm the landing is in scope, so stop rather than keep driving.
+            return {"steps": steps, "visited": visited, "stopped": "nav-audit-unknown",
+                    "log": log}
         if current and not in_scope_fn(current):
             return {"steps": steps, "visited": visited, "stopped": "out-of-scope-nav",
                     "log": log}

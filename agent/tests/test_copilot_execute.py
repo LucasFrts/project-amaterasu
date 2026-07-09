@@ -51,6 +51,34 @@ def test_execute_done_is_noop():
     assert out["action"] == "done" and out["ok"]
 
 
+def test_execute_single_replay_delete_without_confirm_passes_confirm_false(monkeypatch):
+    """FIX 1: a single (non-burst/cross) replay of a destructive method must NOT
+    auto-confirm. The engine only fires it when the LLM explicitly set confirm=true."""
+    seen = {}
+    def fake_replay(inst, *, identity, scope_gate, send_fn, confirm=False):
+        seen["confirm"] = confirm
+        return {"refused": True}
+    monkeypatch.setattr(copilot.replay_mod, "replay", fake_replay)
+    copilot.execute_action(
+        {"action": "replay", "instance": {"method": "DELETE", "url": "https://h.test/api/1"}},
+        _Backend(), apex_dir="/t", scope_gate=GATE, send_fn=lambda *a, **k: {})
+    assert seen["confirm"] is False
+
+
+def test_execute_single_replay_get_without_confirm_still_calls_replay(monkeypatch):
+    seen = {}
+    def fake_replay(inst, *, identity, scope_gate, send_fn, confirm=False):
+        seen["called"] = True
+        seen["confirm"] = confirm
+        return {"status": 200}
+    monkeypatch.setattr(copilot.replay_mod, "replay", fake_replay)
+    out = copilot.execute_action(
+        {"action": "replay", "instance": {"method": "GET", "url": "https://h.test/api/1"}},
+        _Backend(), apex_dir="/t", scope_gate=GATE, send_fn=lambda *a, **k: {})
+    assert seen["called"] is True
+    assert out["ok"] is True
+
+
 def test_execute_burst_without_confirm_passes_confirm_false(monkeypatch):
     """FIX A: the autonomous loop must not silently escalate an unconfirmed burst
     action to confirm=True — the engine only receives confirm=True when the LLM
@@ -83,6 +111,26 @@ def test_execute_burst_all_refused_is_not_ok(monkeypatch):
         {"action": "replay", "mode": "burst", "confirm": True,
          "instance": {"method": "DELETE", "url": "https://h.test/api/1"}},
         _Backend(), apex_dir="/t", scope_gate=GATE, send_fn=lambda *a, **k: {})
+    assert out["ok"] is False
+
+
+def test_execute_cross_without_confirm_passes_confirm_false(monkeypatch):
+    """FIX 5: cross mode mirrors burst — confirm must come straight from
+    action['confirm'], and the identities load by name."""
+    seen = {}
+    def fake_cross_burst(inst, *, owner_identity, other_identity, scope_gate, send_fn,
+                         confirm=False):
+        seen.update(owner=owner_identity, other=other_identity, confirm=confirm)
+        return {"vuln_class": "idor", "mode": "cross", "statuses": ["refused"]}
+    monkeypatch.setattr(copilot.replay_mod, "cross_burst", fake_cross_burst)
+    monkeypatch.setattr(copilot.session_mod, "load", lambda apex_dir, name: {"name": name})
+    out = copilot.execute_action(
+        {"action": "replay", "mode": "cross", "identity": "userA", "other_identity": "userB",
+         "instance": {"method": "DELETE", "url": "https://h.test/api/1"}},
+        _Backend(), apex_dir="/t", scope_gate=GATE, send_fn=lambda *a, **k: {})
+    assert seen["confirm"] is False
+    assert seen["owner"] == {"name": "userA"}
+    assert seen["other"] == {"name": "userB"}
     assert out["ok"] is False
 
 

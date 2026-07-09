@@ -36,9 +36,9 @@ def test_loop_stops_on_done():
     prov = _ScriptProvider([{"action": "navigate", "url": "https://h.test/a", "why": "x"},
                             {"action": "done", "why": "met"}])
     out = copilot.drive_loop(
-        _Backend(), apex_dir="/t", in_scope_fn=GATE.allows, origin_apex="h.test",
-        scope_gate=GATE, provider=prov, goal="g", control_fn=lambda: True,
-        now_fn=lambda: 0.0)
+        _Backend(current_url="https://h.test/a"), apex_dir="/t", in_scope_fn=GATE.allows,
+        origin_apex="h.test", scope_gate=GATE, provider=prov, goal="g",
+        control_fn=lambda: True, now_fn=lambda: 0.0)
     assert out["stopped"] == "done"
     assert "https://h.test/a" in out["visited"]
 
@@ -79,11 +79,41 @@ def test_loop_stops_on_click_driven_out_of_scope_nav():
     assert b.calls == ["u1"]                       # the second (navigate) action never ran
 
 
+def test_loop_stops_on_unknown_current_url_after_click():
+    """FIX 3: a page-changing action (click) whose post-action current_url() is
+    empty (error page / about:blank / snapshot drift) must fail-closed — we
+    cannot confirm the landing is in scope, so stop rather than keep driving."""
+    prov = _ScriptProvider([{"action": "click", "uid": "u1", "why": "go"},
+                            {"action": "navigate", "url": "https://h.test/should-not-run"}])
+    b = _Backend(current_url="")   # click lands somewhere unparseable
+    out = copilot.drive_loop(
+        b, apex_dir="/t", in_scope_fn=GATE.allows, origin_apex="h.test",
+        scope_gate=GATE, provider=prov, goal="g", control_fn=lambda: True,
+        now_fn=lambda: 0.0)
+    assert out["stopped"] == "nav-audit-unknown"
+    assert out["steps"] == 1
+    assert b.calls == ["u1"]
+
+
+def test_loop_navigate_with_good_current_url_proceeds():
+    """Positive counterpart: in-scope navigate whose current_url() returns a
+    good in-scope URL must still proceed (not falsely treated as unknown)."""
+    prov = _ScriptProvider([{"action": "navigate", "url": "https://h.test/a"},
+                            {"action": "done", "why": "met"}])
+    b = _Backend(current_url="https://h.test/a")
+    out = copilot.drive_loop(
+        b, apex_dir="/t", in_scope_fn=GATE.allows, origin_apex="h.test",
+        scope_gate=GATE, provider=prov, goal="g", control_fn=lambda: True,
+        now_fn=lambda: 0.0)
+    assert out["stopped"] == "done"
+    assert "https://h.test/a" in out["visited"]
+
+
 def test_loop_bounded_by_max_steps():
     # provider always says navigate in-scope -> never 'done' -> the bound must stop it
     prov = _ScriptProvider([{"action": "navigate", "url": "https://h.test/a"}] * 100)
     out = copilot.drive_loop(
-        _Backend(), apex_dir="/t", in_scope_fn=GATE.allows, origin_apex="h.test",
-        scope_gate=GATE, provider=prov, goal="g", control_fn=lambda: True,
-        now_fn=lambda: 0.0, max_steps=3)
+        _Backend(current_url="https://h.test/a"), apex_dir="/t", in_scope_fn=GATE.allows,
+        origin_apex="h.test", scope_gate=GATE, provider=prov, goal="g",
+        control_fn=lambda: True, now_fn=lambda: 0.0, max_steps=3)
     assert out["stopped"] == "bounded" and out["steps"] == 3

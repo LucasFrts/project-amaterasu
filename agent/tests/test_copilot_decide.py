@@ -39,3 +39,15 @@ def test_gate_refuses_out_of_scope_replay():
     ok, _ = copilot.gate_action(
         {"action": "replay", "instance": {"url": "https://evil.test/api"}}, scope_gate=gate)
     assert ok is False
+
+
+def test_evaluate_removed_from_actions():
+    """FIX 2: evaluate is uncontained (arbitrary JS can fetch to any origin,
+    bypassing the scope gate) — it must not be an autonomous action for Slice 2."""
+    assert "evaluate" not in copilot._ACTIONS
+
+
+def test_gate_refuses_evaluate_defense_in_depth():
+    gate = ScopeGate(["h.test"])
+    ok, reason = copilot.gate_action({"action": "evaluate", "script": "x"}, scope_gate=gate)
+    assert ok is False and reason == "evaluate-disabled"
