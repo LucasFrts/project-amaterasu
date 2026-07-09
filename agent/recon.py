@@ -16,6 +16,19 @@ import re
 _HOST_RE = re.compile(
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
 
+# A fully-anchored version of the above: the WHOLE string must be a DNS hostname
+# (<=253 chars total). Guards the persist path so a malformed "host" (e.g. policy
+# prose that slipped through as a scope pattern) can never become a state dir.
+_VALID_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
+def _valid_host(host: str) -> bool:
+    """True iff `host` is a syntactically valid dotted DNS hostname (no whitespace,
+    <=253 chars, at least one dot). Fail-closed: anything else is rejected."""
+    h = (host or "").strip().lower()
+    return bool(h) and len(h) <= 253 and bool(_VALID_HOST_RE.match(h))
+
 
 def hosts_in_text(text: str) -> list[str]:
     """Hostname candidates referenced in a fetched page body (HTML/JS), de-duped
@@ -75,7 +88,7 @@ def discover(apex_host: str, gate, *, runner_fn, log=None,
     out, seen = [], set()
     def add(host: str, tier: str) -> None:
         h = host.strip().lower()
-        if h and h not in seen and gate.allows("https://" + h):
+        if h and h not in seen and _valid_host(h) and gate.allows("https://" + h):
             seen.add(h)
             out.append((h, tier))
 
