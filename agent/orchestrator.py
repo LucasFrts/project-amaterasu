@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -1399,6 +1400,18 @@ def find_last_active_apex(base: Path = TARGETS_DIR) -> str | None:
     return candidates[0][1]
 
 
+_HOST_PATTERN_RE = re.compile(r"^\*?\.?([A-Za-z0-9-]+\.)+[A-Za-z0-9-]+$")
+
+
+def _is_scope_pattern(line: str) -> bool:
+    """True iff `line` looks like a host/wildcard scope pattern (optional leading
+    '!' deny + optional '*.' wildcard, dotted labels, no whitespace). Rejects
+    policy prose so a raw program.txt of H1 policy text can't seed junk hosts
+    (which previously crashed recon with 'File name too long')."""
+    core = (line[1:] if line.startswith("!") else line).strip()
+    return bool(_HOST_PATTERN_RE.match(core))
+
+
 def _scope_lines(scope) -> list[str]:
     p = Path(scope)
     if p.is_dir():
@@ -1406,7 +1419,7 @@ def _scope_lines(scope) -> list[str]:
     if not p.exists():
         return []
     return [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines()
-            if ln.strip() and not ln.startswith("#")]
+            if ln.strip() and not ln.startswith("#") and _is_scope_pattern(ln.strip())]
 
 
 def apply_directive_to_suspected(suspected, vuln_class, hint):
