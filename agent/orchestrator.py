@@ -729,6 +729,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 analyst_cache[ac_key] = fresh_intel
             for intel in fresh_intel:
                 apex.add_intel(intel)
+            if memory_writer is not None and fresh_intel:
+                from amaterasu.agent.memory.intel_ingest import intel_records
+                memory_writer.store.add(
+                    intel_records(sub["host"], item.get("vuln_class", ""), fresh_intel))
             cands_before = len(sd.state.get("candidates", []))
             _set_phase("hunt")
             hunts += 1
