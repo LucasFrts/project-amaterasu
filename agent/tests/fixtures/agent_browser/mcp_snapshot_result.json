@@ -1,0 +1,57 @@
+{
+  "id": 11,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "text": "- link \"1\" [ref=e1]\n- link \"2\" [ref=e2]\n- link \"3\" [ref=e3]\n- link \"4\" [ref=e4]",
+        "type": "text"
+      }
+    ],
+    "isError": false,
+    "structuredContent": {
+      "exitCode": 0,
+      "response": {
+        "data": {
+          "lifecycle": {
+            "effectiveLaunch": {
+              "browserLaunched": true,
+              "engine": "chrome",
+              "launchHash": 3550611328407390474
+            },
+            "launched": false,
+            "relaunchedBrowser": false,
+            "restartedBackground": false,
+            "restoreStatus": "not_configured",
+            "reused": true,
+            "saveStatus": "not_attempted"
+          },
+          "origin": "https://httpbin.org/links/5/0",
+          "refs": {
+            "e1": {
+              "name": "1",
+              "role": "link"
+            },
+            "e2": {
+              "name": "2",
+              "role": "link"
+            },
+            "e3": {
+              "name": "3",
+              "role": "link"
+            },
+            "e4": {
+              "name": "4",
+              "role": "link"
+            }
+          },
+          "snapshot": "- link \"1\" [ref=e1]\n- link \"2\" [ref=e2]\n- link \"3\" [ref=e3]\n- link \"4\" [ref=e4]"
+        },
+        "error": null,
+        "success": true
+      },
+      "stderr": "",
+      "stdout": "{\"success\":true,\"data\":{\"lifecycle\":{\"effectiveLaunch\":{\"browserLaunched\":true,\"engine\":\"chrome\",\"launchHash\":3550611328407390474},\"launched\":false,\"relaunchedBrowser\":false,\"restartedBackground\":false,\"restoreStatus\":\"not_configured\",\"reused\":true,\"saveStatus\":\"not_attempted\"},\"origin\":\"https://httpbin.org/links/5/0\",\"refs\":{\"e1\":{\"name\":\"1\",\"role\":\"link\"},\"e2\":{\"name\":\"2\",\"role\":\"link\"},\"e3\":{\"name\":\"3\",\"role\":\"link\"},\"e4\":{\"name\":\"4\",\"role\":\"link\"}},\"snapshot\":\"- link \\\"1\\\" [ref=e1]\\n- link \\\"2\\\" [ref=e2]\\n- link \\\"3\\\" [ref=e3]\\n- link \\\"4\\\" [ref=e4]\"},\"error\":null}\n"
+    }
+  }
+}

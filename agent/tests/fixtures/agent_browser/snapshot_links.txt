@@ -1,0 +1,9 @@
+- generic
+  - StaticText "0 "
+  - link "1" [ref=e1]
+  - StaticText " "
+  - link "2" [ref=e2]
+  - StaticText " "
+  - link "3" [ref=e3]
+  - StaticText " "
+  - link "4" [ref=e4]

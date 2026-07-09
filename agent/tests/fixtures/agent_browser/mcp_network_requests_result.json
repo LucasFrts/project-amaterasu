@@ -1,0 +1,87 @@
+{
+  "id": 10,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "text": "{\n  \"data\": {\n    \"lifecycle\": {\n      \"effectiveLaunch\": {\n        \"browserLaunched\": true,\n        \"engine\": \"chrome\",\n        \"launchHash\": 3550611328407390474\n      },\n      \"launched\": false,\n      \"relaunchedBrowser\": false,\n      \"restartedBackground\": false,\n      \"restoreStatus\": \"not_configured\",\n      \"reused\": true,\n      \"saveStatus\": \"not_attempted\"\n    },\n    \"requests\": [\n      {\n        \"headers\": {\n          \"Upgrade-Insecure-Requests\": \"1\",\n          \"User-Agent\": \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/150.0.0.0 Safari/537.36\",\n          \"sec-ch-ua\": \"\\\"Not;A=Brand\\\";v=\\\"8\\\", \\\"Chromium\\\";v=\\\"150\\\", \\\"Google Chrome\\\";v=\\\"150\\\"\",\n          \"sec-ch-ua-mobile\": \"?0\",\n          \"sec-ch-ua-platform\": \"\\\"Linux\\\"\"\n        },\n        \"method\": \"GET\",\n        \"mimeType\": \"text/html\",\n        \"requestId\": \"6CABF3B962816B039C1F98F6782C3A40\",\n        \"resourceType\": \"Document\",\n        \"responseHeaders\": {\n          \"access-control-allow-credentials\": \"true\",\n          \"access-control-allow-origin\": \"*\",\n          \"content-length\": \"169\",\n          \"content-type\": \"text/html; charset=utf-8\",\n          \"date\": \"Thu, 09 Jul 2026 02:28:09 GMT\",\n          \"server\": \"gunicorn/19.9.0\"\n        },\n        \"status\": 200,\n        \"timestamp\": 1783564089953,\n        \"url\": \"https://httpbin.org/links/5/0\"\n      },\n      {\n        \"headers\": {\n          \"Referer\": \"https://httpbin.org/links/5/0\",\n          \"User-Agent\": \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/150.0.0.0 Safari/537.36\",\n          \"sec-ch-ua\": \"\\\"Not;A=Brand\\\";v=\\\"8\\\", \\\"Chromium\\\";v=\\\"150\\\", \\\"Google Chrome\\\";v=\\\"150\\\"\",\n          \"sec-ch-ua-mobile\": \"?0\",\n          \"sec-ch-ua-platform\": \"\\\"Linux\\\"\"\n        },\n        \"method\": \"GET\",\n        \"mimeType\": \"text/html\",\n        \"requestId\": \"780712.2\",\n        \"resourceType\": \"Other\",\n        \"responseHeaders\": {\n          \"access-control-allow-credentials\": \"true\",\n          \"access-control-allow-origin\": \"*\",\n          \"content-length\": \"233\",\n          \"content-type\": \"text/html\",\n          \"date\": \"Thu, 09 Jul 2026 02:28:10 GMT\",\n          \"server\": \"gunicorn/19.9.0\"\n        },\n        \"status\": 404,\n        \"timestamp\": 1783564089953,\n        \"url\": \"https://httpbin.org/favicon.ico\"\n      }\n    ]\n  },\n  \"error\": null,\n  \"success\": true\n}",
+        "type": "text"
+      }
+    ],
+    "isError": false,
+    "structuredContent": {
+      "exitCode": 0,
+      "response": {
+        "data": {
+          "lifecycle": {
+            "effectiveLaunch": {
+              "browserLaunched": true,
+              "engine": "chrome",
+              "launchHash": 3550611328407390474
+            },
+            "launched": false,
+            "relaunchedBrowser": false,
+            "restartedBackground": false,
+            "restoreStatus": "not_configured",
+            "reused": true,
+            "saveStatus": "not_attempted"
+          },
+          "requests": [
+            {
+              "headers": {
+                "Upgrade-Insecure-Requests": "1",
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/150.0.0.0 Safari/537.36",
+                "sec-ch-ua": "\"Not;A=Brand\";v=\"8\", \"Chromium\";v=\"150\", \"Google Chrome\";v=\"150\"",
+                "sec-ch-ua-mobile": "?0",
+                "sec-ch-ua-platform": "\"Linux\""
+              },
+              "method": "GET",
+              "mimeType": "text/html",
+              "requestId": "6CABF3B962816B039C1F98F6782C3A40",
+              "resourceType": "Document",
+              "responseHeaders": {
+                "access-control-allow-credentials": "true",
+                "access-control-allow-origin": "*",
+                "content-length": "169",
+                "content-type": "text/html; charset=utf-8",
+                "date": "Thu, 09 Jul 2026 02:28:09 GMT",
+                "server": "gunicorn/19.9.0"
+              },
+              "status": 200,
+              "timestamp": 1783564089953,
+              "url": "https://httpbin.org/links/5/0"
+            },
+            {
+              "headers": {
+                "Referer": "https://httpbin.org/links/5/0",
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/150.0.0.0 Safari/537.36",
+                "sec-ch-ua": "\"Not;A=Brand\";v=\"8\", \"Chromium\";v=\"150\", \"Google Chrome\";v=\"150\"",
+                "sec-ch-ua-mobile": "?0",
+                "sec-ch-ua-platform": "\"Linux\""
+              },
+              "method": "GET",
+              "mimeType": "text/html",
+              "requestId": "780712.2",
+              "resourceType": "Other",
+              "responseHeaders": {
+                "access-control-allow-credentials": "true",
+                "access-control-allow-origin": "*",
+                "content-length": "233",
+                "content-type": "text/html",
+                "date": "Thu, 09 Jul 2026 02:28:10 GMT",
+                "server": "gunicorn/19.9.0"
+              },
+              "status": 404,
+              "timestamp": 1783564089953,
+              "url": "https://httpbin.org/favicon.ico"
+            }
+          ]
+        },
+        "error": null,
+        "success": true
+      },
+      "stderr": "",
+      "stdout": "{\"success\":true,\"data\":{\"lifecycle\":{\"effectiveLaunch\":{\"browserLaunched\":true,\"engine\":\"chrome\",\"launchHash\":3550611328407390474},\"launched\":false,\"relaunchedBrowser\":false,\"restartedBackground\":false,\"restoreStatus\":\"not_configured\",\"reused\":true,\"saveStatus\":\"not_attempted\"},\"requests\":[{\"headers\":{\"Upgrade-Insecure-Requests\":\"1\",\"User-Agent\":\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/150.0.0.0 Safari/537.36\",\"sec-ch-ua\":\"\\\"Not;A=Brand\\\";v=\\\"8\\\", \\\"Chromium\\\";v=\\\"150\\\", \\\"Google Chrome\\\";v=\\\"150\\\"\",\"sec-ch-ua-mobile\":\"?0\",\"sec-ch-ua-platform\":\"\\\"Linux\\\"\"},\"method\":\"GET\",\"mimeType\":\"text/html\",\"requestId\":\"6CABF3B962816B039C1F98F6782C3A40\",\"resourceType\":\"Document\",\"responseHeaders\":{\"access-control-allow-credentials\":\"true\",\"access-control-allow-origin\":\"*\",\"content-length\":\"169\",\"content-type\":\"text/html; charset=utf-8\",\"date\":\"Thu, 09 Jul 2026 02:28:09 GMT\",\"server\":\"gunicorn/19.9.0\"},\"status\":200,\"timestamp\":1783564089953,\"url\":\"https://httpbin.org/links/5/0\"},{\"headers\":{\"Referer\":\"https://httpbin.org/links/5/0\",\"User-Agent\":\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/150.0.0.0 Safari/537.36\",\"sec-ch-ua\":\"\\\"Not;A=Brand\\\";v=\\\"8\\\", \\\"Chromium\\\";v=\\\"150\\\", \\\"Google Chrome\\\";v=\\\"150\\\"\",\"sec-ch-ua-mobile\":\"?0\",\"sec-ch-ua-platform\":\"\\\"Linux\\\"\"},\"method\":\"GET\",\"mimeType\":\"text/html\",\"requestId\":\"780712.2\",\"resourceType\":\"Other\",\"responseHeaders\":{\"access-control-allow-credentials\":\"true\",\"access-control-allow-origin\":\"*\",\"content-length\":\"233\",\"content-type\":\"text/html\",\"date\":\"Thu, 09 Jul 2026 02:28:10 GMT\",\"server\":\"gunicorn/19.9.0\"},\"status\":404,\"timestamp\":1783564089953,\"url\":\"https://httpbin.org/favicon.ico\"}]},\"error\":null}\n"
+    }
+  }
+}
