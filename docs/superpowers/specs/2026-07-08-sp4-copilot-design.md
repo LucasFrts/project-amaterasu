@@ -178,19 +178,29 @@ Each slice delivers standalone value; observe-before-act ordering.
   does NOT drive yet.** Value: amaterasu watches the operator's authenticated live
   session and tells them what to hit.
 
-- **Slice 2 — Shared-drive + hand-off lock.** Control token + dashboard hand-off UI
-  ("give control" / "take control"), the loud driver-status banner, agent
-  browser-native driving (`navigate`/`click`/`evaluate`) + SP3 replay firing under
-  the lock, scope-gate + visited-URL audit on agent-driven nav. Value: one-click
-  hand the agent the wheel for a bounded burst, then take it back.
+- **Slice 2 — Shared-drive + hand-off lock + autonomous driving loop.** Control token
+  + dashboard hand-off UI ("give control" / "take control" — the take-control is a
+  hard **revoke = kill switch**), the loud driver-status banner, and an **autonomous
+  LLM driving loop under the lock**: snapshot → the LLM picks ONE next action →
+  scope-gate (fail-closed) + lock-check → execute via `BrowserBackend`
+  (`navigate`/`click`/`evaluate`) and/or SP3 `replay`/`replay_race` → repeat, until
+  the LLM is done, the bound is hit, or the operator revokes. Bounded by max-steps +
+  wall-clock; every agent-driven nav is scope-gated pre-action + visited-URL audited
+  post-hoc. **Design: a deterministic harness, not a free MCP agent** — the LLM
+  supplies only the next-action judgment; the harness gates, bounds, executes, and
+  audits (consistent with "deterministic where possible; LLM only for judgment", and
+  it makes the per-action scope-gate + the operator revoke a hard, code-enforced stop
+  rather than best-effort). This merges what was previously split as "Slice 2
+  (bounded one-card)" + "later autonomous hand-off" — the operator chose autonomous
+  driving under the lock as the Slice-2 target.
 
 - **Slice 3 — Burp redundant traffic channel.** `BurpBackend` traffic source behind
   the `BrowserBackend` seam; full HTTP history + intercept merged into the observe
   surface; preflight fix for `BURP_MCP_JAR`.
 
-- **Later (own specs when reached):** autonomous hand-off mode (agent drives longer,
-  operator supervises), `LightpandaBackend` swap for the autonomous paths, deeper
-  co-pilot chaining (navigate→capture→replay in one operator-approved burst).
+- **Later (own specs when reached):** `LightpandaBackend` swap for the autonomous
+  paths; richer co-pilot chaining / multi-session supervision. (The autonomous
+  driving loop moved INTO Slice 2 per the operator's decision — see above.)
 
 ---
 
