@@ -6,6 +6,7 @@ import pathlib
 import tempfile
 
 from amaterasu.agent import egress_guard, orchestrator
+from amaterasu.agent.memory.writer import NullMemoryWriter
 from amaterasu.agent.provider import FakeProvider
 
 
@@ -50,7 +51,8 @@ def _run_once(monkeypatch, *, nc_rc, real_ip, vpn_ip):
             "acme.com", in_scope=["*.acme.com"], base=pathlib.Path(d),
             provider=FakeProvider([]), runner_fn=_runner_fn,
             query_fn=lambda t: [], phases=["recon", "fingerprint"],
-            egress="proxy")   # no vpn_check_fn -> real egress_guard path
+            egress="proxy",   # no vpn_check_fn -> real egress_guard path
+            memory_writer=NullMemoryWriter())   # no-network: no real embedder/chroma
 
 
 def test_smoke_healthy_egress_discovers_hosts(monkeypatch):
@@ -112,6 +114,7 @@ def run_pipeline(tmp_path):
             seed_surface=seed,
             phases=["hunt", "validate"],
             max_hunts=4,
+            memory_writer=NullMemoryWriter(),
         )
         apex._provider_calls = provider.calls
         return apex
@@ -232,6 +235,7 @@ def test_forced_consult_rehunt_evidence_less_rc_not_confirmed(tmp_path):
         seed_surface=seed,
         phases=["hunt", "validate"],
         max_hunts=4,
+        memory_writer=NullMemoryWriter(),
     )
 
     sd = apex.subdomain(HOST)

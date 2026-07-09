@@ -64,3 +64,27 @@ class MemoryWriter:
 
     def ingest_path(self, events_path) -> int:
         return self.ingest_events(parse_events(events_path))
+
+
+class _NullStore:
+    """No-op store — never embeds, never touches chroma or the network."""
+
+    def add(self, records) -> None:
+        return None
+
+
+class NullMemoryWriter:
+    """Explicit no-op writer for --mock and tests. Injected instead of relying on
+    build_run_memory's fail-safe so the offline/no-network guarantee is a stated
+    contract, not an accident of the embedder happening to fail (spec §6)."""
+
+    store = _NullStore()
+
+    def ingest_event(self, evt: dict) -> bool:
+        return False
+
+    def ingest_events(self, events: list[dict]) -> int:
+        return 0
+
+    def ingest_path(self, events_path) -> int:
+        return 0

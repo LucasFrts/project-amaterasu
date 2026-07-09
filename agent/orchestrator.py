@@ -38,6 +38,7 @@ from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.hunt_runner import run_hunt
 from amaterasu.agent.memory.run_context import RunContext
 from amaterasu.agent.memory.live import build_run_memory
+from amaterasu.agent.memory.writer import NullMemoryWriter
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
 from amaterasu.agent.telemetry import EventLog
@@ -426,9 +427,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     # → hunt runs exactly as before.
     run_ctx = RunContext.begin(apex.dir, resume=apex.state.get("phase") not in (None, "init"))
     os.environ["AMATERASU_RUN_ID"] = run_ctx.run_id
-    run_store = None
     if memory_writer is None:
-        run_store, memory_writer = build_run_memory(apex.dir, run_ctx.run_id)
+        _, memory_writer = build_run_memory(apex.dir, run_ctx.run_id)
     from amaterasu.agent.memory.drain import EventDrain
     mem_drain = EventDrain(memory_writer, apex.dir / "events.jsonl")
     runner_fn = _instrument_runner(runner_fn, elog, apex.dir / "evidence")
@@ -1275,7 +1275,8 @@ def main(argv: list[str] | None = None) -> int:
                    seed_surface=crawl_seed, session=sess,
                    consult_shadow=consult_shadow,
                    crawl_anon=bool(getattr(args, "crawl", False)) and not args.mock,
-                   browser_driver=args.browser_driver)
+                   browser_driver=args.browser_driver,
+                   memory_writer=NullMemoryWriter() if args.mock else None)
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)
