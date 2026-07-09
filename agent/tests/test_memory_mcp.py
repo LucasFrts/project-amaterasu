@@ -24,3 +24,8 @@ def test_registry_has_memory_server():
         (Path(__file__).resolve().parents[1] / "mcp" / "amaterasu-mcp.json").read_text())
     assert "memory" in reg["mcpServers"]
     assert reg["mcpServers"]["memory"]["args"][-1].endswith("memory_mcp_server")
+
+
+def test_recall_granted_to_hunt_tools():
+    from amaterasu.agent.provider import DEFAULT_ALLOWED
+    assert "mcp__memory__recall" in DEFAULT_ALLOWED
