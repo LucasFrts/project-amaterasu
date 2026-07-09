@@ -131,6 +131,10 @@ NO_PROGRESS_CAP = 5
 # Vendored under amaterasu/dependencies/ so scope checking has no external dep.
 SCOPE_CHECKER = _PKG / "dependencies" / "scope_checker.py"
 
+# ── SP4 co-pilot ───────────────────────────────────────────────────────────────
+COPILOT_MAX_STEPS = 12          # max autonomous drive actions per hand-off
+COPILOT_WALLCLOCK_S = 180       # max wall-clock seconds per hand-off drive
+
 # Per-phase model policy (cost-optimized). Opus (HEAVY) is never an auto phase
 # model — it is reserved for the senior consult layer (see consult.py).
 # DeepSeek V4 — OpenAI-compatible. Thinking is a per-request flag (default on),

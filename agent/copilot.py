@@ -9,10 +9,12 @@ import json
 from pathlib import Path
 
 from amaterasu.agent import browser as B
+from amaterasu.agent import copilot_control as ctl_mod
 from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent import rank as rank_mod
 from amaterasu.agent import replay as replay_mod
 from amaterasu.agent import session as session_mod
+from amaterasu.agent.config import COPILOT_MAX_STEPS, COPILOT_WALLCLOCK_S
 from amaterasu.agent.dispatch import extract_json
 
 
@@ -267,3 +269,51 @@ def execute_action(action, backend, *, apex_dir, scope_gate, send_fn=None) -> di
         return {"action": kind, "ok": not (res or {}).get("refused"),
                 "landed_url": landed, "result": res}
     return {"action": "done", "ok": True, "landed_url": "", "result": None}
+
+
+def drive_loop(backend, *, apex_dir, in_scope_fn, origin_apex, scope_gate, provider,
+               goal, control_fn=None, now_fn=None, send_fn=None,
+               max_steps=None, wallclock_s=None) -> dict:
+    """The bounded, revocable autonomous drive (SP4 §6 Slice 2). Before EVERY action:
+    (1) the control lock must still be held by the agent (operator revoke = immediate
+    stop), (2) the step/wall-clock bound must not be exceeded. Each LLM-chosen action
+    is scope-gated fail-closed before it runs; a landed URL that turns out out-of-scope
+    stops the loop. Returns {steps, visited, stopped, log}. control_fn/now_fn/send_fn
+    are injected seams (default: the control-lock file / monotonic clock / build_send_fn)."""
+    import time
+    holds = control_fn or (lambda: ctl_mod.agent_holds(apex_dir))
+    clock = now_fn or time.monotonic
+    steps_cap = COPILOT_MAX_STEPS if max_steps is None else max_steps
+    time_cap = COPILOT_WALLCLOCK_S if wallclock_s is None else wallclock_s
+    start = clock()
+    visited: list = []
+    log: list = []
+    steps = 0
+    while True:
+        if not holds():
+            return {"steps": steps, "visited": visited, "stopped": "revoked", "log": log}
+        if steps >= steps_cap or (clock() - start) >= time_cap:
+            return {"steps": steps, "visited": visited, "stopped": "bounded", "log": log}
+        snap = backend.snapshot_dom()
+        obs = observe_once(backend, in_scope_fn=in_scope_fn, origin_apex=origin_apex,
+                           apex_dir=apex_dir)
+        action = decide_action(snap, obs["surface"], goal, provider=provider)
+        if action.get("action") == "done":
+            log.append({"action": "done", "why": action.get("why", "")})
+            return {"steps": steps, "visited": visited, "stopped": "done", "log": log}
+        ok, reason = gate_action(action, scope_gate=scope_gate)
+        if not ok:
+            log.append({"action": action.get("action"), "refused": reason})
+            return {"steps": steps, "visited": visited, "stopped": "scope-refused", "log": log}
+        result = execute_action(action, backend, apex_dir=apex_dir, scope_gate=scope_gate,
+                                send_fn=send_fn)
+        steps += 1
+        landed = result.get("landed_url") or ""
+        if landed:
+            visited.append(landed)
+        log.append(result)
+        # post-action audit: a click can navigate somewhere out of scope
+        if landed and not in_scope_fn(landed):
+            return {"steps": steps, "visited": visited, "stopped": "out-of-scope-nav",
+                    "log": log}
+    # unreachable
