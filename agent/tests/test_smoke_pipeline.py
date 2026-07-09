@@ -6,6 +6,7 @@ import pathlib
 import tempfile
 
 from amaterasu.agent import egress_guard, orchestrator
+from amaterasu.agent.memory.writer import NullMemoryWriter
 from amaterasu.agent.provider import FakeProvider
 
 
@@ -50,7 +51,8 @@ def _run_once(monkeypatch, *, nc_rc, real_ip, vpn_ip):
             "acme.com", in_scope=["*.acme.com"], base=pathlib.Path(d),
             provider=FakeProvider([]), runner_fn=_runner_fn,
             query_fn=lambda t: [], phases=["recon", "fingerprint"],
-            egress="proxy")   # no vpn_check_fn -> real egress_guard path
+            egress="proxy",   # no vpn_check_fn -> real egress_guard path
+            memory_writer=NullMemoryWriter())   # no-network: no real embedder/chroma
 
 
 def test_smoke_healthy_egress_discovers_hosts(monkeypatch):
@@ -112,6 +114,7 @@ def run_pipeline(tmp_path):
             seed_surface=seed,
             phases=["hunt", "validate"],
             max_hunts=4,
+            memory_writer=NullMemoryWriter(),
         )
         apex._provider_calls = provider.calls
         return apex
@@ -157,13 +160,17 @@ def test_agent_pivot_is_enqueued_and_hunted(run_pipeline):
 # Task 8: per-host probe-memory injection + analyst dedup
 # ---------------------------------------------------------------------------
 
-def test_probe_memory_block_rendered():
+def test_probe_memory_accepted_but_not_rendered():
+    # Retrieval-first (slice-2 t4): probe_memory is still accepted in the
+    # signature (call-site compat) but is no longer dumped into the prompt —
+    # the hunter pulls prior-probe context itself via mcp__memory__recall.
     from amaterasu.agent import orchestrator as orch
     mem = [{"param": "u", "vuln_class": "ssrf", "observed": "302 to localhost", "verdict": "hypothesis"}]
     body = orch._hunt_body({"url": "https://h/x", "vuln_class": "ssrf", "param": "u"},
                            [], probe_memory=mem)
-    assert "ALREADY PROBED ON THIS HOST" in body
-    assert "302 to localhost" in body
+    assert "ALREADY PROBED ON THIS HOST" not in body
+    assert "302 to localhost" not in body
+    assert "mcp__memory__recall" in body
 
 
 def test_probe_memory_empty_no_block():
@@ -228,6 +235,7 @@ def test_forced_consult_rehunt_evidence_less_rc_not_confirmed(tmp_path):
         seed_surface=seed,
         phases=["hunt", "validate"],
         max_hunts=4,
+        memory_writer=NullMemoryWriter(),
     )
 
     sd = apex.subdomain(HOST)

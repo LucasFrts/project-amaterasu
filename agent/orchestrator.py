@@ -36,6 +36,9 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      model_for, thinking_for, triage_model_for)
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.hunt_runner import run_hunt
+from amaterasu.agent.memory.run_context import RunContext
+from amaterasu.agent.memory.live import build_run_memory
+from amaterasu.agent.memory.writer import NullMemoryWriter
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
 from amaterasu.agent.telemetry import EventLog
@@ -59,15 +62,11 @@ def _session_context_block(session: dict | None) -> str:
 def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
                allow_continue: bool = False, probe_memory: list[dict] | None = None,
                session: dict | None = None) -> str:
+    # Retrieval-first (spec §4): no probe_memory dump, no raw intel dump. The
+    # hunter PULLS what it needs. `intel`/`probe_memory` are accepted for call-site
+    # compatibility but no longer rendered — analyst hits + prior probes are in
+    # RunMemory, reachable via mcp__memory__recall.
     session_block = _session_context_block(session)
-    mem_line = ""
-    if probe_memory:
-        rows = "\n".join(
-            f"- {m.get('param','')}={m.get('vuln_class','')}: "
-            f"{str(m.get('observed',''))[:120]} [{m.get('verdict','')}]"
-            for m in probe_memory[-10:])
-        mem_line = ("# ALREADY PROBED ON THIS HOST (don't repeat — build on these):\n"
-                    f"{rows}\n")
     seed = item.get("seed")
     seed_line = ""
     if seed:
@@ -85,10 +84,18 @@ def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
             '{"status":"continue","carry_forward":"<concise: what you confirmed, '
             'what you ruled out, the exact next request to try>"} and you will '
             "resume with a fresh turn budget. ")
+    pull_line = (
+        "# PULL, don't wait to be told: before you craft a payload, ASK your memory "
+        "and the knowledge base.\n"
+        "- mcp__memory__recall(\"<param/host/class you're about to test>\") — did a "
+        "prior lead already probe this? what died here? (a `stale` hit is from an "
+        "older run — re-check, don't trust blindly)\n"
+        "- mcp__rag__rag_search(\"<tech + vuln_class + context>\") — which CVEs / "
+        "writeups apply here? build the payload FROM the hit, then validate.\n")
     return (session_block +
-            mem_line +
             f"Hunt {item.get('vuln_class')} at {item.get('url')} "
-            f"(param={item.get('param')}). {seed_line}{carry_line}Intel: {intel}. "
+            f"(param={item.get('param')}). {seed_line}{carry_line}"
+            + pull_line +
             "Send all requests via mcp__burp and read the full response. "
             "Return a JSON array of candidate findings, each with "
             "vuln_class, url, poc, proof_note, AND the exact request you sent + the "
@@ -389,7 +396,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         compaction: bool = HUNT_COMPACTION,
         session: dict | None = None,
         vpn_check_fn=None, consult_shadow=None,
-        crawl_anon: bool = False, browser_driver: str = "agent-browser") -> Apex:
+        crawl_anon: bool = False, browser_driver: str = "agent-browser",
+        memory_writer=None) -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES]
     if unknown:
@@ -413,8 +421,20 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         elog.set_scrub(session)
     os.environ["AMATERASU_EVENTS_FILE"] = str(apex.dir / "events.jsonl")  # arsenal audit sink
     os.environ["AMATERASU_APEX_DIR"] = str(apex.dir)  # replay-mcp loads AuthContexts from here
+    # Slice-2: mint a run-id + export it so the memory MCP server (and the DeepSeek
+    # bridge that spawns it) resolves this run's RunMemory. Then build the live
+    # writer unless a caller injected one (tests / --mock). Fail-safe: (None,None)
+    # → hunt runs exactly as before.
+    run_ctx = RunContext.begin(apex.dir, resume=apex.state.get("phase") not in (None, "init"))
+    os.environ["AMATERASU_RUN_ID"] = run_ctx.run_id
+    if memory_writer is None:
+        _, memory_writer = build_run_memory(apex.dir, run_ctx.run_id)
+    from amaterasu.agent.memory.drain import EventDrain
+    mem_drain = EventDrain(memory_writer, apex.dir / "events.jsonl")
     runner_fn = _instrument_runner(runner_fn, elog, apex.dir / "evidence")
     elog.emit("session_start", detail={"apex": apex_host, "phases": phases, "tier": tier})
+    elog.emit("run_memory", detail={"run_id": run_ctx.run_id,
+                                    "enabled": memory_writer is not None})
     elog.start_heartbeat()
     if hasattr(provider, "event_log") and provider.event_log is None:
         provider.event_log = elog
@@ -711,6 +731,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 fresh_intel = analyst_mod.analyze(
                     f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
                 analyst_cache[ac_key] = fresh_intel
+                # Ingest into RunMemory exactly once per distinct analyst
+                # computation (cache miss), not once per lead sharing this
+                # (host, vuln_class) ac_key — re-embedding the same text on
+                # every lead would be redundant work.
+                if memory_writer is not None and fresh_intel:
+                    from amaterasu.agent.memory.intel_ingest import intel_records
+                    memory_writer.store.add(
+                        intel_records(sub["host"], item.get("vuln_class", ""), fresh_intel))
             for intel in fresh_intel:
                 apex.add_intel(intel)
             cands_before = len(sd.state.get("candidates", []))
@@ -760,6 +788,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                   "cut_reason": "killed_by_agent", "turns_used": hres.get("turns_used"),
                                   "lead_key": lk, "vuln_class": item.get("vuln_class")})
                 _persist_inflight(sd, lead_key=None, carry=None, lap=None)
+                mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
                 continue  # dead lead — explicit, no silent no_probe→found=0
             cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
             cands = [c for c in cands if not consult_mod.is_consult(c)]
@@ -904,6 +933,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                               "cut_reason": cut, "turns_used": hres.get("turns_used"),
                               "lead_key": lk, "vuln_class": item.get("vuln_class")})
             _persist_inflight(sd, lead_key=None, carry=None, lap=None)  # lead closed
+            mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
             if not made_progress and no_progress >= NO_PROGRESS_CAP:
                 elog.emit("loop_detected", host=sub["host"], phase="hunt",
                           detail={"reason": "consecutive_no_progress",
@@ -1245,7 +1275,8 @@ def main(argv: list[str] | None = None) -> int:
                    seed_surface=crawl_seed, session=sess,
                    consult_shadow=consult_shadow,
                    crawl_anon=bool(getattr(args, "crawl", False)) and not args.mock,
-                   browser_driver=args.browser_driver)
+                   browser_driver=args.browser_driver,
+                   memory_writer=NullMemoryWriter() if args.mock else None)
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)

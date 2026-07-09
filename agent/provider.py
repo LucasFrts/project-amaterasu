@@ -34,7 +34,7 @@ def _is_limit_text(text: str) -> bool:
 # request path (auditable); rag_search is ad-hoc retrieval; hackerone is intel.
 DEFAULT_ALLOWED = ["Bash(curl:*)", "Bash(python3:*)", "Bash(jq:*)",
                    "Bash(tooling/browser-use/run.sh:*)",
-                   "mcp__rag__rag_search", "mcp__hackerone__*", "mcp__burp__*",
+                   "mcp__rag__rag_search", "mcp__memory__recall", "mcp__hackerone__*", "mcp__burp__*",
                    # SP3 authenticated hunt: replay/replay_race (justification-railed
                    # in the server) + chrome-devtools navigation. Shared list; the
                    # unauth/authed split is persona-scoped (see slice-4c plan).
