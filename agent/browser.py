@@ -15,6 +15,7 @@ the real IP past the proxy. A leak-test (`browser doctor`) fails closed."""
 from __future__ import annotations
 
 import argparse
+import json as _json
 import os
 import re
 import sys
@@ -259,6 +260,71 @@ def parse_response_body(text: str) -> str:
                 break
             out.append(line)
     return "\n".join(out).strip()
+
+
+def _ab_json(text):
+    try:
+        return _json.loads(text or "")
+    except Exception:
+        return {}
+
+
+def parse_ab_network_rows(text: str) -> list[dict]:
+    """agent-browser `network requests --json` -> [{reqid,method,url,status}].
+    Envelope is {"success",...,"data":{"requests":[...]}}; reqid is the opaque
+    STRING `requestId` (hex OR pid.ordinal — never assume a regex)."""
+    obj = _ab_json(text)
+    data = obj.get("data", obj) if isinstance(obj, dict) else {}
+    reqs = data.get("requests", []) if isinstance(data, dict) else []
+    out = []
+    for r in reqs or []:
+        if not isinstance(r, dict):
+            continue
+        out.append({"reqid": str(r.get("requestId", "")), "method": r.get("method", ""),
+                    "url": r.get("url", ""), "status": int(r.get("status") or 0)})
+    return out
+
+
+def parse_ab_network_request(text: str) -> dict:
+    """agent-browser `network request <id> --json` -> {url, headers} (request side).
+    Fields live under `data`; request headers are `data.headers`."""
+    obj = _ab_json(text)
+    data = obj.get("data", obj) if isinstance(obj, dict) else {}
+    if not isinstance(data, dict):
+        return {"url": "", "headers": {}}
+    return {"url": data.get("url", ""), "headers": dict(data.get("headers") or {})}
+
+
+def parse_ab_response_body(text: str) -> str:
+    """Response body from agent-browser `network request <id> --json` -> data.responseBody."""
+    obj = _ab_json(text)
+    data = obj.get("data", obj) if isinstance(obj, dict) else {}
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("responseBody") or "").strip()
+
+
+def parse_ab_current_url(text: str) -> str:
+    """agent-browser `get-url` -> current URL. Bare text line, or {"url":...} if --json."""
+    t = (text or "").strip()
+    if t.startswith("{"):
+        d = _ab_json(t)
+        return str(d.get("url", "")) if isinstance(d, dict) else ""
+    return t
+
+
+_AB_LINK_RE = re.compile(r'-\s+link\s+"([^"]*)"\s+\[ref=(e\d+)\]')
+
+
+def parse_ab_snapshot_links(text: str) -> list[dict]:
+    """Link nodes from agent-browser `snapshot` text: `- link "name" [ref=eN]`.
+    NOTE: the snapshot carries NO href — only the accessible name + opaque @-ref
+    token (D2). Returns [{role,ref,name}]; URL resolution is the caller's job
+    (Task 7 resolves href per-ref). No `url` key here."""
+    out = []
+    for m in _AB_LINK_RE.finditer(text or ""):
+        out.append({"role": "link", "ref": m.group(2), "name": m.group(1)})
+    return out
 
 
 # ── live seams (mcp SDK -> chrome-devtools-mcp over stdio) ─────────────────────
