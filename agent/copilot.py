@@ -11,6 +11,7 @@ from pathlib import Path
 from amaterasu.agent import browser as B
 from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent import rank as rank_mod
+from amaterasu.agent.dispatch import extract_json
 
 
 def observe_once(backend, *, in_scope_fn, origin_apex, apex_dir,
@@ -175,3 +176,47 @@ def main(argv=None):  # pragma: no cover - CLI wiring
 
 if __name__ == "__main__":  # pragma: no cover
     main()
+
+
+_ACTIONS = ("navigate", "click", "evaluate", "replay", "done")
+
+
+def decide_action(snapshot, surface, goal, *, provider, model=None) -> dict:
+    """One next-action judgment (the ONLY LLM step in the loop). Given the current
+    DOM snapshot + observed surface + the operator's goal, the LLM returns a single
+    structured action. Anything unparseable/invalid -> a fail-safe 'done' (stop)."""
+    prompt = (
+        "You are driving an operator's authenticated browser to hunt one goal. "
+        "Return ONE next action as JSON, nothing else. Schema: "
+        '{"action":"navigate|click|evaluate|replay|done", "url":"<for navigate>", '
+        '"uid":"<snapshot uid for click>", "script":"<for evaluate>", '
+        '"instance":{"method","url","headers","body"}, "identity":"<session name for replay>", '
+        '"mode":"burst|cross (replay_race only)", "why":"<one line>"}. '
+        'Use "done" when the goal is met or you are stuck.\n\n'
+        f"GOAL: {goal}\n\nDOM SNAPSHOT:\n{snapshot}\n\n"
+        f"OBSERVED SURFACE (in-scope endpoints):\n{surface}\n")
+    try:
+        text = provider.complete(prompt, model=model or "", max_turns=1,
+                                 timeout=120, tools_on=False)
+        action = extract_json(text)
+    except Exception:
+        return {"action": "done", "why": "provider-error"}
+    if not isinstance(action, dict) or action.get("action") not in _ACTIONS:
+        return {"action": "done", "why": "unparseable"}
+    return action
+
+
+def gate_action(action, *, scope_gate) -> tuple:
+    """Fail-closed scope gate for one action (SAFETY). navigate/replay must target an
+    in-scope URL; click/evaluate/done pass here (a click's landed URL is unknowable
+    pre-action -> audited post-action in the loop). Returns (ok, reason)."""
+    kind = action.get("action")
+    if kind == "navigate":
+        url = str(action.get("url", "") or "")
+        return (scope_gate.allows(url), "out-of-scope" if not scope_gate.allows(url) else "")
+    if kind == "replay":
+        url = str((action.get("instance") or {}).get("url", "") or "")
+        return (scope_gate.allows(url), "out-of-scope" if not scope_gate.allows(url) else "")
+    if kind in ("click", "evaluate", "done"):
+        return (True, "")
+    return (False, "unknown-action")
