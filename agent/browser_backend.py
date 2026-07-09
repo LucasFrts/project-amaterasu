@@ -61,3 +61,38 @@ class CDPBackend:
     def close(self) -> None:
         # LiveBrowser owns its own lifecycle (context manager); nothing to close here.
         return None
+
+
+class AgentBrowserBackend:
+    """agent-browser implementation of BrowserBackend over an AgentBrowserSession-
+    like `.call(name, args) -> text`. current_url() uses agent_browser_get_url
+    (cheap) instead of a full snapshot (token goal). Element refs are opaque
+    @-tokens passed as the `selector` arg (D2)."""
+
+    def __init__(self, session):
+        self._session = session
+
+    def observe_network(self, since=None) -> list[dict]:
+        return B.parse_ab_network_rows(self._session.call("agent_browser_network_requests", {}))
+
+    def get_request(self, ref) -> dict:
+        return B.parse_ab_network_request(
+            self._session.call("agent_browser_network_request", {"requestId": ref}))
+
+    def snapshot_dom(self) -> str:
+        return self._session.call("agent_browser_snapshot", {})
+
+    def current_url(self) -> str:
+        return B.parse_ab_current_url(self._session.call("agent_browser_get_url", {}))
+
+    def navigate(self, url: str) -> None:
+        self._session.call("agent_browser_open", {"url": url})
+
+    def click(self, uid: str) -> None:
+        self._session.call("agent_browser_click", {"selector": uid})
+
+    def evaluate(self, script: str) -> str:
+        return self._session.call("agent_browser_eval", {"script": script})
+
+    def close(self) -> None:
+        return None
