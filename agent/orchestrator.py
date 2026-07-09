@@ -389,7 +389,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         compaction: bool = HUNT_COMPACTION,
         session: dict | None = None,
         vpn_check_fn=None, consult_shadow=None,
-        crawl_anon: bool = False) -> Apex:
+        crawl_anon: bool = False, browser_driver: str = "agent-browser") -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES]
     if unknown:
@@ -635,7 +635,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         if crawl_anon and not sub.get("variant_of"):
             sd.add_surface(_anon_nav_seed(
                 sub["host"], apex_dir=apex.dir, in_scope=in_scope,
-                out_scope=out_scope, provider=provider))
+                out_scope=out_scope, provider=provider,
+                browser_driver=browser_driver))
         elog.note_position(host=sub["host"])   # attribute hunt/analyst/consult llm_calls to this host
         # Hunt worklist precedence:
         #   1. external seed_surface (back-compat) — hunt the given URLs/params as-is
@@ -1110,6 +1111,14 @@ def _build_parser() -> argparse.ArgumentParser:
                         "hunt. Off by default.")
     p.add_argument("--consult-shadow-model", default="claude-fable-5",
                    help="model id for the consult shadow senior (default claude-fable-5).")
+    p.add_argument("--browser-driver", choices=["agent-browser", "chrome-devtools"],
+                   default="agent-browser",
+                   help="browser driver (default agent-browser; chrome-devtools = fallback)")
+    p.add_argument("--browser-provider",
+                   choices=["chrome-cdp", "kernel", "browserless", "browserbase"],
+                   default="chrome-cdp",
+                   help="cloud browser provider (default chrome-cdp; cloud bypasses the "
+                        "egress mesh, gated)")
     return p
 
 
@@ -1120,6 +1129,13 @@ def main(argv: list[str] | None = None) -> int:
     # before any provider is built, which is where .env was previously first loaded.
     from amaterasu.agent.config import load_env
     load_env()
+    # Cloud-browser gate (fail-closed): a refused cloud provider or an accepted one
+    # that bypasses the egress mesh must be loud, not silent. Runs before any
+    # browser/crawl work so the operator sees it up front.
+    from amaterasu.agent.agent_browser import resolve_browser_provider
+    _, _browser_banner = resolve_browser_provider(args.browser_provider, os.environ)
+    if _browser_banner:
+        print(_browser_banner)
     os.environ["AMATERASU_EGRESS"] = args.egress   # agent-dispatched tools inherit the run's tier
     os.environ["AMATERASU_SCOPE_FILE"] = args.scope  # arsenal-mcp fail-closes without this
 
@@ -1211,7 +1227,8 @@ def main(argv: list[str] | None = None) -> int:
     crawl_seed = None
     if getattr(args, "crawl", False) and not args.mock:
         crawl_seed = _crawl_seed_surface(args.apex, in_scope=in_scope, out_scope=out_scope,
-                                         apex_dir=apex_dir_resolved, provider=provider, sess=sess)
+                                         apex_dir=apex_dir_resolved, provider=provider, sess=sess,
+                                         browser_driver=args.browser_driver)
     try:
         apex = run(args.apex, in_scope=in_scope, out_scope=out_scope, base=out_base, provider=provider,
                    runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
@@ -1221,7 +1238,8 @@ def main(argv: list[str] | None = None) -> int:
                    compaction=args.compact_hunt or HUNT_COMPACTION,
                    seed_surface=crawl_seed, session=sess,
                    consult_shadow=consult_shadow,
-                   crawl_anon=bool(getattr(args, "crawl", False)) and not args.mock)
+                   crawl_anon=bool(getattr(args, "crawl", False)) and not args.mock,
+                   browser_driver=args.browser_driver)
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)
@@ -1399,7 +1417,8 @@ def _record_auth_candidates(sd, host, item, hres, gate, elog):
 
 
 def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] | None,
-                        apex_dir: Path, provider, sess) -> list[dict] | None:
+                        apex_dir: Path, provider, sess,
+                        browser_driver: str = "agent-browser") -> list[dict] | None:
     """SP2 --crawl: drive the browser to harvest the authenticated endpoints and
     convert them into ranked hunt surface items (seed_surface). Fail-open — any
     browser/crawl error returns None so the hunt still runs on the fingerprint
@@ -1412,7 +1431,7 @@ def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] 
         result = crawl_mod.crawl_live(
             apex, apex=apex, apex_dir=apex_dir, in_patterns=in_scope,
             in_scope_fn=gate.allows, session=sess, provider=provider, flow=bool(sess),
-            sweep_secrets=True)
+            sweep_secrets=True, driver=browser_driver)
     except Exception as exc:
         print(f"--crawl: browser crawl failed ({exc!r}); hunting the fingerprint surface only")
         return None
@@ -1431,7 +1450,8 @@ def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] 
     return seed or None
 
 
-def _anon_nav_seed(host, *, apex_dir, in_scope, out_scope, provider) -> list[dict]:
+def _anon_nav_seed(host, *, apex_dir, in_scope, out_scope, provider,
+                   browser_driver: str = "agent-browser") -> list[dict]:
     """SP3 §4.9 anonymous nav pass: a light, bounded, no-login crawl of one host so
     the standard hunt phase captures public endpoints + JS-rendered forms the
     deterministic recon misses. Tagged unauth/source:crawl — NO identity tests
@@ -1442,7 +1462,8 @@ def _anon_nav_seed(host, *, apex_dir, in_scope, out_scope, provider) -> list[dic
         result = crawl_mod.crawl_live(
             host, apex=host, apex_dir=apex_dir, in_patterns=in_scope,
             in_scope_fn=gate.allows, session=None, provider=provider,
-            flow=False, max_depth=CRAWL_UNAUTH_MAX_PAGES, sweep_secrets=True)
+            flow=False, max_depth=CRAWL_UNAUTH_MAX_PAGES, sweep_secrets=True,
+            driver=browser_driver)
     except Exception as exc:
         print(f"hunt: anon nav pass on {host} failed ({exc!r}); fingerprint surface only")
         return []

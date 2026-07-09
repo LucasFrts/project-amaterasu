@@ -90,14 +90,25 @@ def _enrich(cards, *, provider, query_fn):
     return cards
 
 
+def select_backend(driver, session_or_live):
+    """Pick the BrowserBackend for the chosen driver. 'agent-browser' wraps an
+    AgentBrowserSession; 'chrome-devtools' wraps a LiveBrowser (fallback)."""
+    from amaterasu.agent.browser_backend import AgentBrowserBackend, CDPBackend
+    if driver == "chrome-devtools":
+        return CDPBackend(session_or_live)
+    return AgentBrowserBackend(session_or_live)
+
+
 def launch_operator_browser(apex, apex_dir, in_patterns, *, port=9223,
+                            driver="agent-browser",
                             spawn_fn=None, leak_check_fn) -> int:
     """Spawn the operator's HEADFUL Chrome (egress proxy + remote-debug `port`) and
     GATE on the egress leak-test (safety §5.1). RAISES RuntimeError if the browser
     egresses the host IP — no leak-verified browser, no attach. spawn_fn is the live
     seam (real Chrome launch); leak_check_fn()->bool is injected (real = browser exit
-    IP != host IP via egress_leak_ok)."""
-    (spawn_fn or _default_spawn)(apex, apex_dir, in_patterns, port)
+    IP != host IP via egress_leak_ok). driver picks the spawn path (see
+    _default_spawn)."""
+    (spawn_fn or _default_spawn)(apex, apex_dir, in_patterns, port, driver=driver)
     if not leak_check_fn():
         raise RuntimeError(
             "copilot: operator browser egress LEAK — refusing to attach. The browser "
@@ -106,12 +117,23 @@ def launch_operator_browser(apex, apex_dir, in_patterns, *, port=9223,
     return port
 
 
-def _default_spawn(apex, apex_dir, in_patterns, port):  # pragma: no cover - integration
+def _default_spawn(apex, apex_dir, in_patterns, port,
+                   driver="agent-browser"):  # pragma: no cover - integration
     """Real headful Chrome spawn for the operator (egress-proxied, remote-debug on
-    `port`). The operator logs in / passes bot-check by hand in this window."""
+    `port`). The operator logs in / passes bot-check by hand in this window.
+
+    `driver="agent-browser"` (default) MUST spawn via `chrome_launch_argv` — the
+    native google-chrome argv that actually opens a CDP port on `port` for
+    agent-browser to attach to. `launch_argv` (the chrome-devtools-mcp fallback
+    path) lazy-launches Chrome only on its first MCP tool call and never opens a
+    standalone CDP port, so it stays reserved for driver="chrome-devtools"."""
     import subprocess
-    argv = B.launch_argv(apex, apex_dir, in_patterns, headless=False,
-                         remote_debug_port=port)
+    if driver == "chrome-devtools":
+        argv = B.launch_argv(apex, apex_dir, in_patterns, headless=False,
+                             remote_debug_port=port)
+    else:
+        argv = B.chrome_launch_argv(apex, apex_dir, in_patterns, headless=False,
+                                    remote_debug_port=port)
     subprocess.Popen(argv)
 
 
@@ -132,28 +154,52 @@ def _now() -> str:  # pragma: no cover - trivial wall-clock
 
 def run(apex, apex_dir, in_patterns, *, in_scope_fn, origin_apex, provider=None,
         query_fn=None, port=9223, iterations=None, scope_gate=None,
+        driver="agent-browser",
         goal="hunt the authenticated surface for IDOR/BAC/logic"):  # pragma: no cover - integration
     """The live co-pilot loop: attach to the operator's Chrome, then repeatedly either
     (a) DRIVE — when the control lock is held by the agent, run the bounded
     `drive_loop` and hand control back to the operator when it stops — or
-    (b) OBSERVE (Slice 1) — read-only observe → suggest → write the snapshot."""
-    from amaterasu.agent.browser_backend import CDPBackend
-    argv = B.attach_argv(port)
-    with crawl_mod.LiveBrowser(argv) as live:
-        backend = CDPBackend(live)
-        i = 0
-        while iterations is None or i < iterations:
-            if ctl_mod.agent_holds(apex_dir):
-                drive_loop(backend, apex_dir=apex_dir, in_scope_fn=in_scope_fn,
-                           origin_apex=origin_apex, scope_gate=scope_gate,
-                           provider=provider, goal=goal)
-                ctl_mod.set_holder(apex_dir, "operator")   # hand back when the drive ends
-            else:
-                obs = observe_once(backend, in_scope_fn=in_scope_fn,
-                                   origin_apex=origin_apex, apex_dir=apex_dir)
-                cards = suggest(obs["surface"], provider=provider, query_fn=query_fn)
-                write_copilot_snapshot(apex_dir, obs["surface"], cards)
-            i += 1
+    (b) OBSERVE (Slice 1) — read-only observe → suggest → write the snapshot.
+
+    `driver` picks the BrowserBackend: "agent-browser" (default) attaches an
+    AgentBrowserSession over --cdp to our already-spawned Chrome (see
+    _default_spawn); "chrome-devtools" attaches chrome-devtools-mcp via
+    B.attach_argv (the fallback path)."""
+    if driver == "chrome-devtools":
+        argv = B.attach_argv(port)
+        with crawl_mod.LiveBrowser(argv) as live:
+            backend = select_backend(driver, live)
+            _copilot_loop(backend, apex_dir=apex_dir, in_scope_fn=in_scope_fn,
+                         origin_apex=origin_apex, scope_gate=scope_gate,
+                         provider=provider, query_fn=query_fn, goal=goal,
+                         iterations=iterations)
+        return
+    from amaterasu.agent.agent_browser import AgentBrowserSession
+    with AgentBrowserSession(port) as ab_session:
+        backend = select_backend(driver, ab_session)
+        _copilot_loop(backend, apex_dir=apex_dir, in_scope_fn=in_scope_fn,
+                     origin_apex=origin_apex, scope_gate=scope_gate,
+                     provider=provider, query_fn=query_fn, goal=goal,
+                     iterations=iterations)
+
+
+def _copilot_loop(backend, *, apex_dir, in_scope_fn, origin_apex, scope_gate,
+                  provider, query_fn, goal, iterations):  # pragma: no cover - integration
+    """The shared observe/drive loop body, factored out of run() so both the
+    agent-browser and chrome-devtools driver paths share the same loop."""
+    i = 0
+    while iterations is None or i < iterations:
+        if ctl_mod.agent_holds(apex_dir):
+            drive_loop(backend, apex_dir=apex_dir, in_scope_fn=in_scope_fn,
+                       origin_apex=origin_apex, scope_gate=scope_gate,
+                       provider=provider, goal=goal)
+            ctl_mod.set_holder(apex_dir, "operator")   # hand back when the drive ends
+        else:
+            obs = observe_once(backend, in_scope_fn=in_scope_fn,
+                               origin_apex=origin_apex, apex_dir=apex_dir)
+            cards = suggest(obs["surface"], provider=provider, query_fn=query_fn)
+            write_copilot_snapshot(apex_dir, obs["surface"], cards)
+        i += 1
 
 
 def main(argv=None):  # pragma: no cover - CLI wiring
@@ -166,7 +212,20 @@ def main(argv=None):  # pragma: no cover - CLI wiring
     ap.add_argument("--scope", required=True)
     ap.add_argument("--port", type=int, default=9223)
     ap.add_argument("--goal", default="hunt the authenticated surface for IDOR/BAC/logic")
+    ap.add_argument("--browser-driver", choices=["agent-browser", "chrome-devtools"],
+                    default="agent-browser",
+                    help="browser driver (default agent-browser; chrome-devtools = fallback)")
+    ap.add_argument("--browser-provider",
+                    choices=["chrome-cdp", "kernel", "browserless", "browserbase"],
+                    default="chrome-cdp",
+                    help="cloud browser provider (default chrome-cdp; cloud bypasses the "
+                         "egress mesh, gated)")
     args = ap.parse_args(argv)
+    import os
+    from amaterasu.agent.agent_browser import resolve_browser_provider
+    _, banner = resolve_browser_provider(args.browser_provider, os.environ)
+    if banner:
+        print(banner)
     apex_dir = Path(TARGETS_DIR) / resolve_apex_dir(args.apex)
     in_scope = _read_scope(args.scope)
     gate = ScopeGate(in_scope, _read_out_scope(args.scope))
@@ -183,9 +242,10 @@ def main(argv=None):  # pragma: no cover - CLI wiring
         browser_ip = _B._default_browser_ip_fn(args.apex, apex_dir, in_scope)
         return _B.egress_leak_ok(browser_ip, _B._host_ip())
     launch_operator_browser(args.apex, apex_dir, in_scope, port=args.port,
-                            leak_check_fn=_leak_check)
+                            driver=args.browser_driver, leak_check_fn=_leak_check)
     run(args.apex, apex_dir, in_scope, in_scope_fn=gate.allows,
-        origin_apex=args.apex, port=args.port, scope_gate=gate, goal=args.goal)
+        origin_apex=args.apex, port=args.port, scope_gate=gate, goal=args.goal,
+        driver=args.browser_driver)
 
 
 if __name__ == "__main__":  # pragma: no cover
