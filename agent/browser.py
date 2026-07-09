@@ -98,6 +98,35 @@ def launch_argv(apex: str, apex_dir: Path, in_patterns: list[str], *,
     return argv
 
 
+CHROME_BIN = os.environ.get("AMATERASU_CHROME_BIN", "google-chrome")
+
+
+def chrome_launch_argv(apex: str, apex_dir: Path, in_patterns: list[str], *,
+                       headless: bool, remote_debug_port: int,
+                       context: str | None = None) -> list[str]:
+    """Native google-chrome argv that opens a CDP port for agent-browser to attach
+    over --cdp. Mirrors launch_argv's hardening (egress proxy + WebRTC-off +
+    per-apex persistent profile) but targets the REAL Chrome binary — because the
+    chrome-devtools-mcp argv from launch_argv() lazy-launches Chrome only on its
+    first MCP tool call and never opens a standalone CDP port (Task 1 spike).
+    NOTE: --allowedUrlPattern (the native browser scope-gate) is a
+    chrome-devtools-mcp-only flag needing Chrome 149+; it is dropped here, so the
+    existing post-nav / post-PoC scope audit remains the active gate — same as it
+    already is on any Chrome < 149 (see agent/mcp/BROWSER.md)."""
+    argv = [CHROME_BIN,
+            f"--proxy-server={BROWSER_PROXY_URL}",
+            f"--user-data-dir={_profile_dir(apex_dir, context)}",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--disable-features=WebRtcHideLocalIpsWithMdns",
+            "--no-first-run", "--no-default-browser-check",
+            f"--remote-debugging-port={remote_debug_port}",
+            "--remote-debugging-address=127.0.0.1"]
+    if headless:
+        argv.append("--headless=new")
+    argv.append("about:blank")
+    return argv
+
+
 def attach_argv(port: int) -> list[str]:
     """Attach chrome-devtools-mcp to an already-running real Chrome (assisted
     capture: the operator logged in by hand in that Chrome)."""
@@ -313,17 +342,20 @@ def parse_ab_current_url(text: str) -> str:
     return t
 
 
-_AB_LINK_RE = re.compile(r'-\s+link\s+"([^"]*)"\s+\[ref=(e\d+)\]')
+_AB_LINK_RE = re.compile(r'-\s+link\s+"([^"]*)"\s+\[ref=(e\d+)(?:,\s*url=([^\]]+))?\]')
 
 
 def parse_ab_snapshot_links(text: str) -> list[dict]:
-    """Link nodes from agent-browser `snapshot` text: `- link "name" [ref=eN]`.
-    NOTE: the snapshot carries NO href — only the accessible name + opaque @-ref
-    token (D2). Returns [{role,ref,name}]; URL resolution is the caller's job
-    (Task 7 resolves href per-ref). No `url` key here."""
+    """Link nodes from agent-browser `snapshot` text: `- link "name" [ref=eN]` or,
+    when the snapshot was taken with includeUrls:true, `- link "name" [ref=eN, url=URL]`.
+    Returns [{role,ref,name}] plus a `url` key ONLY when the line carried one (D2 +
+    the includeUrls route-discovery path)."""
     out = []
     for m in _AB_LINK_RE.finditer(text or ""):
-        out.append({"role": "link", "ref": m.group(2), "name": m.group(1)})
+        d = {"role": "link", "ref": m.group(2), "name": m.group(1)}
+        if m.group(3):
+            d["url"] = m.group(3).strip()
+        out.append(d)
     return out
 
 

@@ -663,6 +663,69 @@ def live_bundle_body_fn(live):
     return body_fn
 
 
+def _pick_debug_port() -> int:  # pragma: no cover - integration
+    """Bind loopback:0 to get an OS-assigned free port, then release it so Chrome
+    can bind it. There is an inherent (tiny) TOCTOU window; _wait_for_cdp below is
+    what actually confirms Chrome came up on it."""
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _wait_for_cdp(port: int, timeout: float = 20) -> bool:  # pragma: no cover - integration
+    """Poll Chrome's CDP HTTP endpoint until it answers or timeout. Closes the
+    race between spawning Chrome and agent-browser attaching over --cdp."""
+    import time
+    import urllib.request
+    deadline = time.monotonic() + timeout
+    url = f"http://127.0.0.1:{port}/json/version"
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=1) as resp:  # noqa: S310
+                if resp.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.25)
+    return False
+
+
+def _spawn_our_chrome(apex, apex_dir, in_patterns, *, port, headless,
+                      context=None):  # pragma: no cover - integration
+    """Launch OUR leak-hardened native Chrome (chrome_launch_argv: egress proxy +
+    WebRTC-off + per-apex persistent profile) so agent-browser can attach over
+    --cdp. agent-browser only attaches; it never launches its own browser here."""
+    import subprocess
+
+    from amaterasu.agent import browser as B
+    argv = B.chrome_launch_argv(apex, apex_dir, in_patterns, headless=headless,
+                                remote_debug_port=port, context=context)
+    proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not _wait_for_cdp(port):
+        proc.terminate()
+        raise RuntimeError("our Chrome did not open CDP port")
+    return proc
+
+
+def ab_live_bundle_body_fn(session):  # pragma: no cover - integration
+    """body_fn(url) -> JS source via agent-browser: find the request for url, read
+    its response body from `agent_browser_network_request {requestId}`."""
+    from amaterasu.agent import browser as B
+
+    def body_fn(url):
+        txt = session.call("agent_browser_network_requests", {})
+        reqid = next((r["reqid"] for r in B.parse_ab_network_rows(txt) if r["url"] == url), None)
+        if not reqid:
+            return ""
+        detail = session.call("agent_browser_network_request", {"requestId": reqid})
+        return B.parse_ab_response_body(detail)
+
+    return body_fn
+
+
 def _docker_leaklens_scan(host_dir: Path, container: str) -> str:  # pragma: no cover - integration
     """Copy a dir of browser-captured bundles into the arsenal container and run
     leaklens over it (leaklens scan accepts a local directory). Returns raw JSON."""
@@ -734,53 +797,133 @@ def live_driver(live, in_scope_fn):
     return driver
 
 
+def ab_live_driver(session, in_scope_fn):
+    """Crawl driver over an AgentBrowserSession-like `.call(name,args)->text`.
+    Same action contract as live_driver; agent-browser tool names, @ref (D2),
+    and includeUrls snapshots for route discovery."""
+    from amaterasu.agent import browser as B
+
+    def driver(action, arg=None):
+        if action == "navigate":
+            session.call("agent_browser_open", {"url": arg})
+            return None
+        if action == "records":
+            txt = session.call("agent_browser_network_requests", {})
+            return [{"method": r["method"], "url": r["url"], "status": r["status"],
+                     "resource": ""} for r in B.parse_ab_network_rows(txt)]
+        if action == "routes":
+            snap = session.call("agent_browser_snapshot", {"includeUrls": True})
+            return [c["url"] for c in B.parse_ab_snapshot_links(snap)
+                    if c.get("url") and in_scope_fn(c["url"])]
+        if action == "snapshot":
+            return session.call("agent_browser_snapshot", {})
+        if action == "click":
+            session.call("agent_browser_click", {"selector": arg})
+            return None
+        return None
+
+    return driver
+
+
+def _run_crawl_body(host, *, driver_fn, session, provider, flow, max_depth, in_scope_fn,
+                    sweep_secrets, apex_dir, body_fn):  # pragma: no cover - integration
+    """Shared crawl body (crawl_host + optional flow-walk + optional secrets sweep)
+    used by BOTH the chrome-devtools and agent-browser paths of crawl_live, so the
+    two drivers don't duplicate this block verbatim."""
+    result = crawl_host(host, in_scope_fn=in_scope_fn, driver_fn=driver_fn,
+                        max_depth=max_depth, session=session)
+    if flow and provider is not None:
+        seen = {endpoint_key(e) for e in result["endpoints"]}
+        for e in flow_walk(host, driver_fn=driver_fn, provider=provider,
+                           in_scope_fn=in_scope_fn):
+            if endpoint_key(e) not in seen:
+                seen.add(endpoint_key(e))
+                result["endpoints"].append(e)
+    result["secrets"] = []
+    if sweep_secrets and result.get("bundles"):
+        scan_fn = leaklens_scan_fn(apex_dir, host=host)
+        result["secrets"] = scan_bundles_for_secrets(
+            result["bundles"], body_fn=body_fn, scan_fn=scan_fn)
+    return result
+
+
 def crawl_live(host, *, apex, apex_dir, in_patterns, in_scope_fn, session=None,
-               provider=None, flow=False, max_depth=None,
-               sweep_secrets=False):  # pragma: no cover - integration
+               provider=None, flow=False, max_depth=None, sweep_secrets=False,
+               driver="agent-browser"):  # pragma: no cover - integration
     """End-to-end live crawl of one host: launch the SP1 browser (egress-proxied,
     persistent per-apex profile => authenticated if the operator logged in via
     assisted capture), deterministically crawl + harvest, then optionally run the
     bounded LLM flow-walk. With sweep_secrets, feed the browser-captured JS bundles
     through leaklens (closes the 403 secrets gap). Returns {host, endpoints, routes,
-    bundles, secrets}. Auth rides the persistent profile (chrome-devtools-mcp has no
-    per-request cookie tool)."""
+    bundles, secrets}. Auth rides the persistent profile (neither backend has a
+    per-request cookie tool).
+
+    `driver` selects the browser backend: "agent-browser" (default) spawns OUR
+    leak-hardened native Chrome (chrome_launch_argv) and attaches agent-browser to
+    it over --cdp; "chrome-devtools" keeps the original chrome-devtools-mcp path
+    (LiveBrowser/live_driver) as a fallback."""
     from amaterasu.agent import browser as B
-    argv = B.launch_argv(apex, apex_dir, in_patterns, headless=True)
-    with LiveBrowser(argv) as live:
-        driver = live_driver(live, in_scope_fn)
-        result = crawl_host(host, in_scope_fn=in_scope_fn, driver_fn=driver,
-                            max_depth=max_depth, session=session)
-        if flow and provider is not None:
-            seen = {endpoint_key(e) for e in result["endpoints"]}
-            for e in flow_walk(host, driver_fn=driver, provider=provider,
-                               in_scope_fn=in_scope_fn):
-                if endpoint_key(e) not in seen:
-                    seen.add(endpoint_key(e))
-                    result["endpoints"].append(e)
-        result["secrets"] = []
-        if sweep_secrets and result.get("bundles"):
-            body_fn = live_bundle_body_fn(live)
-            scan_fn = leaklens_scan_fn(apex_dir, host=host)
-            result["secrets"] = scan_bundles_for_secrets(
-                result["bundles"], body_fn=body_fn, scan_fn=scan_fn)
-        return result
+
+    if driver == "chrome-devtools":
+        argv = B.launch_argv(apex, apex_dir, in_patterns, headless=True)
+        with LiveBrowser(argv) as live:
+            return _run_crawl_body(
+                host, driver_fn=live_driver(live, in_scope_fn), session=session,
+                provider=provider, flow=flow, max_depth=max_depth,
+                in_scope_fn=in_scope_fn, sweep_secrets=sweep_secrets,
+                apex_dir=apex_dir, body_fn=live_bundle_body_fn(live))
+
+    from amaterasu.agent.agent_browser import AgentBrowserSession
+    port = _pick_debug_port()
+    chrome_proc = _spawn_our_chrome(apex, apex_dir, in_patterns, port=port, headless=True)
+    try:
+        with AgentBrowserSession(port) as ab_session:
+            return _run_crawl_body(
+                host, driver_fn=ab_live_driver(ab_session, in_scope_fn), session=session,
+                provider=provider, flow=flow, max_depth=max_depth,
+                in_scope_fn=in_scope_fn, sweep_secrets=sweep_secrets,
+                apex_dir=apex_dir, body_fn=ab_live_bundle_body_fn(ab_session))
+    finally:
+        chrome_proc.terminate()
+        try:
+            chrome_proc.wait(timeout=10)
+        except Exception:
+            chrome_proc.kill()
 
 
-def live_capture_factory(apex, apex_dir, in_patterns, in_scope_fn):  # pragma: no cover - integration
+def live_capture_factory(apex, apex_dir, in_patterns, in_scope_fn,
+                         driver="agent-browser"):  # pragma: no cover - integration
     """driver_factory(context) -> a live crawl driver bound to that context's OWN
     persistent Chrome profile, so each AuthContext crawls as its own logged-in user
-    (chrome-devtools-mcp has no per-request cookie tool; auth rides the profile).
+    (neither backend has a per-request cookie tool; auth rides the profile).
     For capture_contexts (SP3 §4.2). Call factory.close_all() when the sweep is done.
-    Precondition: the operator warmed each context's profile via assisted capture."""
+    Precondition: the operator warmed each context's profile via assisted capture.
+
+    `driver="chrome-devtools"` keeps the original per-context LiveBrowser path as a
+    fallback; the default "agent-browser" spawns a per-context hardened Chrome
+    (chrome_launch_argv) and attaches a per-context AgentBrowserSession over --cdp."""
     from amaterasu.agent import browser as B
     browsers = []
+    ab_sessions = []
+    chrome_procs = []
 
     def factory(context):
-        argv = B.launch_argv(apex, apex_dir, in_patterns, headless=True, context=context)
-        live = LiveBrowser(argv)
-        live.__enter__()
-        browsers.append(live)
-        return live_driver(live, in_scope_fn)
+        if driver == "chrome-devtools":
+            argv = B.launch_argv(apex, apex_dir, in_patterns, headless=True, context=context)
+            live = LiveBrowser(argv)
+            live.__enter__()
+            browsers.append(live)
+            return live_driver(live, in_scope_fn)
+
+        from amaterasu.agent.agent_browser import AgentBrowserSession
+        port = _pick_debug_port()
+        proc = _spawn_our_chrome(apex, apex_dir, in_patterns, port=port, headless=True,
+                                 context=context)
+        chrome_procs.append(proc)
+        ab_session = AgentBrowserSession(port)
+        ab_session.__enter__()
+        ab_sessions.append(ab_session)
+        return ab_live_driver(ab_session, in_scope_fn)
 
     def close_all():
         for b in browsers:
@@ -788,5 +931,19 @@ def live_capture_factory(apex, apex_dir, in_patterns, in_scope_fn):  # pragma: n
                 b.__exit__(None, None, None)
             except Exception:
                 pass
+        for s in ab_sessions:
+            try:
+                s.__exit__(None, None, None)
+            except Exception:
+                pass
+        for p in chrome_procs:
+            try:
+                p.terminate()
+                p.wait(timeout=10)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
     factory.close_all = close_all
     return factory

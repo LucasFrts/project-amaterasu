@@ -63,3 +63,11 @@ def test_parse_ab_snapshot_links():
 def test_parse_ab_network_rows_empty_and_malformed_safety():
     assert parse_ab_network_rows("") == []
     assert parse_ab_network_rows("{}") == []
+
+
+def test_parse_ab_snapshot_links_with_urls():
+    links = parse_ab_snapshot_links(_read("snapshot_links_urls.txt"))
+    assert len(links) == 4
+    assert [l["ref"] for l in links] == ["e1", "e2", "e3", "e4"]
+    for i, link in enumerate(links, start=1):
+        assert link["url"] == f"https://httpbin.org/links/5/{i}"
