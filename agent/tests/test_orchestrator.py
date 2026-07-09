@@ -500,11 +500,14 @@ def test_hunt_prompt_carries_only_current_query_intel_not_full_run_history(tmp_p
 
     hunt_prompts = [c for c in provider.calls if "# ROLE: hunt\nHunt " in c]
     assert len(hunt_prompts) == 2
-    # first hunt prompt: only CVE-A
-    assert "CVE-A" in hunt_prompts[0] and "CVE-B" not in hunt_prompts[0]
-    # second hunt prompt: only CVE-B, NOT CVE-A (the bug: today this also
-    # contains CVE-A because apex.state["intel"] accumulates across hosts)
-    assert "CVE-B" in hunt_prompts[1] and "CVE-A" not in hunt_prompts[1]
+    # Retrieval-first (slice-2 t4): the hunt prompt no longer dumps raw intel at
+    # all — the hunter pulls it via mcp__rag__rag_search instead. So neither
+    # prompt contains either host's CVE ref; there is no cross-host accumulation
+    # to leak because nothing is dumped in the first place.
+    assert "CVE-A" not in hunt_prompts[0] and "CVE-B" not in hunt_prompts[0]
+    assert "CVE-A" not in hunt_prompts[1] and "CVE-B" not in hunt_prompts[1]
+    assert "mcp__rag__rag_search" in hunt_prompts[0]
+    assert "mcp__rag__rag_search" in hunt_prompts[1]
 
 
 def test_compute_status_core_done_no_gaps(tmp_path):

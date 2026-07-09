@@ -157,13 +157,17 @@ def test_agent_pivot_is_enqueued_and_hunted(run_pipeline):
 # Task 8: per-host probe-memory injection + analyst dedup
 # ---------------------------------------------------------------------------
 
-def test_probe_memory_block_rendered():
+def test_probe_memory_accepted_but_not_rendered():
+    # Retrieval-first (slice-2 t4): probe_memory is still accepted in the
+    # signature (call-site compat) but is no longer dumped into the prompt —
+    # the hunter pulls prior-probe context itself via mcp__memory__recall.
     from amaterasu.agent import orchestrator as orch
     mem = [{"param": "u", "vuln_class": "ssrf", "observed": "302 to localhost", "verdict": "hypothesis"}]
     body = orch._hunt_body({"url": "https://h/x", "vuln_class": "ssrf", "param": "u"},
                            [], probe_memory=mem)
-    assert "ALREADY PROBED ON THIS HOST" in body
-    assert "302 to localhost" in body
+    assert "ALREADY PROBED ON THIS HOST" not in body
+    assert "302 to localhost" not in body
+    assert "mcp__memory__recall" in body
 
 
 def test_probe_memory_empty_no_block():

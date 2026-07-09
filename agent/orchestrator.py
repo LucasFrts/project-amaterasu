@@ -61,15 +61,11 @@ def _session_context_block(session: dict | None) -> str:
 def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
                allow_continue: bool = False, probe_memory: list[dict] | None = None,
                session: dict | None = None) -> str:
+    # Retrieval-first (spec §4): no probe_memory dump, no raw intel dump. The
+    # hunter PULLS what it needs. `intel`/`probe_memory` are accepted for call-site
+    # compatibility but no longer rendered — analyst hits + prior probes are in
+    # RunMemory, reachable via mcp__memory__recall.
     session_block = _session_context_block(session)
-    mem_line = ""
-    if probe_memory:
-        rows = "\n".join(
-            f"- {m.get('param','')}={m.get('vuln_class','')}: "
-            f"{str(m.get('observed',''))[:120]} [{m.get('verdict','')}]"
-            for m in probe_memory[-10:])
-        mem_line = ("# ALREADY PROBED ON THIS HOST (don't repeat — build on these):\n"
-                    f"{rows}\n")
     seed = item.get("seed")
     seed_line = ""
     if seed:
@@ -87,10 +83,18 @@ def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
             '{"status":"continue","carry_forward":"<concise: what you confirmed, '
             'what you ruled out, the exact next request to try>"} and you will '
             "resume with a fresh turn budget. ")
+    pull_line = (
+        "# PULL, don't wait to be told: before you craft a payload, ASK your memory "
+        "and the knowledge base.\n"
+        "- mcp__memory__recall(\"<param/host/class you're about to test>\") — did a "
+        "prior lead already probe this? what died here? (a `stale` hit is from an "
+        "older run — re-check, don't trust blindly)\n"
+        "- mcp__rag__rag_search(\"<tech + vuln_class + context>\") — which CVEs / "
+        "writeups apply here? build the payload FROM the hit, then validate.\n")
     return (session_block +
-            mem_line +
             f"Hunt {item.get('vuln_class')} at {item.get('url')} "
-            f"(param={item.get('param')}). {seed_line}{carry_line}Intel: {intel}. "
+            f"(param={item.get('param')}). {seed_line}{carry_line}"
+            + pull_line +
             "Send all requests via mcp__burp and read the full response. "
             "Return a JSON array of candidate findings, each with "
             "vuln_class, url, poc, proof_note, AND the exact request you sent + the "
