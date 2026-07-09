@@ -425,6 +425,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     run_store = None
     if memory_writer is None:
         run_store, memory_writer = build_run_memory(apex.dir, run_ctx.run_id)
+    from amaterasu.agent.memory.drain import EventDrain
+    mem_drain = EventDrain(memory_writer, apex.dir / "events.jsonl")
     runner_fn = _instrument_runner(runner_fn, elog, apex.dir / "evidence")
     elog.emit("session_start", detail={"apex": apex_host, "phases": phases, "tier": tier})
     elog.emit("run_memory", detail={"run_id": run_ctx.run_id,
@@ -774,6 +776,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                   "cut_reason": "killed_by_agent", "turns_used": hres.get("turns_used"),
                                   "lead_key": lk, "vuln_class": item.get("vuln_class")})
                 _persist_inflight(sd, lead_key=None, carry=None, lap=None)
+                mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
                 continue  # dead lead — explicit, no silent no_probe→found=0
             cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
             cands = [c for c in cands if not consult_mod.is_consult(c)]
@@ -918,6 +921,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                               "cut_reason": cut, "turns_used": hres.get("turns_used"),
                               "lead_key": lk, "vuln_class": item.get("vuln_class")})
             _persist_inflight(sd, lead_key=None, carry=None, lap=None)  # lead closed
+            mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
             if not made_progress and no_progress >= NO_PROGRESS_CAP:
                 elog.emit("loop_detected", host=sub["host"], phase="hunt",
                           detail={"reason": "consecutive_no_progress",
