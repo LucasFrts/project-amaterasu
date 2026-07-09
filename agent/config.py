@@ -288,7 +288,6 @@ def consult_budget(live_hosts: int) -> int:
 
 
 # --- Strategist (reasoning loop, spec §3) ------------------------------------
-STRATEGIST_PROBE_INTERVAL = 8    # probes since last reflection that trip a reflect
 STRATEGIST_FLOOR_SECONDS = 60    # min seconds between reflections
 
 

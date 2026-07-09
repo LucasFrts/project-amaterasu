@@ -234,10 +234,13 @@ class Strategist:
                 except Exception as exc:
                     print(f"strategist: reflection persist failed ({exc}) — skipped")
             if self.elog is not None:
-                self.elog.emit("reflection", host=host, phase="hunt",
-                               detail={"focus": theory.strategy.get("focus_class", ""),
-                                       "impact_bet": theory.impact_bet.get("claim", ""),
-                                       "trigger": trigger})
+                try:
+                    self.elog.emit("reflection", host=host, phase="hunt",
+                                   detail={"focus": theory.strategy.get("focus_class", ""),
+                                           "impact_bet": theory.impact_bet.get("claim", ""),
+                                           "trigger": trigger})
+                except Exception as exc:
+                    print(f"strategist: reflection emit failed ({exc}) — skipped")
             return theory
         except Exception as exc:   # spec §6 — the reasoning layer is never load-bearing
             print(f"strategist: reflect failed ({exc}) — hunt continues without a new theory")

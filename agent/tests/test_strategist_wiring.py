@@ -49,3 +49,29 @@ def test_strategist_fires_at_lead_close(tmp_path):
         phases=["hunt"], max_hunts=2, memory_writer=NullMemoryWriter(), strategist=fake)
     assert fake.calls                                   # fired at least once at lead close
     assert fake.calls[0][0] == HOST
+
+
+def test_null_memory_writer_never_auto_builds_real_strategist(tmp_path, monkeypatch):
+    """Regression (final-review Finding 1): --mock injects NullMemoryWriter, which
+    is NOT None, so a naive `memory_writer is not None` guard auto-builds a REAL
+    Strategist backed by REAL MemoryStore recall stores on the mock path. At lead
+    close, reflect() -> recall() -> MemoryStore.search() would load the real
+    embedder — violating the no-network/no-embed guarantee of --mock. No
+    strategist is injected here, so the auto-build guard is exercised directly;
+    tripping the embedder construction fails the test."""
+    def _boom(*_a, **_k):
+        raise AssertionError(
+            "Embedder must not be constructed on the NullMemoryWriter (--mock) path")
+    monkeypatch.setattr("amaterasu.rag.embed.Embedder", _boom)
+
+    HOST, APEX, IN_SCOPE = "api.test.com", "test.com", ["*.test.com"]
+    pre = Apex(tmp_path / APEX)
+    pre.add_subdomain(HOST, live=True, tech=[], tier="core")
+    pre.save()
+    seed = [{"url": f"https://{HOST}/", "param": "", "vuln_class": "ssrf", "impact_tier": 0}]
+    orchestrator.run(
+        APEX, in_scope=IN_SCOPE, base=tmp_path, provider=FakeProvider(['```json\n[]\n```']),
+        runner_fn=lambda t, x: _res(), query_fn=lambda t: [], seed_surface=seed,
+        phases=["hunt"], max_hunts=2, memory_writer=NullMemoryWriter())
+    # reaching here without the monkeypatched Embedder firing proves no real
+    # Strategist / MemoryStore embed call happened on the NullMemoryWriter path.

@@ -38,7 +38,7 @@ from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.hunt_runner import run_hunt
 from amaterasu.agent.memory.run_context import RunContext
 from amaterasu.agent.memory.live import build_run_memory
-from amaterasu.agent.memory.writer import NullMemoryWriter
+from amaterasu.agent.memory.writer import MemoryWriter, NullMemoryWriter
 from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
 from amaterasu.agent.telemetry import EventLog
@@ -646,7 +646,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
                                        cache_path=apex.dir / "consult-cache.json")
     heavy = model if model else MODEL_HEAVY      # --model override forces senior too
-    if strategist is None and memory_writer is not None:
+    if strategist is None and isinstance(memory_writer, MemoryWriter):
         from amaterasu.agent.strategist import Strategist, StrategistLedger
         from amaterasu.agent.memory.live import build_recall_stores
         _rs, _ts = build_recall_stores(apex.dir, run_ctx.run_id)
