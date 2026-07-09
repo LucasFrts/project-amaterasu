@@ -248,19 +248,22 @@ def execute_action(action, backend, *, apex_dir, scope_gate, send_fn=None) -> di
             identity = session_mod.load(apex_dir, name)
         sf = send_fn or replay_mod.build_send_fn()
         mode = action.get("mode")
+        landed = str(inst.get("url", "") or "")
         if mode in ("burst", "cross"):
             other = session_mod.load(apex_dir, action.get("other_identity")) \
                 if action.get("other_identity") else None
+            confirm = bool(action.get("confirm"))
             res = (replay_mod.cross_burst(inst, owner_identity=identity, other_identity=other,
-                                          scope_gate=scope_gate, send_fn=sf, confirm=True)
+                                          scope_gate=scope_gate, send_fn=sf, confirm=confirm)
                    if mode == "cross" else
                    replay_mod.burst(inst, identity=identity, scope_gate=scope_gate,
-                                    send_fn=sf, confirm=True))
-        else:
-            res = replay_mod.replay(inst, identity=identity, scope_gate=scope_gate,
-                                    send_fn=sf, confirm=str(inst.get("method", "GET")).upper()
-                                    not in ("GET", "HEAD"))
-        landed = str(inst.get("url", "") or "")
+                                    send_fn=sf, confirm=confirm))
+            statuses = (res or {}).get("statuses") or []
+            ok = any(s != "refused" for s in statuses)
+            return {"action": kind, "ok": ok, "landed_url": landed, "result": res}
+        res = replay_mod.replay(inst, identity=identity, scope_gate=scope_gate,
+                                send_fn=sf, confirm=str(inst.get("method", "GET")).upper()
+                                not in ("GET", "HEAD"))
         return {"action": kind, "ok": not (res or {}).get("refused"),
                 "landed_url": landed, "result": res}
     return {"action": "done", "ok": True, "landed_url": "", "result": None}

@@ -49,3 +49,54 @@ def test_execute_replay_uses_named_identity_and_send_fn(monkeypatch):
 def test_execute_done_is_noop():
     out = copilot.execute_action({"action": "done"}, _Backend(), apex_dir="/t", scope_gate=GATE)
     assert out["action"] == "done" and out["ok"]
+
+
+def test_execute_burst_without_confirm_passes_confirm_false(monkeypatch):
+    """FIX A: the autonomous loop must not silently escalate an unconfirmed burst
+    action to confirm=True — the engine only receives confirm=True when the LLM
+    explicitly set action['confirm']."""
+    seen = {}
+    def fake_burst(inst, *, identity, scope_gate, send_fn, confirm=False):
+        seen["confirm"] = confirm
+        return {"vuln_class": "race", "mode": "burst", "n": 3, "successes": 0,
+                "signal": False, "confidence": "none", "statuses": ["refused"] * 3,
+                "why": "refused"}
+    monkeypatch.setattr(copilot.replay_mod, "burst", fake_burst)
+    out = copilot.execute_action(
+        {"action": "replay", "mode": "burst",
+         "instance": {"method": "DELETE", "url": "https://h.test/api/1"}},
+        _Backend(), apex_dir="/t", scope_gate=GATE, send_fn=lambda *a, **k: {})
+    assert seen["confirm"] is False
+    assert out["ok"] is False
+
+
+def test_execute_burst_all_refused_is_not_ok(monkeypatch):
+    """FIX B: a burst verdict where every shot was refused (statuses all 'refused')
+    must not be reported as ok=True."""
+    def fake_burst(inst, *, identity, scope_gate, send_fn, confirm=False):
+        return {"vuln_class": "race", "mode": "burst", "n": 3, "successes": 0,
+                "expected_max": 1, "signal": False, "confidence": "none",
+                "statuses": ["refused", "refused", "refused"],
+                "why": "3/3 concurrent burst requests succeeded"}
+    monkeypatch.setattr(copilot.replay_mod, "burst", fake_burst)
+    out = copilot.execute_action(
+        {"action": "replay", "mode": "burst", "confirm": True,
+         "instance": {"method": "DELETE", "url": "https://h.test/api/1"}},
+        _Backend(), apex_dir="/t", scope_gate=GATE, send_fn=lambda *a, **k: {})
+    assert out["ok"] is False
+
+
+def test_execute_burst_with_non_refused_shot_is_ok(monkeypatch):
+    """FIX B counterpart: at least one non-refused shot means the race actually
+    ran, so ok should be True even though some shots may have been refused."""
+    def fake_burst(inst, *, identity, scope_gate, send_fn, confirm=False):
+        return {"vuln_class": "race", "mode": "burst", "n": 3, "successes": 2,
+                "expected_max": 1, "signal": True, "confidence": "strong",
+                "statuses": ["refused", 200, 200],
+                "why": "2/3 concurrent burst requests succeeded"}
+    monkeypatch.setattr(copilot.replay_mod, "burst", fake_burst)
+    out = copilot.execute_action(
+        {"action": "replay", "mode": "burst", "confirm": True,
+         "instance": {"method": "DELETE", "url": "https://h.test/api/1"}},
+        _Backend(), apex_dir="/t", scope_gate=GATE, send_fn=lambda *a, **k: {})
+    assert out["ok"] is True
