@@ -15,6 +15,7 @@ class BrowserBackend(Protocol):
     def observe_network(self, since=None) -> list[dict]: ...   # [{reqid,method,url,status}]
     def get_request(self, ref) -> dict: ...                    # {url, headers}
     def snapshot_dom(self) -> str: ...                         # a11y/DOM tree text
+    def current_url(self) -> str: ...                          # the page's ACTUAL current URL
     # driving (Slice 2 — only while the caller holds the control lock)
     def navigate(self, url: str) -> None: ...
     def click(self, uid: str) -> None: ...
@@ -39,6 +40,13 @@ class CDPBackend:
 
     def snapshot_dom(self) -> str:
         return self._live.call("take_snapshot", {})
+
+    def current_url(self) -> str:
+        """The REAL current page URL, queried fresh via take_snapshot — never the
+        requested/target URL of the action that ran. This is what the drive_loop
+        post-action scope audit keys off (a click's destination is unknowable
+        pre-action, and its landed_url is unreliable/unset)."""
+        return B.parse_current_url(self._live.call("take_snapshot", {}))
 
     # ── driving (defined for Slice 2 — NO Slice-1 caller invokes these) ────────
     def navigate(self, url: str) -> None:

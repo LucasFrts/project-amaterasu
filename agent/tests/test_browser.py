@@ -138,6 +138,18 @@ def test_parse_response_body():
     assert B.parse_response_body("no body here") == ""
 
 
+def test_parse_current_url_from_root_web_area():
+    snap = ('uid=1_0 RootWebArea "App" url="https://app.t.com/account"\n'
+            '  uid=1_1 heading "Dashboard" level="1"\n'
+            '  uid=1_3 link "Other" url="https://external.io/x"\n')
+    assert B.parse_current_url(snap) == "https://app.t.com/account"
+
+
+def test_parse_current_url_missing_root_returns_empty():
+    assert B.parse_current_url("no root node here") == ""
+    assert B.parse_current_url("") == ""
+
+
 # ── MCP registry ──────────────────────────────────────────────────────────────
 
 def test_mcp_registry_has_pinned_chrome():

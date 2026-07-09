@@ -47,6 +47,13 @@ def test_snapshot_dom_calls_take_snapshot():
     assert live.calls == [("take_snapshot", {})]
 
 
+def test_current_url_parses_root_web_area_from_fresh_snapshot():
+    live = _FakeLive({"take_snapshot": 'uid=1_0 RootWebArea "App" url="https://h.test/x"\n'})
+    b = CDPBackend(live)
+    assert b.current_url() == "https://h.test/x"
+    assert live.calls == [("take_snapshot", {})]
+
+
 def test_drive_methods_route_to_right_tools_but_are_slice2():
     live = _FakeLive({})
     b = CDPBackend(live)

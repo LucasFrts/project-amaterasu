@@ -3,16 +3,21 @@ from amaterasu.agent.scope_gate import ScopeGate
 
 
 class _Backend:
-    def __init__(self):
+    def __init__(self, current_url=""):
         self.calls = []
+        self._current_url = current_url
     def snapshot_dom(self):
         return "SNAP"
     def observe_network(self):
         return []
     def navigate(self, url):
         self.calls.append(url)
+    def click(self, uid):
+        self.calls.append(uid)
     def get_request(self, ref):
         return {}
+    def current_url(self):
+        return self._current_url
 
 
 class _ScriptProvider:
@@ -55,6 +60,23 @@ def test_loop_refuses_out_of_scope_navigate():
         scope_gate=GATE, provider=prov, goal="g", control_fn=lambda: True, now_fn=lambda: 0.0)
     assert out["stopped"] == "scope-refused"
     assert b.calls == []                        # the out-of-scope nav NEVER executed
+
+
+def test_loop_stops_on_click_driven_out_of_scope_nav():
+    """T4 regression: execute_action's click branch hardcodes landed_url="" (a
+    click's destination is unknowable pre-action), so the OLD audit (keyed off
+    landed_url) never fired for a click that navigates out of scope. The audit
+    must key off the backend's REAL current_url() instead."""
+    prov = _ScriptProvider([{"action": "click", "uid": "u1", "why": "go"},
+                            {"action": "navigate", "url": "https://h.test/should-not-run"}])
+    b = _Backend(current_url="https://evil.test/x")   # click lands here
+    out = copilot.drive_loop(
+        b, apex_dir="/t", in_scope_fn=GATE.allows, origin_apex="h.test",
+        scope_gate=GATE, provider=prov, goal="g", control_fn=lambda: True,
+        now_fn=lambda: 0.0)
+    assert out["stopped"] == "out-of-scope-nav"
+    assert out["steps"] == 1                      # stopped right after the click
+    assert b.calls == ["u1"]                       # the second (navigate) action never ran
 
 
 def test_loop_bounded_by_max_steps():

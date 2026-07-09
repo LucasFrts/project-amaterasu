@@ -308,12 +308,17 @@ def drive_loop(backend, *, apex_dir, in_scope_fn, origin_apex, scope_gate, provi
         result = execute_action(action, backend, apex_dir=apex_dir, scope_gate=scope_gate,
                                 send_fn=send_fn)
         steps += 1
-        landed = result.get("landed_url") or ""
+        # The audit MUST key off the REAL current page, not `landed_url` — the
+        # `click` branch of execute_action hardcodes landed_url="" (no pre-action
+        # way to know a click's destination), so a click-driven out-of-scope nav
+        # would otherwise never be caught. current_url() queries the actual page
+        # after the action ran (click, navigate, or a same-request redirect).
+        current = backend.current_url()
+        landed = result.get("landed_url") or current
         if landed:
             visited.append(landed)
         log.append(result)
-        # post-action audit: a click can navigate somewhere out of scope
-        if landed and not in_scope_fn(landed):
+        if current and not in_scope_fn(current):
             return {"steps": steps, "visited": visited, "stopped": "out-of-scope-nav",
                     "log": log}
     # unreachable

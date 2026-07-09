@@ -218,6 +218,20 @@ def parse_network_request(text: str) -> dict:
     return {"url": url, "headers": headers}
 
 
+_ROOT_URL_RE = re.compile(r'RootWebArea\b.*?url="([^"]*)"')
+
+
+def parse_current_url(snapshot_text: str) -> str:
+    """The page's current URL from a `take_snapshot` a11y tree. chrome-devtools-mcp
+    puts it on the root node, e.g. `uid=1_0 RootWebArea "App" url="https://x/"` —
+    that `url=` is the PAGE's own location (link/button nodes elsewhere in the
+    tree carry their own `url=` for their target, which is NOT the current page).
+    Empty string if the root line / url attr isn't present (fail-closed: the
+    drive_loop scope audit treats '' as \"unknown, don't block\")."""
+    m = _ROOT_URL_RE.search(snapshot_text or "")
+    return m.group(1) if m else ""
+
+
 def parse_response_body(text: str) -> str:
     """The `### Response Body` section of a `get_network_request` detail block —
     the JS bundle source the 403-leaklens bridge scans. Everything after the
