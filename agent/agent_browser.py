@@ -9,6 +9,30 @@ from __future__ import annotations
 from amaterasu.agent import browser as B
 from amaterasu.agent.config import CRAWL_TIMEOUT_S
 
+_CLOUD_PROVIDERS = {
+    "kernel": "KERNEL_API_KEY",
+    "browserless": "BROWSERLESS_API_KEY",
+    "browserbase": "BROWSERBASE_API_KEY",
+}
+
+
+def resolve_browser_provider(requested: str, env: dict) -> tuple[str, str]:
+    """Fail-closed cloud-browser gate. Returns (effective_provider, banner).
+    A cloud provider is honored ONLY if: it was explicitly requested AND its API
+    key is present AND AMATERASU_ALLOW_CLOUD_BROWSER=1. Any miss => fall back to
+    chrome-cdp with a reason (never silently egress through a third-party cloud)."""
+    if requested == "chrome-cdp" or requested not in _CLOUD_PROVIDERS:
+        return "chrome-cdp", ""
+    key_var = _CLOUD_PROVIDERS[requested]
+    if not env.get(key_var):
+        return "chrome-cdp", f"cloud provider {requested} refused: {key_var} not set"
+    if env.get("AMATERASU_ALLOW_CLOUD_BROWSER") != "1":
+        return "chrome-cdp", (f"cloud provider {requested} refused: set "
+                              "AMATERASU_ALLOW_CLOUD_BROWSER=1 to authorize")
+    banner = (f"BROWSER EGRESS = {requested} cloud, NOT the VPNGate/Proton pool; "
+              f"exit IP = {requested} infra")
+    return requested, banner
+
 
 class AgentBrowserSession:  # pragma: no cover - integration
     def __init__(self, port: int, *, tools: str = "all", call_timeout=None):
