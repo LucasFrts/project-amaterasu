@@ -227,8 +227,14 @@ def main(argv=None):  # pragma: no cover - CLI wiring
     args = ap.parse_args(argv)
     import os
     from amaterasu.agent.agent_browser import resolve_browser_provider
-    _, banner = resolve_browser_provider(args.browser_provider, os.environ)
-    if banner:
+    # NOTE: cloud-launch is not wired yet (deferred follow-up) — even an
+    # authorized cloud provider still runs through local chrome-cdp below.
+    prov, banner = resolve_browser_provider(args.browser_provider, os.environ)
+    if prov != "chrome-cdp":
+        print(f"NOTE: cloud provider '{prov}' authorized, but cloud-launch is not yet "
+              "wired — using local chrome-cdp (egress = VPNGate/Proton pool, unchanged). "
+              "Cloud stealth providers are a follow-up.")
+    elif banner:
         print(banner)
     apex_dir = Path(TARGETS_DIR) / resolve_apex_dir(args.apex)
     in_scope = _read_scope(args.scope)

@@ -298,12 +298,21 @@ def _ab_json(text):
         return {}
 
 
+def _ab_data(text: str) -> dict:
+    """Unwrap the agent-browser `{"success",...,"data":{...}}` envelope to its `data`
+    object (or {} on malformed/non-dict input)."""
+    obj = _ab_json(text)
+    if not isinstance(obj, dict):
+        return {}
+    data = obj.get("data", obj)
+    return data if isinstance(data, dict) else {}
+
+
 def parse_ab_network_rows(text: str) -> list[dict]:
     """agent-browser `network requests --json` -> [{reqid,method,url,status}].
     Envelope is {"success",...,"data":{"requests":[...]}}; reqid is the opaque
     STRING `requestId` (hex OR pid.ordinal — never assume a regex)."""
-    obj = _ab_json(text)
-    data = obj.get("data", obj) if isinstance(obj, dict) else {}
+    data = _ab_data(text)
     reqs = data.get("requests", []) if isinstance(data, dict) else []
     out = []
     for r in reqs or []:
@@ -317,18 +326,16 @@ def parse_ab_network_rows(text: str) -> list[dict]:
 def parse_ab_network_request(text: str) -> dict:
     """agent-browser `network request <id> --json` -> {url, headers} (request side).
     Fields live under `data`; request headers are `data.headers`."""
-    obj = _ab_json(text)
-    data = obj.get("data", obj) if isinstance(obj, dict) else {}
-    if not isinstance(data, dict):
+    data = _ab_data(text)
+    if not data:
         return {"url": "", "headers": {}}
     return {"url": data.get("url", ""), "headers": dict(data.get("headers") or {})}
 
 
 def parse_ab_response_body(text: str) -> str:
     """Response body from agent-browser `network request <id> --json` -> data.responseBody."""
-    obj = _ab_json(text)
-    data = obj.get("data", obj) if isinstance(obj, dict) else {}
-    if not isinstance(data, dict):
+    data = _ab_data(text)
+    if not data:
         return ""
     return str(data.get("responseBody") or "").strip()
 

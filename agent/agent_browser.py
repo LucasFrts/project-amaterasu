@@ -34,6 +34,16 @@ def resolve_browser_provider(requested: str, env: dict) -> tuple[str, str]:
     return requested, banner
 
 
+def _result_text(res) -> str:
+    """Extract the text payload from an MCP CallToolResult: prefer
+    structuredContent['stdout'] (byte-identical to CLI --json, what the parsers
+    expect), else join content[].text. Pure so it is unit-testable."""
+    sc = getattr(res, "structuredContent", None)
+    if isinstance(sc, dict) and isinstance(sc.get("stdout"), str):
+        return sc["stdout"]
+    return "\n".join(getattr(c, "text", "") for c in (getattr(res, "content", None) or []))
+
+
 class AgentBrowserSession:  # pragma: no cover - integration
     def __init__(self, port: int, *, tools: str = "all", call_timeout=None):
         self._argv = B.ab_mcp_argv(port, tools=tools)
@@ -83,10 +93,7 @@ class AgentBrowserSession:  # pragma: no cover - integration
         fut = asyncio.run_coroutine_threadsafe(
             self._session.call_tool(name, args), self._loop)
         res = fut.result(timeout=self._timeout)
-        sc = getattr(res, "structuredContent", None)
-        if isinstance(sc, dict) and isinstance(sc.get("stdout"), str):
-            return sc["stdout"]
-        return "\n".join(getattr(c, "text", "") for c in (res.content or []))
+        return _result_text(res)
 
     def __exit__(self, *exc):
         try:

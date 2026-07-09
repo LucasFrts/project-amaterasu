@@ -1133,8 +1133,14 @@ def main(argv: list[str] | None = None) -> int:
     # that bypasses the egress mesh must be loud, not silent. Runs before any
     # browser/crawl work so the operator sees it up front.
     from amaterasu.agent.agent_browser import resolve_browser_provider
-    _, _browser_banner = resolve_browser_provider(args.browser_provider, os.environ)
-    if _browser_banner:
+    # NOTE: cloud-launch is not wired yet (deferred follow-up) — even an
+    # authorized cloud provider still runs through local chrome-cdp below.
+    _browser_provider, _browser_banner = resolve_browser_provider(args.browser_provider, os.environ)
+    if _browser_provider != "chrome-cdp":
+        print(f"NOTE: cloud provider '{_browser_provider}' authorized, but cloud-launch is not "
+              "yet wired — using local chrome-cdp (egress = VPNGate/Proton pool, unchanged). "
+              "Cloud stealth providers are a follow-up.")
+    elif _browser_banner:
         print(_browser_banner)
     os.environ["AMATERASU_EGRESS"] = args.egress   # agent-dispatched tools inherit the run's tier
     os.environ["AMATERASU_SCOPE_FILE"] = args.scope  # arsenal-mcp fail-closes without this
