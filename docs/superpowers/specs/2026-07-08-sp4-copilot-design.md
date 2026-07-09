@@ -194,9 +194,22 @@ Each slice delivers standalone value; observe-before-act ordering.
   (bounded one-card)" + "later autonomous hand-off" — the operator chose autonomous
   driving under the lock as the Slice-2 target.
 
-- **Slice 3 — Burp redundant traffic channel.** `BurpBackend` traffic source behind
-  the `BrowserBackend` seam; full HTTP history + intercept merged into the observe
-  surface; preflight fix for `BURP_MCP_JAR`.
+- **Slice 3 — Burp redundant traffic channel (read-only history merge).** A
+  `TrafficSource` sub-protocol (`observe_network` + `get_request`) split out of
+  `BrowserBackend` — `CDPBackend` already satisfies it; a new `BurpBackend` implements
+  it as a **thin adapter over injected `history_fn`/`detail_fn` seams** (the co-pilot's
+  Burp integration is LLM-driven today, with no deterministic Python client, and the
+  Burp MCP Server's history output format is not known here — so the real Burp-MCP SSE
+  call + format-normalization is a **deferred live-wiring seam**, NOT a speculative
+  parser, matching how SP1/SP2/SP3/SP4-s1 landed their live seams). `copilot.observe_once`
+  merges multiple `TrafficSource`s (CDP + Burp), deduped by the SP2 `endpoint_key`, so a
+  bot-blocked / not-yet-attached CDP view is backfilled by Burp's history and vice-versa.
+  Co-pilot Burp readiness reuses the existing `preflight.burp_ready`.
+  **Already resolved (not slice-3 work):** the `BURP_MCP_JAR` preflight — `preflight.py`
+  already accepts `BURP_MCP_PROXY_JAR` + legacy `BURP_MCP_JAR` and distinguishes
+  `no_jar` from `unreachable` with correct messages.
+  **Deferred to a later slice:** Burp **interception** (modifying requests in-flight) —
+  a heavier capability with its own UI, out of scope for this read-only-source slice.
 
 - **Later (own specs when reached):** `LightpandaBackend` swap for the autonomous
   paths; richer co-pilot chaining / multi-session supervision. (The autonomous
