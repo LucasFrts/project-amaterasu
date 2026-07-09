@@ -287,6 +287,17 @@ def consult_budget(live_hosts: int) -> int:
     return max(1, math.ceil((live_hosts or 0) / 5))
 
 
+# --- Strategist (reasoning loop, spec §3) ------------------------------------
+STRATEGIST_PROBE_INTERVAL = 8    # probes since last reflection that trip a reflect
+STRATEGIST_FLOOR_SECONDS = 60    # min seconds between reflections
+
+
+def strategist_budget(live_hosts: int) -> int:
+    """Proportional reflection budget per run: max(2, ceil(hosts / 3)). Bounded so
+    the Strategist never undoes the token savings (spec §3.1)."""
+    return max(2, math.ceil((live_hosts or 0) / 3))
+
+
 def compute_hunt_budget(explicit, live_hosts: int) -> int:
     """Effective hunt budget. Explicit --max-hunts honored verbatim; unset scales
     with program size (>= one hunt per host), floored at MAX_HUNTS, capped for
