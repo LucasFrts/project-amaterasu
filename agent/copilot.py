@@ -416,7 +416,13 @@ def burp_source_if_ready(*, burp_url=None, history_fn=None, detail_fn=None,
     if not ready():
         return None
     if history_fn is None or detail_fn is None:
-        history_fn, detail_fn = _burp_live_fns(burp_url)
+        try:
+            history_fn, detail_fn = _burp_live_fns(burp_url)
+        except NotImplementedError as exc:
+            print(f"copilot: Burp reachable but live traffic wiring not implemented yet "
+                  f"({exc}); running without the redundant channel. See the slice-3 "
+                  f"deferred live smoke.")
+            return None
     return BurpBackend(history_fn, detail_fn)
 
 
