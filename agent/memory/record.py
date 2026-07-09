@@ -21,6 +21,7 @@ class MemoryRecord:
     def fingerprint(self) -> str:
         key = "|".join(s.strip().lower() for s in
                        (self.host, self.vuln_class, self.claim))
+        # NOTE: plain "|" join is safe while host/vuln_class/claim are controlled; when claim sources broaden (Slice 2/3), switch to per-field hashing to remove any "|"-collision risk.
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
     def to_metadata(self) -> dict:

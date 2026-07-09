@@ -52,14 +52,14 @@ class MemoryStore:
             res = self._collection().query(
                 query_embeddings=[vec], n_results=k,
                 include=["documents", "metadatas", "distances"])
+            ids = res.get("ids", [[]])[0]
+            return [MemoryRecord.from_hit(res["documents"][0][i],
+                                          res["metadatas"][0][i],
+                                          res["distances"][0][i])
+                    for i in range(len(ids))]
         except Exception as exc:
             print(f"memory store: search failed ({exc}) — empty")
             return []
-        ids = res.get("ids", [[]])[0]
-        return [MemoryRecord.from_hit(res["documents"][0][i],
-                                      res["metadatas"][0][i],
-                                      res["distances"][0][i])
-                for i in range(len(ids))]
 
     def count(self) -> int:
         try:

@@ -37,6 +37,7 @@ def recall(query: str, k: int = RECALL_K) -> list[dict]:
     Returns compact nearest-first rows; a `stale` flag marks a durable hit whose
     app fingerprint has moved on. Empty list when memory is absent."""
     run_store, target_store = _stores()
+    # Slice-2: thread current_app_fingerprint from the live fingerprint so target-tier staleness activates.
     return _recall(query, run_store=run_store, target_store=target_store, k=k)
 
 
