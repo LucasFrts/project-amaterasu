@@ -103,3 +103,51 @@ class StrategistLedger:
         self._last_ts = self._clock() if now is None else now
         self._last_hash = state_hash
         self._reflected_leads.add(lead_key)
+
+
+def state_digest(sd_state: dict) -> str:
+    """Deterministic compact summary of a host's blackboard state — the pull input
+    to a reflection AND the basis for the dedup state-hash (spec §3.2)."""
+    st = sd_state or {}
+    conf = len(st.get("confirmed", []) or [])
+    cand = len(st.get("candidates", []) or [])
+    hyps = [str(h.get("vuln_class", "") or "")
+            + (f":{h.get('reason','')}" if h.get("reason") else "")
+            for h in (st.get("hypotheses", []) or [])]
+    kills = [str(p.get("vuln_class", "") or "")
+             for p in (st.get("probe_memory", []) or [])
+             if p.get("verdict") == "killed"]
+    susp = [str(s.get("vuln_class", "") or "") for s in (st.get("suspected", []) or [])]
+    return (f"CONFIRMED={conf} CANDIDATES={cand}\n"
+            f"OPEN_HYPOTHESES={sorted(hyps)}\n"
+            f"RECENT_KILLS={sorted(set(kills))}\n"
+            f"SUSPECTED={susp}")
+
+
+def _render_hits(recall_hits: list[dict]) -> str:
+    if not recall_hits:
+        return "(memory empty this run)"
+    lines = []
+    for h in recall_hits:
+        tier = h.get("tier", "run")
+        stale = " [stale]" if h.get("stale") else ""
+        lines.append(f"- ({tier}{stale}) {str(h.get('claim',''))[:100]}")
+    return "\n".join(lines)
+
+
+def reflect_body(host: str, digest: str, recall_hits: list[dict]) -> str:
+    return (
+        f"You are maintaining the offensive theory of target host {host}.\n"
+        "You NEVER confirm a finding and you NEVER send traffic — you reason and "
+        "direct the hunter. Confirmation is the deterministic validator's job.\n\n"
+        f"CURRENT BLACKBOARD STATE (deterministic truth):\n{digest}\n\n"
+        f"WHAT MEMORY RECALLS (retrieval-mediated — a `[stale]` hit is from an older "
+        f"run, re-check not trust):\n{_render_hits(recall_hits)}\n\n"
+        "Update the theory. Return a single ```json``` object with this shape:\n"
+        '{"hypotheses":[{"claim":str,"evidence_for":str,"evidence_against":str,'
+        '"confidence":number,"next_move":str}],'
+        '"strategy":{"focus_class":str,"why":str,"deprioritized":[str]},'
+        '"impact_bet":{"claim":str,"needs_to_confirm":str}}\n'
+        "Pick ONE focus_class the hunter should pursue next and the impact_bet worth "
+        "proving. Be concrete and short."
+    )
