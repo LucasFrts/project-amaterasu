@@ -155,6 +155,15 @@ def harvest_instances(records: list[dict], in_scope_fn, *, captured_as: str,
     return out
 
 
+def har_evidence_path(apex_dir, host: str) -> Path:
+    """Deterministic path for an opt-in HAR evidence artifact (D3): a full-traffic
+    dump for the hunter/replay to mine, kept OUT of the leaklens secrets path."""
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", host or "host")
+    d = Path(apex_dir) / "evidence" / "har"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{safe}.har"
+
+
 def _replay_dir(apex_dir, context: str) -> Path:
     return Path(apex_dir) / "replay" / context
 
