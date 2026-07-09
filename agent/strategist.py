@@ -5,13 +5,22 @@ sends attack traffic — the reflection is a read-only completion; confirmation
 stays with the deterministic validate/replay/scope layers."""
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
-from amaterasu.agent.config import (STRATEGIST_FLOOR_SECONDS,
+from amaterasu.agent.config import (MODEL_HEAVY, RECALL_K,
+                                     STRATEGIST_FLOOR_SECONDS,
                                      strategist_budget)
+from amaterasu.agent.dispatch import run_agent as _default_run_agent
 from amaterasu.agent.memory.record import MemoryRecord
+from amaterasu.agent.memory.recall import recall as _default_recall
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @dataclass
@@ -151,3 +160,72 @@ def reflect_body(host: str, digest: str, recall_hits: list[dict]) -> str:
         "Pick ONE focus_class the hunter should pursue next and the impact_bet worth "
         "proving. Be concrete and short."
     )
+
+
+class Strategist:
+    """Event-driven reasoning loop (spec §3). Fires on a deterministic trigger,
+    pulls state + memory, runs ONE read-only reflection, persists the theory to
+    RunMemory, and exposes a directed briefing. Fail-safe: any error → no theory,
+    the hunt continues untouched."""
+
+    def __init__(self, *, provider, in_scope, run_store, target_store,
+                 memory_writer, model=None, ledger, elog=None,
+                 run_agent_fn=_default_run_agent, recall_fn=_default_recall,
+                 thinking=None):
+        self.provider = provider
+        self.in_scope = in_scope
+        self.run_store = run_store
+        self.target_store = target_store
+        self.memory_writer = memory_writer
+        self.model = model or MODEL_HEAVY
+        self.ledger = ledger
+        self.elog = elog
+        self._run_agent = run_agent_fn
+        self._recall = recall_fn
+        self._thinking = thinking
+        self.current_theory = None
+
+    def current_briefing(self) -> str:
+        return self.current_theory.briefing() if self.current_theory else ""
+
+    def reflect(self, host, sd_state, *, trigger, lead_key, app_fingerprint=""):
+        try:
+            digest = state_digest(sd_state)
+            state_hash = hashlib.sha256(digest.encode("utf-8")).hexdigest()
+            if not self.ledger.should_reflect(
+                    trigger=trigger, state_hash=state_hash, lead_key=lead_key):
+                return None
+            focus = ""
+            for h in (sd_state or {}).get("suspected", []) or []:
+                focus = str(h.get("vuln_class", "") or ""); break
+            query = f"{host} {focus} open hypotheses dead ends".strip()
+            try:
+                hits = self._recall(query, run_store=self.run_store,
+                                    target_store=self.target_store, k=RECALL_K,
+                                    current_app_fingerprint=app_fingerprint)
+            except Exception:
+                hits = []
+            res = self._run_agent(
+                "strategist", reflect_body(host, digest, hits), self.in_scope,
+                provider=self.provider, model=self.model,
+                thinking=self._thinking, tools_on=False)
+            theory = TargetTheory.from_reply(
+                res.get("data") if isinstance(res, dict) else None)
+            if theory is None:
+                return None
+            self.ledger.record(state_hash=state_hash, lead_key=lead_key)
+            self.current_theory = theory
+            if self.memory_writer is not None:
+                try:
+                    self.memory_writer.store.add([theory.to_record(host, _now_iso())])
+                except Exception as exc:
+                    print(f"strategist: reflection persist failed ({exc}) — skipped")
+            if self.elog is not None:
+                self.elog.emit("reflection", host=host, phase="hunt",
+                               detail={"focus": theory.strategy.get("focus_class", ""),
+                                       "impact_bet": theory.impact_bet.get("claim", ""),
+                                       "trigger": trigger})
+            return theory
+        except Exception as exc:   # spec §6 — the reasoning layer is never load-bearing
+            print(f"strategist: reflect failed ({exc}) — hunt continues without a new theory")
+            return None
