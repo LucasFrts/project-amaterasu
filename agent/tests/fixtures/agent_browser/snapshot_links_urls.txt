@@ -1,0 +1,9 @@
+- generic
+  - StaticText "0 "
+  - link "1" [ref=e1, url=https://httpbin.org/links/5/1]
+  - StaticText " "
+  - link "2" [ref=e2, url=https://httpbin.org/links/5/2]
+  - StaticText " "
+  - link "3" [ref=e3, url=https://httpbin.org/links/5/3]
+  - StaticText " "
+  - link "4" [ref=e4, url=https://httpbin.org/links/5/4]
