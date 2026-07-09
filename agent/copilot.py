@@ -11,6 +11,8 @@ from pathlib import Path
 from amaterasu.agent import browser as B
 from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent import rank as rank_mod
+from amaterasu.agent import replay as replay_mod
+from amaterasu.agent import session as session_mod
 from amaterasu.agent.dispatch import extract_json
 
 
@@ -220,3 +222,45 @@ def gate_action(action, *, scope_gate) -> tuple:
     if kind in ("click", "evaluate", "done"):
         return (True, "")
     return (False, "unknown-action")
+
+
+def execute_action(action, backend, *, apex_dir, scope_gate, send_fn=None) -> dict:
+    """Execute ONE already-gated action via the BrowserBackend drive methods and/or
+    the SP3 replay engine. Returns {action, ok, landed_url, result}. The AuthContext
+    for a replay is loaded BY NAME (never inlined) and routes through the leak-guarded
+    send_fn + the scope gate."""
+    kind = action.get("action")
+    if kind == "navigate":
+        url = str(action.get("url", "") or "")
+        backend.navigate(url)
+        return {"action": kind, "ok": True, "landed_url": url, "result": None}
+    if kind == "click":
+        backend.click(str(action.get("uid", "") or ""))
+        return {"action": kind, "ok": True, "landed_url": "", "result": None}
+    if kind == "evaluate":
+        res = backend.evaluate(str(action.get("script", "") or ""))
+        return {"action": kind, "ok": True, "landed_url": "", "result": res}
+    if kind == "replay":
+        inst = action.get("instance") or {}
+        identity = None
+        name = action.get("identity")
+        if name and name != "none":
+            identity = session_mod.load(apex_dir, name)
+        sf = send_fn or replay_mod.build_send_fn()
+        mode = action.get("mode")
+        if mode in ("burst", "cross"):
+            other = session_mod.load(apex_dir, action.get("other_identity")) \
+                if action.get("other_identity") else None
+            res = (replay_mod.cross_burst(inst, owner_identity=identity, other_identity=other,
+                                          scope_gate=scope_gate, send_fn=sf, confirm=True)
+                   if mode == "cross" else
+                   replay_mod.burst(inst, identity=identity, scope_gate=scope_gate,
+                                    send_fn=sf, confirm=True))
+        else:
+            res = replay_mod.replay(inst, identity=identity, scope_gate=scope_gate,
+                                    send_fn=sf, confirm=str(inst.get("method", "GET")).upper()
+                                    not in ("GET", "HEAD"))
+        landed = str(inst.get("url", "") or "")
+        return {"action": kind, "ok": not (res or {}).get("refused"),
+                "landed_url": landed, "result": res}
+    return {"action": "done", "ok": True, "landed_url": "", "result": None}
