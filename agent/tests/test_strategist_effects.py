@@ -38,7 +38,9 @@ def test_apply_effects_out_of_scope_spawn_here_is_gated():
     pending = PendingLeads()
     theory = TargetTheory.from_reply({"next_leads": [
         {"host": "a.acme.com", "url": "https://evil.com/x", "param": "q", "vuln_class": "ssrf"}]})
-    # url host (evil.com) is out of scope -> push rejects it
+    # url host (evil.com) is out of scope -> dropped, never enqueued to worklist OR pending
     out = apply_theory_effects(theory, worklist=wl, pending=pending, current_host="a.acme.com")
     assert out["spawned_here"] == 0
+    assert out["spawned_pending"] == 0          # NOT parked in pending either
     assert wl.pop() is None
+    assert pending.drain("evil.com") == []      # scope gate dropped it

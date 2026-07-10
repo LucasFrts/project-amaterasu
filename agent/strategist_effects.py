@@ -60,6 +60,8 @@ def apply_theory_effects(theory, *, worklist, pending, current_host,
             lead = _lead_from(nl, make_lead_fn)
             if lead is None:
                 continue
+            if not worklist._in_scope(lead.host):   # spec: no effect enqueues an out-of-scope host (push OR pending)
+                continue
             if lead.host == current_host:
                 if worklist.push(lead):
                     out["spawned_here"] += 1
