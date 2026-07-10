@@ -71,24 +71,46 @@ def _fetch_js(method: str, url: str, headers: dict, body) -> str:
     )
 
 
-def make_browser_send_fn(backends_by_cookie: dict):
-    """send_fn(method,url,headers,body) that runs each request as an in-page fetch in
-    the identity's warmed browser context, routed by the injected Cookie value.
-    Fail-closed: an unknown identity is refused, never sent."""
+def _origin(url: str) -> str:
+    from urllib.parse import urlparse
+    u = urlparse(url or "")
+    return f"{u.scheme}://{u.netloc}/" if u.scheme and u.netloc else ""
+
+
+def make_browser_send_fn(ports_by_cookie: dict, *, navigate_fn=None, eval_fn=None):
+    """send_fn(method,url,headers,body) that runs each request as an in-page fetch on the
+    identity's per-context Chrome (raw CDP), routed by the injected Cookie value to that
+    context's debug PORT. For each request it navigates the port's page to the request
+    origin (only when the origin changes) so the fetch is same-origin + CF-passed, then
+    Runtime.evaluates the fetch. Fail-closed: an unknown identity is refused, never sent.
+    navigate_fn(port,url)->None and eval_fn(port,expression)->str are injected seams
+    (default = browser.cdp_navigate / browser.cdp_eval)."""
+    if navigate_fn is None or eval_fn is None:
+        from amaterasu.agent import browser as _B
+        navigate_fn = navigate_fn or _B.cdp_navigate
+        eval_fn = eval_fn or _B.cdp_eval
+    last_origin: dict = {}
+
     def _refused(reason):
         return {"status": 0, "headers": {}, "body": "", "refused": reason}
 
     def send_fn(method, url, headers, body):
         cookies = _parse_cookie_header((headers or {}).get("Cookie", ""))
-        backend = None
+        port = None
         for v in cookies.values():
-            if v in backends_by_cookie:
-                backend = backends_by_cookie[v]
+            if v in ports_by_cookie:
+                port = ports_by_cookie[v]
                 break
-        if backend is None:
+        if port is None:
             return _refused("no-identity-context")
         try:
-            raw = backend.evaluate(_fetch_js(method, url, headers or {}, body))
+            origin = _origin(url)
+            if origin and last_origin.get(port) != origin:
+                navigate_fn(port, origin)
+                last_origin[port] = origin
+            # invoke the fetch function expression as an IIFE so Runtime.evaluate runs
+            # + awaits it (a bare function expression would only return the function).
+            raw = eval_fn(port, "(%s)()" % _fetch_js(method, url, headers or {}, body))
             data = json.loads(raw)
         except Exception:
             return _refused("browser-eval-error")

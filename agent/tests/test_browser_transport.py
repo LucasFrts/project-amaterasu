@@ -37,34 +37,60 @@ def test_fetch_js_includes_body_for_post():
     assert "POST" in js and '{\\"k\\":1}' in js or '{"k":1}' in js
 
 
-class _FakeBackend:
-    def __init__(self, reply): self.reply = reply; self.calls = []
-    def evaluate(self, js): self.calls.append(js); return self.reply
+class _CDP:
+    """Records raw-CDP navigate/eval calls keyed by port; eval reply per port."""
+    def __init__(self, replies):  # replies: {port: reply_str}
+        self.replies = replies
+        self.nav = []          # [(port, origin)]
+        self.evals = []        # [(port, expression)]
+
+    def navigate_fn(self, port, url):
+        self.nav.append((port, url))
+
+    def eval_fn(self, port, expression):
+        self.evals.append((port, expression))
+        return self.replies[port]
 
 
-def test_send_fn_routes_by_cookie_value_and_strips_cookie():
-    a = _FakeBackend('{"status":200,"body":"OWN","headers":{}}')
-    b = _FakeBackend('{"status":403,"body":"denied","headers":{}}')
-    send = bt.make_browser_send_fn({"SESS-A": a, "SESS-B": b})
-    # request carrying A's session cookie -> routed to backend a
+def test_send_fn_routes_by_cookie_to_port_navigates_and_strips_cookie():
+    cdp = _CDP({7001: '{"status":200,"body":"OWN","headers":{}}',
+                7002: '{"status":403,"body":"denied","headers":{}}'})
+    send = bt.make_browser_send_fn({"SESS-A": 7001, "SESS-B": 7002},
+                                   navigate_fn=cdp.navigate_fn, eval_fn=cdp.eval_fn)
     r = send("GET", "https://x.test/api/1",
              {"Cookie": "junk=1; stripchat_com_sessionId=SESS-A", "accept": "application/json"},
              None)
     assert r["status"] == 200 and r["body"] == "OWN"
-    assert len(a.calls) == 1 and len(b.calls) == 0
-    assert "Cookie" not in a.calls[0]            # cookie stripped from emitted JS
+    # routed to A's port only; navigated that port to the request origin
+    assert cdp.nav == [(7001, "https://x.test/")]
+    assert [p for p, _ in cdp.evals] == [7001]
+    assert "Cookie" not in cdp.evals[0][1]        # cookie stripped from emitted JS
+    assert cdp.evals[0][1].startswith("(") and cdp.evals[0][1].endswith("()")  # IIFE
+
+
+def test_send_fn_navigates_only_on_origin_change():
+    cdp = _CDP({7001: '{"status":200,"body":"x","headers":{}}'})
+    send = bt.make_browser_send_fn({"SESS-A": 7001},
+                                   navigate_fn=cdp.navigate_fn, eval_fn=cdp.eval_fn)
+    hdr = {"Cookie": "stripchat_com_sessionId=SESS-A"}
+    send("GET", "https://x.test/api/1", hdr, None)
+    send("GET", "https://x.test/api/2", hdr, None)   # same origin -> no re-nav
+    send("GET", "https://y.test/api/3", hdr, None)    # new origin -> re-nav
+    assert cdp.nav == [(7001, "https://x.test/"), (7001, "https://y.test/")]
 
 
 def test_send_fn_fail_closed_on_unknown_identity():
-    a = _FakeBackend('{"status":200,"body":"x","headers":{}}')
-    send = bt.make_browser_send_fn({"SESS-A": a})
+    cdp = _CDP({7001: '{"status":200,"body":"x","headers":{}}'})
+    send = bt.make_browser_send_fn({"SESS-A": 7001},
+                                   navigate_fn=cdp.navigate_fn, eval_fn=cdp.eval_fn)
     r = send("GET", "https://x.test/api/1", {"Cookie": "stripchat_com_sessionId=NOPE"}, None)
     assert r["status"] == 0 and r["refused"] == "no-identity-context"
-    assert a.calls == []                          # never sent
+    assert cdp.nav == [] and cdp.evals == []          # never navigated or sent
 
 
 def test_send_fn_browser_eval_error_is_refused():
-    a = _FakeBackend('not json')
-    send = bt.make_browser_send_fn({"SESS-A": a})
+    cdp = _CDP({7001: 'not json'})
+    send = bt.make_browser_send_fn({"SESS-A": 7001},
+                                   navigate_fn=cdp.navigate_fn, eval_fn=cdp.eval_fn)
     r = send("GET", "https://x.test/api/1", {"Cookie": "stripchat_com_sessionId=SESS-A"}, None)
     assert r["status"] == 0 and r["refused"] == "browser-eval-error"

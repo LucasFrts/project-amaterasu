@@ -87,6 +87,11 @@ class AgentBrowserBackend:
     def __init__(self, session):
         self._session = session
 
+    @property
+    def port(self) -> int:
+        # CDP debug port — the browser transport drives raw CDP (navigate + fetch) here.
+        return self._session.port
+
     def observe_network(self, since=None) -> list[dict]:
         return B.parse_ab_network_rows(self._session.call("agent_browser_network_requests", {}))
 

@@ -1538,14 +1538,18 @@ def _egress_probe_runner(send_fn):
     return run
 
 
-def build_auth_send_fn(apex_dir, ctx_names, factory, *, warm=True):
-    """Warm each identity's browser context (inject its AuthContext cookies into the
-    context jar, THEN navigate its probe_url so CF is solved and the page lands on the
-    fetch origin logged-in), then return a cookie-routed in-page-fetch send_fn. Fail-open
-    per context. Cookie injection is what makes the probe/sweep read authenticated: the
-    per-context Chrome profile starts anonymous, so without this the probe hits the
-    authed endpoint logged-out (403) and the identity reads not-live."""
-    backends_by_cookie = {}
+def build_auth_send_fn(apex_dir, ctx_names, factory, *, warm=True,
+                       navigate_fn=None, eval_fn=None):
+    """Inject each identity's AuthContext cookies into its per-context Chrome jar (via
+    CDP Storage.setCookies), then return a cookie-routed send_fn that drives raw CDP
+    (Page.navigate + Runtime.evaluate the in-page fetch) against that context's debug
+    PORT. Cookie injection is what makes the probe/sweep read authenticated: the
+    per-context Chrome profile starts anonymous, so without it the probe hits the authed
+    endpoint logged-out (403) and the identity reads not-live. The send_fn navigates the
+    request origin itself (lazily, on first fetch), so no warm navigation is needed here.
+    Fail-open per context. navigate_fn/eval_fn are forwarded to make_browser_send_fn as
+    injectable seams for tests."""
+    ports_by_cookie = {}
     colliding_keys = set()
     for name in ctx_names or []:
         try:
@@ -1557,23 +1561,23 @@ def build_auth_send_fn(apex_dir, ctx_names, factory, *, warm=True):
                 apex = (ctx.get("origin_apex") or "").strip().lower()
                 if apex:
                     be.set_cookies(ctx.get("cookies") or {}, "." + apex)
-                be.navigate(session_mod.probe_url(ctx))
             key = browser_transport_mod.identity_cookie_value(ctx)
             if not key:
                 continue
-            if key in backends_by_cookie or key in colliding_keys:
+            if key in ports_by_cookie or key in colliding_keys:
                 # Two identities routing on the same key is ambiguous: sending a
                 # request as either would silently execute as the WRONG identity.
                 # Refuse both rather than let the later one win.
                 colliding_keys.add(key)
-                backends_by_cookie.pop(key, None)
+                ports_by_cookie.pop(key, None)
                 print(f"build_auth_send_fn: routing-key collision on {key!r} "
                       f"({name!r} and a prior context both key to it); both refused")
                 continue
-            backends_by_cookie[key] = be
+            ports_by_cookie[key] = be.port
         except Exception as exc:
             print(f"build_auth_send_fn: context {name!r} failed ({exc!r}); skipped")
-    return browser_transport_mod.make_browser_send_fn(backends_by_cookie)
+    return browser_transport_mod.make_browser_send_fn(
+        ports_by_cookie, navigate_fn=navigate_fn, eval_fn=eval_fn)
 
 
 def _auth_live_contexts(apex_dir, ctx_names, *, send_fn=None):  # pragma: no cover - thin live wrapper

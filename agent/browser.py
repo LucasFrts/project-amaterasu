@@ -206,7 +206,11 @@ def _default_resolve_ws(port: int) -> str:  # pragma: no cover - integration
 def _default_ws_send(ws_url: str, payload: dict) -> None:  # pragma: no cover - integration
     import json as _json
     from websocket import create_connection
-    ws = create_connection(ws_url, timeout=5)
+    # suppress_origin: Chrome (>=111) rejects a CDP websocket whose Origin header is
+    # not in --remote-allow-origins; a request with NO Origin is allowed. Sending no
+    # Origin avoids broadening the browser's allowed-origins (keeps the debug port
+    # closed to real cross-origin callers).
+    ws = create_connection(ws_url, timeout=5, suppress_origin=True)
     try:
         ws.send(_json.dumps(payload))
         ws.recv()
@@ -228,6 +232,98 @@ def cdp_set_cookies(port: int, cookies: dict, domain: str, *,
     send_fn(ws_url, {"id": 1, "method": "Storage.setCookies",
                      "params": {"cookies": cookie_list}})
     return len(cookie_list)
+
+
+# ── CDP page driving for the browser transport ────────────────────────────────
+# The auth_hunt in-page fetch must run in a PAGE context (has fetch/DOM/origin) on
+# the SAME target we navigate — the agent-browser backend's own evaluate/navigate
+# can't do this reliably (evaluate doesn't invoke/await a function; navigate drives a
+# different target). So the transport drives raw CDP over a persistent per-port page
+# websocket: navigate to the request origin, then Runtime.evaluate the fetch.
+
+class _CDPPage:  # pragma: no cover - integration (validated by live auth_hunt)
+    """A persistent CDP connection to ONE page target of the Chrome at `port`.
+    Reused across navigate + evaluate so both hit the same target/origin."""
+
+    def __init__(self, port: int):
+        self.port = port
+        self._ws = None
+        self._id = 0
+
+    def _ensure(self):
+        if self._ws is None:
+            import json as _json
+            import urllib.request
+            from websocket import create_connection
+            targets = _json.loads(urllib.request.urlopen(  # noqa: S310
+                f"http://127.0.0.1:{self.port}/json", timeout=5).read())
+            page = next(t for t in targets
+                        if t.get("type") == "page" and t.get("webSocketDebuggerUrl"))
+            self._ws = create_connection(page["webSocketDebuggerUrl"], timeout=30,
+                                         suppress_origin=True)
+            self._send("Page.enable", {})
+
+    def _send(self, method: str, params: dict) -> dict:
+        import json as _json
+        self._id += 1
+        mid = self._id
+        self._ws.send(_json.dumps({"id": mid, "method": method, "params": params or {}}))
+        while True:  # skip streamed events; return the matching command reply
+            m = _json.loads(self._ws.recv())
+            if m.get("id") == mid:
+                return m
+
+    def navigate(self, url: str, *, settle: float = 7.0) -> None:
+        import time
+        self._ensure()
+        self._send("Page.navigate", {"url": url})
+        time.sleep(settle)  # let the load + any CF JS challenge settle
+
+    def evaluate(self, expression: str):
+        self._ensure()
+        r = self._send("Runtime.evaluate",
+                       {"expression": expression, "awaitPromise": True,
+                        "returnByValue": True})
+        res = r.get("result", {})
+        if res.get("exceptionDetails"):
+            return None
+        return res.get("result", {}).get("value")
+
+    def close(self) -> None:
+        if self._ws is not None:
+            try:
+                self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
+
+
+_PAGE_CONNS: dict = {}
+
+
+def _page_conn(port: int) -> "_CDPPage":  # pragma: no cover - integration
+    c = _PAGE_CONNS.get(port)
+    if c is None:
+        c = _CDPPage(port)
+        _PAGE_CONNS[port] = c
+    return c
+
+
+def cdp_navigate(port: int, url: str, *, settle: float = 7.0) -> None:  # pragma: no cover - integration
+    """Navigate the transport's page target (at CDP `port`) to `url` and settle."""
+    _page_conn(port).navigate(url, settle=settle)
+
+
+def cdp_eval(port: int, expression: str):  # pragma: no cover - integration
+    """Runtime.evaluate `expression` (awaitPromise, returnByValue) on the page target
+    at CDP `port`; returns the resolved value (None on exception)."""
+    return _page_conn(port).evaluate(expression)
+
+
+def cdp_close_page(port: int) -> None:  # pragma: no cover - integration
+    c = _PAGE_CONNS.pop(port, None)
+    if c is not None:
+        c.close()
 
 
 def capture_session(network_requests: list[dict], *, name: str, origin_apex: str,
