@@ -7,6 +7,8 @@ final promote. Fully deterministic, fail-safe (never raises), egress-only transp
 """
 from __future__ import annotations
 
+from amaterasu.agent import replay as replay_mod, diff as diff_mod
+
 _AUTHZ_CLASSES = {
     "idor", "bac", "broken-access-control", "access-control",
     "broken-object-level-authorization", "bola", "privilege-escalation",
@@ -59,6 +61,34 @@ def impact_check(cand: dict, *, theory, identities, scope_gate, send_fn) -> dict
         return None
 
 
-def _run(cand, instance, owner, other, theory, scope_gate, send_fn) -> dict | None:
-    # Implemented in Task 2.
-    return None
+def _run(cand, instance, owner, other, theory, scope_gate, send_fn) -> dict:
+    matrix = replay_mod.replay_matrix(
+        instance, owner_identity=owner, other_identity=other,
+        scope_gate=scope_gate, send_fn=send_fn, confirm=False)
+    own = matrix.get("own")
+    refused = None
+    for slot in ("own", "cross", "unauth"):
+        rec = matrix.get(slot)
+        if isinstance(rec, dict) and rec.get("refused"):
+            refused = str(rec.get("refused"))
+            break
+    verdicts = []
+    if isinstance(own, dict) and not own.get("refused") and "body" in own:
+        verdicts = diff_mod.classify(
+            instance=instance, baseline_body=str(own.get("body", "")),
+            cross=matrix.get("cross"), unauth=matrix.get("unauth"))
+    bet_claim = ""
+    if theory is not None:
+        try:
+            bet_claim = str((theory.impact_bet or {}).get("claim", ""))
+        except Exception:
+            bet_claim = ""
+    return {
+        "ran": True,
+        "verdicts": verdicts,
+        "top": verdicts[0] if verdicts else None,
+        "identities_used": {"owner": (owner or {}).get("name"),
+                            "other": (other or {}).get("name")},
+        "bet_claim": bet_claim,
+        "refused": refused,
+    }

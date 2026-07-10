@@ -77,3 +77,78 @@ def test_impact_check_none_on_internal_error():
                         theory=None, identities=object(),
                         scope_gate=_Gate(), send_fn=_send_fn_unused)
     assert r is None
+
+
+class _Theory:
+    impact_bet = {"claim": "cross-user account read"}
+
+
+def _body_send_fn(bodies):
+    """bodies: dict method+url -> body string; identity chosen via a marker header.
+    We key the returned body on the injected Cookie so own/cross/unauth differ."""
+    calls = []
+
+    def send(method, url, headers, body):
+        calls.append((method, url, dict(headers or {})))
+        cookie = (headers or {}).get("Cookie", "")
+        return {"status": 200, "headers": {}, "body": bodies.get(cookie, "PUBLIC")}
+    send.calls = calls
+    return send
+
+
+def _idty(name, cookie_val):
+    return {"name": name, "cookies": {"sid": cookie_val}}
+
+
+def test_run_flags_idor_when_cross_reads_owner_body():
+    # owner cookie sid=own -> "SECRET"; cross cookie sid=oth -> also "SECRET" (leak)
+    bodies = {"sid=own": "SECRET-OWNER-DATA", "sid=oth": "SECRET-OWNER-DATA"}
+    send = _body_send_fn(bodies)
+    r = iv.impact_check(
+        {"vuln_class": "idor", "url": "https://h.t/api/acct/1"},
+        theory=_Theory(), identities=[_idty("alice", "own"), _idty("bob", "oth")],
+        scope_gate=_Gate(), send_fn=send)
+    assert r["ran"] is True
+    assert r["top"] is not None
+    assert r["top"]["vuln_class"] == "idor"
+    assert r["bet_claim"] == "cross-user account read"
+    assert r["identities_used"] == {"owner": "alice", "other": "bob"}
+
+
+def test_run_flags_bac_when_unauth_reads_owner_body_single_identity():
+    # single identity -> other None -> own vs unauth; unauth returns same body -> bac
+    bodies = {"sid=own": "SECRET", "": "SECRET"}  # unauth (no cookie) leaks
+    send = _body_send_fn(bodies)
+    r = iv.impact_check(
+        {"vuln_class": "bac", "url": "https://h.t/api/acct/1"},
+        theory=None, identities=[_idty("alice", "own")],
+        scope_gate=_Gate(), send_fn=send)
+    assert r["ran"] is True
+    assert r["identities_used"] == {"owner": "alice", "other": None}
+    assert r["top"] is not None and r["top"]["vuln_class"] == "bac"
+
+
+def test_run_empty_verdicts_when_no_leak():
+    # every identity gets a distinct body -> no cross/unauth match -> [] verdicts
+    bodies = {"sid=own": "OWNER", "sid=oth": "OTHER", "": "PUBLIC"}
+    send = _body_send_fn(bodies)
+    r = iv.impact_check(
+        {"vuln_class": "idor", "url": "https://h.t/api/acct/1"},
+        theory=None, identities=[_idty("alice", "own"), _idty("bob", "oth")],
+        scope_gate=_Gate(), send_fn=send)
+    assert r["ran"] is True
+    assert r["verdicts"] == []
+    assert r["top"] is None
+
+
+def test_run_no_destructive_traffic_on_non_idempotent():
+    # POST candidate -> replay refuses (confirm=False) -> send_fn never called
+    send = _body_send_fn({})
+    r = iv.impact_check(
+        {"vuln_class": "idor", "url": "https://h.t/api/acct/1", "method": "POST"},
+        theory=None, identities=[_idty("alice", "own"), _idty("bob", "oth")],
+        scope_gate=_Gate(), send_fn=send)
+    assert r["ran"] is True
+    assert r["verdicts"] == []          # no owner baseline body -> nothing to classify
+    assert send.calls == []             # PROOF: zero mutating traffic sent
+    assert r["refused"] is not None
