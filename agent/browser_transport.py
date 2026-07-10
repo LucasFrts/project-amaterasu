@@ -69,3 +69,31 @@ def _fetch_js(method: str, url: str, headers: dict, body) -> str:
         "  }\n"
         "}"
     )
+
+
+def make_browser_send_fn(backends_by_cookie: dict):
+    """send_fn(method,url,headers,body) that runs each request as an in-page fetch in
+    the identity's warmed browser context, routed by the injected Cookie value.
+    Fail-closed: an unknown identity is refused, never sent."""
+    def _refused(reason):
+        return {"status": 0, "headers": {}, "body": "", "refused": reason}
+
+    def send_fn(method, url, headers, body):
+        cookies = _parse_cookie_header((headers or {}).get("Cookie", ""))
+        backend = None
+        for v in cookies.values():
+            if v in backends_by_cookie:
+                backend = backends_by_cookie[v]
+                break
+        if backend is None:
+            return _refused("no-identity-context")
+        try:
+            raw = backend.evaluate(_fetch_js(method, url, headers or {}, body))
+            data = json.loads(raw)
+        except Exception:
+            return _refused("browser-eval-error")
+        if not isinstance(data, dict) or data.get("status", 0) == 0 and "error" in data:
+            return _refused("browser-eval-error")
+        return {"status": int(data.get("status", 0)), "headers": {},
+                "body": str(data.get("body", "") or "")}
+    return send_fn

@@ -35,3 +35,36 @@ def test_fetch_js_is_function_expr_with_url_and_no_cookie_header():
 def test_fetch_js_includes_body_for_post():
     js = bt._fetch_js("POST", "https://x.test/y", {}, '{"k":1}')
     assert "POST" in js and '{\\"k\\":1}' in js or '{"k":1}' in js
+
+
+class _FakeBackend:
+    def __init__(self, reply): self.reply = reply; self.calls = []
+    def evaluate(self, js): self.calls.append(js); return self.reply
+
+
+def test_send_fn_routes_by_cookie_value_and_strips_cookie():
+    a = _FakeBackend('{"status":200,"body":"OWN","headers":{}}')
+    b = _FakeBackend('{"status":403,"body":"denied","headers":{}}')
+    send = bt.make_browser_send_fn({"SESS-A": a, "SESS-B": b})
+    # request carrying A's session cookie -> routed to backend a
+    r = send("GET", "https://x.test/api/1",
+             {"Cookie": "junk=1; stripchat_com_sessionId=SESS-A", "accept": "application/json"},
+             None)
+    assert r["status"] == 200 and r["body"] == "OWN"
+    assert len(a.calls) == 1 and len(b.calls) == 0
+    assert "Cookie" not in a.calls[0]            # cookie stripped from emitted JS
+
+
+def test_send_fn_fail_closed_on_unknown_identity():
+    a = _FakeBackend('{"status":200,"body":"x","headers":{}}')
+    send = bt.make_browser_send_fn({"SESS-A": a})
+    r = send("GET", "https://x.test/api/1", {"Cookie": "stripchat_com_sessionId=NOPE"}, None)
+    assert r["status"] == 0 and r["refused"] == "no-identity-context"
+    assert a.calls == []                          # never sent
+
+
+def test_send_fn_browser_eval_error_is_refused():
+    a = _FakeBackend('not json')
+    send = bt.make_browser_send_fn({"SESS-A": a})
+    r = send("GET", "https://x.test/api/1", {"Cookie": "stripchat_com_sessionId=SESS-A"}, None)
+    assert r["status"] == 0 and r["refused"] == "browser-eval-error"
