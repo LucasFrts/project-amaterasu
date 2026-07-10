@@ -18,8 +18,14 @@ def _write_ctx_no_preferred_cookie(tmp_path, name, cookie_val):
 
 
 class _FakeBackend:
-    def __init__(self, name): self.name = name; self.navigated = []; self.calls = []
-    def navigate(self, url): self.navigated.append(url)
+    def __init__(self, name):
+        self.name = name; self.navigated = []; self.calls = []
+        self.cookies_set = []; self.events = []
+    def set_cookies(self, cookies, domain):
+        self.cookies_set.append((cookies, domain)); self.events.append("set_cookies")
+        return len(cookies)
+    def navigate(self, url):
+        self.navigated.append(url); self.events.append("navigate")
     def evaluate(self, js):
         self.calls.append(js)
         return json.dumps({"status": 200, "body": self.name, "headers": {}})
@@ -34,6 +40,10 @@ def test_build_auth_send_fn_warms_and_routes(tmp_path):
     send = o.build_auth_send_fn(tmp_path, ["userA", "userB"], factory, warm=True)
     # each context warmed to its probe_url
     assert backends["userA"].navigated == ["https://x.test/api/userA"]
+    # cookies injected into the jar (domain = "." + origin_apex) BEFORE navigation,
+    # else the probe hits the authed endpoint logged-out
+    assert backends["userA"].cookies_set == [({"stripchat_com_sessionId": "SESS-A"}, ".x.test")]
+    assert backends["userA"].events == ["set_cookies", "navigate"]
     # a request carrying B's session cookie routes to backend B
     r = send("GET", "https://x.test/api/z", {"Cookie": "stripchat_com_sessionId=SESS-B"}, None)
     assert r["status"] == 200 and r["body"] == "B"

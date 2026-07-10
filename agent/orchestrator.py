@@ -1539,9 +1539,12 @@ def _egress_probe_runner(send_fn):
 
 
 def build_auth_send_fn(apex_dir, ctx_names, factory, *, warm=True):
-    """Warm each identity's browser context (navigate its probe_url so CF is solved and
-    the page lands on the fetch origin), then return a cookie-routed in-page-fetch
-    send_fn. Fail-open per context."""
+    """Warm each identity's browser context (inject its AuthContext cookies into the
+    context jar, THEN navigate its probe_url so CF is solved and the page lands on the
+    fetch origin logged-in), then return a cookie-routed in-page-fetch send_fn. Fail-open
+    per context. Cookie injection is what makes the probe/sweep read authenticated: the
+    per-context Chrome profile starts anonymous, so without this the probe hits the
+    authed endpoint logged-out (403) and the identity reads not-live."""
     backends_by_cookie = {}
     colliding_keys = set()
     for name in ctx_names or []:
@@ -1551,6 +1554,9 @@ def build_auth_send_fn(apex_dir, ctx_names, factory, *, warm=True):
                 continue
             be = factory.backend(name)
             if warm:
+                apex = (ctx.get("origin_apex") or "").strip().lower()
+                if apex:
+                    be.set_cookies(ctx.get("cookies") or {}, "." + apex)
                 be.navigate(session_mod.probe_url(ctx))
             key = browser_transport_mod.identity_cookie_value(ctx)
             if not key:
