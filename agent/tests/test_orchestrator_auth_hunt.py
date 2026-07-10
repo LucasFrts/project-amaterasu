@@ -42,7 +42,8 @@ def test_auth_hunt_seeds_authed_surface_and_dispatches(tmp_path, monkeypatch):
     prov = FakeProvider(['```json\n{"vuln_class":"idor","response":"","proof_note":""}\n```'])
     O.run(host, in_scope=[host], base=base, provider=prov,
           runner_fn=lambda *a, **k: {"exit_code": 0, "raw": ""},
-          query_fn=lambda *a, **k: [], phases=["auth_hunt"])
+          query_fn=lambda *a, **k: [], phases=["auth_hunt"],
+          auth_transport="raw")
     assert any("# ROLE: auth_hunt" in c for c in prov.calls)
     sd = O.Apex(base / host).subdomain(host)
     assert any(it.get("auth_level") == "authed"

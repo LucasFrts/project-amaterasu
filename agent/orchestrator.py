@@ -444,6 +444,12 @@ def resolve_apex_dir(apex_host: str, base: Path = TARGETS_DIR) -> str:
     return apex_host
 
 
+def _resolve_auth_transport(args) -> str:
+    if getattr(args, "mock", False):
+        return "raw"
+    return getattr(args, "auth_transport", "browser")
+
+
 def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = None,
         base: Path = TARGETS_DIR, provider, runner_fn, query_fn,
         seed_surface: list[dict] | None = None, model: str | None = None,
@@ -456,7 +462,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         session: dict | None = None,
         vpn_check_fn=None, consult_shadow=None,
         crawl_anon: bool = False, browser_driver: str = "agent-browser",
-        memory_writer=None, strategist=None) -> Apex:
+        memory_writer=None, strategist=None,
+        auth_transport: str = "browser") -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES]
     if unknown:
@@ -1039,67 +1046,74 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     if "auth_hunt" in phases:
         _set_phase("auth_hunt")
         ctx_names = session_mod.list_sessions(apex.dir)
-        live_ctxs = _auth_live_contexts(apex.dir, ctx_names) if ctx_names else []
-        if not live_ctxs:
-            print("orchestrator: auth_hunt — no live AuthContext (register + assisted-"
-                  "capture users via the dashboard); phase is a no-op.")
-            elog.emit("auth_hunt_skipped", phase="auth_hunt",
-                      detail={"registered": len(ctx_names), "live": 0})
-        else:
-            send_fn = replay_mod.build_send_fn()
-            capture_factory = crawl_mod.live_capture_factory(
-                apex_host, apex.dir, in_scope, gate.allows)
+        transport = auth_transport
+        capture_factory = crawl_mod.live_capture_factory(
+            apex_host, apex.dir, in_scope, gate.allows)
+        try:
+            if transport == "browser" and ctx_names:
+                send_fn = build_auth_send_fn(apex.dir, ctx_names, capture_factory)
+                live_ctxs = _auth_live_contexts(apex.dir, ctx_names, send_fn=send_fn)
+            else:
+                send_fn = replay_mod.build_send_fn()
+                live_ctxs = _auth_live_contexts(apex.dir, ctx_names) if ctx_names else []
+            if not live_ctxs:
+                print("orchestrator: auth_hunt — no live AuthContext (register + assisted-"
+                      "capture users via the dashboard); phase is a no-op.")
+                elog.emit("auth_hunt_skipped", phase="auth_hunt",
+                          detail={"registered": len(ctx_names), "live": 0,
+                                  "transport": transport})
+            else:
+                def _capture_fn(host, *, contexts):
+                    crawl_mod.capture_contexts(
+                        host, apex_dir=apex.dir, in_scope_fn=gate.allows,
+                        contexts=contexts, driver_factory=capture_factory)
+                    # capture_contexts persists instances; re-read endpoints per context
+                    # for the surface seed (offloaded, cheap).
+                    return {c: {"endpoints": crawl_mod.instances_to_endpoints(
+                        crawl_mod.load_instances(apex.dir, c))} for c in contexts}
 
-            def _capture_fn(host, *, contexts):
-                crawl_mod.capture_contexts(
-                    host, apex_dir=apex.dir, in_scope_fn=gate.allows,
-                    contexts=contexts, driver_factory=capture_factory)
-                # capture_contexts persists instances; re-read endpoints per context
-                # for the surface seed (offloaded, cheap).
-                return {c: {"endpoints": crawl_mod.instances_to_endpoints(
-                    crawl_mod.load_instances(apex.dir, c))} for c in contexts}
-
-            auth_budget = compute_auth_hunt_budget(max_hunts, len(live_ctxs))
-            a_hunts = 0
-            for sub in apex.state["subdomains"]:
-                if sub.get("variant_of") or a_hunts >= auth_budget:
-                    continue
-                sd = apex.subdomain(sub["host"])
-                elog.note_position(host=sub["host"])
-                auth_hunt_mod.retag_needs_session(sd)          # feedback edge
-                try:
-                    authed = auth_hunt_mod.build_authed_surface(
-                        sub["host"], apex_dir=apex.dir, scope_gate=gate,
-                        send_fn=send_fn, live_ctxs=live_ctxs,
-                        capture_fn=_capture_fn, sweep_fn=replay_mod.sweep)
-                except Exception as exc:  # fail-open: assembly never sinks the phase
-                    print(f"auth_hunt {sub['host']}: assembly failed ({exc!r}); skipped")
-                    authed = []
-                auth_hunt_mod.merge_authed_surface(sd, authed)
-                worklist = [it for it in sd.state.get("surface", [])
-                            if it.get("auth_level") == "authed"
-                            and not sd.is_tested(_authed_key(it))]
-                for item in worklist:
-                    if a_hunts >= auth_budget:
-                        break
-                    a_hunts += 1
-                    hres = run_agent(
-                        "auth_hunt",
-                        _auth_hunt_body(item, live_ctxs,
-                                        briefing=(strategist.current_briefing()
-                                                  if strategist else "")),
-                        in_scope,
-                        provider=provider, model=pick("hunt", case=item.get("case")),
-                        vuln_class=item.get("vuln_class"), tools_on=True)
-                    sd.mark_tested(_authed_key(item))
-                    _record_auth_candidates(sd, sub["host"], item, hres, gate, elog)
-                    mem_drain.drain()   # write-back: authed probes/candidates -> RunMemory
-                sd.save()
+                auth_budget = compute_auth_hunt_budget(max_hunts, len(live_ctxs))
+                a_hunts = 0
+                for sub in apex.state["subdomains"]:
+                    if sub.get("variant_of") or a_hunts >= auth_budget:
+                        continue
+                    sd = apex.subdomain(sub["host"])
+                    elog.note_position(host=sub["host"])
+                    auth_hunt_mod.retag_needs_session(sd)          # feedback edge
+                    try:
+                        authed = auth_hunt_mod.build_authed_surface(
+                            sub["host"], apex_dir=apex.dir, scope_gate=gate,
+                            send_fn=send_fn, live_ctxs=live_ctxs,
+                            capture_fn=_capture_fn, sweep_fn=replay_mod.sweep)
+                    except Exception as exc:  # fail-open: assembly never sinks the phase
+                        print(f"auth_hunt {sub['host']}: assembly failed ({exc!r}); skipped")
+                        authed = []
+                    auth_hunt_mod.merge_authed_surface(sd, authed)
+                    worklist = [it for it in sd.state.get("surface", [])
+                                if it.get("auth_level") == "authed"
+                                and not sd.is_tested(_authed_key(it))]
+                    for item in worklist:
+                        if a_hunts >= auth_budget:
+                            break
+                        a_hunts += 1
+                        hres = run_agent(
+                            "auth_hunt",
+                            _auth_hunt_body(item, live_ctxs,
+                                            briefing=(strategist.current_briefing()
+                                                      if strategist else "")),
+                            in_scope,
+                            provider=provider, model=pick("hunt", case=item.get("case")),
+                            vuln_class=item.get("vuln_class"), tools_on=True)
+                        sd.mark_tested(_authed_key(item))
+                        _record_auth_candidates(sd, sub["host"], item, hres, gate, elog)
+                        mem_drain.drain()   # write-back: authed probes/candidates -> RunMemory
+                    sd.save()
+                elog.emit("auth_hunt_done", phase="auth_hunt",
+                          detail={"live_contexts": live_ctxs, "hunts": a_hunts,
+                                  "budget": auth_budget, "transport": transport})
+        finally:
             if hasattr(capture_factory, "close_all"):
                 capture_factory.close_all()
-            elog.emit("auth_hunt_done", phase="auth_hunt",
-                      detail={"live_contexts": live_ctxs, "hunts": a_hunts,
-                              "budget": auth_budget})
 
     if strategist is not None:
         strategist.distill(confirmed_count=len(apex.state.get("confirmed", [])),
@@ -1226,6 +1240,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         "container). off=BARE real IP (debug only; refuses real targets — "
                         "host has no VPN). Agent-dispatched tools pick their own tier from "
                         "skill guidance.")
+    p.add_argument("--auth-transport", default="browser", choices=["browser", "raw"],
+                   help="auth_hunt transport: browser=in-page fetch (beats Cloudflare, "
+                        "default); raw=httpx (cheap, non-CF targets). --mock forces raw.")
     p.add_argument("--session", default=None,
                    help="name of a saved AuthContext (targets/<apex>/sessions/<name>.json) "
                         "to hunt authenticated; unset = unauthenticated.")
@@ -1370,7 +1387,8 @@ def main(argv: list[str] | None = None) -> int:
                    runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
                    model=args.model, phases=phases, tier=args.tier,
                    fingerprint_workers=args.fingerprint_workers,
-                   egress=eff_egress, context_text=context_text,
+                   egress=eff_egress, auth_transport=_resolve_auth_transport(args),
+                   context_text=context_text,
                    compaction=args.compact_hunt or HUNT_COMPACTION,
                    seed_surface=crawl_seed, session=sess,
                    consult_shadow=consult_shadow,
