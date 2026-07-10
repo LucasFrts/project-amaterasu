@@ -184,6 +184,52 @@ def _parse_cookie_header(value: str) -> dict:
     return out
 
 
+# ── CDP cookie injection (auth_hunt browser transport) ────────────────────────
+# Bridge the AuthContext JSON cookie jar INTO the per-identity browser context so
+# the in-page probe/sweep read logged-in. HttpOnly cookies (e.g. session ids) cannot
+# be set via document.cookie, so this uses CDP Storage.setCookies over the browser's
+# debug websocket (browser-level; no page-target attach needed).
+
+def _cdp_cookie_list(cookies: dict, domain: str) -> list[dict]:
+    return [{"name": k, "value": v, "domain": domain, "path": "/"}
+            for k, v in (cookies or {}).items() if k and v]
+
+
+def _default_resolve_ws(port: int) -> str:  # pragma: no cover - integration
+    import json as _json
+    import urllib.request
+    with urllib.request.urlopen(  # noqa: S310
+            f"http://127.0.0.1:{port}/json/version", timeout=5) as resp:
+        return _json.loads(resp.read())["webSocketDebuggerUrl"]
+
+
+def _default_ws_send(ws_url: str, payload: dict) -> None:  # pragma: no cover - integration
+    import json as _json
+    from websocket import create_connection
+    ws = create_connection(ws_url, timeout=5)
+    try:
+        ws.send(_json.dumps(payload))
+        ws.recv()
+    finally:
+        ws.close()
+
+
+def cdp_set_cookies(port: int, cookies: dict, domain: str, *,
+                    resolve_ws_fn=None, send_fn=None) -> int:
+    """Inject `cookies` (name->value) for `domain` into the browser at CDP `port` via
+    Storage.setCookies. Returns the number set. No-op (and never touches the browser)
+    when there is nothing to set. Seams injected for tests."""
+    cookie_list = _cdp_cookie_list(cookies, domain)
+    if not cookie_list:
+        return 0
+    resolve_ws_fn = resolve_ws_fn or _default_resolve_ws
+    send_fn = send_fn or _default_ws_send
+    ws_url = resolve_ws_fn(port)
+    send_fn(ws_url, {"id": 1, "method": "Storage.setCookies",
+                     "params": {"cookies": cookie_list}})
+    return len(cookie_list)
+
+
 def capture_session(network_requests: list[dict], *, name: str, origin_apex: str,
                     note: str = "", created_at: str = "") -> dict:
     """Build a Slice-1 AuthContext from the browser's captured network requests.
