@@ -71,3 +71,26 @@ def apply_theory_effects(theory, *, worklist, pending, current_host,
     except Exception as exc:   # spec §6 — effects are never load-bearing
         print(f"strategist effects: apply failed ({exc}) — skipped")
     return out
+
+
+def reorder_hosts(remaining, theory, *, score_fn, subdomain_state_fn):
+    """Re-sort the not-yet-hunted host tail so hosts whose `suspected` contains the
+    theory's focus_class rise (then by raw score_fn). Stable, deterministic; a no-op
+    when there is no focus. Never raises — degrade to the input order."""
+    if theory is None:
+        return remaining
+    focus = theory.boost_class().lower()
+    if not focus:
+        return remaining
+    try:
+        def _bonus(rec):
+            st = subdomain_state_fn(rec["host"]) or {}
+            classes = {str(s.get("vuln_class", "")).strip().lower()
+                       for s in (st.get("suspected", []) or [])}
+            return 1.0 if focus in classes else 0.0
+        return sorted(remaining,
+                      key=lambda rec: (_bonus(rec), score_fn(rec["host"])),
+                      reverse=True)
+    except Exception as exc:
+        print(f"strategist effects: reorder_hosts failed ({exc}) — original order")
+        return remaining
