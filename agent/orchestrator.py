@@ -1039,11 +1039,16 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         break
                     a_hunts += 1
                     hres = run_agent(
-                        "auth_hunt", _auth_hunt_body(item, live_ctxs), in_scope,
+                        "auth_hunt",
+                        _auth_hunt_body(item, live_ctxs,
+                                        briefing=(strategist.current_briefing()
+                                                  if strategist else "")),
+                        in_scope,
                         provider=provider, model=pick("hunt", case=item.get("case")),
                         vuln_class=item.get("vuln_class"), tools_on=True)
                     sd.mark_tested(_authed_key(item))
                     _record_auth_candidates(sd, sub["host"], item, hres, gate, elog)
+                    mem_drain.drain()   # write-back: authed probes/candidates -> RunMemory
                 sd.save()
             if hasattr(capture_factory, "close_all"):
                 capture_factory.close_all()
@@ -1466,14 +1471,26 @@ def _auth_live_contexts(apex_dir, ctx_names):  # pragma: no cover - thin live wr
         apex_dir, ctx_names, probe_fn=lambda ctx: session_mod.session_probe(ctx, runner))
 
 
-def _auth_hunt_body(item, live_ctxs) -> str:
-    """The authed hunt prompt: the object-scoped lead + the identities available."""
-    return (f"AUTHENTICATED lead on {item.get('host','')}: {item.get('vuln_class','')} "
-            f"at {item.get('url','')} (param {item.get('param','')!r}, "
-            f"case {item.get('case','')}). Logged-in identities: {live_ctxs}. Use the "
-            f"replay / replay_race MCP tools (and chrome-devtools navigation) to test "
-            f"cross-account access and, where state-changing, a race. Report what you "
-            f"OBSERVED as JSON candidates; a single replay is a lead, not a confirmation.")
+def _auth_hunt_body(item, live_ctxs, *, briefing: str = "") -> str:
+    """The authed hunt prompt: the object-scoped lead + the identities available,
+    plus the retrieval-first pull directive (parity with _hunt_body) and the
+    Strategist briefing when one exists."""
+    pull_line = (
+        "# PULL before you craft a payload — ASK memory + knowledge base first.\n"
+        "- mcp__memory__recall(\"<param/host/class + identity you're testing>\") — "
+        "already probed this object cross-account? what died here?\n"
+        "- mcp__rag__rag_search(\"<tech + idor/bac + context>\") — which patterns "
+        "apply? build the check FROM the hit.\n")
+    return (
+        (briefing + "\n" if briefing else "") +
+        f"AUTHENTICATED lead on {item.get('host','')}: {item.get('vuln_class','')} "
+        f"at {item.get('url','')} (param {item.get('param','')!r}, "
+        f"case {item.get('case','')}). Logged-in identities: {live_ctxs}. Use the "
+        f"replay / replay_race MCP tools (and chrome-devtools navigation) to test "
+        f"cross-account access and, where state-changing, a race. "
+        + pull_line +
+        f"Report what you OBSERVED as JSON candidates; a single replay is a lead, "
+        f"not a confirmation.")
 
 
 def _authed_key(item) -> str:
