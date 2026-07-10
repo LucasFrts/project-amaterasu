@@ -46,6 +46,7 @@ def _result_text(res) -> str:
 
 class AgentBrowserSession:  # pragma: no cover - integration
     def __init__(self, port: int, *, tools: str = "all", call_timeout=None):
+        self.port = port  # CDP port — used for out-of-band cookie injection (Storage.setCookies)
         self._argv = B.ab_mcp_argv(port, tools=tools)
         self._timeout = call_timeout or CRAWL_TIMEOUT_S
         self._loop = None

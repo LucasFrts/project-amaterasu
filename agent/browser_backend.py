@@ -20,6 +20,7 @@ class BrowserBackend(Protocol):
     def navigate(self, url: str) -> None: ...
     def click(self, uid: str) -> None: ...
     def evaluate(self, script: str) -> str: ...
+    def set_cookies(self, cookies: dict, domain: str) -> int: ...  # inject identity into the jar
     # lifecycle
     def close(self) -> None: ...
 
@@ -66,6 +67,12 @@ class CDPBackend:
     def evaluate(self, script: str) -> str:
         return self._live.call("evaluate_script", {"function": script})
 
+    def set_cookies(self, cookies: dict, domain: str) -> int:
+        # chrome-devtools-mcp lazy-launches Chrome with no standalone CDP port here,
+        # so out-of-band Storage.setCookies isn't reachable — no-op (agent-browser is
+        # the default transport). The post-nav scope audit is unaffected.
+        return 0
+
     def close(self) -> None:
         # LiveBrowser owns its own lifecycle (context manager); nothing to close here.
         return None
@@ -101,6 +108,12 @@ class AgentBrowserBackend:
 
     def evaluate(self, script: str) -> str:
         return self._session.call("agent_browser_eval", {"script": script})
+
+    def set_cookies(self, cookies: dict, domain: str) -> int:
+        # Out-of-band CDP injection over the session's own debug port (agent-browser
+        # exposes no per-request cookie tool). Bridges the AuthContext jar so the
+        # in-page probe/sweep read logged-in.
+        return B.cdp_set_cookies(self._session.port, cookies, domain)
 
     def close(self) -> None:
         return None
