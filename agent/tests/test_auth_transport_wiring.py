@@ -9,10 +9,20 @@ def _write_ctx(tmp_path, name, sess_val):
                                 "headers": {}, "probe_url": f"https://x.test/api/{name}"})
 
 
+def _write_ctx_no_preferred_cookie(tmp_path, name, cookie_val):
+    """A context lacking the preferred `stripchat_com_sessionId` cookie, so
+    identity_cookie_value falls back to the first non-empty cookie value."""
+    session_mod.save(tmp_path, {"name": name, "origin_apex": "x.test",
+                                "cookies": {"other_cookie": cookie_val},
+                                "headers": {}, "probe_url": f"https://x.test/api/{name}"})
+
+
 class _FakeBackend:
-    def __init__(self, name): self.name = name; self.navigated = []
+    def __init__(self, name): self.name = name; self.navigated = []; self.calls = []
     def navigate(self, url): self.navigated.append(url)
-    def evaluate(self, js): return json.dumps({"status": 200, "body": self.name, "headers": {}})
+    def evaluate(self, js):
+        self.calls.append(js)
+        return json.dumps({"status": 200, "body": self.name, "headers": {}})
 
 
 def test_build_auth_send_fn_warms_and_routes(tmp_path):
@@ -27,3 +37,22 @@ def test_build_auth_send_fn_warms_and_routes(tmp_path):
     # a request carrying B's session cookie routes to backend B
     r = send("GET", "https://x.test/api/z", {"Cookie": "stripchat_com_sessionId=SESS-B"}, None)
     assert r["status"] == 200 and r["body"] == "B"
+
+
+def test_build_auth_send_fn_refuses_colliding_routing_keys(tmp_path):
+    """Two identities that fall back to the SAME routing key (no preferred
+    stripchat_com_sessionId cookie, same first non-empty cookie value) must NOT
+    silently overwrite each other in backends_by_cookie. A request carrying the
+    shared key must be refused (fail-closed), and neither backend may be
+    evaluated -- routing a request to the wrong identity would produce a real
+    response read as a bogus cross-account IDOR verdict."""
+    _write_ctx_no_preferred_cookie(tmp_path, "userA", "SHARED-KEY")
+    _write_ctx_no_preferred_cookie(tmp_path, "userB", "SHARED-KEY")
+    backends = {"userA": _FakeBackend("A"), "userB": _FakeBackend("B")}
+    factory = types.SimpleNamespace(backend=lambda c: backends[c])
+
+    send = o.build_auth_send_fn(tmp_path, ["userA", "userB"], factory, warm=True)
+    r = send("GET", "https://x.test/api/z", {"Cookie": "other_cookie=SHARED-KEY"}, None)
+    assert r["status"] == 0 and r["refused"] == "no-identity-context"
+    assert backends["userA"].calls == []
+    assert backends["userB"].calls == []

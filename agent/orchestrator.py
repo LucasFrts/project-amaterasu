@@ -1543,6 +1543,7 @@ def build_auth_send_fn(apex_dir, ctx_names, factory, *, warm=True):
     the page lands on the fetch origin), then return a cookie-routed in-page-fetch
     send_fn. Fail-open per context."""
     backends_by_cookie = {}
+    colliding_keys = set()
     for name in ctx_names or []:
         try:
             ctx = session_mod.load(apex_dir, name)
@@ -1552,8 +1553,18 @@ def build_auth_send_fn(apex_dir, ctx_names, factory, *, warm=True):
             if warm:
                 be.navigate(session_mod.probe_url(ctx))
             key = browser_transport_mod.identity_cookie_value(ctx)
-            if key:
-                backends_by_cookie[key] = be
+            if not key:
+                continue
+            if key in backends_by_cookie or key in colliding_keys:
+                # Two identities routing on the same key is ambiguous: sending a
+                # request as either would silently execute as the WRONG identity.
+                # Refuse both rather than let the later one win.
+                colliding_keys.add(key)
+                backends_by_cookie.pop(key, None)
+                print(f"build_auth_send_fn: routing-key collision on {key!r} "
+                      f"({name!r} and a prior context both key to it); both refused")
+                continue
+            backends_by_cookie[key] = be
         except Exception as exc:
             print(f"build_auth_send_fn: context {name!r} failed ({exc!r}); skipped")
     return browser_transport_mod.make_browser_send_fn(backends_by_cookie)

@@ -92,7 +92,7 @@ def make_browser_send_fn(backends_by_cookie: dict):
             data = json.loads(raw)
         except Exception:
             return _refused("browser-eval-error")
-        if not isinstance(data, dict) or data.get("status", 0) == 0 and "error" in data:
+        if not isinstance(data, dict) or (data.get("status", 0) == 0 and "error" in data):
             return _refused("browser-eval-error")
         return {"status": int(data.get("status", 0)), "headers": {},
                 "body": str(data.get("body", "") or "")}
