@@ -1051,6 +1051,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                       detail={"live_contexts": live_ctxs, "hunts": a_hunts,
                               "budget": auth_budget})
 
+    if strategist is not None:
+        strategist.distill(confirmed_count=len(apex.state.get("confirmed", [])),
+                           apex_host=apex_host)
+
     apex.rollup()
     elog.note_position(host=None)   # per-host work done — report llm_calls are global
     if "report" in phases:

@@ -11,8 +11,8 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from amaterasu.agent.config import (MODEL_HEAVY, RECALL_K,
-                                     STRATEGIST_FLOOR_SECONDS,
+from amaterasu.agent.config import (DISTILL_MIN_REFLECTIONS, MODEL_HEAVY,
+                                     RECALL_K, STRATEGIST_FLOOR_SECONDS,
                                      THEORY_MAX_SPAWN,
                                      strategist_budget)
 from amaterasu.agent.dispatch import run_agent as _default_run_agent
@@ -178,6 +178,18 @@ def reflect_body(host: str, digest: str, recall_hits: list[dict]) -> str:
     )
 
 
+def distill_body(apex_host: str, memory_hits: list[dict]) -> str:
+    lines = "\n".join(f"- {str(h.get('claim',''))[:120]}" for h in memory_hits) \
+        or "(no reflections recorded)"
+    return (
+        f"You are closing out a hunt run on {apex_host}. Below is this run's working "
+        f"memory (hypotheses, dead-ends, findings):\n{lines}\n\n"
+        "Distill ONLY what is worth remembering for the NEXT run of this same target: "
+        "durable dead-ends (with why), still-open high-value hypotheses, confirmed "
+        "weaknesses. Drop run-specific noise. Return a ```json``` array of objects "
+        '{"claim":str,"vuln_class":str,"text":str}. Keep it short and concrete.')
+
+
 class Strategist:
     """Event-driven reasoning loop (spec §3). Fires on a deterministic trigger,
     pulls state + memory, runs ONE read-only reflection, persists the theory to
@@ -200,6 +212,7 @@ class Strategist:
         self._recall = recall_fn
         self._thinking = thinking
         self.current_theory = None
+        self._reflections = 0
 
     def current_briefing(self) -> str:
         return self.current_theory.briefing() if self.current_theory else ""
@@ -244,6 +257,7 @@ class Strategist:
                 return None
             self.ledger.record(state_hash=state_hash, lead_key=lead_key)
             self.current_theory = theory
+            self._reflections += 1
             if self.memory_writer is not None:
                 try:
                     self.memory_writer.store.add([theory.to_record(host, _now_iso())])
@@ -261,3 +275,45 @@ class Strategist:
         except Exception as exc:   # spec §6 — the reasoning layer is never load-bearing
             print(f"strategist: reflect failed ({exc}) — hunt continues without a new theory")
             return None
+
+    def distill(self, *, confirmed_count: int, apex_host: str) -> int:
+        """Run-end gated distill of this run's RunMemory into durable TargetMemory
+        (spec §3.7). GATED so a low-signal run isn't worth the LLM call. NEVER
+        raises — any error means nothing is written, the run's outcome is unaffected."""
+        if self.target_store is None:
+            return 0
+        if confirmed_count < 1 and self._reflections < DISTILL_MIN_REFLECTIONS:
+            return 0
+        try:
+            hits = []
+            try:
+                hits = self.run_store.search(f"{apex_host} theory hypotheses dead ends", 20)
+            except Exception:
+                hits = []
+            res = self._run_agent(
+                "strategist", distill_body(apex_host, hits), self.in_scope,
+                provider=self.provider, model=self.model,
+                thinking=self._thinking, tools_on=False)
+            items = res.get("data") if isinstance(res, dict) else None
+            if not isinstance(items, list):
+                return 0
+            recs = []
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                recs.append(MemoryRecord(
+                    host=apex_host, vuln_class=str(it.get("vuln_class", "")),
+                    kind="target-theory", claim=str(it.get("claim", "") or "theory"),
+                    text=str(it.get("text", ""))[:800], ts=_now_iso()))
+            if recs:
+                self.target_store.add(recs)
+            if self.elog is not None:
+                try:
+                    self.elog.emit("distill", host=apex_host, phase="report",
+                                   detail={"written": len(recs)})
+                except Exception:
+                    pass
+            return len(recs)
+        except Exception as exc:   # spec §6 — distill is never load-bearing
+            print(f"strategist: distill failed ({exc}) — nothing written to TargetMemory")
+            return 0

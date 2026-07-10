@@ -298,6 +298,9 @@ def strategist_budget(live_hosts: int) -> int:
     return max(2, math.ceil((live_hosts or 0) / 3))
 
 
+DISTILL_MIN_REFLECTIONS = 2   # a run with fewer reflections + no confirmed isn't worth distilling
+
+
 def compute_hunt_budget(explicit, live_hosts: int) -> int:
     """Effective hunt budget. Explicit --max-hunts honored verbatim; unset scales
     with program size (>= one hunt per host), floored at MAX_HUNTS, capped for

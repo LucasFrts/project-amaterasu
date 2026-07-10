@@ -37,6 +37,8 @@ class _SpawnStrategist:
         return theory
     def current_briefing(self):
         return ""
+    def distill(self, *, confirmed_count, apex_host):
+        return 0
 
 
 def test_theory_spawn_lands_and_is_hunted(tmp_path):

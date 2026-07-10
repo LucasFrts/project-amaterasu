@@ -17,6 +17,8 @@ class _FakeStrategist:
         return None
     def current_briefing(self):
         return "BRIEFING (from the Strategist): focus ssrf\n"
+    def distill(self, *, confirmed_count, apex_host):
+        return 0
 
 
 def _res(out=""):
