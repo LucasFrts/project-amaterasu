@@ -122,10 +122,27 @@ def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
             "the senior specialist for help.")
 
 
-def _validate_body(cand: dict) -> str:
-    return (f"Validate this candidate against the 7-Question Gate: {cand}. "
+def _validate_body(cand: dict, impact: dict | None = None) -> str:
+    base = (f"Validate this candidate against the 7-Question Gate: {cand}. "
             "Re-test flaky signals. Return JSON "
             '{"confirmed": bool, "severity": str, "poc": str}.')
+    if not isinstance(impact, dict):
+        return base
+    ids = impact.get("identities_used") or {}
+    top = impact.get("top")
+    if top:
+        verdict_line = (f"verdict: {top.get('vuln_class')} "
+                        f"confidence={top.get('confidence')} — {top.get('why')}")
+    else:
+        verdict_line = "verdict: no unauthorized access observed (own/cross/unauth diff empty)"
+    block = (
+        "\nDETERMINISTIC REPLAY (authorization diff — ground truth, not a guess):\n"
+        f"  identities: owner={ids.get('owner')}, cross={ids.get('other')}\n"
+        f"  {verdict_line}\n"
+        f"  theory impact_bet: {impact.get('bet_claim','')}\n"
+        "Confirm ONLY if this deterministic evidence supports it; an empty/null diff "
+        "is grounds to REJECT the claim.")
+    return base + block
 
 
 def _senior_body(item: dict, req: dict, intel: list[dict], fp: dict) -> str:
