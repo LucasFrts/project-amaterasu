@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 from amaterasu.agent import analyst as analyst_mod
 from amaterasu.agent import auth_hunt as auth_hunt_mod
+from amaterasu.agent import browser_transport as browser_transport_mod
 from amaterasu.agent import consult as consult_mod
 from amaterasu.agent.consult_shadow import thoughts_to_text as _thoughts_to_text
 from amaterasu.agent import crawl as crawl_mod
@@ -1519,10 +1520,31 @@ def _egress_probe_runner(send_fn):
     return run
 
 
-def _auth_live_contexts(apex_dir, ctx_names):  # pragma: no cover - thin live wrapper
+def build_auth_send_fn(apex_dir, ctx_names, factory, *, warm=True):
+    """Warm each identity's browser context (navigate its probe_url so CF is solved and
+    the page lands on the fetch origin), then return a cookie-routed in-page-fetch
+    send_fn. Fail-open per context."""
+    backends_by_cookie = {}
+    for name in ctx_names or []:
+        try:
+            ctx = session_mod.load(apex_dir, name)
+            if not ctx:
+                continue
+            be = factory.backend(name)
+            if warm:
+                be.navigate(session_mod.probe_url(ctx))
+            key = browser_transport_mod.identity_cookie_value(ctx)
+            if key:
+                backends_by_cookie[key] = be
+        except Exception as exc:
+            print(f"build_auth_send_fn: context {name!r} failed ({exc!r}); skipped")
+    return browser_transport_mod.make_browser_send_fn(backends_by_cookie)
+
+
+def _auth_live_contexts(apex_dir, ctx_names, *, send_fn=None):  # pragma: no cover - thin live wrapper
     """Live AuthContext names via SP1 session doctor over the egress-proxied
     transport (the host has no VPN; egress is the only IP cover)."""
-    runner = _egress_probe_runner(replay_mod.build_send_fn())
+    runner = _egress_probe_runner(send_fn or replay_mod.build_send_fn())
     return auth_hunt_mod.live_auth_contexts(
         apex_dir, ctx_names, probe_fn=lambda ctx: session_mod.session_probe(ctx, runner))
 
