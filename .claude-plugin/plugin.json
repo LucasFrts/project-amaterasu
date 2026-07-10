@@ -1,6 +1,6 @@
 {
   "name": "amaterasu",
-  "description": "Impact-first bug-bounty agent — 55 curated skills, scope-safe tool runner, RAG-grounded hunt/validate/report. /amaterasu-hunt|recon|validate + MCP hands (Burp/HackerOne/rag_search).",
+  "description": "Impact-first bug-bounty agent — 60+ curated skills, scope-safe tool runner, RAG-grounded hunt/validate/report. /amaterasu-hunt|recon|validate + MCP hands (Burp/HackerOne/rag_search).",
   "author": {"name": "lucas"},
   "version": "1.0.0"
 }

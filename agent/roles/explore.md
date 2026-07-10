@@ -2,7 +2,7 @@
 name: amaterasu-explore
 description: Visual exploration of JS-heavy / SPA targets and evidence capture, using the vision browser. Use only when the layout is unknown and deterministic tools can't find the surface, or to capture a screenshot for a finding.
 tools: Bash, Read
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 ---
 
 # Explore agent (visual)

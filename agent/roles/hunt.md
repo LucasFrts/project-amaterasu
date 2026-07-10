@@ -2,7 +2,7 @@
 name: amaterasu-hunt
 description: Hunt one surface item for a confirmed, exploitable vulnerability — using the matching skill, the right tool, and the proxy. Use when a ranked surface item + intel are ready.
 tools: Bash, Read, Write, Grep, Glob
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 ---
 
 # Hunt agent

@@ -2,7 +2,7 @@
 name: amaterasu-triage-batch
 description: Fast first-pass analyst — fingerprint + signals in, suspected vuln classes out, for MULTIPLE hosts in one pass. No live probing. Does not confirm.
 tools: Bash, Read
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 ---
 
 # Triage analyst (batch mode)

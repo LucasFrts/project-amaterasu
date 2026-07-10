@@ -43,10 +43,10 @@ Built in layers (`B → B2 → C → A1 → A2 → A3 → A4`):
 | **B2** | `knowledge-base/watchstack-cve/`  | 713 CRITICAL/HIGH 2024–2026 CVEs with PoC links |
 | **C**  | `rag/` | local `bge-small` embeddings + ChromaDB + impact-first `rag_search` (MCP) |
 | **A1** | `arsenal/manifest.yaml` | audit of 232 workspace assets → 61 curated capability clusters |
-| **A2** | `arsenal/skills/`, `skills/` | 60+ materialized hunt skills, indexed into C |
-| **A3** | `arsenal/runner.py` | scope-safe runner over 34 tools (Kali docker, fail-closed + confirm gates, egress-aware) |
-| **A4a**| `agent/` | orchestrator spine over a two-level file blackboard |
-| **A4b**| `agent/mcp/` | MCP hands — Burp proxy + HackerOne intel + `rag_search` |
+| **A2** | `arsenal/skills/`, `skills/` | 66 materialized hunt skills, indexed into C |
+| **A3** | `arsenal/runner.py` | scope-safe runner over 35 tools (Kali docker, fail-closed + confirm gates, egress-aware) |
+| **A4a**| `agent/` | orchestrator spine over a two-level file blackboard + a reasoning layer (Strategist, two-tier memory, impact validation, stateful replay, deep crawl, copilot) |
+| **A4b**| `agent/mcp/` | MCP hands — Burp proxy + HackerOne intel + `rag_search` + `memory` + `replay` |
 | **A4c**| `plugin/`, `.claude-plugin/` | installable Claude Code plugin + browser-use |
 
 **Design philosophy:** deterministic code wherever possible (scope, recon, rank,
@@ -61,9 +61,11 @@ external dependency (provider, blackboard, scope) is injectable, which is why
 ## The hunt pipeline
 
 ```
-scope ─▶ recon ─▶ fingerprint ─▶ triage ─▶ cve_analyst ─▶ hunt ─▶ validate ─▶ report
- code    code     deterministic   LLM+code    LLM         LLM     LLM+code     LLM
- gate                                                              (7-Q gate)
+scope ─▶ recon ─▶ fingerprint ─▶ triage ─▶ cve_analyst ─▶ hunt ─▶ auth_hunt ─▶ validate ─▶ report
+ code    code     deterministic   LLM+code    LLM         LLM     LLM+code    LLM+code     LLM
+ gate                                                                         (7-Q gate)
+        └────────── reasoning overlay: Strategist + memory recall brief the hunter;
+                    impact validation injects authz-replay EVIDENCE into the 7-Q gate ──────────┘
 ```
 
 - **fingerprint** (deterministic): per-host httpx-fp + nuclei + katana + linkfinder +
@@ -73,8 +75,12 @@ scope ─▶ recon ─▶ fingerprint ─▶ triage ─▶ cve_analyst ─▶ hu
   vuln classes with evidence. Does **not** confirm.
 - **hunt**: top-N suspected classes per host, each a specialized hunt agent
   (persona + matching skill + tool + MCP) seeded with the triage signal.
+- **auth_hunt**: an authenticated pass over stateful surface — captures a session
+  instance and drives own/cross/unauth authz replay (see the reasoning layer below).
 - **validate**: every candidate runs the **7-Question Gate**; flaky signals are
-  re-tested to kill false positives.
+  re-tested to kill false positives. Impact validation (`agent/impact_validation.py`)
+  runs deterministic authz replay and injects the verdict as **EVIDENCE** into the
+  gate — the gate still owns the promote decision.
 
 The phase machine is **resumable** — state lives in
 `targets/<apex>/<subdomain>/state.json` (atomic, auditable). Re-running continues
@@ -106,6 +112,26 @@ Bounded so it never undoes the savings: proportional budget
 (`max(1, ceil(hosts/5))` consults/run), 1 consult per lead, an evidence bar, and a
 situation cache. An impact-class candidate the validator rejects earns one forced
 consult before it is discarded.
+
+### Reasoning layer
+
+A deterministic-where-possible reasoning overlay sits on top of the pipeline (all
+merged to `main`, zero new auto-LLM phases):
+
+- **Strategist** (`agent/strategist.py`, `agent/strategist_effects.py`,
+  `agent/pivots.py`) — turns weak signals into ranked next moves and pivots that
+  brief the hunter before it spends a hunt.
+- **Two-tier memory** (`agent/mcp/memory_mcp_server.py`, `MemoryWriter` + recall) —
+  a retrieval-first hunter recalls prior findings/dead-ends so it doesn't relitigate
+  solved surface.
+- **Impact validation** (`agent/impact_validation.py`) — deterministic own/cross/unauth
+  authz replay, injected as EVIDENCE into the 7-Q gate.
+- **Stateful replay harness** (`agent/replay.py`, `agent/mcp/replay_mcp_server.py`) —
+  capture a live request/session instance and replay it for authz + race probing.
+- **Deep crawl** (`agent/crawl.py`) — authenticated endpoint harvest that feeds the
+  hunt worklist.
+- **Copilot** (`agent/copilot.py`, `agent/copilot_control.py`) — a shared-drive
+  interactive control channel over a live run.
 
 ---
 
@@ -168,7 +194,7 @@ hunt skills auto-load by topic and:
 
 ```
 /amaterasu-hunt <apex> <scope-dir>      # full autonomous hunt
-/amaterasu-recon <apex> <scope-dir>     # cheap surface map (recon + rank + RAG analyst)
+/amaterasu-recon <apex> <scope-dir>     # cheap surface map (recon + fingerprint + triage)
 /amaterasu-validate <apex>              # re-validate candidates + write the report
 ```
 
@@ -226,7 +252,7 @@ amaterasu/
 ├── rag/              # C — embeddings + ChromaDB + query + MCP server
 ├── arsenal/          # A1 manifest, A2 skills, A3 runner + tool cards + docker + egress
 ├── agent/            # A4 orchestrator, blackboard, provider, scope gate, roles, MCP
-├── skills/           # 60+ hunt skills (symlinked from arsenal/skills)
+├── skills/           # 66 hunt skills (symlinked from arsenal/skills)
 ├── plugin/           # A4c plugin assembler
 ├── dashboard/        # local hunt-telemetry viewer (FastAPI + frontend)
 ├── dependencies/     # runtime tool scripts + vendored corpora + MCP servers
@@ -242,8 +268,8 @@ Specs and plans for every layer live under `docs/`.
 ## Status
 
 Complete across all layers (`B → B2 → C → A1 → A2 → A3 → A4 a/b/c`) plus the egress
-mesh and dashboard. 570+ tests across the agent, arsenal, RAG, plugin, dashboard,
-and tools layers. Local-only (no external distribution).
+mesh, reasoning overlay, and dashboard. ~1160 tests across the agent, arsenal, RAG,
+plugin, dashboard, and tools layers. Local-only (no external distribution).
 
 > Third-party corpora (writeups, CVE intel) are stored for local research /
 > RAG grounding only — not redistribution. Attribution is preserved in every

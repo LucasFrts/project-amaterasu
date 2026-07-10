@@ -2,7 +2,7 @@
 name: amaterasu-triage
 description: Fast first-pass analyst — fingerprint + signals in, suspected vuln classes out. Generic recon of one host to decide where specialized hunters go. Does not confirm.
 tools: Bash, Read
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 ---
 
 # Triage analyst

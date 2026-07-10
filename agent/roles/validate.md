@@ -2,7 +2,7 @@
 name: amaterasu-validate
 description: Validate one candidate against the 7-Question Gate, re-testing flaky signals to kill false positives. Use after hunt produces a candidate.
 tools: Bash, Read, Write
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 ---
 
 # Validate agent

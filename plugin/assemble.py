@@ -64,10 +64,10 @@ _COMMANDS = [
      "Report the confirmed findings and the path to the generated `report.md` in\n"
      "every case, regardless of which of the above applies."),
     ("amaterasu-recon",
-     "Map a target's attack surface (recon + rank + RAG analyst) — cheap, no LLM hunt.",
+     "Map a target's attack surface (recon + fingerprint + triage) — cheap, no LLM hunt.",
      "Map the surface only. Via Bash, run:\n\n"
      "    python3 -m amaterasu.agent.orchestrator <apex> --scope <program-dir> "
-     "--phases recon,rank,analyst\n\n"
+     "--phases recon,fingerprint,triage\n\n"
      "Summarize the discovered subdomains, ranked surface, and intel."),
     ("amaterasu-validate",
      "Re-validate existing candidates + write the report.",

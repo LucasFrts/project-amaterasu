@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "amaterasu",
-  "description": "Impact-first bug-bounty agent — 55 curated skills, scope-safe tool runner, RAG-grounded hunt/validate/report.",
+  "description": "Impact-first bug-bounty agent — 60+ curated skills, scope-safe tool runner, RAG-grounded hunt/validate/report.",
   "owner": {"name": "lucas"},
   "plugins": [
     {

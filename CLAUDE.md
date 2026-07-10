@@ -81,19 +81,24 @@ Built in layers (`B → B2 → C → A1 → A2 → A3 → A4`):
 | **B2** | `knowledge-base/watchstack-cve/`  | 713 CRITICAL/HIGH 2024–2026 CVEs w/ PoC links |
 | **C**  | `rag/` | local `bge-small` embeddings + ChromaDB + impact-first `rag_search` (MCP) |
 | **A1** | `arsenal/manifest.yaml` | audit of 232 assets → 61 capability clusters |
-| **A2** | `arsenal/skills/`, `skills/` | 55 materialized hunt skills, indexed into C |
+| **A2** | `arsenal/skills/`, `skills/` | 66 materialized hunt skills, indexed into C |
 | **A3** | `arsenal/runner.py` | scope-safe runner over 35 tools (Kali docker, fail-closed + confirm gates) |
-| **A4a**| `agent/` | orchestrator spine over a two-level file blackboard |
-| **A4b**| `agent/mcp/` | MCP hands — Burp proxy + HackerOne intel + `rag_search` |
+| **A4a**| `agent/` | orchestrator spine over a two-level file blackboard + reasoning overlay (Strategist, two-tier memory, impact validation, stateful replay, deep crawl, copilot) |
+| **A4b**| `agent/mcp/` | MCP hands — Burp proxy + HackerOne intel + `rag_search` + `memory` + `replay` |
 | **A4c**| `plugin/`, `.claude-plugin/` | installable Claude Code plugin + browser-use |
 
 ### The hunt pipeline (the heart of `agent/`)
 
 ```
-scope ─▶ recon ─▶ fingerprint ─▶ rank ─▶ triage ─▶ hunt ─▶ validate ─▶ report
- code    code     deterministic  code   LLM+code   LLM      LLM+code    LLM
- gate                                                        (7-Q gate)
+scope ─▶ recon ─▶ fingerprint ─▶ rank ─▶ triage ─▶ cve_analyst ─▶ hunt ─▶ auth_hunt ─▶ validate ─▶ report
+ code    code     deterministic  code   LLM+code   LLM           LLM      LLM+code    LLM+code    LLM
+ gate                                                                                 (7-Q gate)
+        └── reasoning overlay: Strategist + two-tier memory recall brief the hunter;
+            impact validation injects authz-replay EVIDENCE into the 7-Q gate ──────────────┘
 ```
+Canonical phase tokens (`config.py:PHASES`): `recon, fingerprint, triage, cve_analyst,
+hunt, auth_hunt, validate, report`. (`rank` is an internal deterministic step, not a
+`--phases` token.)
 
 - `orchestrator.py` — the phase machine + CLI. **All external deps are
   injectable** (provider, blackboard, scope) — this is why `--mock` works and
@@ -109,6 +114,21 @@ scope ─▶ recon ─▶ fingerprint ─▶ rank ─▶ triage ─▶ hunt ─�
   a fast analyst; produces ranked `suspected` classes. Does NOT confirm.
 - `consult.py` — the senior-consult layer (`MODEL_HEAVY` tier). Read-only specialist that
   **advises only** (never sends attack traffic, never confirms). Budget-bounded.
+- **Reasoning overlay** (all merged, zero new auto-LLM phases):
+  - `strategist.py` / `strategist_effects.py` / `pivots.py` — turn weak signals into
+    ranked next moves + pivots that brief the hunter before it spends a hunt.
+  - `mcp/memory_mcp_server.py` + `MemoryWriter`/recall — two-tier memory; the
+    retrieval-first hunter recalls prior findings/dead-ends so solved surface isn't
+    relitigated.
+  - `impact_validation.py` — deterministic own/cross/unauth authz replay, injected as
+    EVIDENCE into the 7-Q gate (the gate still owns promote).
+  - `replay.py` + `mcp/replay_mcp_server.py` — stateful capture/replay harness (authz +
+    race); `auth_hunt.py` — the authenticated hunt phase that drives it.
+  - `crawl.py` — deep authenticated endpoint harvest into the worklist.
+  - `copilot.py` / `copilot_control.py` — shared-drive interactive control over a run.
+  - Support: `browser.py`/`browser_backend.py`/`agent_browser.py`, `sector.py`,
+    `telemetry.py`, `cost_report.py`, `egress_guard.py`, `session.py`, `credentials.py`,
+    `preflight.py`, `vpn_check.py`, `verdict.py`, `diff.py`, `cve_match.py`.
 - `provider.py` — `LLMProvider` Protocol. `ClaudeCodeProvider` shells out to the
   `claude` CLI; `FakeProvider` records calls for tests.
 - `config.py` — per-phase model map. State lives in
@@ -132,7 +152,8 @@ The hunt agent consults a senior tier (`MODEL_HEAVY` = DS_PRO + max thinking und
 so it never undoes the savings: proportional budget `max(1, ceil(hosts/5))`
 consults/run (`consult_budget`), 1 consult per lead, an evidence bar, a situation
 cache. An impact-class candidate the validator rejects earns one forced consult
-before discard.
+before discard. The Strategist reasoning loop and two-tier memory recall now brief
+the hunter *before* the consult path, so many leads resolve without a senior call.
 
 ## Design Philosophy (respect this when editing)
 
@@ -156,9 +177,11 @@ Aggressive/exploit tools (sqlmap, metasploit) additionally require explicit
 
 - `agent/`, `rag/`, `arsenal/`, `plugin/` — the four code packages, each with its
   own `tests/` and `config.py`.
-- `skills/` — 55 hunt skills (one dir each, `SKILL.md`). `plugin/assemble.py`
+- `skills/` — 66 hunt skills (one dir each, `SKILL.md`). `plugin/assemble.py`
   symlinks/copies these + `agents/` (roles) + `commands/` into the installable
-  plugin layout.
+  plugin layout. `agent/roles/` is the **source** (11 roles); the committed `agents/`
+  is a regenerated copy — edit the role, then re-run `assemble`, don't hand-edit
+  `agents/`. Command bodies also live in `assemble.py` (`_COMMANDS`), not `commands/`.
 - `dependencies/` — runtime tool scripts (tracked) + `audit-sources/` (vendored
   third-party corpora, gitignored/regenerable) + `mcp/` servers.
 - `tools/{bbd_scraper,watchstack_scraper}/` — the scrapers that regenerate the B/B2
@@ -167,7 +190,7 @@ Aggressive/exploit tools (sqlmap, metasploit) additionally require explicit
 - `knowledge-base/`, `rag/index`, `arsenal/manifest` — bulky generated corpora;
   gitignored and rebuildable, not edited by hand.
 - `agent/mcp/amaterasu-mcp.json` — MCP server registry: `rag`, `hackerone`,
-  `burp` (needs `BURP_MCP_JAR`), `caido`.
+  `burp` (needs `BURP_MCP_JAR`), `caido`, `memory`, `replay`.
 - `dashboard/` — serves the derived graph (`/graph`, built by `agent/graph.py` from
   `events.jsonl`) and accepts steering directives (`directives.jsonl`, drained at the
   hunt boundary, scope-gated). `agent/cost_report.py` summarizes a run's cost/tool/loop
