@@ -61,22 +61,26 @@ def impact_check(cand: dict, *, theory, identities, scope_gate, send_fn) -> dict
         return None
 
 
-def _run(cand, instance, owner, other, theory, scope_gate, send_fn) -> dict:
+def _run(cand, instance, owner, other, theory, scope_gate, send_fn) -> dict | None:
     matrix = replay_mod.replay_matrix(
         instance, owner_identity=owner, other_identity=other,
         scope_gate=scope_gate, send_fn=send_fn, confirm=False)
     own = matrix.get("own")
+    if not isinstance(own, dict) or own.get("refused") or "body" not in own:
+        # No authorized baseline was ever established (non-idempotent method
+        # refused, out-of-scope owner URL, or egress down) -> we could NOT test,
+        # not "tested and found nothing". Fall back to pure-LLM validate rather
+        # than injecting a misleading empty-diff reject signal.
+        return None
     refused = None
     for slot in ("own", "cross", "unauth"):
         rec = matrix.get(slot)
         if isinstance(rec, dict) and rec.get("refused"):
             refused = str(rec.get("refused"))
             break
-    verdicts = []
-    if isinstance(own, dict) and not own.get("refused") and "body" in own:
-        verdicts = diff_mod.classify(
-            instance=instance, baseline_body=str(own.get("body", "")),
-            cross=matrix.get("cross"), unauth=matrix.get("unauth"))
+    verdicts = diff_mod.classify(
+        instance=instance, baseline_body=str(own.get("body", "")),
+        cross=matrix.get("cross"), unauth=matrix.get("unauth"))
     bet_claim = ""
     if theory is not None:
         try:

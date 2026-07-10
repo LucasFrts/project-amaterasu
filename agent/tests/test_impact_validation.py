@@ -142,13 +142,13 @@ def test_run_empty_verdicts_when_no_leak():
 
 
 def test_run_no_destructive_traffic_on_non_idempotent():
-    # POST candidate -> replay refuses (confirm=False) -> send_fn never called
+    # POST candidate -> replay refuses own (confirm=False) -> no owner baseline
+    # established -> None (pure-LLM fallback), NOT a misleading "no access" verdict.
+    # send_fn must never be called (zero mutating traffic sent).
     send = _body_send_fn({})
     r = iv.impact_check(
         {"vuln_class": "idor", "url": "https://h.t/api/acct/1", "method": "POST"},
         theory=None, identities=[_idty("alice", "own"), _idty("bob", "oth")],
         scope_gate=_Gate(), send_fn=send)
-    assert r["ran"] is True
-    assert r["verdicts"] == []          # no owner baseline body -> nothing to classify
+    assert r is None                    # no owner baseline -> couldn't test -> None
     assert send.calls == []             # PROOF: zero mutating traffic sent
-    assert r["refused"] is not None
