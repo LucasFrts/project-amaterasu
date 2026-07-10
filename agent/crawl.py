@@ -901,58 +901,55 @@ def crawl_live(host, *, apex, apex_dir, in_patterns, in_scope_fn, session=None,
 
 
 def live_capture_factory(apex, apex_dir, in_patterns, in_scope_fn,
-                         driver="agent-browser"):  # pragma: no cover - integration
+                         driver="agent-browser", _spawn=None):  # pragma: no cover - integration on default path
     """driver_factory(context) -> a live crawl driver bound to that context's OWN
-    persistent Chrome profile, so each AuthContext crawls as its own logged-in user
-    (neither backend has a per-request cookie tool; auth rides the profile).
-    For capture_contexts (SP3 §4.2). Call factory.close_all() when the sweep is done.
-    Precondition: the operator warmed each context's profile via assisted capture.
-
-    `driver="chrome-devtools"` keeps the original per-context LiveBrowser path as a
-    fallback; the default "agent-browser" spawns a per-context hardened Chrome
-    (chrome_launch_argv) and attaches a per-context AgentBrowserSession over --cdp."""
+    persistent Chrome profile (auth rides the profile). Memoized per context so the
+    probe, capture, and sweep share ONE browser per identity. factory.backend(context)
+    exposes that context's BrowserBackend for the in-page-fetch transport. Call
+    factory.close_all() when done. `_spawn(context)->(driver_fn, backend)` is the
+    injected seam (default = real chrome/agent-browser spawn)."""
     from amaterasu.agent import browser as B
-    browsers = []
-    ab_sessions = []
-    chrome_procs = []
+    from amaterasu.agent.browser_backend import AgentBrowserBackend, CDPBackend
+    browsers, ab_sessions, chrome_procs = [], [], []
+    cache: dict = {}   # context -> (driver_fn, backend)
 
-    def factory(context):
+    def _real_spawn(context):
         if driver == "chrome-devtools":
             argv = B.launch_argv(apex, apex_dir, in_patterns, headless=True, context=context)
-            live = LiveBrowser(argv)
-            live.__enter__()
-            browsers.append(live)
-            return live_driver(live, in_scope_fn)
-
+            live = LiveBrowser(argv); live.__enter__(); browsers.append(live)
+            return live_driver(live, in_scope_fn), CDPBackend(live)
         from amaterasu.agent.agent_browser import AgentBrowserSession
         port = _pick_debug_port()
-        proc = _spawn_our_chrome(apex, apex_dir, in_patterns, port=port, headless=True,
-                                 context=context)
+        proc = _spawn_our_chrome(apex, apex_dir, in_patterns, port=port, headless=True, context=context)
         chrome_procs.append(proc)
-        ab_session = AgentBrowserSession(port)
-        ab_session.__enter__()
-        ab_sessions.append(ab_session)
-        return ab_live_driver(ab_session, in_scope_fn)
+        ab = AgentBrowserSession(port); ab.__enter__(); ab_sessions.append(ab)
+        return ab_live_driver(ab, in_scope_fn), AgentBrowserBackend(ab)
+
+    spawn = _spawn or _real_spawn
+
+    def _ensure(context):
+        if context not in cache:
+            cache[context] = spawn(context)
+        return cache[context]
+
+    def factory(context):
+        return _ensure(context)[0]
+
+    def backend(context):
+        return _ensure(context)[1]
 
     def close_all():
         for b in browsers:
-            try:
-                b.__exit__(None, None, None)
-            except Exception:
-                pass
+            try: b.__exit__(None, None, None)
+            except Exception: pass
         for s in ab_sessions:
-            try:
-                s.__exit__(None, None, None)
-            except Exception:
-                pass
+            try: s.__exit__(None, None, None)
+            except Exception: pass
         for p in chrome_procs:
-            try:
-                p.terminate()
-                p.wait(timeout=10)
+            try: p.terminate(); p.wait(timeout=10)
             except Exception:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
+                try: p.kill()
+                except Exception: pass
+    factory.backend = backend
     factory.close_all = close_all
     return factory
