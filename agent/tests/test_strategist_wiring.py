@@ -11,6 +11,7 @@ class _FakeStrategist:
     """Records reflect() calls; hands the hunter a fixed briefing."""
     def __init__(self):
         self.calls = []
+        self.current_theory = None
     def reflect(self, host, sd_state, *, trigger, lead_key, app_fingerprint=""):
         self.calls.append((host, trigger, lead_key))
         return None

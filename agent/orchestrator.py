@@ -642,6 +642,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]))
     hunts = 0
     unhunted = 0   # ranked leads left unhunted when the global budget ran out (W4)
+    from amaterasu.agent.strategist_effects import (PendingLeads,
+                                                    apply_theory_effects, reorder_hosts)
+    pending = PendingLeads()
     analyst_cache: dict[tuple, list] = {}
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
                                        cache_path=apex.dir / "consult-cache.json")
@@ -655,10 +658,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             memory_writer=memory_writer, model=heavy,
             ledger=StrategistLedger(len(apex.state["subdomains"])),
             elog=elog, thinking=think("consult"))
-    for sub in sorted(apex.state["subdomains"],
-                      key=lambda s: _host_signal_score(
-                          apex.subdomain(s["host"]).state.get("fingerprint") or {}),
-                      reverse=True):
+    def _host_score(h):
+        return _host_signal_score(apex.subdomain(h).state.get("fingerprint") or {})
+    remaining = sorted(apex.state["subdomains"], key=lambda s: _host_score(s["host"]),
+                       reverse=True)
+    _hi = 0
+    while _hi < len(remaining):
+        sub = remaining[_hi]
+        _hi += 1
         if sub.get("variant_of"):
             continue   # language variant — the canonical app is hunted instead
         sd = apex.subdomain(sub["host"])
@@ -719,14 +726,21 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         worklist = pivots_mod.Worklist(
             seed_leads, is_tested=sd.is_tested, in_scope=gate.allows)
 
+        for _pl in pending.drain(sub["host"]):
+            worklist.push(_pl)   # scope-gated by push
+
         no_progress = 0   # consecutive no-progress hunt counter (reset per host)
 
-        def _reflect(trigger, lead_key, _sd=sd, _host=sub["host"]):
+        def _reflect(trigger, lead_key, _sd=sd, _host=sub["host"], _wl=worklist):
             if strategist is None or not trigger:
                 return
-            strategist.reflect(_host, _sd.state, trigger=trigger, lead_key=lead_key,
-                               app_fingerprint=str((_sd.state.get("fingerprint") or {})
-                                                   .get("app_fingerprint", "")))
+            theory = strategist.reflect(
+                _host, _sd.state, trigger=trigger, lead_key=lead_key,
+                app_fingerprint=str((_sd.state.get("fingerprint") or {})
+                                    .get("app_fingerprint", "")))
+            if theory is not None:
+                apply_theory_effects(theory, worklist=_wl, pending=pending,
+                                     current_host=_host)
 
         while hunts < max_hunts:
             lead = worklist.pop()
@@ -968,6 +982,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                   "phase": "hunt", "host": sub["host"]})
                 break
         sd.save()
+        if strategist is not None and strategist.current_theory is not None:
+            remaining[_hi:] = reorder_hosts(
+                remaining[_hi:], strategist.current_theory,
+                score_fn=_host_score,
+                subdomain_state_fn=lambda h: apex.subdomain(h).state)
 
     # auth_hunt (SP3 §4.8): authenticated, multi-account testing. Precondition-gated —
     # a logged no-op when no live AuthContext exists (never silently missing). Its own
