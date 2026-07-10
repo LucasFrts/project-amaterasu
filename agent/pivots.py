@@ -75,6 +75,27 @@ class Worklist:
     def __len__(self) -> int:
         return len(self._heap)
 
+    def reprioritize(self, *, boost_class: str = "", drop_classes=None,
+                     boost_bonus: float = 1.0) -> int:
+        """Re-order the queue from a Strategist theory: kill deprioritized-class
+        leads (their keys stay in _queued so they never re-enqueue) and pull the
+        focus class to the front. Deterministic; does not change scope/tested."""
+        drop = {c.strip().lower() for c in (drop_classes or set())}
+        boost = (boost_class or "").strip().lower()
+        killed = 0
+        kept: list[Lead] = []
+        for lead in self._heap:
+            vc = (lead.vuln_class or "").strip().lower()
+            if vc in drop:
+                killed += 1
+                continue                       # dropped; key remains in _queued
+            if boost and vc == boost:
+                lead.priority -= boost_bonus   # smaller => pops earlier (min-heap)
+            kept.append(lead)
+        heapq.heapify(kept)
+        self._heap = kept
+        return killed
+
 
 # High-signal response markers → derived vuln class on the SAME input.
 _STACK_RE = _re.compile(r"SQLSTATE|java\.sql\.|ORA-\d{5}|SQLException", _re.I)
