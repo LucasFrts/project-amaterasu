@@ -23,6 +23,7 @@ from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import replay as replay_mod
 from amaterasu.agent import session as session_mod
+from amaterasu.agent import impact_validation
 from amaterasu.agent import triage as triage_mod
 from amaterasu.agent import evidence as evidence_mod
 from amaterasu.agent import pivots as pivots_mod
@@ -143,6 +144,44 @@ def _validate_body(cand: dict, impact: dict | None = None) -> str:
         "Confirm ONLY if this deterministic evidence supports it; an empty/null diff "
         "is grounds to REJECT the claim.")
     return base + block
+
+
+def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
+                        think, elog, sd, strategist, identities, replay_send_fn) -> bool:
+    """Run the deterministic impact check (authz-class only), inject its verdict as
+    evidence into the 7-Q gate, and promote on a confirmed + in-scope result. Returns
+    True when the candidate was promoted. The 7-Q gate still owns the final decision;
+    impact_check is deterministic evidence only, and None → pure-LLM validate."""
+    theory = getattr(strategist, "current_theory", None) if strategist else None
+    impact = None
+    if replay_send_fn is not None and identities:
+        impact = impact_validation.impact_check(
+            cand, theory=theory, identities=identities,
+            scope_gate=gate, send_fn=replay_send_fn)
+        if impact is not None:
+            elog.emit("impact_check", host=sub["host"], phase="validate", parent=parent,
+                      detail={"vuln_class": cand.get("vuln_class"),
+                              "verdict": (impact.get("top") or {}).get("vuln_class"),
+                              "confidence": (impact.get("top") or {}).get("confidence"),
+                              "identities": impact.get("identities_used"),
+                              "refused": impact.get("refused")})
+    vres = run_agent("validate", _validate_body(cand, impact=impact), in_scope,
+                     provider=provider, model=pick("validate"), thinking=think("validate"))
+    vdata = vres["data"] if isinstance(vres["data"], dict) else {}
+    vdecision = elog.emit("decision", host=sub["host"], phase="validate", parent=parent,
+                          detail={"action": "validate",
+                                  "confirmed": vdata.get("confirmed", False)})
+    touched_out = scope_audit(str(cand.get("poc", "")) + " " + str(vdata.get("poc", "")), gate)
+    if vdata.get("confirmed") and not touched_out:
+        sd.confirm({"vuln_class": cand.get("vuln_class"),
+                    "severity": vdata.get("severity", "unknown"),
+                    "poc": vdata.get("poc") or cand.get("poc"),
+                    "evidence": ""})
+        elog.emit("finding", host=sub["host"], phase="validate", parent=vdecision,
+                  detail={"vuln_class": cand.get("vuln_class"), "confirmed": True,
+                          "severity": vdata.get("severity", "unknown")})
+        return True
+    return False
 
 
 def _senior_body(item: dict, req: dict, intel: list[dict], fp: dict) -> str:
@@ -747,6 +786,16 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         for _pl in pending.drain(sub["host"]):
             worklist.push(_pl)   # scope-gated by push
 
+        # Slice 4: identities + egress replay transport for deterministic impact validation.
+        _iv_names = session_mod.list_sessions(apex.dir)
+        _iv_ids = []
+        for _n in _iv_names:
+            _c = session_mod.load(apex.dir, _n)
+            if isinstance(_c, dict):
+                _c.setdefault("name", _n)
+                _iv_ids.append(_c)
+        _iv_send_fn = replay_mod.build_send_fn() if _iv_ids else None
+
         no_progress = 0   # consecutive no-progress hunt counter (reset per host)
 
         def _reflect(trigger, lead_key, _sd=sd, _host=sub["host"], _wl=worklist):
@@ -886,22 +935,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 if "validate" not in phases:
                     continue
                 _set_phase("validate")
-                vres = run_agent("validate", _validate_body(cand), in_scope,
-                                 provider=provider, model=pick("validate"),
-                                 thinking=think("validate"))
-                vdata = vres["data"] if isinstance(vres["data"], dict) else {}
-                vdecision = elog.emit("decision", host=sub["host"], phase="validate", parent=rid,
-                          detail={"action": "validate", "confirmed": vdata.get("confirmed", False)})
-                touched_out = scope_audit(cand.get("poc", "") + " " + str(vdata.get("poc", "")), gate)
-                if vdata.get("confirmed") and not touched_out:
-                    sd.confirm({"vuln_class": cand.get("vuln_class"),
-                                "severity": vdata.get("severity", "unknown"),
-                                "poc": vdata.get("poc") or cand.get("poc"),
-                                "evidence": ""})
-                    elog.emit("finding", host=sub["host"], phase="validate", parent=vdecision,
-                              detail={"vuln_class": cand.get("vuln_class"), "confirmed": True,
-                                      "severity": vdata.get("severity", "unknown")})
-                elif _is_impact(cand.get("vuln_class")):
+                promoted = _validate_candidate(
+                    cand, sub=sub, parent=rid, in_scope=in_scope, gate=gate,
+                    provider=provider, pick=pick, think=think, elog=elog, sd=sd,
+                    strategist=strategist, identities=_iv_ids, replay_send_fn=_iv_send_fn)
+                if not promoted and _is_impact(cand.get("vuln_class")):
                     # Safety net: an impact-class candidate the validator rejected earns
                     # one forced senior consult before we discard it.
                     synth = {"reason": "strong_candidate", "host": sub["host"],
@@ -945,23 +983,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                     continue
                                 rc["evidence_source"] = g["evidence_source"]
                                 sd.add_candidate(rc)
-                                vr = run_agent("validate", _validate_body(rc), in_scope,
-                                               provider=provider, model=pick("validate"),
-                                               thinking=think("validate"))
-                                vd = vr["data"] if isinstance(vr["data"], dict) else {}
-                                elog.emit("decision", host=sub["host"], phase="validate",
-                                          detail={"action": "validate",
-                                                  "confirmed": vd.get("confirmed", False)})
-                                if vd.get("confirmed") and not scope_audit(
-                                        str(rc.get("poc", "")) + " " + str(vd.get("poc", "")), gate):
-                                    sd.confirm({"vuln_class": rc.get("vuln_class"),
-                                                "severity": vd.get("severity", "unknown"),
-                                                "poc": vd.get("poc") or rc.get("poc"),
-                                                "evidence": ""})
-                                    elog.emit("finding", host=sub["host"], phase="validate",
-                                              detail={"vuln_class": rc.get("vuln_class"),
-                                                      "confirmed": True,
-                                                      "severity": vd.get("severity", "unknown")})
+                                _validate_candidate(
+                                    rc, sub=sub, parent=None, in_scope=in_scope, gate=gate,
+                                    provider=provider, pick=pick, think=think, elog=elog,
+                                    sd=sd, strategist=strategist, identities=_iv_ids,
+                                    replay_send_fn=_iv_send_fn)
             # Enqueue pivots from the hunt reply and from probe response signals.
             new_leads = pivots_mod.merge(
                 pivots_mod.from_agent(data if isinstance(data, dict) else {}, lead),
