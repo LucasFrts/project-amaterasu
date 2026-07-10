@@ -50,6 +50,49 @@ def test_auth_hunt_seeds_authed_surface_and_dispatches(tmp_path, monkeypatch):
                for it in sd.state.get("surface", []))
 
 
+def test_auth_hunt_browser_transport_wires_send_fn(tmp_path, monkeypatch):
+    """Regression: the DEFAULT transport is 'browser'. When live AuthContext
+    names exist, the browser branch must build a send_fn via build_auth_send_fn
+    and thread that EXACT send_fn into _auth_live_contexts(..., send_fn=...).
+    A future refactor (swapped arg order, dropped send_fn=, reversed branch)
+    should break this test."""
+    base, host = _bootstrap_apex(tmp_path)
+    monkeypatch.setattr(AH.session_mod, "list_sessions", lambda apex_dir: ["userA", "userB"])
+
+    sentinel_send_fn = object()
+    build_calls = []
+    live_calls = []
+
+    def fake_build_auth_send_fn(apex_dir, ctx_names, factory):
+        build_calls.append((apex_dir, ctx_names, factory))
+        return sentinel_send_fn
+
+    def fake_auth_live_contexts(apex_dir, ctx_names, *, send_fn=None):
+        live_calls.append((apex_dir, ctx_names, send_fn))
+        return []  # no-op past this point; we only assert the wiring
+
+    monkeypatch.setattr(O, "build_auth_send_fn", fake_build_auth_send_fn)
+    monkeypatch.setattr(O, "_auth_live_contexts", fake_auth_live_contexts)
+
+    prov = FakeProvider()
+    O.run(host, in_scope=[host], base=base, provider=prov,
+          runner_fn=lambda *a, **k: {"exit_code": 0, "raw": ""},
+          query_fn=lambda *a, **k: [], phases=["auth_hunt"])
+    # auth_transport defaults to "browser" (not passed above)
+
+    assert len(build_calls) == 1, "build_auth_send_fn was not called on the browser branch"
+    apex_dir, ctx_names, factory = build_calls[0]
+    assert ctx_names == ["userA", "userB"]
+    assert factory is not None
+
+    assert len(live_calls) == 1, "_auth_live_contexts was not called on the browser branch"
+    _, live_ctx_names, threaded_send_fn = live_calls[0]
+    assert live_ctx_names == ["userA", "userB"]
+    assert threaded_send_fn is sentinel_send_fn, (
+        "the send_fn returned by build_auth_send_fn must be threaded into "
+        "_auth_live_contexts via send_fn=")
+
+
 def test_unauth_hunt_skips_authed_surface_on_resume(tmp_path, monkeypatch):
     """Regression: a resumed run must not re-hunt auth_hunt-persisted surface items
     with the unauth persona. Simulates state.json left over from a prior
