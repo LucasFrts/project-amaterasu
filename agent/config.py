@@ -262,6 +262,7 @@ IMPACT_CLASSES = frozenset({"rce", "ssrf", "auth-bypass", "mfa-bypass",
 # --- Act/observe/decide hunt loop -------------------------------------------
 PIVOT_DEPTH_CAP = 2          # max hops a pivot chain may grow from an original seed
 PROBE_MEMORY_CAP = 20        # per-host ring of recent probe records injected into hunts
+THEORY_MAX_SPAWN = 3         # max concrete leads a single Strategist reflection may spawn
 # Classes that sort a lead to the front of the worklist (impact-first). Superset of
 # IMPACT_CLASSES with the high-value injection classes a pivot commonly surfaces.
 PIVOT_PRIORITY_CLASSES = IMPACT_CLASSES | frozenset({"idor", "sqli", "ssti", "xxe"})
@@ -295,6 +296,9 @@ def strategist_budget(live_hosts: int) -> int:
     """Proportional reflection budget per run: max(2, ceil(hosts / 3)). Bounded so
     the Strategist never undoes the token savings (spec §3.1)."""
     return max(2, math.ceil((live_hosts or 0) / 3))
+
+
+DISTILL_MIN_REFLECTIONS = 2   # a run with fewer reflections + no confirmed isn't worth distilling
 
 
 def compute_hunt_budget(explicit, live_hosts: int) -> int:

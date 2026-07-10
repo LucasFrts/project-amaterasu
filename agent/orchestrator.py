@@ -643,6 +643,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]))
     hunts = 0
     unhunted = 0   # ranked leads left unhunted when the global budget ran out (W4)
+    from amaterasu.agent.strategist_effects import (PendingLeads,
+                                                    apply_theory_effects, reorder_hosts)
+    pending = PendingLeads()
     analyst_cache: dict[tuple, list] = {}
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
                                        cache_path=apex.dir / "consult-cache.json")
@@ -656,10 +659,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             memory_writer=memory_writer, model=heavy,
             ledger=StrategistLedger(len(apex.state["subdomains"])),
             elog=elog, thinking=think("consult"))
-    for sub in sorted(apex.state["subdomains"],
-                      key=lambda s: _host_signal_score(
-                          apex.subdomain(s["host"]).state.get("fingerprint") or {}),
-                      reverse=True):
+    def _host_score(h):
+        return _host_signal_score(apex.subdomain(h).state.get("fingerprint") or {})
+    remaining = sorted(apex.state["subdomains"], key=lambda s: _host_score(s["host"]),
+                       reverse=True)
+    _hi = 0
+    while _hi < len(remaining):
+        sub = remaining[_hi]
+        _hi += 1
         if sub.get("variant_of"):
             continue   # language variant — the canonical app is hunted instead
         sd = apex.subdomain(sub["host"])
@@ -720,14 +727,21 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         worklist = pivots_mod.Worklist(
             seed_leads, is_tested=sd.is_tested, in_scope=gate.allows)
 
+        for _pl in pending.drain(sub["host"]):
+            worklist.push(_pl)   # scope-gated by push
+
         no_progress = 0   # consecutive no-progress hunt counter (reset per host)
 
-        def _reflect(trigger, lead_key, _sd=sd, _host=sub["host"]):
+        def _reflect(trigger, lead_key, _sd=sd, _host=sub["host"], _wl=worklist):
             if strategist is None or not trigger:
                 return
-            strategist.reflect(_host, _sd.state, trigger=trigger, lead_key=lead_key,
-                               app_fingerprint=str((_sd.state.get("fingerprint") or {})
-                                                   .get("app_fingerprint", "")))
+            theory = strategist.reflect(
+                _host, _sd.state, trigger=trigger, lead_key=lead_key,
+                app_fingerprint=str((_sd.state.get("fingerprint") or {})
+                                    .get("app_fingerprint", "")))
+            if theory is not None:
+                apply_theory_effects(theory, worklist=_wl, pending=pending,
+                                     current_host=_host)
 
         while hunts < max_hunts:
             lead = worklist.pop()
@@ -969,6 +983,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                   "phase": "hunt", "host": sub["host"]})
                 break
         sd.save()
+        if strategist is not None and strategist.current_theory is not None:
+            remaining[_hi:] = reorder_hosts(
+                remaining[_hi:], strategist.current_theory,
+                score_fn=_host_score,
+                subdomain_state_fn=lambda h: apex.subdomain(h).state)
 
     # auth_hunt (SP3 §4.8): authenticated, multi-account testing. Precondition-gated —
     # a logged no-op when no live AuthContext exists (never silently missing). Its own
@@ -1021,17 +1040,26 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         break
                     a_hunts += 1
                     hres = run_agent(
-                        "auth_hunt", _auth_hunt_body(item, live_ctxs), in_scope,
+                        "auth_hunt",
+                        _auth_hunt_body(item, live_ctxs,
+                                        briefing=(strategist.current_briefing()
+                                                  if strategist else "")),
+                        in_scope,
                         provider=provider, model=pick("hunt", case=item.get("case")),
                         vuln_class=item.get("vuln_class"), tools_on=True)
                     sd.mark_tested(_authed_key(item))
                     _record_auth_candidates(sd, sub["host"], item, hres, gate, elog)
+                    mem_drain.drain()   # write-back: authed probes/candidates -> RunMemory
                 sd.save()
             if hasattr(capture_factory, "close_all"):
                 capture_factory.close_all()
             elog.emit("auth_hunt_done", phase="auth_hunt",
                       detail={"live_contexts": live_ctxs, "hunts": a_hunts,
                               "budget": auth_budget})
+
+    if strategist is not None:
+        strategist.distill(confirmed_count=len(apex.state.get("confirmed", [])),
+                           apex_host=apex_host)
 
     apex.rollup()
     elog.note_position(host=None)   # per-host work done — report llm_calls are global
@@ -1456,14 +1484,26 @@ def _auth_live_contexts(apex_dir, ctx_names):  # pragma: no cover - thin live wr
         apex_dir, ctx_names, probe_fn=lambda ctx: session_mod.session_probe(ctx, runner))
 
 
-def _auth_hunt_body(item, live_ctxs) -> str:
-    """The authed hunt prompt: the object-scoped lead + the identities available."""
-    return (f"AUTHENTICATED lead on {item.get('host','')}: {item.get('vuln_class','')} "
-            f"at {item.get('url','')} (param {item.get('param','')!r}, "
-            f"case {item.get('case','')}). Logged-in identities: {live_ctxs}. Use the "
-            f"replay / replay_race MCP tools (and chrome-devtools navigation) to test "
-            f"cross-account access and, where state-changing, a race. Report what you "
-            f"OBSERVED as JSON candidates; a single replay is a lead, not a confirmation.")
+def _auth_hunt_body(item, live_ctxs, *, briefing: str = "") -> str:
+    """The authed hunt prompt: the object-scoped lead + the identities available,
+    plus the retrieval-first pull directive (parity with _hunt_body) and the
+    Strategist briefing when one exists."""
+    pull_line = (
+        "# PULL before you craft a payload — ASK memory + knowledge base first.\n"
+        "- mcp__memory__recall(\"<param/host/class + identity you're testing>\") — "
+        "already probed this object cross-account? what died here?\n"
+        "- mcp__rag__rag_search(\"<tech + idor/bac + context>\") — which patterns "
+        "apply? build the check FROM the hit.\n")
+    return (
+        (briefing + "\n" if briefing else "") +
+        f"AUTHENTICATED lead on {item.get('host','')}: {item.get('vuln_class','')} "
+        f"at {item.get('url','')} (param {item.get('param','')!r}, "
+        f"case {item.get('case','')}). Logged-in identities: {live_ctxs}. Use the "
+        f"replay / replay_race MCP tools (and chrome-devtools navigation) to test "
+        f"cross-account access and, where state-changing, a race. "
+        + pull_line +
+        f"Report what you OBSERVED as JSON candidates; a single replay is a lead, "
+        f"not a confirmation.")
 
 
 def _authed_key(item) -> str:
