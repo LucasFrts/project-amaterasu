@@ -101,8 +101,8 @@ def test_role_frontmatter_matches_policy():
     import re
     from pathlib import Path
     from amaterasu.agent.config import ROLES_DIR
-    want = {"triage": "claude-sonnet-4-6", "hunt": "claude-sonnet-4-6",
-            "validate": "claude-sonnet-4-6", "report": "claude-haiku-4-5-20251001",
+    want = {"triage": "claude-sonnet-5", "hunt": "claude-sonnet-5",
+            "validate": "claude-sonnet-5", "report": "claude-haiku-4-5-20251001",
             "recon": "claude-haiku-4-5-20251001"}
     for role, model in want.items():
         text = (Path(ROLES_DIR) / f"{role}.md").read_text(encoding="utf-8")
