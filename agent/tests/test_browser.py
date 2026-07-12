@@ -64,6 +64,43 @@ def test_doctor_cli_leak(capsys, monkeypatch):
     assert "LEAK" in capsys.readouterr().out
 
 
+def test_up_cli_launches_egress_proxied_headful_when_clean(monkeypatch, capsys):
+    monkeypatch.setattr(B, "_HOST_IP_FN", lambda: "198.51.100.1")
+    monkeypatch.setattr(B, "_default_browser_ip_fn", lambda apex, apex_dir, pats: "203.0.113.9")
+    spawned = {}
+    monkeypatch.setattr(B, "_SPAWN_FN", lambda argv: spawned.setdefault("argv", argv))
+    rc = B.main(["up", "t.com", "--port", "9333"])
+    assert rc == 0
+    argv = spawned["argv"]
+    assert argv[0] == B.CHROME_BIN
+    assert f"--proxy-server={B.BROWSER_PROXY_URL}" in argv    # egress
+    assert "--remote-debugging-port=9333" in argv
+    assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in argv
+    assert "--headless=new" not in argv                        # headful for manual login
+    assert "capture t.com --name" in capsys.readouterr().out   # next-step hint
+
+
+def test_up_cli_refuses_on_egress_leak(monkeypatch, capsys):
+    monkeypatch.setattr(B, "_HOST_IP_FN", lambda: "198.51.100.1")
+    monkeypatch.setattr(B, "_default_browser_ip_fn", lambda apex, apex_dir, pats: "198.51.100.1")  # == host
+    spawned = {}
+    monkeypatch.setattr(B, "_SPAWN_FN", lambda argv: spawned.setdefault("argv", argv))
+    rc = B.main(["up", "t.com"])
+    assert rc == 2
+    assert "argv" not in spawned                               # fail-closed: did NOT launch
+    assert "REFUS" in capsys.readouterr().out.upper()
+
+
+def test_up_cli_override_launches_despite_leak(monkeypatch):
+    monkeypatch.setattr(B, "_HOST_IP_FN", lambda: "198.51.100.1")
+    monkeypatch.setattr(B, "_default_browser_ip_fn", lambda apex, apex_dir, pats: "198.51.100.1")
+    spawned = {}
+    monkeypatch.setattr(B, "_SPAWN_FN", lambda argv: spawned.setdefault("argv", argv))
+    rc = B.main(["up", "t.com", "--i-know-egress-leaks"])
+    assert rc == 0
+    assert "argv" in spawned
+
+
 # ── capture transform ─────────────────────────────────────────────────────────
 
 def _requests():

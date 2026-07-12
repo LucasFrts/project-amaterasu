@@ -575,6 +575,16 @@ def _now_fn() -> str:
 _HOST_IP_FN = _host_ip
 
 
+def _default_spawn(argv: list[str]):
+    """Launch the login Chrome detached (its own session) so it outlives this CLI
+    call — the operator logs in interactively, then captures from another shell."""
+    import subprocess
+    return subprocess.Popen(argv, start_new_session=True)
+
+
+_SPAWN_FN = _default_spawn   # injectable for tests
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def _scope_patterns(apex_dir: Path, apex: str) -> list[str]:
@@ -590,6 +600,12 @@ def main(argv: list[str] | None = None) -> int:
 
     dr = sub.add_parser("doctor", help="egress leak-test the browser layer for an apex")
     dr.add_argument("apex")
+
+    up = sub.add_parser("up", help="launch the egress-proxied login Chrome for assisted capture")
+    up.add_argument("apex")
+    up.add_argument("--port", type=int, default=9333)
+    up.add_argument("--i-know-egress-leaks", action="store_true",
+                    help="launch even if the browser egress leaks the host IP (debug only)")
 
     cap = sub.add_parser("capture", help="save the operator's logged-in session")
     cap.add_argument("apex")
@@ -609,6 +625,27 @@ def main(argv: list[str] | None = None) -> int:
         if not ok:
             print("browser layer DISABLED for this run (host-IP leak; fix egress/proxy)")
         return 0 if ok else 2
+
+    if args.cmd == "up":
+        pats = _scope_patterns(apex_dir, args.apex)
+        # Fail-closed egress gate (same probe as `doctor`): the host has no VPN, so
+        # never open a login browser that would send the operator's real IP.
+        host_ip = _HOST_IP_FN()
+        browser_ip = _default_browser_ip_fn(args.apex, apex_dir, pats)
+        if not egress_leak_ok(browser_ip, host_ip) and not args.i_know_egress_leaks:
+            print(f"REFUSING to launch login Chrome — browser egress LEAK "
+                  f"(browser={browser_ip or '?'} host={host_ip}). Fix egress "
+                  f"(./arsenal/docker/egress-up.sh) or pass --i-know-egress-leaks.")
+            return 2
+        argv = chrome_launch_argv(args.apex, apex_dir, pats, headless=False,
+                                  remote_debug_port=args.port)
+        _SPAWN_FN(argv)
+        print(f"login Chrome up (egress-proxied, exit IP {browser_ip or '?'}). "
+              f"Log in your account(s) by hand (pass bot-check / CAPTCHA / 2FA), "
+              f"click into the authenticated area, then in another shell:\n"
+              f"    python3 -m amaterasu.agent.browser capture {args.apex} "
+              f"--name userA --port {args.port}")
+        return 0
 
     if args.cmd == "capture":
         requests = _default_extract_fn(args.port)

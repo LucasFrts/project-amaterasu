@@ -64,8 +64,13 @@ The bot-block bypass: log in by hand in a **real** (non-WebDriver) Chrome, then
 harvest the authenticated session.
 
 1. Launch a real Chrome for the apex — egress-proxied, persistent profile, remote
-   debugging on. Use `chrome_launch_argv(apex, apex_dir, patterns, headless=False,
-   remote_debug_port=9333)` (a `browser up --assist` wrapper is a follow-up).
+   debugging on:
+
+       python3 -m amaterasu.agent.browser up <apex> --port 9333
+
+   This runs the egress leak-doctor first and **refuses to launch if the browser
+   would leak the host IP** (fail-closed; override with `--i-know-egress-leaks`),
+   then opens headful Chrome via `chrome_launch_argv(...)`.
 2. **Log in each registered user by hand** (pass bot-check / CAPTCHA / 2FA), then
    click into the authenticated area so the browser sends at least one
    authenticated request (the session cookies ride its `Cookie:` header).
