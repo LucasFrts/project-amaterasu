@@ -27,6 +27,7 @@
     "chrome": {
       "command": "npx",
       "args": ["chrome-devtools-mcp@1.5.0", "--no-usage-statistics", "--headless",
+               "--no-performance-crux",
                "--proxyServer=http://127.0.0.1:8888",
                "--chromeArg=--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                "--chromeArg=--disable-features=WebRtcHideLocalIpsWithMdns"],
