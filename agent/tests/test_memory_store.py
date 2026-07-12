@@ -41,6 +41,19 @@ def test_same_fingerprint_dedups(tmp_path):
     assert s.count() == 1   # same host|class|claim → upsert, not a second row
 
 
+def test_within_batch_duplicate_fingerprints_do_not_drop_batch(tmp_path):
+    # chromadb.upsert rejects a batch that repeats the same id (even though it
+    # tolerates ids already in the collection). intel_records can emit the same
+    # RAG passage twice in one call → identical fingerprints. The batch must be
+    # deduped in-place, not lost wholesale.
+    s = _store(tmp_path)
+    s.add([_rec("idor", "id not checked", "idor lead A"),
+           _rec("idor", "id not checked", "idor lead B"),   # same host|class|claim
+           _rec("ssrf", "url fetch", "ssrf via url param")])
+    assert s.count() == 2               # dup collapsed to 1, ssrf kept
+    assert s.search("idor lead", k=1)[0]["vuln_class"] == "idor"
+
+
 def test_missing_store_is_empty_not_crash(tmp_path):
     s = _store(tmp_path)
     assert s.search("anything", k=5) == []

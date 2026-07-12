@@ -35,6 +35,11 @@ class MemoryStore:
     def add(self, records: list[MemoryRecord]) -> None:
         if not records:
             return
+        # Dedup within-batch by fingerprint: chromadb.upsert rejects a batch that
+        # repeats the same id (even though it tolerates ids already in the
+        # collection), which would drop the WHOLE batch. Same fingerprint == same
+        # host|class|claim, so collapse to one record (last wins).
+        records = list({r.fingerprint(): r for r in records}.values())
         try:
             vectors = self._embed([r.text for r in records])
             self._collection().upsert(
