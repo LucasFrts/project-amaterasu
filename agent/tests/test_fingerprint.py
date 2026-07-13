@@ -44,6 +44,16 @@ def test_collect_full_server_client_js():
     assert fp["js"]["secrets"] == ["aws-access-key: https://h/main.js [valid]"]
 
 
+def test_collect_captures_app_title():
+    """httpx's page title is the strongest app-identity signal (e.g. "OWASP Juice
+    Shop"). Dropping it left the hunter to guess the app from generic libs and
+    hallucinate the wrong product (Grafana) -> wrong CVEs -> 0 findings."""
+    import json as _j
+    hx = {"status_code": 200, "title": "OWASP Juice Shop", "tech": ["jQuery:2.2.4"]}
+    fp = collect("h", runner_fn=_runner({"httpx-fp": _j.dumps(hx)}), in_scope_fn=lambda u: True)
+    assert fp["server"]["title"] == "OWASP Juice Shop"
+
+
 def test_collect_skips_deep_js_on_locked_status():
     import json as _j
     hx = {"status_code": 403, "tech": ["Envoy"], "webserver": "envoy"}

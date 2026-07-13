@@ -9,13 +9,17 @@ from __future__ import annotations
 import subprocess
 
 from amaterasu.arsenal.config import CONTAINER
+from amaterasu.agent.targeturl import loopback_host_egress
 
 
 def docker_shell_exec(timeout: int = 180):
     """Return a shell_exec(command: str) -> str that runs the command inside the
-    arsenal container via `docker exec <CONTAINER> sh -c <command>`."""
+    arsenal container via `docker exec <CONTAINER> sh -c <command>`. For a loopback
+    eval target (egress off) it runs on the host instead — see loopback_host_egress
+    (localhost:PORT would otherwise hit the container's own empty loopback, Bug 2)."""
     def _exec(command: str) -> str:
-        full = ["docker", "exec", CONTAINER, "sh", "-c", command]
+        full = (["sh", "-c", command] if loopback_host_egress()
+                else ["docker", "exec", CONTAINER, "sh", "-c", command])
         try:
             p = subprocess.run(full, capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=timeout)

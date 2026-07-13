@@ -12,6 +12,24 @@ def deterministic_signals(fp: dict) -> list[dict]:
     return tech_signals(fp)
 
 
+def _app_identity_line(fp: dict) -> str:
+    """Anchor the analyst on the ACTUAL product from the page title + detected tech.
+    Without this the model guesses the app from generic libs and chases the wrong
+    product's CVEs (Juice Shop -> hallucinated 'Grafana' -> 0 findings). Empty when
+    no title was captured."""
+    server = fp.get("server", {}) or {}
+    title = str(server.get("title", "") or "").strip()
+    if not title:
+        return ""
+    tech = ", ".join(str(t) for t in (server.get("tech") or [])) or "n/a"
+    return (
+        f'IDENTIFIED APP (page title): "{title}" — tech: {tech}. '
+        "Identify the actual product/framework from THIS title+tech and target its "
+        "known vulnerability classes. Do NOT infer a different product from generic "
+        "libraries alone."
+    )
+
+
 def merge_suspected(det: list[dict], agent: list[dict]) -> list[dict]:
     """Union by vuln_class; keep the higher-confidence entry; sort desc."""
     by_class: dict[str, dict] = {}
@@ -34,6 +52,9 @@ def _body(host: str, fp: dict, det: list[dict], sector: dict | None = None,
         f"FINGERPRINT: {fp}",
         f"DETERMINISTIC SIGNALS (confirm/drop/extend these): {det}",
     ]
+    _app = _app_identity_line(fp)
+    if _app:
+        lines.append(_app)
     if sector:
         lines.append(
             f'SECTOR (detected, confidence {sector["confidence"]:.2f}): {sector["sector"]}. '
@@ -83,6 +104,9 @@ def _host_block(host: str, fp: dict, det: list[dict], sector: dict | None,
         f"FINGERPRINT: {fp}",
         f"DETERMINISTIC SIGNALS (confirm/drop/extend these): {det}",
     ]
+    _app = _app_identity_line(fp)
+    if _app:
+        lines.append(_app)
     if sector:
         lines.append(
             f'SECTOR (detected, confidence {sector["confidence"]:.2f}): {sector["sector"]}. '

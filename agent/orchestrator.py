@@ -70,6 +70,12 @@ def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
     # compatibility but no longer rendered — analyst hits + prior probes are in
     # RunMemory, reachable via mcp__memory__recall.
     session_block = _session_context_block(session)
+    app = str(item.get("app", "") or "").strip()
+    app_line = ""
+    if app:
+        app_line = (f"IDENTIFIED APP (page title): {app!r}. Target THIS product's known "
+                    "vulnerability classes; do not infer a different product from generic "
+                    "libraries. ")
     seed = item.get("seed")
     seed_line = ""
     if seed:
@@ -98,7 +104,7 @@ def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
     return (session_block +
             (briefing + "\n" if briefing else "") +
             f"Hunt {item.get('vuln_class')} at {item.get('url')} "
-            f"(param={item.get('param')}). {seed_line}{carry_line}"
+            f"(param={item.get('param')}). {app_line}{seed_line}{carry_line}"
             + pull_line +
             "Send all requests via mcp__burp and read the full response. "
             "Return a JSON array of candidate findings, each with "
@@ -307,6 +313,14 @@ def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress
     if no_progress:  # stalled without a candidate
         return ("capped", "no_progress")
     return ("capped", "budget_exhausted")
+
+
+def _host_seed_url(host: str) -> str:
+    """Root URL for a host-level hunt lead/seed. Honors the --target-base override
+    (AMATERASU_TARGET_BASE — loopback/HTTP/nonstandard-port) so the hunter probes
+    the real target; falls back to https://<host>/ for normal internet targets
+    (base unset), leaving multi-host runs unchanged."""
+    return fingerprint_mod.target_url(host).rstrip("/") + "/"
 
 
 def _persist_inflight(sd, *, lead_key, carry, lap):
@@ -758,14 +772,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             seeded = rank_surface(seeded)   # always rank — budget is spent best-first
             raw_items = cve_seeds + [{**s, "seed": None, "case": "seed"} for s in seeded]
         elif suspected:
-            raw_items = cve_seeds + [{"url": f"https://{sub['host']}/", "host": sub["host"],
+            raw_items = cve_seeds + [{"url": _host_seed_url(sub["host"]), "host": sub["host"],
                          "param": "", "vuln_class": s["vuln_class"], "seed": s,
                          "case": "suspected"}
                         for s in suspected]
         elif cve_seeds:
             raw_items = cve_seeds
         else:
-            raw_items = [{"url": f"https://{sub['host']}/", "host": sub["host"],
+            raw_items = [{"url": _host_seed_url(sub["host"]), "host": sub["host"],
                          "param": "", "vuln_class": "", "seed": None, "case": "root"}]
 
         # Budget already spent by higher-ranked hosts — this host's ranked leads go
@@ -822,7 +836,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             if lead is None:
                 break
             item = {"url": lead.url, "host": lead.host, "param": lead.param,
-                    "vuln_class": lead.vuln_class, "seed": lead.seed, "case": lead.case}
+                    "vuln_class": lead.vuln_class, "seed": lead.seed, "case": lead.case,
+                    "app": (sd.state.get("fingerprint", {}).get("server", {}) or {}).get("title", "")}
             key = worklist.key(lead)
             lk = key
             if sd.is_tested(key) or "hunt" not in phases:
@@ -1767,7 +1782,7 @@ def _confirmed_cve_seeds(definitive: list[dict], host: str) -> list[dict]:
     for c in definitive or []:
         if c.get("verdict") != "confirmed":
             continue
-        seeds.append({"url": f"https://{host}/", "host": host, "param": "",
+        seeds.append({"url": _host_seed_url(host), "host": host, "param": "",
                       "vuln_class": "known-cve", "seed": c, "case": "cve"})
     return seeds
 

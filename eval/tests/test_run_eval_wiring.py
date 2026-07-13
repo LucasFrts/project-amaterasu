@@ -2,6 +2,7 @@ import pytest
 from pathlib import Path
 
 from amaterasu.eval.run_eval import run_benchmark
+from amaterasu.eval import run_eval
 
 SPEC = Path(__file__).resolve().parent / "fixtures" / "mini-spec.yaml"
 
@@ -50,6 +51,27 @@ def test_run_benchmark_wires_pipeline_oracle_scorecard(tmp_path):
     # login-admin-sqli detected+exploited+reported => impact
     assert any(e["id"] == "login-admin-sqli" and e["impact"] for e in sc["entries"])
     assert (tmp_path / "results" / "2026-07-13-juice-shop.json").exists()
+
+
+def test_default_pipeline_resets_stale_workdir(tmp_path, monkeypatch):
+    """Each run must start from a clean agent workdir — else state.json resumes and
+    events.jsonl appends across runs, contaminating the trace AND the scorecard
+    (which is scored over accumulated events). Regression: 4 runs stacked into one
+    events.jsonl produced an unreadable/stale 0%."""
+    apex = tmp_path / "localhost"
+    apex.mkdir(parents=True)
+    (apex / "state.json").write_text('{"stale": true}')
+    (apex / "events.jsonl").write_text('{"type":"session_start"}\n')
+    ran = {}
+
+    def fake_run(*a, **k):
+        ran["called"] = True
+
+    monkeypatch.setattr(run_eval.subprocess, "run", fake_run)
+    run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path)()
+    assert ran["called"]                          # pipeline still spawned
+    assert not (apex / "state.json").exists()      # stale state cleared first
+    assert not (apex / "events.jsonl").exists()
 
 
 def test_run_benchmark_fails_on_unclean_reset(tmp_path):

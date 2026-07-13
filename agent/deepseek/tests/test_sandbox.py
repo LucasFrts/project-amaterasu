@@ -48,3 +48,43 @@ def test_docker_shell_exec_timeout_returns_error():
 
     with patch.object(sandbox.subprocess, "run", boom):
         assert sandbox.docker_shell_exec(1)("curl x").startswith("ERROR")
+
+
+def test_shell_runs_on_host_for_loopback_egress_off(monkeypatch):
+    """--egress off + a loopback --target-base (the eval harness) must run the
+    shell on the HOST, not `docker exec` — otherwise localhost:3000 resolves to the
+    container's own empty loopback instead of the host's target (Bug 2)."""
+    monkeypatch.setenv("AMATERASU_EGRESS", "off")
+    monkeypatch.setenv("AMATERASU_TARGET_BASE", "http://localhost:3000")
+    captured = {}
+
+    class _P:
+        returncode, stdout, stderr = 0, "OK", ""
+
+    def fake_run(full, capture_output, text, timeout, **kwargs):
+        captured["full"] = full
+        return _P()
+
+    with patch.object(sandbox.subprocess, "run", fake_run):
+        out = sandbox.docker_shell_exec(99)("curl http://localhost:3000/")
+    assert captured["full"][:2] != ["docker", "exec"]           # host path
+    assert captured["full"] == ["sh", "-c", "curl http://localhost:3000/"]
+    assert out == "OK"
+
+
+def test_shell_uses_container_for_real_target(monkeypatch):
+    """A real internet target (egress != off) is unchanged: still container-isolated."""
+    monkeypatch.setenv("AMATERASU_EGRESS", "proxy")
+    monkeypatch.delenv("AMATERASU_TARGET_BASE", raising=False)
+    captured = {}
+
+    class _P:
+        returncode, stdout, stderr = 0, "OK", ""
+
+    def fake_run(full, capture_output, text, timeout, **kwargs):
+        captured["full"] = full
+        return _P()
+
+    with patch.object(sandbox.subprocess, "run", fake_run):
+        sandbox.docker_shell_exec(99)("curl https://example.com/")
+    assert captured["full"][:2] == ["docker", "exec"]

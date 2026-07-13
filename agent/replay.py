@@ -204,6 +204,20 @@ def _httpx_send(proxy_url, timeout):
     return fn
 
 
+def _httpx_send_direct(timeout):
+    """Direct (no-proxy) sender for a loopback eval target — the egress proxy can't
+    reach the host's localhost:PORT (Bug 2). Only used when loopback_host_egress()."""
+    def fn(method, url, headers, body):
+        import httpx
+        content = body.encode() if isinstance(body, str) else body
+        with httpx.Client(timeout=timeout, verify=False,
+                          follow_redirects=False) as c:
+            r = c.request(method.upper(), url, headers=(headers or None),
+                          content=content)
+            return {"status": r.status_code, "headers": dict(r.headers), "body": r.text}
+    return fn
+
+
 def _default_ip_fn(proxy_url, timeout):
     def fn():
         import httpx
@@ -221,10 +235,13 @@ def build_send_fn(*, proxy_url=None, timeout=None, http_fn=None, ip_fn=None,
     egress proxy. FAIL-CLOSED: if the proxy's exit IP can't be verified different
     from the host IP, every call is refused ({"status":0,"refused":"egress-leak"}).
     http_fn/ip_fn are injected seams (default httpx)."""
+    from amaterasu.agent.targeturl import loopback_host_egress
+    loopback = loopback_host_egress()
     proxy_url = proxy_url or _default_proxy_url()
     timeout = REPLAY_HTTP_TIMEOUT if timeout is None else timeout
-    http_fn = http_fn or _httpx_send(proxy_url, timeout)
-    if verify_egress:
+    http_fn = http_fn or (_httpx_send_direct(timeout) if loopback
+                          else _httpx_send(proxy_url, timeout))
+    if verify_egress and not loopback:
         from amaterasu.agent.browser import egress_leak_ok
         try:
             proxy_ip, host_ip = (ip_fn or _default_ip_fn(proxy_url, timeout))()

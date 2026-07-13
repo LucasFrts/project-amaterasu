@@ -16,6 +16,7 @@ from amaterasu.agent.config import (CRAWL_MAX_DEPTH, CRAWL_PER_PAGE_REQUESTS,
                                     FLOW_WALK_MAX_CLICKS, MAX_REPLAY_INSTANCES,
                                     OBJECT_REF_KEYS, REDACT_QUERY_KEYS)
 from amaterasu.agent import session as session_mod
+from amaterasu.agent.targeturl import target_url
 
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -260,7 +261,7 @@ def crawl_host(host, *, in_scope_fn, driver_fn, max_depth=None, session=None) ->
     ("navigate", url) -> None; ("records", None) -> list[record];
     ("routes", None) -> list[url]. Returns {host, endpoints, routes}."""
     depth = CRAWL_MAX_DEPTH if max_depth is None else max_depth
-    root = "https://" + host + "/"
+    root = target_url(host).rstrip("/") + "/"
     records: list[dict] = []
     routes: list[str] = []
     visited: set = set()

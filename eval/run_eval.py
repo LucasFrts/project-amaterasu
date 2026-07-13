@@ -4,6 +4,7 @@ Tier A wiring test runs offline at $0."""
 from __future__ import annotations
 
 import argparse
+import shutil
 import subprocess
 import sys
 import time
@@ -50,6 +51,10 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
 
 def _default_pipeline_fn(scope_file: Path, workdir: Path):
     def _run():
+        # Start each run from a clean agent workdir. The orchestrator resumes
+        # state.json and appends events.jsonl; without this, re-runs stack into one
+        # trace and the scorecard (scored over accumulated events) is contaminated.
+        shutil.rmtree(workdir / "localhost", ignore_errors=True)
         subprocess.run(
             [sys.executable, "-m", "amaterasu.agent.orchestrator", "localhost",
              "--scope", str(scope_file), "--egress", "off",

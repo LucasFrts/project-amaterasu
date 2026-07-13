@@ -31,6 +31,38 @@ def test_build_send_fn_skip_verify():
     assert sf("GET", "https://x.test/a", {}, None)["status"] == 200
 
 
+def test_build_send_fn_loopback_egress_off_sends_direct(monkeypatch):
+    """--egress off + loopback --target-base (eval): replay must skip the egress-leak
+    check (loopback can't leak) and send DIRECT — otherwise the proxy path can't
+    reach the host's localhost:3000 target (Bug 2)."""
+    monkeypatch.setenv("AMATERASU_EGRESS", "off")
+    monkeypatch.setenv("AMATERASU_TARGET_BASE", "http://localhost:3000")
+    called = {"ip": 0}
+
+    def ip_fn():
+        called["ip"] += 1
+        return ("9.9.9.9", "1.2.3.4")
+
+    sf = replay.build_send_fn(http_fn=_http_ok, ip_fn=ip_fn)
+    out = sf("GET", "http://localhost:3000/", {}, None)
+    assert called["ip"] == 0            # leak check skipped for loopback
+    assert out["status"] == 200 and out["body"] == "hello"   # not refused
+
+
+def test_build_send_fn_verifies_egress_for_real_target(monkeypatch):
+    """A real internet target (egress != off) is unchanged: leak check still runs."""
+    monkeypatch.setenv("AMATERASU_EGRESS", "proxy")
+    monkeypatch.delenv("AMATERASU_TARGET_BASE", raising=False)
+    called = {"ip": 0}
+
+    def ip_fn():
+        called["ip"] += 1
+        return ("9.9.9.9", "1.2.3.4")
+
+    replay.build_send_fn(http_fn=_http_ok, ip_fn=ip_fn)
+    assert called["ip"] == 1
+
+
 def test_worker_count_capped():
     from amaterasu.agent.config import REPLAY_MAX_CONCURRENCY
     assert replay._worker_count(1000) == REPLAY_MAX_CONCURRENCY

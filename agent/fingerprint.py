@@ -130,6 +130,7 @@ def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict
     target = target_url(host)
     hx = _httpx_json(getattr(runner_fn("httpx-fp", target), "stdout", ""))
     status = str(hx.get("status_code", "") or "")
+    title = str(hx.get("title", "") or "").strip()
     tech = [str(t) for t in (hx.get("tech") or [])]
     webserver = str(hx.get("webserver", "") or "")
     cdn = str(hx.get("cdn_name", "") or "")
@@ -150,7 +151,8 @@ def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict
 
     server = {"tech": tech, "versions": _versions(tech, webserver), "cve": cve,
               "waf": _waf(tech + [webserver, cdn] + [str(v) for v in headers.values()]),
-              "cdn": cdn, "webserver": webserver, "headers": headers, "status": status}
+              "cdn": cdn, "webserver": webserver, "headers": headers, "status": status,
+              "title": title}
 
     eps, maps, secrets = [], [], []
     if status in DEEP_JS_OK:
