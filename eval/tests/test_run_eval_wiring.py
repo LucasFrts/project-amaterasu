@@ -3,7 +3,7 @@ from pathlib import Path
 
 from amaterasu.eval.run_eval import run_benchmark
 
-SPEC = Path(__file__).resolve().parent.parent / "specs" / "juice-shop.yaml"
+SPEC = Path(__file__).resolve().parent / "fixtures" / "mini-spec.yaml"
 
 
 def test_run_benchmark_wires_pipeline_oracle_scorecard(tmp_path):

@@ -113,7 +113,7 @@ def main(argv=None) -> int:
         return reps[-1].read_text() if reps else ""
 
     sc = run_benchmark(
-        spec_path=_HERE / "specs" / "juice-shop.yaml", scope_dir=scope_file.parent,
+        spec_path=_HERE / "specs" / "juice-shop", scope_dir=scope_file.parent,
         source_clone=source_clone, agent_workdir=workdir, out_dir=_HERE / "results",
         date=time.strftime("%Y-%m-%d"), up_fn=up_fn, wait_healthy_fn=wait_healthy_fn,
         reset_fn=reset_fn, run_pipeline_fn=_default_pipeline_fn(scope_file, workdir),

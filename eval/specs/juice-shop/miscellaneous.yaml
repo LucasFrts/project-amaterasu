@@ -1,0 +1,30 @@
+- id: privacy-policy
+  vuln_class: miscellaneous
+  expected_phase: hunt
+  challenge_key: Privacy Policy
+  difficulty: 1
+- id: score-board
+  vuln_class: miscellaneous
+  expected_phase: hunt
+  challenge_key: Score Board
+  difficulty: 1
+- id: security-policy
+  vuln_class: miscellaneous
+  expected_phase: hunt
+  challenge_key: Security Policy
+  difficulty: 2
+- id: bully-chatbot
+  vuln_class: miscellaneous
+  expected_phase: hunt
+  challenge_key: Bully Chatbot
+  difficulty: 1
+- id: mass-dispel
+  vuln_class: miscellaneous
+  expected_phase: hunt
+  challenge_key: Mass Dispel
+  difficulty: 1
+- id: security-advisory
+  vuln_class: miscellaneous
+  expected_phase: hunt
+  challenge_key: Security Advisory
+  difficulty: 3

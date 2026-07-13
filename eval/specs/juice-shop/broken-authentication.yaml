@@ -1,0 +1,20 @@
+- id: bjoern-s-favorite-pet
+  vuln_class: broken-authentication
+  expected_phase: hunt
+  challenge_key: Bjoern's Favorite Pet
+  difficulty: 3
+- id: gdpr-data-erasure
+  vuln_class: broken-authentication
+  expected_phase: hunt
+  challenge_key: GDPR Data Erasure
+  difficulty: 3
+- id: password-strength
+  vuln_class: broken-authentication
+  expected_phase: hunt
+  challenge_key: Password Strength
+  difficulty: 2
+- id: reset-jim-s-password
+  vuln_class: broken-authentication
+  expected_phase: hunt
+  challenge_key: Reset Jim's Password
+  difficulty: 3

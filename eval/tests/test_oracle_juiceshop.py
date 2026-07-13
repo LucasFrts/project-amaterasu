@@ -60,6 +60,14 @@ def test_is_expected_flags_unknown_finding_as_fp():
     assert is_expected({"vuln_class": "ssrf", "endpoint": "/weird"}, manifest) is False
 
 
+def test_score_run_entries_carry_vuln_class():
+    manifest = [{"id": "a", "vuln_class": "xss", "expected_phase": "hunt",
+                 "challenge_key": "DOM XSS"}]
+    res = score_run(manifest, {"suspected": [], "candidates": [], "confirmed": []},
+                    [], [{"name": "DOM XSS", "solved": True}], "")
+    assert res["entries"][0]["vuln_class"] == "xss"
+
+
 def test_reported_but_unsolved_is_not_impact():
     # The pipeline self-promotes a finding (confirmed) but Juice Shop never marked
     # the challenge solved. Impact/exploit must stay oracle-gated: no impact, no

@@ -1,0 +1,5 @@
+- id: outdated-allowlist
+  vuln_class: unvalidated-redirects
+  expected_phase: hunt
+  challenge_key: Outdated Allowlist
+  difficulty: 1

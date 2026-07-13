@@ -1,0 +1,20 @@
+- id: database-schema
+  vuln_class: injection
+  expected_phase: hunt
+  challenge_key: Database Schema
+  difficulty: 3
+- id: login-admin
+  vuln_class: injection
+  expected_phase: hunt
+  challenge_key: Login Admin
+  difficulty: 2
+- id: login-bender
+  vuln_class: injection
+  expected_phase: hunt
+  challenge_key: Login Bender
+  difficulty: 3
+- id: login-jim
+  vuln_class: injection
+  expected_phase: hunt
+  challenge_key: Login Jim
+  difficulty: 3

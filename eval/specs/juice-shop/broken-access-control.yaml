@@ -1,0 +1,45 @@
+- id: admin-section
+  vuln_class: broken-access-control
+  expected_phase: hunt
+  challenge_key: Admin Section
+  difficulty: 2
+- id: web3-sandbox
+  vuln_class: broken-access-control
+  expected_phase: hunt
+  challenge_key: Web3 Sandbox
+  difficulty: 1
+- id: five-star-feedback
+  vuln_class: broken-access-control
+  expected_phase: hunt
+  challenge_key: Five-Star Feedback
+  difficulty: 2
+- id: forged-feedback
+  vuln_class: broken-access-control
+  expected_phase: hunt
+  challenge_key: Forged Feedback
+  difficulty: 3
+- id: forged-review
+  vuln_class: broken-access-control
+  expected_phase: hunt
+  challenge_key: Forged Review
+  difficulty: 3
+- id: manipulate-basket
+  vuln_class: broken-access-control
+  expected_phase: hunt
+  challenge_key: Manipulate Basket
+  difficulty: 3
+- id: product-tampering
+  vuln_class: broken-access-control
+  expected_phase: hunt
+  challenge_key: Product Tampering
+  difficulty: 3
+- id: view-basket
+  vuln_class: broken-access-control
+  expected_phase: hunt
+  challenge_key: View Basket
+  difficulty: 2
+- id: csrf
+  vuln_class: broken-access-control
+  expected_phase: hunt
+  challenge_key: CSRF
+  difficulty: 3

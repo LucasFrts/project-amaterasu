@@ -1,0 +1,10 @@
+- id: deprecated-interface
+  vuln_class: security-misconfiguration
+  expected_phase: hunt
+  challenge_key: Deprecated Interface
+  difficulty: 2
+- id: error-handling
+  vuln_class: security-misconfiguration
+  expected_phase: hunt
+  challenge_key: Error Handling
+  difficulty: 1

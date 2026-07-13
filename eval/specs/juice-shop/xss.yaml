@@ -1,0 +1,25 @@
+- id: api-only-xss
+  vuln_class: xss
+  expected_phase: hunt
+  challenge_key: API-only XSS
+  difficulty: 3
+- id: client-side-xss-protection
+  vuln_class: xss
+  expected_phase: hunt
+  challenge_key: Client-side XSS Protection
+  difficulty: 3
+- id: dom-xss
+  vuln_class: xss
+  expected_phase: hunt
+  challenge_key: DOM XSS
+  difficulty: 1
+- id: reflected-xss
+  vuln_class: xss
+  expected_phase: hunt
+  challenge_key: Reflected XSS
+  difficulty: 2
+- id: bonus-payload
+  vuln_class: xss
+  expected_phase: hunt
+  challenge_key: Bonus Payload
+  difficulty: 1

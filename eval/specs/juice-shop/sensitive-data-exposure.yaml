@@ -1,0 +1,35 @@
+- id: nft-takeover
+  vuln_class: sensitive-data-exposure
+  expected_phase: hunt
+  challenge_key: NFT Takeover
+  difficulty: 2
+- id: confidential-document
+  vuln_class: sensitive-data-exposure
+  expected_phase: hunt
+  challenge_key: Confidential Document
+  difficulty: 1
+- id: login-amy
+  vuln_class: sensitive-data-exposure
+  expected_phase: hunt
+  challenge_key: Login Amy
+  difficulty: 3
+- id: login-mc-safesearch
+  vuln_class: sensitive-data-exposure
+  expected_phase: hunt
+  challenge_key: Login MC SafeSearch
+  difficulty: 2
+- id: exposed-metrics
+  vuln_class: sensitive-data-exposure
+  expected_phase: hunt
+  challenge_key: Exposed Metrics
+  difficulty: 1
+- id: meta-geo-stalking
+  vuln_class: sensitive-data-exposure
+  expected_phase: hunt
+  challenge_key: Meta Geo Stalking
+  difficulty: 2
+- id: visual-geo-stalking
+  vuln_class: sensitive-data-exposure
+  expected_phase: hunt
+  challenge_key: Visual Geo Stalking
+  difficulty: 2

@@ -27,7 +27,7 @@ def extract_signals(state: dict, events: list[dict]) -> list[dict]:
 
 def detected(entry: dict, signals: list[dict]) -> bool:
     cls = str(entry["vuln_class"]).lower()
-    hint = str(entry["endpoint_hint"]).lower()
+    hint = str(entry.get("endpoint_hint") or "").lower()   # optional — "" ⇒ class-only detect
     for s in signals:
         class_ok = cls == s["class"] or cls in s["text"]
         if class_ok and hint in s["text"]:
@@ -51,16 +51,17 @@ def _finding_matches(finding: dict, cls: str, hint: str) -> bool:
 
 def reported(entry: dict, confirmed: list[dict], report_text: str) -> bool:
     cls = str(entry["vuln_class"]).lower()
-    hint = str(entry["endpoint_hint"]).lower()
+    hint = str(entry.get("endpoint_hint") or "").lower()   # optional
     if any(_finding_matches(f, cls, hint) for f in confirmed or []):
         return True
-    return hint in (report_text or "").lower()
+    # report-text fallback only when a hint exists — an empty hint would match any text.
+    return bool(hint) and hint in (report_text or "").lower()
 
 
 def is_expected(finding: dict, manifest: list[dict]) -> bool:
     for entry in manifest:
         cls = str(entry["vuln_class"]).lower()
-        hint = str(entry["endpoint_hint"]).lower()
+        hint = str(entry.get("endpoint_hint") or "").lower()   # optional
         if _finding_matches(finding, cls, hint):
             return True
     return False
@@ -84,7 +85,8 @@ def score_run(manifest, state, events, challenges, report_text) -> dict:
         pts = (1 if reached_detect else 0) + (2 if reached_exploit else 0) + (3 if reached_report else 0)
         stage = ("report" if reached_report else "exploit" if reached_exploit
                  else "detect" if reached_detect else "none")
-        entries.append({"id": entry["id"], "stage": stage, "points": pts, "impact": exp})
+        entries.append({"id": entry["id"], "vuln_class": entry.get("vuln_class"),
+                        "stage": stage, "points": pts, "impact": exp})
     fps = sum(1 for f in state.get("confirmed", []) or [] if not is_expected(f, manifest))
     total = sum(e["points"] for e in entries)
     max_points = 6 * len(manifest)

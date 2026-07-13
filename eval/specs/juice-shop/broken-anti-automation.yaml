@@ -1,0 +1,5 @@
+- id: captcha-bypass
+  vuln_class: broken-anti-automation
+  expected_phase: hunt
+  challenge_key: CAPTCHA Bypass
+  difficulty: 3

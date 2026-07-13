@@ -1,0 +1,50 @@
+- id: admin-registration
+  vuln_class: improper-input-validation
+  expected_phase: hunt
+  challenge_key: Admin Registration
+  difficulty: 3
+- id: mint-the-honey-pot
+  vuln_class: improper-input-validation
+  expected_phase: hunt
+  challenge_key: Mint the Honey Pot
+  difficulty: 3
+- id: empty-user-registration
+  vuln_class: improper-input-validation
+  expected_phase: hunt
+  challenge_key: Empty User Registration
+  difficulty: 2
+- id: payback-time
+  vuln_class: improper-input-validation
+  expected_phase: hunt
+  challenge_key: Payback Time
+  difficulty: 3
+- id: repetitive-registration
+  vuln_class: improper-input-validation
+  expected_phase: hunt
+  challenge_key: Repetitive Registration
+  difficulty: 1
+- id: upload-size
+  vuln_class: improper-input-validation
+  expected_phase: hunt
+  challenge_key: Upload Size
+  difficulty: 3
+- id: upload-type
+  vuln_class: improper-input-validation
+  expected_phase: hunt
+  challenge_key: Upload Type
+  difficulty: 3
+- id: zero-stars
+  vuln_class: improper-input-validation
+  expected_phase: hunt
+  challenge_key: Zero Stars
+  difficulty: 1
+- id: missing-encoding
+  vuln_class: improper-input-validation
+  expected_phase: hunt
+  challenge_key: Missing Encoding
+  difficulty: 1
+- id: deluxe-fraud
+  vuln_class: improper-input-validation
+  expected_phase: hunt
+  challenge_key: Deluxe Fraud
+  difficulty: 3

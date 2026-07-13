@@ -1,0 +1,5 @@
+- id: xxe-data-access
+  vuln_class: xxe
+  expected_phase: hunt
+  challenge_key: XXE Data Access
+  difficulty: 3

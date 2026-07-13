@@ -1,0 +1,5 @@
+- id: weird-crypto
+  vuln_class: cryptographic-issues
+  expected_phase: hunt
+  challenge_key: Weird Crypto
+  difficulty: 2

@@ -1,0 +1,11 @@
+# Stable 2-entry manifest for the run_eval wiring test — decoupled from the
+# generated production specs so the wiring assertions don't shift when the
+# per-category specs regenerate.
+- id: login-admin-sqli
+  vuln_class: injection
+  expected_phase: hunt
+  challenge_key: "Login Admin"
+- id: basket-idor
+  vuln_class: broken-access-control
+  expected_phase: hunt
+  challenge_key: "View Basket"

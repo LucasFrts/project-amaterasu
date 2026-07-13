@@ -4,7 +4,7 @@ import pytest
 
 from amaterasu.eval.manifest import load_manifest
 
-SPEC = Path(__file__).resolve().parent.parent / "specs" / "juice-shop.yaml"
+SPEC = Path(__file__).resolve().parent.parent / "specs" / "juice-shop"
 
 
 def test_load_manifest_returns_entries_with_required_keys():

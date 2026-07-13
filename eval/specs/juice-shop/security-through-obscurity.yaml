@@ -1,0 +1,5 @@
+- id: privacy-policy-inspection
+  vuln_class: security-through-obscurity
+  expected_phase: hunt
+  challenge_key: Privacy Policy Inspection
+  difficulty: 3
