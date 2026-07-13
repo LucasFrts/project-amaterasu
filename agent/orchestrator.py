@@ -1240,6 +1240,11 @@ def _build_parser() -> argparse.ArgumentParser:
                         "container). off=BARE real IP (debug only; refuses real targets — "
                         "host has no VPN). Agent-dispatched tools pick their own tier from "
                         "skill guidance.")
+    p.add_argument("--target-base", default=None,
+                   help="Override the target base URL (scheme+port) for a single "
+                        "known host, e.g. http://localhost:3000. Replaces the default "
+                        "https://<host> in recon/fingerprint/hunt. For loopback/HTTP/"
+                        "nonstandard-port targets (eval harness).")
     p.add_argument("--auth-transport", default="browser", choices=["browser", "raw"],
                    help="auth_hunt transport: browser=in-page fetch (beats Cloudflare, "
                         "default); raw=httpx (cheap, non-CF targets). --mock forces raw.")
@@ -1296,6 +1301,8 @@ def main(argv: list[str] | None = None) -> int:
         print(_browser_banner)
     os.environ["AMATERASU_EGRESS"] = args.egress   # agent-dispatched tools inherit the run's tier
     os.environ["AMATERASU_SCOPE_FILE"] = args.scope  # arsenal-mcp fail-closes without this
+    if args.target_base:
+        os.environ["AMATERASU_TARGET_BASE"] = args.target_base
 
     in_scope = _read_scope(args.scope)
     out_scope = _read_out_scope(args.scope)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 
 from amaterasu.agent.config import DEFAULT_MODEL, HUNT_TIMEOUT
@@ -25,7 +26,12 @@ _ROE = (
 
 
 def build_roe(in_scope: list[str]) -> str:
-    return _ROE.format(hosts=", ".join(in_scope))
+    roe = _ROE.format(hosts=", ".join(in_scope))
+    base = os.environ.get("AMATERASU_TARGET_BASE")
+    if base:
+        roe += (f"- TARGET ORIGIN: {base} — hunt this exact origin (scheme+port); "
+                "do not assume https or default ports.\n")
+    return roe
 
 
 def extract_json(text: str):
