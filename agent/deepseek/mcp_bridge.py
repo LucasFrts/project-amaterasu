@@ -187,11 +187,18 @@ class McpBridge:
                 return self._sessions[server].call_tool(tool, args)
             except Exception as exc:
                 last = exc
-                if attempt < MCP_CALL_RETRIES:
+                # Only retry TRANSIENT failures (slow server, dropped transport).
+                # A deterministic error (bad args, KeyError) fails fast — retrying
+                # would just re-issue the (possibly mutating) JSON-RPC for nothing.
+                retryable = isinstance(exc, (TimeoutError, ConnectionError,
+                                             BrokenPipeError, OSError))
+                if retryable and attempt < MCP_CALL_RETRIES:
                     if self._event_log is not None:
                         self._event_log.emit("mcp_retry",
                                              detail={"server": server, "tool": tool,
                                                      "attempt": attempt + 1,
                                                      "reason": str(exc)[:120]})
                     time.sleep(MCP_RETRY_BACKOFF * (2 ** attempt))
+                    continue
+                break
         return f"ERROR: MCP call failed ({last})"

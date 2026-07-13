@@ -37,3 +37,19 @@ def test_retries_exhausted_soft_error(monkeypatch):
     b = _bridge_with(S(), monkeypatch)
     out = b.call("mcp__x__t", {})
     assert out.startswith("ERROR: MCP call failed")
+
+
+def test_non_transient_error_fails_fast(monkeypatch):
+    # A deterministic (non-transient) error is NOT retried — one attempt, soft error,
+    # no mcp_retry (avoids re-issuing a possibly-mutating call for nothing).
+    calls = {"n": 0}
+    class S:
+        def call_tool(self, tool, args):
+            calls["n"] += 1
+            raise ValueError("bad args")
+    emit = _Emit()
+    b = _bridge_with(S(), monkeypatch, emit)
+    out = b.call("mcp__x__t", {})
+    assert out.startswith("ERROR: MCP call failed")
+    assert calls["n"] == 1
+    assert not any(k == "mcp_retry" for k, _ in emit.events)
