@@ -1,0 +1,11 @@
+{
+  "host": "localhost",
+  "suspected": ["sqli", "idor"],
+  "candidates": [
+    {"vuln_class": "sqli", "endpoint": "/rest/user/login", "poc": "' OR 1=1--"},
+    {"vuln_class": "xss", "endpoint": "/#/search?q=", "poc": "<img src=x onerror=alert(1)>"}
+  ],
+  "confirmed": [
+    {"vuln_class": "sqli", "endpoint": "/rest/user/login", "title": "Login Admin SQLi"}
+  ]
+}

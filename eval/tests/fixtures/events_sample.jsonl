@@ -1,0 +1,2 @@
+{"type": "hunt_verdict", "detail": {"lead_key": "idor:/rest/basket/1", "status": "continue", "note": "idor at /rest/basket/ probing"}}
+{"type": "phase_change", "detail": {"new": "hunt"}}
