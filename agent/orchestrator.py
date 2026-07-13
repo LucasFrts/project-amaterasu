@@ -1507,10 +1507,14 @@ _HOST_PATTERN_RE = re.compile(r"^\*?\.?([A-Za-z0-9-]+\.)+[A-Za-z0-9-]+$")
 
 def _is_scope_pattern(line: str) -> bool:
     """True iff `line` looks like a host/wildcard scope pattern (optional leading
-    '!' deny + optional '*.' wildcard, dotted labels, no whitespace). Rejects
-    policy prose so a raw program.txt of H1 policy text can't seed junk hosts
-    (which previously crashed recon with 'File name too long')."""
-    core = (line[1:] if line.startswith("!") else line).strip()
+    '!' deny + optional '*.' wildcard, dotted labels, no whitespace) OR a loopback
+    literal (`localhost` / `*.localhost`), so a single local target (e.g. the eval
+    harness) can be scoped. Rejects policy prose so a raw program.txt of H1 policy
+    text can't seed junk hosts (which previously crashed recon with 'File name too
+    long')."""
+    core = (line[1:] if line.startswith("!") else line).strip().lower()
+    if core == "localhost" or core.endswith(".localhost"):
+        return True
     return bool(_HOST_PATTERN_RE.match(core))
 
 
