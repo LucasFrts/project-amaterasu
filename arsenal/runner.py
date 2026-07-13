@@ -111,16 +111,22 @@ def _default_exec(parts: list[str], *, container: str = CONTAINER,
                   timeout: float | None = None) -> tuple[int, str, str]:
     import os
     if container == HOST_EXEC:
+        # Host path: the tool runs directly, so it needs env vars in its own
+        # process environment (docker's -e path is unavailable).
         full = list(parts)
+        run_env = {**os.environ, **(env or {})}
     else:
+        # Container path unchanged: env is injected via docker's -e flags; the
+        # host-side `docker` CLI process keeps a plain environment.
         full = ["docker", "exec"]
         for k, v in (env or {}).items():
             full += ["-e", f"{k}={v}"]
         full += [container] + parts
+        run_env = {**os.environ}
     try:
         p = subprocess.run(full, capture_output=True, text=True,
                            encoding="utf-8", errors="replace",
-                           env={**os.environ, **(env or {})}, timeout=timeout)
+                           env=run_env, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout if isinstance(exc.stdout, str) else (
             exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
@@ -137,16 +143,20 @@ def exec_with_timeout(seconds: float):
         import os
         eff = timeout if timeout is not None else seconds   # per-tool override wins
         if container == HOST_EXEC:
+            # Host path: tool runs directly, needs env vars in its own process.
             full = list(parts)
+            run_env = {**os.environ, **(env or {})}
         else:
+            # Container path unchanged: env goes to the container via -e flags.
             full = ["docker", "exec"]
             for k, v in (env or {}).items():
                 full += ["-e", f"{k}={v}"]
             full += [container] + parts
+            run_env = {**os.environ}
         try:
             p = subprocess.run(full, capture_output=True, text=True,
                                 encoding="utf-8", errors="replace",
-                                env={**os.environ, **(env or {})}, timeout=eff)
+                                env=run_env, timeout=eff)
             return p.returncode, p.stdout, p.stderr
         except subprocess.TimeoutExpired as exc:
             out = exc.stdout if isinstance(exc.stdout, str) else (

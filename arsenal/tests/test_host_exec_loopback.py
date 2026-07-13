@@ -37,3 +37,31 @@ def test_host_exec_default_exec_no_docker(monkeypatch):
     r._default_exec(["echo", "hi"], container=r.HOST_EXEC)
     assert calls["full"][:2] != ["docker", "exec"]
     assert calls["full"] == ["echo", "hi"]
+
+
+def _capture_run_env(monkeypatch):
+    import amaterasu.arsenal.runner as r
+    seen = {}
+    def fake_run(full, **kw):
+        seen["env"] = kw.get("env") or {}
+        class P: returncode = 0; stdout = ""; stderr = ""
+        return P()
+    monkeypatch.setattr(r.subprocess, "run", fake_run)
+    return r, seen
+
+
+def test_container_path_does_not_splice_plan_env(monkeypatch):
+    # Container (docker exec) path: plan env is injected via -e flags, NOT into
+    # the host `docker` process environment (default-preserving).
+    r, seen = _capture_run_env(monkeypatch)
+    r._default_exec(["x"], container="some-container",
+                    env={"AMA_TEST_SENTINEL": "1"})
+    assert "AMA_TEST_SENTINEL" not in seen["env"]
+
+
+def test_host_path_puts_env_in_process(monkeypatch):
+    # Host path: the tool runs directly, so its env vars MUST reach the process.
+    r, seen = _capture_run_env(monkeypatch)
+    r._default_exec(["x"], container=r.HOST_EXEC,
+                    env={"AMA_TEST_SENTINEL": "1"})
+    assert seen["env"].get("AMA_TEST_SENTINEL") == "1"
