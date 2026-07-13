@@ -1,0 +1,110 @@
+"""Tests for the JS-bundle API-catalog miner (agent/js_api_miner.py).
+
+The miner extracts API endpoint TEMPLATES (method + normalized path) from JS
+bundle text — the surface a hunter that only watches live SPA traffic misses.
+Pure functions only; the one integration seam (body_fn) is injected.
+"""
+from amaterasu.agent import js_api_miner as M
+
+
+# ── normalize_path ────────────────────────────────────────────────────────────
+
+def test_normalize_template_literal_id():
+    assert M.normalize_path("/api/front/users/${t}/favorites") == "/api/front/users/{id}/favorites"
+
+
+def test_normalize_colon_param_and_brace():
+    assert M.normalize_path("/api/v1/users/:userId/config") == "/api/v1/users/{id}/config"
+    assert M.normalize_path("/models/{modelId}/kyc") == "/models/{id}/kyc"
+
+
+def test_normalize_strips_query_and_trailing_slash():
+    assert M.normalize_path("/api/front/models/?limit=5") == "/api/front/models"
+
+
+# ── mine_endpoints ────────────────────────────────────────────────────────────
+
+def test_mine_path_method_object_form():
+    js = 'x({path:`/api/v1/users/${e}/storage/session`,method:"GET",format:"json"})'
+    assert ("GET", "/api/v1/users/{id}/storage/session") in M.mine_endpoints(js)
+
+
+def test_mine_path_method_double_quote_form():
+    js = 'r({path:"/api/front/support/login",method:"POST"})'
+    assert ("POST", "/api/front/support/login") in M.mine_endpoints(js)
+
+
+def test_mine_http_verb_call_form():
+    js = 'let s=await e.get(`/users/${t}/payouts/settings`,n);e.post(`/users/${t}/age-verification`,b)'
+    got = M.mine_endpoints(js)
+    assert ("GET", "/users/{id}/payouts/settings") in got
+    assert ("POST", "/users/{id}/age-verification") in got
+
+
+def test_mine_ignores_non_api_noise():
+    # a bare relative asset path with no verb/method context must not be mined
+    js = 'const img="/assets/logo.png"; const css="/style.css";'
+    assert M.mine_endpoints(js) == set()
+
+
+def test_mine_dedups_across_repeats():
+    js = 'e.get(`/a/${x}`);e.get(`/a/${y}`)'
+    assert M.mine_endpoints(js) == {("GET", "/a/{id}")}
+
+
+# ── discover_api_hosts ────────────────────────────────────────────────────────
+
+def test_discover_api_hosts_finds_separate_backend():
+    js = 'const B="https://ext.stripchat.com/api/v1";fetch("https://stripchat.com/api/front/x")'
+    hosts = M.discover_api_hosts(js)
+    assert "ext.stripchat.com" in hosts and "stripchat.com" in hosts
+
+
+def test_discover_api_hosts_ignores_cdn_without_api():
+    js = 'src="https://assets.chapturist.com/assets/main.js"'
+    assert "assets.chapturist.com" not in M.discover_api_hosts(js)
+
+
+# ── extract_script_srcs ───────────────────────────────────────────────────────
+
+def test_extract_script_srcs():
+    html = '<script src="https://cdn.x.com/a.js"></script><script src="/b.js" defer></script><script>inline()</script>'
+    assert M.extract_script_srcs(html) == ["https://cdn.x.com/a.js", "/b.js"]
+
+
+# ── is_sensitive ──────────────────────────────────────────────────────────────
+
+def test_is_sensitive_flags_pii_and_money():
+    assert M.is_sensitive("/users/{id}/payouts/settings")
+    assert M.is_sensitive("/v2/users/{id}/conversations")
+    assert M.is_sensitive("/users/{id}/age-verifications")
+    assert not M.is_sensitive("/api/front/models/count")
+
+
+# ── build_catalog ─────────────────────────────────────────────────────────────
+
+def test_build_catalog_sorted_deduped_with_flags():
+    a = 'e.get(`/users/${t}/payouts/settings`)'
+    b = 'x({path:"/api/front/models/count",method:"GET"})'
+    cat = M.build_catalog([a, b])
+    assert cat == [
+        {"method": "GET", "path": "/api/front/models/count", "sensitive": False},
+        {"method": "GET", "path": "/users/{id}/payouts/settings", "sensitive": True},
+    ]
+
+
+# ── mine_bundles (integration seam) ───────────────────────────────────────────
+
+def test_mine_bundles_uses_injected_body_fn_and_is_fail_open():
+    bodies = {
+        "https://cdn/main.js": 'e.post(`/users/${t}/verify`)',
+        "https://cdn/broken.js": None,   # body_fn raising must not sink the run
+    }
+    def body_fn(u):
+        v = bodies[u]
+        if v is None:
+            raise RuntimeError("fetch failed")
+        return v
+    res = M.mine_bundles(list(bodies), body_fn=body_fn)
+    assert {"method": "POST", "path": "/users/{id}/verify", "sensitive": True} in res["catalog"]
+    assert res["scanned"] == 1 and res["failed"] == 1
