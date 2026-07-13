@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import ipaddress
 import os
 import shlex
 import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 from amaterasu.arsenal.config import COMPOSE_FILE, CONTAINER, SCAN_CONTAINER, SCOPE_CHECKER
 from amaterasu.arsenal.egress.wrapper import EgressError
@@ -174,6 +176,24 @@ def _apply_roe_header(cmd: list, tool: dict) -> list:
     return cmd + extra
 
 
+def _is_loopback_target(target: str | None) -> bool:
+    """True iff `target`'s host is loopback (localhost / *.localhost / 127.0.0.0/8
+    / ::1). Loopback traffic never leaves the host, so --egress off cannot leak the
+    real public IP for it. Fail-closed: unparseable/empty -> False."""
+    if not target:
+        return False
+    host = urlparse(target if "://" in target else "https://" + target).hostname
+    if not host:
+        return False
+    host = host.lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
              confirm: bool = False, *, registry=None, scope_check=None,
              exec_fn=None, egress: str = "off", allow_bare: bool = False,
@@ -203,7 +223,7 @@ def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
 
     # --egress off egresses the BARE real IP (host has no VPN). Refuse against a
     # real target unless the operator explicitly accepts the leak.
-    if egress == "off" and target and not allow_bare:
+    if egress == "off" and target and not allow_bare and not _is_loopback_target(target):
         return ToolResult(tool_name, target, cmd_str, 126,
                           stderr="--egress off would leak the BARE real IP; "
                                  "pass allow_bare/--i-know-this-leaks to override",
