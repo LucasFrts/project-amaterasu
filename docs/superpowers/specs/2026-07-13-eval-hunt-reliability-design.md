@@ -51,9 +51,24 @@ timeout, no wasted hunt turns.
 - **Validation:** re-run the Juice Shop baseline after the fix; confirm Burp MCP is
   absent from the run and the hunt no longer caps on MCP timeouts. Impact-rate is
   expected to move (the measurable proof).
-- Out of scope here: bridge-level retry/backoff on a genuinely slow allowed server,
-  and any Burp-side auto-approve config — the fix is "don't load what's filtered
-  out," which resolves the observed case.
+
+**Retry/backoff for slow allowed servers.** Even with the right servers loaded, a
+genuinely slow-but-working server can hit the per-call read timeout and cost the
+hunt a turn. Add bounded retry with exponential backoff at the `McpBridge.call`
+boundary:
+
+- Config `MCP_CALL_RETRIES` (default 2) and `MCP_RETRY_BACKOFF` (default 1.0s →
+  1s, 2s between attempts). On a `TimeoutError` (or transport error) from
+  `session.call_tool`, sleep the backoff and re-issue, up to the retry cap; then
+  fall back to the existing soft `ERROR: MCP call failed (...)` return so the agent
+  gets a result instead of a dead turn.
+- Emit a `mcp_retry` telemetry event per retry (server, tool, attempt, reason) so
+  the cost report shows where time goes.
+- **Idempotency caveat (explicit):** a retry re-issues the JSON-RPC `tools/call`,
+  which for a mutating tool (e.g. `mcp__burp__send_http1_request` with a POST) may
+  re-send the request. The low default cap bounds this; a follow-up can tag
+  mutating tools `no_retry`. Keep the default conservative and documented.
+- Out of scope: Burp-side auto-approve config.
 
 ## Part 2 — Reset hardening
 
@@ -95,6 +110,9 @@ timeout, no wasted hunt turns.
 
 - With `--burp off`, a DeepSeek run builds no Burp MCP session (unit test + a live
   run with Burp absent from telemetry).
+- A slow allowed server's timed-out call is retried (bounded, with backoff) and
+  emits `mcp_retry` telemetry before the soft-error fallback (unit test with a
+  fake slow session).
 - Every scored run asserts a clean (0-solved) start or fails.
 - The manifest covers ~52 ≤3★ challenges across all 15 categories; the scorecard
   reports per-category impact-rate.
