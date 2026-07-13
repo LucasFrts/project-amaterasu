@@ -50,6 +50,7 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path):
             [sys.executable, "-m", "amaterasu.agent.orchestrator", "localhost",
              "--scope", str(scope_file), "--egress", "off",
              "--phases", "recon,fingerprint,triage,hunt", "--burp", "off",
+             "--target-base", "http://localhost:3000",
              "--out-dir", str(workdir)],
             cwd=str(Path(__file__).resolve().parents[2]), check=True,
         )
@@ -71,7 +72,7 @@ def main(argv=None) -> int:
     source_clone = _HERE / "targets" / "juice-shop"
     workdir = Path(__file__).resolve().parents[1] / "targets" / "localhost"
     compose = _HERE / "targets" / "docker-compose.yml"
-    base = "http://localhost"
+    base = "http://localhost:3000"
 
     def up_fn():
         subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d"], check=True)

@@ -12,12 +12,13 @@ are the exploit-stage ground truth.
     # or, from the repo PARENT dir:
     python3 -m amaterasu.eval.run_eval juice-shop --sha <pipeline-sha>
 
-Prereqs: docker, a DeepSeek key in `.env`. Juice Shop is published on host port 80
-(`127.0.0.1:80`) so the pipeline reaches it as bare `http://localhost` (it probes
-default ports, not 3000). If host port 80 is taken or privileged in your
-environment, free it before `make eval`. The source clone + manifest are read
-out-of-band by the oracle (black-box wall, asserted at runtime). Scorecards land
-in `eval/results/`.
+Prereqs: docker, a DeepSeek key in `.env`, and the recon tools (httpx, nuclei,
+katana, ffuf, gau, subfinder) on the host PATH. Juice Shop stays on
+`127.0.0.1:3000`. The pipeline reaches it via `--target-base http://localhost:3000`
+(recon/fingerprint/hunt target that exact origin instead of `https://<host>`), and
+loopback targets run on the **host** (not the arsenal container) — safe because
+loopback never leaves the host. The source clone + manifest are read out-of-band by
+the oracle (black-box wall, asserted at runtime). Scorecards land in `eval/results/`.
 
 ## Caveats (v1)
 - Reduced phase set: `recon,fingerprint,triage,hunt`, `--burp off`.
