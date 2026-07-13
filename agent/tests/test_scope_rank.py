@@ -27,6 +27,16 @@ def test_scope_audit_catches_host_header_pivot():
     assert "api.t.com" not in bad
 
 
+def test_scope_audit_ignores_host_substring_in_localhost_port():
+    """'localhost:3000' contains the literal 'host:' — the Host-header regex must NOT
+    match inside a URL authority and flag the port '3000' as an out-of-scope host.
+    Regression: this blocked every loopback probe (native shell/replay/arsenal all
+    refused localhost:3000), so the hunt never touched the target."""
+    g = ScopeGate(["localhost"], [])
+    bad = scope_audit("curl -s http://localhost:3000/rest/user/login", g)
+    assert bad == []                       # port is not a host; localhost is in scope
+
+
 def test_scope_audit_survives_malformed_url():
     """A PoC token with an unbalanced '[' makes urlparse raise "Invalid IPv6 URL"
     — the audit must fail-closed, not crash the orchestrator (regression)."""

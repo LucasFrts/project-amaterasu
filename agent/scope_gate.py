@@ -27,7 +27,10 @@ class ScopeGate:
 _HOST_RE = re.compile(r"https?://([^/\s\"')]+)")
 # Also catch hosts smuggled via a Host: header (SSRF / host-header pivots that
 # never appear as a scheme'd URL), e.g. `curl -H "Host: evil.com" https://api/`.
-_HOSTHDR_RE = re.compile(r"[Hh]ost:\s*([A-Za-z0-9._-]+)")
+# The negative lookbehind stops "host:" from matching inside a URL authority such
+# as "localhost:3000" (which would wrongly flag the port "3000" as an OOS host and
+# refuse every loopback probe) — a real header token is never preceded by a letter.
+_HOSTHDR_RE = re.compile(r"(?<![A-Za-z])[Hh]ost:\s*([A-Za-z0-9._-]+)")
 
 
 def scope_audit(text: str, gate: ScopeGate) -> list[str]:
