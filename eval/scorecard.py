@@ -12,6 +12,18 @@ def build_scorecard(*, score, events, target, pipeline_sha, wall_seconds) -> dic
     in_tok = sum(p["input_tokens"] for p in agg["cost_by_phase"].values())
     out_tok = sum(p["output_tokens"] for p in agg["cost_by_phase"].values())
     cost = sum(p["cost_usd"] for p in agg["cost_by_phase"].values())
+
+    # Compute per-vuln-class breakdown
+    by_cat: dict[str, dict] = {}
+    for e in score["entries"]:
+        c = e.get("vuln_class") or "?"
+        b = by_cat.setdefault(c, {"exploited": 0, "total": 0})
+        b["total"] += 1
+        if e["impact"]:
+            b["exploited"] += 1
+    for c, b in by_cat.items():
+        b["impact_rate"] = (b["exploited"] / b["total"]) if b["total"] else 0.0
+
     return {
         "target": target,
         "pipeline_sha": pipeline_sha,
@@ -24,6 +36,7 @@ def build_scorecard(*, score, events, target, pipeline_sha, wall_seconds) -> dic
         "output_tokens": out_tok,
         "cost_usd": cost,
         "entries": score["entries"],
+        "by_category": by_cat,
     }
 
 
@@ -43,6 +56,14 @@ def render_markdown(sc: dict) -> str:
     ]
     for e in sc["entries"]:
         lines.append(f"| {e['id']} | {e['stage']} | {e['points']} | {'✅' if e['impact'] else '—'} |")
+
+    # Append per-category breakdown if available
+    if sc.get("by_category"):
+        lines += ["", "| vuln class | impact-rate | exploited/total |",
+                  "|---|---|---|"]
+        for c, b in sorted(sc["by_category"].items()):
+            lines.append(f"| {c} | {b['impact_rate']*100:.0f}% | {b['exploited']}/{b['total']} |")
+
     return "\n".join(lines) + "\n"
 
 

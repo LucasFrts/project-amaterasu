@@ -37,3 +37,20 @@ def test_write_scorecard_emits_both_files(tmp_path):
     j, m = write_scorecard(sc, tmp_path, "2026-07-13")
     assert j.exists() and m.exists()
     assert json.loads(j.read_text())["impact_rate"] == 0.5
+
+
+def test_scorecard_per_category_breakdown():
+    score = {
+        "entries": [
+            {"id": "a", "vuln_class": "xss", "stage": "exploit", "points": 3, "impact": True},
+            {"id": "b", "vuln_class": "xss", "stage": "none", "points": 0, "impact": False},
+            {"id": "c", "vuln_class": "injection", "stage": "none", "points": 0, "impact": False},
+        ],
+        "points": 3, "max_points": 18, "impact_rate": 1/3, "false_positives": 0,
+    }
+    sc = build_scorecard(score=score, events=[], target="juice-shop",
+                         pipeline_sha="x", wall_seconds=1.0)
+    assert sc["by_category"]["xss"] == {"impact_rate": 0.5, "exploited": 1, "total": 2}
+    assert sc["by_category"]["injection"] == {"impact_rate": 0.0, "exploited": 0, "total": 1}
+    md = render_markdown(sc)
+    assert "xss" in md and "injection" in md
