@@ -203,7 +203,7 @@ def _default_resolve_ws(port: int) -> str:  # pragma: no cover - integration
         return _json.loads(resp.read())["webSocketDebuggerUrl"]
 
 
-def _default_ws_send(ws_url: str, payload: dict) -> None:  # pragma: no cover - integration
+def _default_ws_send(ws_url: str, payload: dict) -> dict:  # pragma: no cover - integration
     import json as _json
     from websocket import create_connection
     # suppress_origin: Chrome (>=111) rejects a CDP websocket whose Origin header is
@@ -213,9 +213,34 @@ def _default_ws_send(ws_url: str, payload: dict) -> None:  # pragma: no cover - 
     ws = create_connection(ws_url, timeout=5, suppress_origin=True)
     try:
         ws.send(_json.dumps(payload))
-        ws.recv()
+        return _json.loads(ws.recv())
     finally:
         ws.close()
+
+
+def _cookies_from_cdp(cdp_cookies: list, apex: str) -> dict:
+    """name->value for the in-scope cookies in a CDP Storage.getCookies result.
+    Filters by cookie DOMAIN (a token for another apex is never captured) and
+    drops nameless entries."""
+    out: dict = {}
+    for c in cdp_cookies or []:
+        name = (c.get("name") or "").strip()
+        host = (c.get("domain") or "").lstrip(".")
+        if name and _in_scope_host(host, apex):
+            out[name] = c.get("value", "")
+    return out
+
+
+def cdp_get_cookies(port: int, *, resolve_ws_fn=None, send_fn=None) -> list:
+    """Read ALL cookies from the browser at CDP `port` via Storage.getCookies.
+    Unlike the MCP network buffer this does NOT depend on requests made after
+    attach, so it works for a session the operator logged in earlier. Returns the
+    raw CDP cookie list. Seams injected for tests."""
+    resolve_ws_fn = resolve_ws_fn or _default_resolve_ws
+    send_fn = send_fn or _default_ws_send
+    ws_url = resolve_ws_fn(port)
+    resp = send_fn(ws_url, {"id": 1, "method": "Storage.getCookies", "params": {}})
+    return ((resp or {}).get("result") or {}).get("cookies") or []
 
 
 def cdp_set_cookies(port: int, cookies: dict, domain: str, *,
@@ -327,14 +352,15 @@ def cdp_close_page(port: int) -> None:  # pragma: no cover - integration
 
 
 def capture_session(network_requests: list[dict], *, name: str, origin_apex: str,
+                    cdp_cookies: list | None = None,
                     note: str = "", created_at: str = "") -> dict:
-    """Build a Slice-1 AuthContext from the browser's captured network requests.
-    Cookies come from the `Cookie:` request header the browser SENT on in-scope
-    requests (this includes HttpOnly auth cookies, which document.cookie cannot
-    read). Auth/CSRF come from Authorization / X-CSRF* request headers. Requests
-    to out-of-scope hosts are ignored entirely (a token for another apex is never
-    captured)."""
-    cookies: dict = {}
+    """Build a Slice-1 AuthContext from the browser session. Cookies come from two
+    sources, both in-scope-filtered: CDP Storage.getCookies (the reliable source —
+    present even when the operator logged in before this attach, and includes
+    HttpOnly cookies) and the `Cookie:` header of any buffered in-scope requests.
+    Auth/CSRF come from Authorization / X-CSRF* request headers. Out-of-scope hosts
+    are ignored entirely (a token for another apex is never captured)."""
+    cookies: dict = _cookies_from_cdp(cdp_cookies or [], origin_apex)
     headers: dict = {}
     for req in network_requests or []:
         host = urlparse(req.get("url", "")).hostname or ""
@@ -565,6 +591,11 @@ def _default_extract_fn(port: int):
     return _run_mcp(argv, steps)
 
 
+def _default_cookies_fn(port: int):  # pragma: no cover - thin CDP wrapper
+    """CDP Storage.getCookies for the capture CLI (the reliable cookie source)."""
+    return cdp_get_cookies(port)
+
+
 def _now_fn() -> str:
     """ISO-8601 UTC stamp. Injectable so capture tests stay deterministic."""
     from datetime import datetime, timezone
@@ -648,9 +679,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "capture":
+        cdp_cookies = _default_cookies_fn(args.port)
         requests = _default_extract_fn(args.port)
         ctx = capture_session(requests, name=args.name, origin_apex=args.apex,
-                              note=args.note, created_at=_now_fn())
+                              cdp_cookies=cdp_cookies, note=args.note, created_at=_now_fn())
         p = save_capture(apex_dir, ctx)
         n_ck, n_hd = len(ctx["cookies"]), len(ctx["headers"])
         print(f"saved session: {p} ({n_ck} cookies, {n_hd} headers)")

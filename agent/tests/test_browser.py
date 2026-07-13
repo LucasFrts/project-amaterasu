@@ -121,6 +121,35 @@ def test_capture_session_builds_authcontext():
     assert "LEAK" not in str(ctx) and "ad" not in ctx["cookies"]  # out-of-scope dropped
 
 
+def _cdp_cookies():
+    # what CDP Storage.getCookies returns — present regardless of buffered traffic
+    return [{"name": "sid", "value": "abc", "domain": ".t.com"},
+            {"name": "sess", "value": "XYZ", "domain": "app.t.com"},
+            {"name": "ga", "value": "1", "domain": ".google.com"},   # out of scope
+            {"name": "", "value": "skip", "domain": ".t.com"}]        # nameless -> skip
+
+
+def test_cookies_from_cdp_filters_in_scope():
+    got = B._cookies_from_cdp(_cdp_cookies(), "t.com")
+    assert got == {"sid": "abc", "sess": "XYZ"}   # google dropped, nameless dropped
+
+
+def test_capture_session_uses_cdp_cookies_when_no_requests():
+    # the 0-cookie bug: fresh MCP attach buffers no requests, but CDP still has cookies
+    ctx = B.capture_session([], name="userA", origin_apex="t.com",
+                            cdp_cookies=_cdp_cookies(), created_at="z")
+    assert ctx["cookies"] == {"sid": "abc", "sess": "XYZ"}
+
+
+def test_capture_session_merges_cdp_and_request_cookies():
+    ctx = B.capture_session(_requests(), name="userA", origin_apex="t.com",
+                            cdp_cookies=[{"name": "extra", "value": "E", "domain": ".t.com"}],
+                            created_at="z")
+    # request-derived (sid/csrftok) + CDP-derived (extra), out-of-scope still dropped
+    assert ctx["cookies"] == {"sid": "abc", "csrftok": "T0K", "extra": "E"}
+    assert "LEAK" not in str(ctx)
+
+
 def test_save_capture_roundtrips(tmp_path):
     ctx = B.capture_session([], name="userA", origin_apex="t.com",
                             created_at="2026-07-07T00:00:00Z")
