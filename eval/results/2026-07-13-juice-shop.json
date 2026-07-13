@@ -1,86 +1,445 @@
 {
   "target": "juice-shop",
-  "pipeline_sha": "b224080",
-  "wall_seconds": 825.0447059750004,
-  "impact_rate": 0.08333333333333333,
-  "points": 3,
-  "max_points": 72,
+  "pipeline_sha": "a4a9d29",
+  "wall_seconds": 177.3075835290001,
+  "impact_rate": 0.0,
+  "points": 5,
+  "max_points": 312,
   "false_positives": 0,
-  "input_tokens": 827850,
-  "output_tokens": 11130,
-  "cost_usd": 0.06390335000000001,
+  "input_tokens": 1378141,
+  "output_tokens": 19098,
+  "cost_usd": 0.10701068000000001,
   "entries": [
     {
-      "id": "login-admin-sqli",
+      "id": "admin-section",
+      "vuln_class": "broken-access-control",
       "stage": "none",
       "points": 0,
       "impact": false
     },
     {
-      "id": "basket-idor",
+      "id": "web3-sandbox",
+      "vuln_class": "broken-access-control",
       "stage": "none",
       "points": 0,
       "impact": false
     },
     {
-      "id": "dom-xss",
+      "id": "five-star-feedback",
+      "vuln_class": "broken-access-control",
       "stage": "none",
       "points": 0,
       "impact": false
     },
     {
-      "id": "reflected-xss",
+      "id": "forged-feedback",
+      "vuln_class": "broken-access-control",
       "stage": "none",
       "points": 0,
       "impact": false
     },
     {
-      "id": "admin-section-bac",
+      "id": "forged-review",
+      "vuln_class": "broken-access-control",
       "stage": "none",
       "points": 0,
       "impact": false
     },
     {
-      "id": "forged-jwt",
+      "id": "manipulate-basket",
+      "vuln_class": "broken-access-control",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "product-tampering",
+      "vuln_class": "broken-access-control",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "view-basket",
+      "vuln_class": "broken-access-control",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "csrf",
+      "vuln_class": "broken-access-control",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "captcha-bypass",
+      "vuln_class": "broken-anti-automation",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "bjoern-s-favorite-pet",
+      "vuln_class": "broken-authentication",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "gdpr-data-erasure",
+      "vuln_class": "broken-authentication",
       "stage": "none",
       "points": 0,
       "impact": false
     },
     {
       "id": "password-strength",
+      "vuln_class": "broken-authentication",
       "stage": "none",
       "points": 0,
       "impact": false
     },
     {
-      "id": "error-info-leak",
-      "stage": "exploit",
-      "points": 3,
-      "impact": true
+      "id": "reset-jim-s-password",
+      "vuln_class": "broken-authentication",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "weird-crypto",
+      "vuln_class": "cryptographic-issues",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "admin-registration",
+      "vuln_class": "improper-input-validation",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "mint-the-honey-pot",
+      "vuln_class": "improper-input-validation",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "empty-user-registration",
+      "vuln_class": "improper-input-validation",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "payback-time",
+      "vuln_class": "improper-input-validation",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "repetitive-registration",
+      "vuln_class": "improper-input-validation",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "upload-size",
+      "vuln_class": "improper-input-validation",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "upload-type",
+      "vuln_class": "improper-input-validation",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "zero-stars",
+      "vuln_class": "improper-input-validation",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "missing-encoding",
+      "vuln_class": "improper-input-validation",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "deluxe-fraud",
+      "vuln_class": "improper-input-validation",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "database-schema",
+      "vuln_class": "injection",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "login-admin",
+      "vuln_class": "injection",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "login-bender",
+      "vuln_class": "injection",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "login-jim",
+      "vuln_class": "injection",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "privacy-policy",
+      "vuln_class": "miscellaneous",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "score-board",
+      "vuln_class": "miscellaneous",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "security-policy",
+      "vuln_class": "miscellaneous",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "bully-chatbot",
+      "vuln_class": "miscellaneous",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "mass-dispel",
+      "vuln_class": "miscellaneous",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "security-advisory",
+      "vuln_class": "miscellaneous",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "deprecated-interface",
+      "vuln_class": "security-misconfiguration",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "error-handling",
+      "vuln_class": "security-misconfiguration",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "privacy-policy-inspection",
+      "vuln_class": "security-through-obscurity",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "nft-takeover",
+      "vuln_class": "sensitive-data-exposure",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "confidential-document",
+      "vuln_class": "sensitive-data-exposure",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "login-amy",
+      "vuln_class": "sensitive-data-exposure",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "login-mc-safesearch",
+      "vuln_class": "sensitive-data-exposure",
+      "stage": "none",
+      "points": 0,
+      "impact": false
     },
     {
       "id": "exposed-metrics",
+      "vuln_class": "sensitive-data-exposure",
       "stage": "none",
       "points": 0,
       "impact": false
     },
     {
-      "id": "unauth-basket-manip",
+      "id": "meta-geo-stalking",
+      "vuln_class": "sensitive-data-exposure",
       "stage": "none",
       "points": 0,
       "impact": false
     },
     {
-      "id": "sensitive-doc-access",
+      "id": "visual-geo-stalking",
+      "vuln_class": "sensitive-data-exposure",
       "stage": "none",
       "points": 0,
       "impact": false
     },
     {
-      "id": "user-credentials-sqli",
+      "id": "outdated-allowlist",
+      "vuln_class": "unvalidated-redirects",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "api-only-xss",
+      "vuln_class": "xss",
+      "stage": "detect",
+      "points": 1,
+      "impact": false
+    },
+    {
+      "id": "client-side-xss-protection",
+      "vuln_class": "xss",
+      "stage": "detect",
+      "points": 1,
+      "impact": false
+    },
+    {
+      "id": "dom-xss",
+      "vuln_class": "xss",
+      "stage": "detect",
+      "points": 1,
+      "impact": false
+    },
+    {
+      "id": "reflected-xss",
+      "vuln_class": "xss",
+      "stage": "detect",
+      "points": 1,
+      "impact": false
+    },
+    {
+      "id": "bonus-payload",
+      "vuln_class": "xss",
+      "stage": "detect",
+      "points": 1,
+      "impact": false
+    },
+    {
+      "id": "xxe-data-access",
+      "vuln_class": "xxe",
       "stage": "none",
       "points": 0,
       "impact": false
     }
-  ]
+  ],
+  "by_category": {
+    "broken-access-control": {
+      "exploited": 0,
+      "total": 9,
+      "impact_rate": 0.0
+    },
+    "broken-anti-automation": {
+      "exploited": 0,
+      "total": 1,
+      "impact_rate": 0.0
+    },
+    "broken-authentication": {
+      "exploited": 0,
+      "total": 4,
+      "impact_rate": 0.0
+    },
+    "cryptographic-issues": {
+      "exploited": 0,
+      "total": 1,
+      "impact_rate": 0.0
+    },
+    "improper-input-validation": {
+      "exploited": 0,
+      "total": 10,
+      "impact_rate": 0.0
+    },
+    "injection": {
+      "exploited": 0,
+      "total": 4,
+      "impact_rate": 0.0
+    },
+    "miscellaneous": {
+      "exploited": 0,
+      "total": 6,
+      "impact_rate": 0.0
+    },
+    "security-misconfiguration": {
+      "exploited": 0,
+      "total": 2,
+      "impact_rate": 0.0
+    },
+    "security-through-obscurity": {
+      "exploited": 0,
+      "total": 1,
+      "impact_rate": 0.0
+    },
+    "sensitive-data-exposure": {
+      "exploited": 0,
+      "total": 7,
+      "impact_rate": 0.0
+    },
+    "unvalidated-redirects": {
+      "exploited": 0,
+      "total": 1,
+      "impact_rate": 0.0
+    },
+    "xss": {
+      "exploited": 0,
+      "total": 5,
+      "impact_rate": 0.0
+    },
+    "xxe": {
+      "exploited": 0,
+      "total": 1,
+      "impact_rate": 0.0
+    }
+  }
 }
