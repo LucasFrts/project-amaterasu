@@ -96,11 +96,36 @@ class McpStdioSession:
         return "\n".join(parts) if parts else json.dumps(res)
 
 
+def _tool_allowed(fq: str, allowed) -> bool:
+    """fq like 'mcp__burp__send_http1_request'. allowed entries may be exact fq
+    names or wildcard 'mcp__<server>__*'. Non-mcp entries (Bash(...)) never match."""
+    if allowed is None:
+        return True
+    for pat in allowed:
+        if pat == fq:
+            return True
+        if pat.endswith("__*") and fq.startswith(pat[:-1]):   # 'mcp__x__*' -> 'mcp__x__'
+            return True
+    return False
+
+
+def _server_allowed(server: str, allowed) -> bool:
+    """True if any allowed pattern targets this server (so we can skip spawning a
+    fully-filtered-out server, e.g. burp under --burp off)."""
+    if allowed is None:
+        return True
+    prefix = f"mcp__{server}__"
+    return any(p.startswith(prefix) for p in allowed)
+
+
 class McpBridge:
     def __init__(self, registry: dict, *, env: dict | None = None,
-                 spawn: Callable[[list[str]], object] | None = None):
+                 spawn: Callable[[list[str]], object] | None = None,
+                 allowed_tools=None, event_log=None):
         self._env = env if env is not None else dict(os.environ)
         self._spawn = spawn or McpStdioSession
+        self._allowed = allowed_tools
+        self._event_log = event_log
         self._sessions: dict[str, object] = {}       # server -> session
         self._index: dict[str, tuple[str, str]] = {}  # fq name -> (server, tool)
         self._schemas: list[dict] = []
@@ -108,6 +133,9 @@ class McpBridge:
 
     def _build(self, servers: dict) -> None:
         for name, cfg in servers.items():
+            if not _server_allowed(name, self._allowed):
+                _log.info(f"mcp_bridge: skipping '{name}' (filtered out by allowed_tools)")
+                continue
             argv = [cfg.get("command", "")] + list(cfg.get("args", []))
             resolved = [_resolve(t, self._env) for t in argv]
             if any(r is None for r in resolved) or not resolved[0]:
@@ -122,6 +150,8 @@ class McpBridge:
             self._sessions[name] = session
             for t in tools:
                 fq = f"mcp__{name}__{t['name']}"
+                if not _tool_allowed(fq, self._allowed):
+                    continue
                 self._index[fq] = (name, t["name"])
                 self._schemas.append({
                     "type": "function",

@@ -48,7 +48,8 @@ class DeepSeekProvider:
             try:
                 with open(mcp_config) as f:
                     registry = json.load(f)
-                self._bridge = McpBridge(registry)
+                self._bridge = McpBridge(registry, allowed_tools=allowed_tools,
+                                         event_log=event_log)
             except Exception as exc:
                 print(f"deepseek: MCP bridge unavailable ({exc})")
         # Production default: run model-authored shell commands inside the arsenal
