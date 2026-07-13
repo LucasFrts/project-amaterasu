@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import re
 
+from amaterasu.agent.targeturl import target_url
+
 _CVE = re.compile(r"(CVE-\d{4}-\d{3,7})", re.I)
 _VER = re.compile(r"[/:]\s*v?(\d+(?:\.\d+){1,3})")
 _CLIENT_FRAMEWORKS = {"react", "angular", "vue", "next.js", "nextjs", "nuxt",
@@ -125,7 +127,7 @@ def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict
     field reads are defensive (.get) — a missing field yields an empty value, never
     a crash.
     """
-    target = "https://" + host
+    target = target_url(host)
     hx = _httpx_json(getattr(runner_fn("httpx-fp", target), "stdout", ""))
     status = str(hx.get("status_code", "") or "")
     tech = [str(t) for t in (hx.get("tech") or [])]

@@ -12,6 +12,8 @@ from __future__ import annotations
 import ipaddress
 import re
 
+from amaterasu.agent.targeturl import target_url
+
 # Hostname tokens in fetched HTML/JS. Requires at least one dot; labels are DNS-
 # legal. Scope filtering is the caller's job (gate.allows), so this stays broad.
 _HOST_RE = re.compile(
@@ -142,7 +144,7 @@ def discover(apex_host: str, gate, *, runner_fn, log=None,
             continue
         fetched.add(h)
         try:
-            res = runner_fn("fetch", "https://" + h)
+            res = runner_fn("fetch", target_url(h))
         except Exception:
             continue
         if not getattr(res, "ran", True):
