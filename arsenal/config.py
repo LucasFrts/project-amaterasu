@@ -83,3 +83,4 @@ TOOLS_YAML = ARSENAL_DIR / "tools.yaml"
 TOOL_CARDS_DIR = ARSENAL_DIR / "tool-cards"
 COMPOSE_FILE = ARSENAL_DIR / "docker" / "docker-compose.yml"
 CONTAINER = "amaterasu-arsenal"
+SCAN_CONTAINER = "amaterasu-arsenal-scan"  # --egress direct variant (proton-routed)

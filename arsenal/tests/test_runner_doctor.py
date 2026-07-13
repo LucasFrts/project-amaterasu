@@ -1,4 +1,4 @@
-from amaterasu.arsenal.runner import doctor_check_cmd, tool_binary
+from amaterasu.arsenal.runner import _doctor_lines, doctor_check_cmd, tool_binary
 
 
 def test_tool_binary_when_name_equals_binary():
@@ -33,3 +33,18 @@ def test_doctor_check_cmd_plain_binary_uses_which():
 def test_doctor_check_cmd_nuclei_uses_which():
     result = doctor_check_cmd({"name": "nuclei", "invoke": "nuclei -u {target}"})
     assert result == ["which", "nuclei"]
+
+
+# doctor must surface the --egress direct scan container, not just the mode-off one.
+def test_doctor_lines_reports_scan_container_down():
+    lines = _doctor_lines(main_up=True, scan_up=False, missing=[], browser="agent-browser: present")
+    text = "\n".join(lines)
+    assert "amaterasu-arsenal-scan" in text
+    assert "DOWN" in text
+    # the plain container being UP must not mask the direct-tier gap
+    assert any("amaterasu-arsenal-scan" in ln and "DOWN" in ln for ln in lines)
+
+
+def test_doctor_lines_reports_scan_container_up():
+    lines = _doctor_lines(main_up=True, scan_up=True, missing=[], browser="agent-browser: present")
+    assert any("amaterasu-arsenal-scan" in ln and "UP" in ln for ln in lines)

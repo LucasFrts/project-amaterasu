@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from amaterasu.arsenal.config import COMPOSE_FILE, CONTAINER, SCOPE_CHECKER
+from amaterasu.arsenal.config import COMPOSE_FILE, CONTAINER, SCAN_CONTAINER, SCOPE_CHECKER
 from amaterasu.arsenal.egress.wrapper import EgressError
 from amaterasu.arsenal.registry import index_by_name, load_registry
 
@@ -236,6 +236,13 @@ def _container_running() -> bool:
     return CONTAINER in q.stdout.split()
 
 
+def _scan_container_running() -> bool:
+    """Read-only: is the --egress direct scan container up? (no side effects)."""
+    q = subprocess.run(["docker", "ps", "--filter", f"name={SCAN_CONTAINER}",
+                        "--format", "{{.Names}}"], capture_output=True, text=True)
+    return SCAN_CONTAINER in q.stdout.split()
+
+
 def services_for(mode: str) -> list[str]:
     """Compose services a given egress mode needs brought up."""
     if mode == "direct":
@@ -266,9 +273,7 @@ def ensure_container(mode: str = "off") -> bool:
                     "up", "-d", *services_for(mode)],
                    capture_output=True, text=True, env=env)
     if mode == "direct":
-        q = subprocess.run(["docker", "ps", "--filter", "name=amaterasu-arsenal-scan",
-                            "--format", "{{.Names}}"], capture_output=True, text=True)
-        return "amaterasu-arsenal-scan" in q.stdout.split()
+        return _scan_container_running()
     return _container_running()
 
 
@@ -288,22 +293,36 @@ def agent_browser_status(version_fn=None) -> str:
         return "agent-browser: MISSING (npm i -g agent-browser)"
 
 
+def _doctor_lines(*, main_up: bool, scan_up: bool, missing: list, browser: str) -> list[str]:
+    """Pure report builder. `scan_up` is the --egress direct scan container; it is
+    reported so a broken direct tier can't hide behind a healthy mode-off container."""
+    lines = [f"container {CONTAINER}: {'UP' if main_up else 'DOWN'}"]
+    if not main_up:
+        lines.append("  -> build/run amaterasu-arsenal (see amaterasu/arsenal/docker/)")
+        return lines
+    lines.append(f"container {SCAN_CONTAINER} (--egress direct): {'UP' if scan_up else 'DOWN'}")
+    if not scan_up:
+        lines.append("  -> only needed for --egress direct; bring up via egress-up.sh "
+                     "(needs a healthy proton-egress)")
+    lines.append(f"registry tools missing in container: {missing or 'none'}")
+    lines.append(browser)
+    return lines
+
+
 def doctor() -> int:
     up = ensure_container("off")
-    print(f"container {CONTAINER}: {'UP' if up else 'DOWN'}")
-    if not up:
-        print("  -> build/run amaterasu-arsenal (see amaterasu/arsenal/docker/)")
-        return 1
     missing = []
-    for t in load_registry():
-        if t.get("engine") in ("kali", "extra"):
-            r = subprocess.run(["docker", "exec", CONTAINER, *doctor_check_cmd(t)],
-                               capture_output=True, text=True)
-            if r.returncode != 0:
-                missing.append(t["name"])
-    print(f"registry tools missing in container: {missing or 'none'}")
-    print(agent_browser_status())
-    return 0
+    if up:
+        for t in load_registry():
+            if t.get("engine") in ("kali", "extra"):
+                r = subprocess.run(["docker", "exec", CONTAINER, *doctor_check_cmd(t)],
+                                   capture_output=True, text=True)
+                if r.returncode != 0:
+                    missing.append(t["name"])
+    for ln in _doctor_lines(main_up=up, scan_up=_scan_container_running(),
+                            missing=missing, browser=agent_browser_status()):
+        print(ln)
+    return 0 if up else 1
 
 
 def main(argv: list[str] | None = None) -> int:
