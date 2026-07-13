@@ -61,6 +61,10 @@ services:
       VPN_SERVICE_PROVIDER: protonvpn
       VPN_TYPE: wireguard
       WIREGUARD_PRIVATE_KEY: ${PROTONVPN_WIREGUARD_PRIVATE_KEY:-}
+      # gluetun random-picks a server per start; without this it can land on a
+      # PAID server that silently rejects a free key -> tunnel up, zero traffic
+      # (healthcheck wget exits 4). Constrain to free servers so any pick works.
+      FREE_ONLY: "on"
       FIREWALL: "on"
       BLOCK_MALICIOUS: "off"
     healthcheck:
