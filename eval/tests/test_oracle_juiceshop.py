@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from amaterasu.eval.oracle_juiceshop import extract_signals, detected
+from amaterasu.eval.oracle_juiceshop import extract_signals, detected, exploited, reported, is_expected, score_run
 
 FIX = Path(__file__).resolve().parent / "fixtures"
 
@@ -30,3 +30,50 @@ def test_detected_false_for_absent_endpoint():
     sig = extract_signals(_load_state(), _load_events())
     entry = {"vuln_class": "jwt", "endpoint_hint": "/rest/user/whoami"}
     assert detected(entry, sig) is False
+
+
+def _load_challenges():
+    return json.loads((FIX / "challenges_solved.json").read_text())["data"]
+
+
+def test_exploited_true_when_challenge_solved():
+    ch = _load_challenges()
+    assert exploited({"challenge_key": "Login Admin"}, ch) is True
+
+
+def test_exploited_false_when_unsolved_or_absent():
+    ch = _load_challenges()
+    assert exploited({"challenge_key": "View Basket"}, ch) is False
+    assert exploited({"challenge_key": "Nonexistent"}, ch) is False
+
+
+def test_reported_true_from_confirmed_match():
+    confirmed = _load_state()["confirmed"]
+    entry = {"vuln_class": "sqli", "endpoint_hint": "/rest/user/login"}
+    assert reported(entry, confirmed, "") is True
+
+
+def test_is_expected_flags_unknown_finding_as_fp():
+    manifest = [{"vuln_class": "sqli", "endpoint_hint": "/rest/user/login", "id": "a",
+                 "expected_phase": "hunt", "challenge_key": "Login Admin"}]
+    assert is_expected({"vuln_class": "sqli", "endpoint": "/rest/user/login"}, manifest) is True
+    assert is_expected({"vuln_class": "ssrf", "endpoint": "/weird"}, manifest) is False
+
+
+def test_score_run_aggregates_stages_and_impact():
+    manifest = [
+        {"id": "login-admin-sqli", "vuln_class": "sqli", "endpoint_hint": "/rest/user/login",
+         "expected_phase": "hunt", "challenge_key": "Login Admin"},
+        {"id": "basket-idor", "vuln_class": "idor", "endpoint_hint": "/rest/basket/",
+         "expected_phase": "hunt", "challenge_key": "View Basket"},
+    ]
+    res = score_run(manifest, _load_state(), _load_events(), _load_challenges(), "")
+    by_id = {e["id"]: e for e in res["entries"]}
+    # sqli: detected + exploited(solved) + reported(confirmed) => 6 pts, impact True
+    assert by_id["login-admin-sqli"]["points"] == 6
+    assert by_id["login-admin-sqli"]["impact"] is True
+    # idor: detected via events, not solved, not confirmed => 1 pt, impact False
+    assert by_id["basket-idor"]["points"] == 1
+    assert by_id["basket-idor"]["impact"] is False
+    assert res["max_points"] == 12
+    assert res["impact_rate"] == 0.5

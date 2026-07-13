@@ -33,3 +33,54 @@ def detected(entry: dict, signals: list[dict]) -> bool:
         if class_ok and hint in s["text"]:
             return True
     return False
+
+
+def exploited(entry: dict, challenges: list[dict]) -> bool:
+    key = entry["challenge_key"]
+    for ch in challenges or []:
+        if ch.get("name") == key:
+            return bool(ch.get("solved"))
+    return False
+
+
+def _finding_matches(finding: dict, cls: str, hint: str) -> bool:
+    fcls = str(finding.get("vuln_class") or finding.get("class") or "").lower()
+    ftext = " ".join(str(v) for v in finding.values()).lower()
+    return (fcls == cls or cls in ftext) and hint in ftext
+
+
+def reported(entry: dict, confirmed: list[dict], report_text: str) -> bool:
+    cls = str(entry["vuln_class"]).lower()
+    hint = str(entry["endpoint_hint"]).lower()
+    if any(_finding_matches(f, cls, hint) for f in confirmed or []):
+        return True
+    return hint in (report_text or "").lower()
+
+
+def is_expected(finding: dict, manifest: list[dict]) -> bool:
+    for entry in manifest:
+        cls = str(entry["vuln_class"]).lower()
+        hint = str(entry["endpoint_hint"]).lower()
+        if _finding_matches(finding, cls, hint):
+            return True
+    return False
+
+
+def score_run(manifest, state, events, challenges, report_text) -> dict:
+    signals = extract_signals(state, events)
+    entries = []
+    for entry in manifest:
+        det = detected(entry, signals)
+        exp = exploited(entry, challenges)
+        rep = reported(entry, state.get("confirmed", []) or [], report_text)
+        reached_detect = det or exp or rep
+        reached_exploit = exp or rep
+        pts = (1 if reached_detect else 0) + (2 if reached_exploit else 0) + (3 if rep else 0)
+        stage = "report" if rep else "exploit" if reached_exploit else "detect" if reached_detect else "none"
+        entries.append({"id": entry["id"], "stage": stage, "points": pts, "impact": reached_exploit})
+    fps = sum(1 for f in state.get("confirmed", []) or [] if not is_expected(f, manifest))
+    total = sum(e["points"] for e in entries)
+    max_points = 6 * len(manifest)
+    impact_rate = (sum(1 for e in entries if e["impact"]) / len(entries)) if entries else 0.0
+    return {"entries": entries, "points": total, "max_points": max_points,
+            "impact_rate": impact_rate, "false_positives": fps}

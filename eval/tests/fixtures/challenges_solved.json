@@ -1,0 +1,5 @@
+{"status": "success", "data": [
+  {"name": "Login Admin", "solved": true},
+  {"name": "View Basket", "solved": false},
+  {"name": "DOM XSS", "solved": true}
+]}
