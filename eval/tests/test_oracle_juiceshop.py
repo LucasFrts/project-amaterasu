@@ -60,6 +60,22 @@ def test_is_expected_flags_unknown_finding_as_fp():
     assert is_expected({"vuln_class": "ssrf", "endpoint": "/weird"}, manifest) is False
 
 
+def test_reported_but_unsolved_is_not_impact():
+    # The pipeline self-promotes a finding (confirmed) but Juice Shop never marked
+    # the challenge solved. Impact/exploit must stay oracle-gated: no impact, no
+    # report credit — otherwise the pipeline grades its own homework.
+    manifest = [{"id": "x", "vuln_class": "sqli", "endpoint_hint": "/rest/user/login",
+                 "expected_phase": "hunt", "challenge_key": "Login Admin"}]
+    state = {"suspected": [], "candidates": [],
+             "confirmed": [{"vuln_class": "sqli", "endpoint": "/rest/user/login"}]}
+    challenges = [{"name": "Login Admin", "solved": False}]
+    res = score_run(manifest, state, [], challenges, "")
+    e = res["entries"][0]
+    assert e["impact"] is False
+    assert e["stage"] != "report"
+    assert res["impact_rate"] == 0.0
+
+
 def test_score_run_aggregates_stages_and_impact():
     manifest = [
         {"id": "login-admin-sqli", "vuln_class": "sqli", "endpoint_hint": "/rest/user/login",

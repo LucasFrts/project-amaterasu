@@ -73,11 +73,18 @@ def score_run(manifest, state, events, challenges, report_text) -> dict:
         det = detected(entry, signals)
         exp = exploited(entry, challenges)
         rep = reported(entry, state.get("confirmed", []) or [], report_text)
-        reached_detect = det or exp or rep
-        reached_exploit = exp or rep
-        pts = (1 if reached_detect else 0) + (2 if reached_exploit else 0) + (3 if rep else 0)
-        stage = "report" if rep else "exploit" if reached_exploit else "detect" if reached_detect else "none"
-        entries.append({"id": entry["id"], "stage": stage, "points": pts, "impact": reached_exploit})
+        # Exploit/impact are ORACLE-gated: only Juice Shop's /api/Challenges solved
+        # flag (`exp`) counts as an exploit — never the pipeline's own self-reported
+        # `confirmed`/report (`rep`), which would let it grade its own homework on the
+        # headline metric. `report` is the top rung: an exploit that ALSO cleared the
+        # 7-Q gate into the report. Detect stays a signal/candidate claim.
+        reached_detect = det or exp
+        reached_exploit = exp
+        reached_report = exp and rep
+        pts = (1 if reached_detect else 0) + (2 if reached_exploit else 0) + (3 if reached_report else 0)
+        stage = ("report" if reached_report else "exploit" if reached_exploit
+                 else "detect" if reached_detect else "none")
+        entries.append({"id": entry["id"], "stage": stage, "points": pts, "impact": exp})
     fps = sum(1 for f in state.get("confirmed", []) or [] if not is_expected(f, manifest))
     total = sum(e["points"] for e in entries)
     max_points = 6 * len(manifest)
