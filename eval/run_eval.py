@@ -28,6 +28,10 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
     up_fn()
     wait_healthy_fn()
     reset_fn()
+    _dirty = [c.get("name") for c in fetch_challenges_fn() if c.get("solved")]
+    if _dirty:
+        raise RuntimeError(f"reset unclean: {len(_dirty)} challenges already solved "
+                           f"(e.g. {_dirty[:3]}) — aborting to avoid a stale score")
     start = clock()
     run_pipeline_fn()
     wall = clock() - start
@@ -87,7 +91,8 @@ def main(argv=None) -> int:
         raise RuntimeError("Juice Shop did not become healthy")
 
     def reset_fn():
-        subprocess.run(["docker", "compose", "-f", str(compose), "restart"], check=True)
+        subprocess.run(["docker", "compose", "-f", str(compose), "down"], check=True)
+        subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d"], check=True)
         wait_healthy_fn()
 
     def fetch_challenges_fn():

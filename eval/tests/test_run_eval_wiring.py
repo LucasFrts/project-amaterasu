@@ -1,3 +1,4 @@
+import pytest
 from pathlib import Path
 
 from amaterasu.eval.run_eval import run_benchmark
@@ -13,8 +14,13 @@ def test_run_benchmark_wires_pipeline_oracle_scorecard(tmp_path):
     def reset_fn(): calls["reset"] += 1
     def run_pipeline_fn(): calls["pipeline"] += 1
 
+    # First call (clean-check): unsolved. Second call (grading): solved.
+    fetch_challenges_calls = iter([
+        [{"name": "Login Admin", "solved": False}],  # clean-check
+        [{"name": "Login Admin", "solved": True}],   # grading
+    ])
     def fetch_challenges_fn():
-        return [{"name": "Login Admin", "solved": True}]
+        return next(fetch_challenges_calls)
 
     def read_state_fn():
         return {"suspected": ["sqli"],
@@ -44,3 +50,17 @@ def test_run_benchmark_wires_pipeline_oracle_scorecard(tmp_path):
     # login-admin-sqli detected+exploited+reported => impact
     assert any(e["id"] == "login-admin-sqli" and e["impact"] for e in sc["entries"])
     assert (tmp_path / "results" / "2026-07-13-juice-shop.json").exists()
+
+
+def test_run_benchmark_fails_on_unclean_reset(tmp_path):
+    def noop(): pass
+    ticks = iter([0.0, 1.0])
+    with pytest.raises(RuntimeError, match="reset unclean"):
+        run_benchmark(
+            spec_path=SPEC, scope_dir=tmp_path/"s", source_clone=tmp_path/"c",
+            agent_workdir=tmp_path/"w", out_dir=tmp_path/"r", date="2026-07-13",
+            up_fn=noop, wait_healthy_fn=noop, reset_fn=noop, run_pipeline_fn=noop,
+            fetch_challenges_fn=lambda: [{"name": "X", "solved": True}],  # dirty
+            read_state_fn=lambda: {}, read_events_fn=lambda: [],
+            read_report_fn=lambda: "", pipeline_sha="x", clock=lambda: next(ticks),
+        )
