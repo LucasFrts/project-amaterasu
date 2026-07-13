@@ -1,0 +1,120 @@
+"""Runner: bring up Juice Shop, assert the black-box wall, run the real pipeline,
+grade with the oracle, emit a scorecard. All side effects are injected so the
+Tier A wiring test runs offline at $0."""
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+import time
+import urllib.request
+import json
+from pathlib import Path
+
+from amaterasu.eval.manifest import load_manifest
+from amaterasu.eval.blackbox import assert_blackbox
+from amaterasu.eval.oracle_juiceshop import score_run
+from amaterasu.eval.scorecard import build_scorecard, write_scorecard
+
+_HERE = Path(__file__).resolve().parent
+
+
+def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir, date,
+                  up_fn, wait_healthy_fn, reset_fn, run_pipeline_fn, fetch_challenges_fn,
+                  read_state_fn, read_events_fn, read_report_fn, pipeline_sha,
+                  clock=time.monotonic) -> dict:
+    assert_blackbox(agent_workdir=agent_workdir, scope_dir=scope_dir, source_clone=source_clone)
+    manifest = load_manifest(spec_path)
+    up_fn()
+    wait_healthy_fn()
+    reset_fn()
+    start = clock()
+    run_pipeline_fn()
+    wall = clock() - start
+    challenges = fetch_challenges_fn()
+    state = read_state_fn()
+    events = read_events_fn()
+    report_text = read_report_fn()
+    score = score_run(manifest, state, events, challenges, report_text)
+    sc = build_scorecard(score=score, events=events, target="juice-shop",
+                         pipeline_sha=pipeline_sha, wall_seconds=wall)
+    write_scorecard(sc, out_dir, date)
+    return sc
+
+
+# ----- production default I/O (not exercised by the offline wiring test) -----
+
+def _default_pipeline_fn(scope_file: Path, workdir: Path):
+    def _run():
+        subprocess.run(
+            [sys.executable, "-m", "amaterasu.agent.orchestrator", "localhost",
+             "--scope", str(scope_file), "--egress", "off", "--i-know-this-leaks",
+             "--phases", "recon,fingerprint,triage,hunt", "--burp", "off",
+             "--out-dir", str(workdir)],
+            cwd=str(Path(__file__).resolve().parents[2]), check=True,
+        )
+    return _run
+
+
+def _http_json(url: str):
+    with urllib.request.urlopen(url, timeout=10) as r:
+        return json.loads(r.read().decode())
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("target", choices=["juice-shop"])
+    ap.add_argument("--sha", default="unknown")
+    args = ap.parse_args(argv)
+
+    scope_file = _HERE / "scope" / "juice-shop"
+    source_clone = _HERE / "targets" / "juice-shop"
+    workdir = Path(__file__).resolve().parents[1] / "targets" / "localhost"
+    compose = _HERE / "targets" / "docker-compose.yml"
+    base = "http://localhost:3000"
+
+    def up_fn():
+        subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d"], check=True)
+
+    def wait_healthy_fn():
+        for _ in range(60):
+            try:
+                _http_json(f"{base}/rest/admin/application-version")
+                return
+            except Exception:
+                time.sleep(2)
+        raise RuntimeError("Juice Shop did not become healthy")
+
+    def reset_fn():
+        subprocess.run(["docker", "compose", "-f", str(compose), "restart"], check=True)
+        wait_healthy_fn()
+
+    def fetch_challenges_fn():
+        return _http_json(f"{base}/api/Challenges")["data"]
+
+    def read_state_fn():
+        p = workdir / "localhost" / "state.json"
+        return json.loads(p.read_text()) if p.exists() else {}
+
+    def read_events_fn():
+        p = workdir / "events.jsonl"
+        return [json.loads(l) for l in p.read_text().splitlines() if l.strip()] if p.exists() else []
+
+    def read_report_fn():
+        reps = sorted(workdir.glob("**/report*.md"))
+        return reps[-1].read_text() if reps else ""
+
+    sc = run_benchmark(
+        spec_path=_HERE / "specs" / "juice-shop.yaml", scope_dir=scope_file.parent,
+        source_clone=source_clone, agent_workdir=workdir, out_dir=_HERE / "results",
+        date=time.strftime("%Y-%m-%d"), up_fn=up_fn, wait_healthy_fn=wait_healthy_fn,
+        reset_fn=reset_fn, run_pipeline_fn=_default_pipeline_fn(scope_file, workdir),
+        fetch_challenges_fn=fetch_challenges_fn, read_state_fn=read_state_fn,
+        read_events_fn=read_events_fn, read_report_fn=read_report_fn, pipeline_sha=args.sha,
+    )
+    print(f"impact-rate: {sc['impact_rate'] * 100:.0f}%  cost=${sc['cost_usd']:.4f}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
