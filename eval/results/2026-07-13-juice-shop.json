@@ -1,0 +1,86 @@
+{
+  "target": "juice-shop",
+  "pipeline_sha": "b224080",
+  "wall_seconds": 825.0447059750004,
+  "impact_rate": 0.08333333333333333,
+  "points": 3,
+  "max_points": 72,
+  "false_positives": 0,
+  "input_tokens": 827850,
+  "output_tokens": 11130,
+  "cost_usd": 0.06390335000000001,
+  "entries": [
+    {
+      "id": "login-admin-sqli",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "basket-idor",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "dom-xss",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "reflected-xss",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "admin-section-bac",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "forged-jwt",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "password-strength",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "error-info-leak",
+      "stage": "exploit",
+      "points": 3,
+      "impact": true
+    },
+    {
+      "id": "exposed-metrics",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "unauth-basket-manip",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "sensitive-doc-access",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    },
+    {
+      "id": "user-credentials-sqli",
+      "stage": "none",
+      "points": 0,
+      "impact": false
+    }
+  ]
+}
