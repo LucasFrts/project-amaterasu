@@ -1,13 +1,24 @@
+import json
+
 from pathlib import Path
 
 from amaterasu.agent import crawl as crawl_mod
-from amaterasu.agent.orchestrator import _build_parser, _crawl_seed_surface
+from amaterasu.agent.orchestrator import (
+    _build_parser,
+    _crawl_seed_surface,
+    _js_catalog_seed_surface,
+)
 
 
 def test_parser_has_crawl_flag():
     args = _build_parser().parse_args(["t.com", "--scope", "x", "--crawl"])
     assert args.crawl is True
     assert _build_parser().parse_args(["t.com", "--scope", "x"]).crawl is False
+
+
+def test_parser_js_mine_default_on_and_optout():
+    assert _build_parser().parse_args(["t.com", "--scope", "x"]).js_mine is True
+    assert _build_parser().parse_args(["t.com", "--scope", "x", "--no-js-mine"]).js_mine is False
 
 
 def test_crawl_seed_surface_converts_endpoints(monkeypatch):
@@ -28,3 +39,36 @@ def test_crawl_seed_surface_failopen(monkeypatch):
     monkeypatch.setattr(crawl_mod, "crawl_live", boom)
     assert _crawl_seed_surface("t.com", in_scope=["t.com"], out_scope=[],
                                apex_dir=Path("/tmp/x"), provider=None, sess=None) is None
+
+
+# ── js-catalog seed (js_api_miner -> worklist) ────────────────────────────────
+
+def _fake_fetch(bodies):
+    def fetch(url, timeout=30):
+        return bodies[url]
+    return fetch
+
+
+def test_js_catalog_seed_surface_seeds_and_persists(tmp_path):
+    bodies = {
+        "https://t.com/": '<script src="/main.js"></script>',
+        "https://t.com/main.js": 'e.post(`/users/${t}/payouts/settings`)',
+    }
+    seed = _js_catalog_seed_surface("t.com", apex_dir=tmp_path, fetch_fn=_fake_fetch(bodies))
+    assert seed and seed[0]["source"] == "js_api_miner"
+    assert seed[0]["vuln_class"] == "business-logic" and seed[0]["impact_tier"] == 1
+    assert seed[0]["url"] == "https://t.com/users/{id}/payouts/settings"
+    # catalog persisted under recon/ for the report + later runs
+    saved = json.loads((tmp_path / "recon" / "api_catalog.json").read_text())
+    assert {"method": "POST", "path": "/users/{id}/payouts/settings", "sensitive": True} in saved["catalog"]
+
+
+def test_js_catalog_seed_surface_failopen(tmp_path):
+    def boom(url, timeout=30):
+        raise RuntimeError("egress down")
+    assert _js_catalog_seed_surface("t.com", apex_dir=tmp_path, fetch_fn=boom) is None
+
+
+def test_js_catalog_seed_surface_empty_catalog_is_none(tmp_path):
+    bodies = {"https://t.com/": "<html>no scripts</html>"}
+    assert _js_catalog_seed_surface("t.com", apex_dir=tmp_path, fetch_fn=_fake_fetch(bodies)) is None

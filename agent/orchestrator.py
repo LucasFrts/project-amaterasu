@@ -1250,6 +1250,11 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="SP2 deep-crawl: drive the browser (egress-proxied, persistent "
                         "per-apex profile) to harvest the real authenticated endpoints and "
                         "seed the hunt surface with them. Needs a warmed/logged-in profile.")
+    p.add_argument("--no-js-mine", dest="js_mine", action="store_false", default=True,
+                   help="skip JS-bundle API-catalog mining. By default recon mines the "
+                        "site's JS bundles for the endpoint templates the SPA compiles in "
+                        "(money/PII-first) and seeds them into the hunt worklist "
+                        "(recon/api_catalog.json). Needs the egress proxy up.")
     p.add_argument("--consult-shadow", action="store_true",
                    help="A/B side-car: on every real consult, also run a Claude Fable "
                         "senior on the SAME input in a background thread and record both "
@@ -1382,6 +1387,13 @@ def main(argv: list[str] | None = None) -> int:
         crawl_seed = _crawl_seed_surface(args.apex, in_scope=in_scope, out_scope=out_scope,
                                          apex_dir=apex_dir_resolved, provider=provider, sess=sess,
                                          browser_driver=args.browser_driver)
+    # JS-bundle API-catalog mining (default-on): fetch the site's bundles over the
+    # egress proxy, mine the endpoint templates, seed them money/PII-first. Off with
+    # --no-js-mine, skipped when egress is off (no bare-IP fetch) or under --mock.
+    if getattr(args, "js_mine", True) and not args.mock and eff_egress != "off":
+        js_seed = _js_catalog_seed_surface(args.apex, apex_dir=apex_dir_resolved)
+        if js_seed:
+            crawl_seed = (crawl_seed or []) + js_seed
     try:
         apex = run(args.apex, in_scope=in_scope, out_scope=out_scope, base=out_base, provider=provider,
                    runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
@@ -1669,6 +1681,35 @@ def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] 
     print(f"--crawl: harvested {len(result.get('endpoints', []))} endpoints, "
           f"{len(seed)} surface items, {len(secrets)} bundle secrets from {apex}")
     return seed or None
+
+
+def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None) -> list[dict] | None:
+    """Recon surface-expansion: mine the API catalog straight from the site's JS
+    bundles — the endpoint templates the SPA compiles in but may never call while
+    we watch — and seed them into the hunt worklist, ranked money/PII-first. Fetches
+    the page + bundles over the egress proxy (host has NO VPN). Writes
+    recon/api_catalog.json for the report + later runs. Fail-open: any fetch/parse
+    error returns None so the hunt still runs on the fingerprint surface."""
+    import json as _json
+    from amaterasu.agent import js_api_miner as jm
+    fetch = fetch_fn or jm._proxy_get
+    try:
+        html = fetch(f"https://{apex_host}/")
+        res = jm.mine_site(html, apex_host, body_fn=fetch)
+    except Exception as exc:
+        print(f"js-catalog: mining {apex_host} failed ({exc!r}); fingerprint surface only")
+        return None
+    try:
+        recon_dir = Path(apex_dir) / "recon"
+        recon_dir.mkdir(parents=True, exist_ok=True)
+        (recon_dir / "api_catalog.json").write_text(_json.dumps(res, indent=1), encoding="utf-8")
+    except Exception:
+        pass
+    surface = jm.catalog_to_surface(res.get("catalog", []), apex_host)
+    print(f"js-catalog: mined {res.get('scanned', 0)} bundles -> "
+          f"{len(res.get('catalog', []))} endpoints, {len(surface)} surface items, "
+          f"api hosts: {', '.join(res.get('hosts', [])) or '(none)'}")
+    return surface or None
 
 
 def _anon_nav_seed(host, *, apex_dir, in_scope, out_scope, provider,

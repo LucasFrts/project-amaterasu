@@ -108,3 +108,63 @@ def test_mine_bundles_uses_injected_body_fn_and_is_fail_open():
     res = M.mine_bundles(list(bodies), body_fn=body_fn)
     assert {"method": "POST", "path": "/users/{id}/verify", "sensitive": True} in res["catalog"]
     assert res["scanned"] == 1 and res["failed"] == 1
+
+
+# ── classify_catalog_entry (deterministic surface ranking) ────────────────────
+
+def test_classify_state_changing_sensitive_is_business_logic_tier1():
+    # POST to a money endpoint = the highest-value surface (money mutation)
+    c = M.classify_catalog_entry({"method": "POST", "path": "/users/{id}/payouts/settings", "sensitive": True})
+    assert c == {"vuln_class": "business-logic", "impact_tier": 1, "rank_boost": 3}
+
+
+def test_classify_state_changing_id_not_sensitive_is_idor_tier1():
+    c = M.classify_catalog_entry({"method": "PUT", "path": "/api/front/items/{id}", "sensitive": False})
+    assert c == {"vuln_class": "idor", "impact_tier": 1, "rank_boost": 3}
+
+
+def test_classify_read_id_is_idor_tier2():
+    c = M.classify_catalog_entry({"method": "GET", "path": "/users/{id}/favorites", "sensitive": False})
+    assert c == {"vuln_class": "idor", "impact_tier": 2, "rank_boost": 2}
+
+
+def test_classify_read_sensitive_no_id_is_business_logic_tier2():
+    c = M.classify_catalog_entry({"method": "GET", "path": "/api/front/wallet/balance", "sensitive": True})
+    assert c == {"vuln_class": "business-logic", "impact_tier": 2, "rank_boost": 1}
+
+
+def test_classify_plain_read_is_generic_floor():
+    c = M.classify_catalog_entry({"method": "GET", "path": "/api/front/models/count", "sensitive": False})
+    assert c == {"vuln_class": "generic", "impact_tier": 3, "rank_boost": 0}
+
+
+# ── catalog_to_surface (catalog -> hunt surface items) ────────────────────────
+
+def test_catalog_to_surface_builds_blackboard_items():
+    cat = [{"method": "POST", "path": "/users/{id}/payouts/settings", "sensitive": True}]
+    items = M.catalog_to_surface(cat, "stripchat.com")
+    assert items == [{
+        "url": "https://stripchat.com/users/{id}/payouts/settings",
+        "host": "stripchat.com", "param": "",
+        "vuln_class": "business-logic", "impact_tier": 1, "rank_boost": 3,
+        "method": "POST", "resource": "/users/{id}/payouts/settings",
+        "case": "js-catalog", "source": "js_api_miner",
+    }]
+
+
+def test_catalog_to_surface_empty_is_empty():
+    assert M.catalog_to_surface([], "x.com") == []
+
+
+# ── mine_site (page HTML -> catalog, over injected body_fn) ────────────────────
+
+def test_mine_site_extracts_srcs_resolves_and_mines():
+    html = '<script src="/main.js"></script><script src="https://cdn.x/vendor.js"></script>'
+    bodies = {
+        "https://stripchat.com/main.js": 'e.post(`/users/${t}/payouts/settings`)',
+        "https://cdn.x/vendor.js": 'x({path:"/api/front/models/count",method:"GET"})',
+    }
+    res = M.mine_site(html, "stripchat.com", body_fn=lambda u: bodies[u])
+    assert res["scanned"] == 2
+    assert {"method": "POST", "path": "/users/{id}/payouts/settings", "sensitive": True} in res["catalog"]
+    assert {"method": "GET", "path": "/api/front/models/count", "sensitive": False} in res["catalog"]

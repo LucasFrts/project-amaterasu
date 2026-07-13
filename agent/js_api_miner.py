@@ -130,6 +130,57 @@ def mine_bundles(bundle_urls: list[str], *, body_fn) -> dict:
     }
 
 
+def mine_site(html: str, apex: str, *, body_fn) -> dict:
+    """Page HTML -> API catalog. Extract every `<script src>`, resolve relative
+    srcs against `apex`, fetch + mine each bundle over the injected `body_fn`
+    (egress). Thin, testable orchestration over `extract_script_srcs`/`mine_bundles`."""
+    srcs = [_resolve(s, apex) for s in extract_script_srcs(html)]
+    return mine_bundles(srcs, body_fn=body_fn)
+
+
+# ── catalog -> ranked hunt surface ────────────────────────────────────────────
+
+_STATE = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def classify_catalog_entry(entry: dict) -> dict:
+    """Deterministic {method,path,sensitive} -> {vuln_class, impact_tier, rank_boost}.
+    impact_tier 1 = hunted first. A state-changing call on a money/PII endpoint is
+    the top surface (business-logic money mutation); a state-changing id endpoint is
+    tier-1 IDOR; a read on an id endpoint is tier-2 IDOR; a sensitive read is tier-2
+    business-logic; everything else floors. Rules only — never LLM."""
+    path = entry.get("path") or ""
+    method = (entry.get("method") or "GET").upper()
+    has_id = "{id}" in path
+    state = method in _STATE
+    sensitive = bool(entry.get("sensitive"))
+    if state and (has_id or sensitive):
+        return {"vuln_class": "business-logic" if sensitive else "idor",
+                "impact_tier": 1, "rank_boost": 3}
+    if has_id:
+        return {"vuln_class": "idor", "impact_tier": 2, "rank_boost": 2}
+    if sensitive:
+        return {"vuln_class": "business-logic", "impact_tier": 2, "rank_boost": 1}
+    return {"vuln_class": "generic", "impact_tier": 3, "rank_boost": 0}
+
+
+def catalog_to_surface(catalog: list[dict], host: str) -> list[dict]:
+    """Convert a mined catalog into hunt surface items the blackboard understands.
+    One item per endpoint template; carries the deterministic vuln_class + impact
+    ranking so `rank_surface` probes the money/PII endpoints first. The `{id}`
+    template stays in the url (the hunter resolves it)."""
+    out: list[dict] = []
+    for e in catalog or []:
+        cls = classify_catalog_entry(e)
+        path = e.get("path") or ""
+        out.append({
+            "url": f"https://{host}{path}", "host": host, "param": "",
+            "vuln_class": cls["vuln_class"], "impact_tier": cls["impact_tier"],
+            "rank_boost": cls["rank_boost"], "method": (e.get("method") or "GET").upper(),
+            "resource": path, "case": "js-catalog", "source": "js_api_miner"})
+    return out
+
+
 # ── CLI (egress-proxied; host has NO VPN, so bundles MUST go through the proxy) ──
 
 _PROXY = os.environ.get("AMATERASU_BROWSER_PROXY", "http://127.0.0.1:8888")
@@ -171,8 +222,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - CLI glue
 
     html = Path(args.html_file).read_text(encoding="utf-8") if args.html_file \
         else _proxy_get(f"https://{args.apex}/")
-    srcs = [_resolve(s, args.apex) for s in extract_script_srcs(html)]
-    res = mine_bundles(srcs, body_fn=_proxy_get)
+    res = mine_site(html, args.apex, body_fn=_proxy_get)
 
     apex_dir = Path(TARGETS_DIR) / args.apex
     (apex_dir / "recon").mkdir(parents=True, exist_ok=True)
