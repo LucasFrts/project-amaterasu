@@ -9,6 +9,7 @@ Handles three scope shapes in one pass:
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 
 # Hostname tokens in fetched HTML/JS. Requires at least one dot; labels are DNS-
@@ -23,11 +24,26 @@ _VALID_HOST_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 
 
+_LOOPBACK_LITERALS = {"localhost"}
+
+
 def _valid_host(host: str) -> bool:
     """True iff `host` is a syntactically valid dotted DNS hostname (no whitespace,
-    <=253 chars, at least one dot). Fail-closed: anything else is rejected."""
+    <=253 chars, at least one dot), OR a loopback literal (localhost / *.localhost /
+    127.0.0.0/8 / ::1). Loopback is allowed so a single known local target (e.g. the
+    eval harness) can be seeded; everything else still needs a dot (fail-closed
+    against policy-prose junk becoming a state dir)."""
     h = (host or "").strip().lower()
-    return bool(h) and len(h) <= 253 and bool(_VALID_HOST_RE.match(h))
+    if not h or len(h) > 253:
+        return False
+    if h in _LOOPBACK_LITERALS or h.endswith(".localhost"):
+        return True
+    try:
+        if ipaddress.ip_address(h).is_loopback:
+            return True
+    except ValueError:
+        pass
+    return bool(_VALID_HOST_RE.match(h))
 
 
 def hosts_in_text(text: str) -> list[str]:

@@ -23,7 +23,13 @@ def test_valid_host_rejects_overlong():
 
 def test_valid_host_rejects_empty_or_dotless():
     assert not recon._valid_host("")
-    assert not recon._valid_host("localhost")
+    assert not recon._valid_host("randomword")
+
+
+def test_valid_host_accepts_localhost_loopback_exemption():
+    # localhost is a deliberate loopback exemption (needed to seed the eval
+    # harness's local target) — not a general dotless-hostname allowance.
+    assert recon._valid_host("localhost")
 
 
 class _Res:
