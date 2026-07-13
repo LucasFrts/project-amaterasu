@@ -97,7 +97,9 @@ def main(argv=None) -> int:
         return json.loads(p.read_text()) if p.exists() else {}
 
     def read_events_fn():
-        p = workdir / "events.jsonl"
+        # Orchestrator writes events.jsonl under <out-dir>/<apex>/, same level as
+        # state.json (verified against a real --out-dir run), not at the out-dir root.
+        p = workdir / "localhost" / "events.jsonl"
         return [json.loads(l) for l in p.read_text().splitlines() if l.strip()] if p.exists() else []
 
     def read_report_fn():

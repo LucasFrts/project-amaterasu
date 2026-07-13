@@ -55,6 +55,10 @@ python3 -m amaterasu.rag.build ingest              # rebuild vector index
 python3 -m amaterasu.arsenal.runner list           # curated tool catalog
 python3 -m amaterasu.arsenal.runner doctor         # container + tool health
 
+# eval harness (validate the pipeline finds known bugs — see eval/README.md)
+python3 -m pytest eval/tests                        # Tier A: mock wiring gate ($0)
+python3 -m amaterasu.eval.run_eval juice-shop --sha <sha>   # Tier B: real benchmark vs Juice Shop
+
 # egress (REQUIRED before hunting — host runs NO VPN; egress layer is the only IP
 # cover. Needs .env PROTONVPN_WIREGUARD_PRIVATE_KEY for the direct tier. Full
 # prereqs + leak test: docs/egress-bringup.md)
