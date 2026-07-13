@@ -66,6 +66,8 @@ HUNT_BUDGET_CAP = 4000          # global safety ceiling only — compaction (W3)
 HUNT_TIMEOUT = 600
 DS_API_TIMEOUT = 120           # per DeepSeek API request (s); < HUNT_TIMEOUT so the
 MCP_CALL_TIMEOUT = 90          # per MCP tool JSON-RPC read (s); loop deadline stays reachable
+MCP_CALL_RETRIES = 2           # bounded retries for a slow/transient MCP tool call
+MCP_RETRY_BACKOFF = 1.0        # seconds; attempt N sleeps MCP_RETRY_BACKOFF * 2**(N-1)
 
 # SP2 deep-crawl budgets (deterministic; never LLM). See the SP2 design spec §4.
 # Per-run page cap = min(CAP, max(FLOOR, PER_HOST * hosts_in_scope)) — caller computes.

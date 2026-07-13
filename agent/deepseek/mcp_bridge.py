@@ -180,7 +180,18 @@ class McpBridge:
         if name not in self._index:
             return f"ERROR: unknown MCP tool '{name}'"
         server, tool = self._index[name]
-        try:
-            return self._sessions[server].call_tool(tool, args)
-        except Exception as exc:
-            return f"ERROR: MCP call failed ({exc})"
+        from amaterasu.agent.config import MCP_CALL_RETRIES, MCP_RETRY_BACKOFF
+        last = None
+        for attempt in range(MCP_CALL_RETRIES + 1):
+            try:
+                return self._sessions[server].call_tool(tool, args)
+            except Exception as exc:
+                last = exc
+                if attempt < MCP_CALL_RETRIES:
+                    if self._event_log is not None:
+                        self._event_log.emit("mcp_retry",
+                                             detail={"server": server, "tool": tool,
+                                                     "attempt": attempt + 1,
+                                                     "reason": str(exc)[:120]})
+                    time.sleep(MCP_RETRY_BACKOFF * (2 ** attempt))
+        return f"ERROR: MCP call failed ({last})"
