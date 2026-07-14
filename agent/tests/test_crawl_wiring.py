@@ -72,3 +72,16 @@ def test_js_catalog_seed_surface_failopen(tmp_path):
 def test_js_catalog_seed_surface_empty_catalog_is_none(tmp_path):
     bodies = {"https://t.com/": "<html>no scripts</html>"}
     assert _js_catalog_seed_surface("t.com", apex_dir=tmp_path, fetch_fn=_fake_fetch(bodies)) is None
+
+
+def test_js_catalog_seed_surface_honors_target_base(tmp_path, monkeypatch):
+    # A loopback / HTTP / nonstandard-port run (AMATERASU_TARGET_BASE set) must mine
+    # the real base URL, not https://<host>, so the SPA's REST surface is seeded.
+    monkeypatch.setenv("AMATERASU_TARGET_BASE", "http://localhost:3000")
+    bodies = {
+        "http://localhost:3000/": '<script src="/main.js"></script>',
+        "http://localhost:3000/main.js": 'e.get(`/rest/products/${id}/reviews`)',
+    }
+    seed = _js_catalog_seed_surface("localhost", apex_dir=tmp_path, fetch_fn=_fake_fetch(bodies))
+    assert seed and seed[0]["source"] == "js_api_miner"
+    assert seed[0]["url"] == "http://localhost:3000/rest/products/{id}/reviews"

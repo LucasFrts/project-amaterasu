@@ -20,16 +20,24 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 # service-definition forms the bundlers emit:
 #   {path:`/x/${id}/y`,method:"GET"}   {path:"/x",method:"POST"}
 _PATH_METHOD = re.compile(
     r"""path:\s*(?P<q>[`"'])(?P<path>/[^`"']+?)(?P=q)\s*,\s*method:\s*["'](?P<method>[A-Z]+)["']"""
 )
-#   e.get(`/x/${id}`)   client.post("/x", body)
+#   e.get(`/x/${id}`)   client.post("/x", body)   this.http.get(this.host+"/x")
+# The `[^)]*?` tolerates a base-URL concat prefix (`base+`, `${host}/`) that every
+# Angular/React/Vue bundle emits — the http verb arg is rarely a bare quoted path.
 _VERB_CALL = re.compile(
-    r"""\.(?P<method>get|post|put|delete|patch)\(\s*(?P<q>[`"'])(?P<path>/[^`"']+?)(?P=q)"""
+    r"""\.(?P<method>get|post|put|delete|patch)\([^)]*?(?P<q>[`"'])(?P<path>/[^`"']+?)(?P=q)"""
+)
+#   Bare API-route string constants ("/api/Feedbacks", "/rest/products") a generic
+#   CRUD wrapper consumes with no verb at the call site. Restricted to real API
+#   roots so client routes ("/administration") and assets ("/x.png") are excluded.
+_API_LITERAL = re.compile(
+    r"""(?P<q>[`"'])(?P<path>/(?:api|rest|graphql|internal|services?|gateway|v\d+)\b[^`"']*)(?P=q)"""
 )
 
 # a param placeholder in any of the forms a bundle/spec uses -> {id}
@@ -63,6 +71,9 @@ def mine_endpoints(js_text: str) -> set[tuple[str, str]]:
         out.add((m.group("method").upper(), normalize_path(m.group("path"))))
     for m in _VERB_CALL.finditer(js_text or ""):
         out.add((m.group("method").upper(), normalize_path(m.group("path"))))
+    for m in _API_LITERAL.finditer(js_text or ""):
+        # method unknown at a bare literal — default GET (the hunter probes other verbs)
+        out.add(("GET", normalize_path(m.group("path"))))
     return out
 
 
@@ -130,11 +141,13 @@ def mine_bundles(bundle_urls: list[str], *, body_fn) -> dict:
     }
 
 
-def mine_site(html: str, apex: str, *, body_fn) -> dict:
+def mine_site(html: str, base: str, *, body_fn) -> dict:
     """Page HTML -> API catalog. Extract every `<script src>`, resolve relative
-    srcs against `apex`, fetch + mine each bundle over the injected `body_fn`
-    (egress). Thin, testable orchestration over `extract_script_srcs`/`mine_bundles`."""
-    srcs = [_resolve(s, apex) for s in extract_script_srcs(html)]
+    srcs against `base`, fetch + mine each bundle over the injected `body_fn`.
+    `base` may be a full base URL (`http://localhost:3000`, honoring a loopback /
+    HTTP / nonstandard-port target) or a bare host (`stripchat.com` -> https://).
+    Thin, testable orchestration over `extract_script_srcs`/`mine_bundles`."""
+    srcs = [_resolve(s, base) for s in extract_script_srcs(html)]
     return mine_bundles(srcs, body_fn=body_fn)
 
 
@@ -164,46 +177,69 @@ def classify_catalog_entry(entry: dict) -> dict:
     return {"vuln_class": "generic", "impact_tier": 3, "rank_boost": 0}
 
 
-def catalog_to_surface(catalog: list[dict], host: str) -> list[dict]:
+def catalog_to_surface(catalog: list[dict], host: str, *, base_url: str | None = None) -> list[dict]:
     """Convert a mined catalog into hunt surface items the blackboard understands.
     One item per endpoint template; carries the deterministic vuln_class + impact
     ranking so `rank_surface` probes the money/PII endpoints first. The `{id}`
-    template stays in the url (the hunter resolves it)."""
+    template stays in the url (the hunter resolves it). URLs are built against
+    `base_url` (a full scheme://host[:port] for HTTP/loopback/nonstandard-port
+    targets); when omitted, `host` yields the internet default `https://<host>`."""
+    base = _as_base(base_url or host)
     out: list[dict] = []
     for e in catalog or []:
         cls = classify_catalog_entry(e)
         path = e.get("path") or ""
         out.append({
-            "url": f"https://{host}{path}", "host": host, "param": "",
+            "url": urljoin(base + "/", path.lstrip("/")), "host": host, "param": "",
             "vuln_class": cls["vuln_class"], "impact_tier": cls["impact_tier"],
             "rank_boost": cls["rank_boost"], "method": (e.get("method") or "GET").upper(),
             "resource": path, "case": "js-catalog", "source": "js_api_miner"})
     return out
 
 
-# ── CLI (egress-proxied; host has NO VPN, so bundles MUST go through the proxy) ──
+# ── base resolution + fetch ───────────────────────────────────────────────────
 
 _PROXY = os.environ.get("AMATERASU_BROWSER_PROXY", "http://127.0.0.1:8888")
+
+_UA = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+def _as_base(base_or_host: str) -> str:
+    """A full base URL (`http://localhost:3000`, `https://x.com`) is used as-is; a
+    bare host (`stripchat.com`) becomes the internet default `https://<host>`. This
+    is what makes the miner work for HTTP / loopback / nonstandard-port targets
+    while leaving every existing internet target unchanged."""
+    b = base_or_host or ""
+    return b if "://" in b else "https://" + b
 
 
 def _proxy_get(url: str, timeout: int = 30) -> str:  # pragma: no cover - network seam
     import urllib.request
     op = urllib.request.build_opener(urllib.request.ProxyHandler({"http": _PROXY, "https": _PROXY}))
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                      "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-    })
+    req = urllib.request.Request(url, headers=_UA)
     return op.open(req, timeout=timeout).read().decode("utf-8", "replace")  # noqa: S310
 
 
-def _resolve(src: str, apex: str) -> str:
+def _direct_get(url: str, timeout: int = 30) -> str:  # pragma: no cover - network seam
+    """Fetch WITHOUT the egress proxy — for a loopback target (localhost:PORT) the
+    proxy/container can't see the host's service, and loopback never leaves the box
+    so there is no IP to leak. Mirrors the arsenal runner's HOST_EXEC switch."""
+    import urllib.request
+    req = urllib.request.Request(url, headers=_UA)
+    return urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "replace")  # noqa: S310
+
+
+def _resolve(src: str, base: str) -> str:
+    """Resolve a `<script src>` against `base` (full base URL or bare host). Absolute
+    srcs pass through; protocol-relative + relative srcs inherit the base scheme."""
     if src.startswith("http"):
         return src
-    if src.startswith("//"):
-        return "https:" + src
-    return f"https://{apex}" + (src if src.startswith("/") else "/" + src)
+    return urljoin(_as_base(base) + "/", src.lstrip("/") if not src.startswith("//") else src)
 
 
 def main(argv: list[str] | None = None) -> int:  # pragma: no cover - CLI glue

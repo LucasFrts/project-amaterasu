@@ -303,16 +303,19 @@ def strategist_budget(live_hosts: int) -> int:
 DISTILL_MIN_REFLECTIONS = 2   # a run with fewer reflections + no confirmed isn't worth distilling
 
 
-def compute_hunt_budget(explicit, live_hosts: int) -> int:
+def compute_hunt_budget(explicit, live_hosts: int, surface_leads: int = 0) -> int:
     """Effective hunt budget. Explicit --max-hunts honored verbatim; unset scales
-    with program size (>= one hunt per host), floored at MAX_HUNTS, capped for
-    safety. The prior flat cap of 40 starved large programs (96% of tiktok's core
-    hosts never hunted) — the limiter is now ranked coverage + no-progress, not a
-    tiny global count."""
+    with program size (>= one hunt per host) AND with the ranked surface actually
+    discovered (>= one hunt per seeded surface lead), floored at MAX_HUNTS, capped
+    for safety. Scaling with surface stops a single rich host (e.g. a mined SPA API
+    with 55 endpoints) being starved by the flat 1-host floor of 8 — the same way
+    the prior flat cap of 40 starved wide programs. The real limiter is ranked
+    coverage + no-progress spin-abort, not a tiny global count."""
     from math import ceil
     if explicit is not None:
         return explicit
-    return max(MAX_HUNTS, live_hosts, min(HUNT_BUDGET_CAP, ceil(live_hosts * HUNT_PER_HOST)))
+    host_band = max(MAX_HUNTS, live_hosts, min(HUNT_BUDGET_CAP, ceil(live_hosts * HUNT_PER_HOST)))
+    return min(HUNT_BUDGET_CAP, max(host_band, max(0, surface_leads)))
 
 
 def compute_auth_hunt_budget(explicit, live_contexts: int) -> int:

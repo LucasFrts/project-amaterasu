@@ -798,73 +798,93 @@ def test_confirmed_cve_seeds_empty():
 # Task 18: No-progress loop guard
 # ---------------------------------------------------------------------------
 
-def test_worklist_breaks_after_consecutive_no_progress(tmp_path):
-    """Hunt agent always returns empty array (no candidates) — guard must break
-    the worklist after NO_PROGRESS_CAP consecutive no-progress iterations, emit
-    a loop_detected event, and stop well before exhausting all seeded surface
-    items."""
+def test_worklist_breaks_after_consecutive_empty_hunts(tmp_path):
+    """Genuine provider spin — every hunt returns an EMPTY reply (no text at all,
+    i.e. a rate-limited / dead LLM) — must break the worklist after NO_PROGRESS_CAP
+    consecutive empty hunts, emit loop_detected, and stop well before exhausting the
+    seeded surface. (A reply of `[]` is a CLEAN result, not spin — see the coverage
+    test below.)"""
     from amaterasu.agent.telemetry import parse_events
     from amaterasu.agent.config import NO_PROGRESS_CAP
 
-    class _EmptyListProvider:
-        """Simulates rate-limited / useless LLM: every call returns an empty
-        JSON array so extract_json yields [] and no candidate is ever added."""
+    class _EmptyReplyProvider:
+        """Simulates a rate-limited / dead LLM: every call returns an empty string
+        so `hres['raw']` is falsy and the hunt produced no reply at all."""
         def __init__(self):
             self.calls: list[str] = []
-            self.models: list[str] = []
 
         def complete(self, prompt, *, model="", max_turns=0, timeout=0,
                      tools_on=False, thinking=None) -> str:
             self.calls.append(prompt)
-            self.models.append(model)
-            return "```json\n[]\n```"
+            return ""
 
     def runner_fn(tool, target):
         if tool == "subfinder":
             return _Res("api.t.com\n")
         return _Res("")
 
-    # 12 distinct surface items — each has a unique (url, param, vuln_class) so
-    # none are skipped as already-tested; 12 >> NO_PROGRESS_CAP so the guard
-    # fires early rather than the worklist just running out.
     seed_surface = [
         {"url": f"https://api.t.com/p{i}", "param": f"q{i}",
          "vuln_class": f"vuln{i}", "impact_tier": 0}
         for i in range(12)
     ]
 
-    provider = _EmptyListProvider()
     apex = run(
         "t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
-        provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+        provider=_EmptyReplyProvider(), runner_fn=runner_fn, query_fn=lambda t: [],
         seed_surface=seed_surface,
-        max_hunts=50,                  # high cap so max_hunts doesn't fire first
-        phases=["recon", "hunt"],      # skip triage/validate/report — isolate hunt loop
+        max_hunts=50,
+        phases=["recon", "hunt"],
     )
-
-    events_path = apex.dir / "events.jsonl"
-    recs = parse_events(events_path)
+    recs = parse_events(apex.dir / "events.jsonl")
 
     loops = [e for e in recs if e["type"] == "loop_detected"]
-    assert loops, "expected a loop_detected event after repeated no-progress hunts"
+    assert loops, "expected loop_detected after repeated EMPTY hunts"
+    assert loops[0]["detail"]["reason"] == "consecutive_no_progress"
+    assert loops[0]["detail"]["consecutive"] == NO_PROGRESS_CAP
 
-    loop_detail = loops[0]["detail"]
-    assert loop_detail["reason"] == "consecutive_no_progress"
-    assert loop_detail["phase"] == "hunt"
-    assert loop_detail["consecutive"] == NO_PROGRESS_CAP
+    hunt_starts = [e for e in recs
+                   if e["type"] == "phase_change" and e["detail"].get("new") == "hunt"]
+    assert len(hunt_starts) == NO_PROGRESS_CAP     # broke early on genuine spin
 
-    # The guard should have broken the worklist early — far fewer hunt
-    # phase-changes than seeded items (12).
-    hunt_starts = [
-        e for e in recs
-        if e["type"] == "phase_change" and e["detail"].get("new") == "hunt"
+
+def test_clean_probes_do_not_abort_a_rich_worklist(tmp_path):
+    """The breadth fix: a hunter that RUNS and clears each distinct endpoint clean
+    (returns `[]`, a valid empty result) is doing coverage, NOT spinning. It must
+    work through the whole ranked worklist (bounded by the budget) instead of
+    aborting after NO_PROGRESS_CAP. Without the fix this aborted at 5/12."""
+    from amaterasu.agent.telemetry import parse_events
+    from amaterasu.agent.config import NO_PROGRESS_CAP
+
+    class _CleanResultProvider:
+        """A working LLM that finds nothing on every endpoint: returns a valid empty
+        JSON array. Non-empty raw -> the hunt ran -> coverage, not spin."""
+        def complete(self, prompt, *, model="", max_turns=0, timeout=0,
+                     tools_on=False, thinking=None) -> str:
+            return "```json\n[]\n```"
+
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+
+    seed_surface = [
+        {"url": f"https://api.t.com/p{i}", "param": f"q{i}",
+         "vuln_class": f"vuln{i}", "impact_tier": 0}
+        for i in range(12)
     ]
-    assert len(hunt_starts) < len(seed_surface), (
-        f"guard did not fire early: {len(hunt_starts)} hunt(s) for "
-        f"{len(seed_surface)} surface items"
+
+    apex = run(
+        "t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=_CleanResultProvider(), runner_fn=runner_fn, query_fn=lambda t: [],
+        seed_surface=seed_surface, max_hunts=50, phases=["recon", "hunt"],
     )
-    # Exactly NO_PROGRESS_CAP hunt iterations ran before the break.
-    assert len(hunt_starts) == NO_PROGRESS_CAP
+    recs = parse_events(apex.dir / "events.jsonl")
+
+    assert not [e for e in recs if e["type"] == "loop_detected"], \
+        "clean coverage must NOT trip the spin-abort"
+    hunt_starts = [e for e in recs
+                   if e["type"] == "phase_change" and e["detail"].get("new") == "hunt"]
+    assert len(hunt_starts) > NO_PROGRESS_CAP      # worked past the old cap
+    assert len(hunt_starts) == len(seed_surface)   # covered the whole worklist
 
 
 # ---------------------------------------------------------------------------

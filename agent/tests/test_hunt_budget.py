@@ -21,11 +21,42 @@ def test_unset_clamps_at_cap():
     assert compute_hunt_budget(None, 2000) == HUNT_BUDGET_CAP
 
 
+def test_budget_scales_with_ranked_surface_on_a_single_rich_host():
+    # A single host with a rich mined surface (e.g. Juice Shop: 55 js-catalog
+    # endpoints) must get budget to cover it, not the flat 1-host floor of 8.
+    assert compute_hunt_budget(None, 1, surface_leads=55) == 55
+    # no seeded surface -> unchanged host-count floor (back-compat)
+    assert compute_hunt_budget(None, 1, surface_leads=0) == MAX_HUNTS
+    assert compute_hunt_budget(None, 1) == MAX_HUNTS
+    # explicit --max-hunts still wins over a rich surface
+    assert compute_hunt_budget(7, 1, surface_leads=55) == 7
+    # surface term clamps at the safety cap
+    assert compute_hunt_budget(None, 1, surface_leads=99999) == HUNT_BUDGET_CAP
+
+
 def test_large_program_gets_room_for_hosts_not_flat_40():
     # 692 core hosts must not be capped to ~13 hosts' worth of leads (the old flat 40
     # starved 96% of tiktok's core hosts). At least one hunt per live host.
     b = compute_hunt_budget(None, 692)
     assert b >= 692
+
+
+def test_no_progress_resets_when_hunt_actually_ran():
+    # The no-progress abort guards against rate-limit / empty-result spin (a provider
+    # returning nothing repeatedly) — NOT against methodically clearing a rich
+    # worklist. A hunt that produced a reply is coverage even with no finding, because
+    # is_tested prevents same-lead re-hunts and the budget bounds the total.
+    from amaterasu.agent.orchestrator import _next_no_progress
+    # promoted candidate -> progress
+    assert _next_no_progress(3, raw=True, cand_gain=1, pivots=0, probed=False) == 0
+    # discovered new surface (pivots) -> progress
+    assert _next_no_progress(3, raw=False, cand_gain=0, pivots=2, probed=False) == 0
+    # probed a fresh endpoint -> coverage
+    assert _next_no_progress(3, raw=False, cand_gain=0, pivots=0, probed=True) == 0
+    # hunt RAN but found nothing (clean probe of a distinct endpoint) -> coverage, reset
+    assert _next_no_progress(3, raw=True, cand_gain=0, pivots=0, probed=False) == 0
+    # genuinely empty hunt (no reply at all — provider spin) -> increment toward abort
+    assert _next_no_progress(3, raw=False, cand_gain=0, pivots=0, probed=False) == 4
 
 
 def test_host_signal_score_picks_max_confidence(monkeypatch):

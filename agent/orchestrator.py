@@ -328,6 +328,22 @@ def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress
     return ("capped", "budget_exhausted")
 
 
+def _next_no_progress(prev: int, *, raw: bool, cand_gain: bool, pivots: int, probed: bool) -> int:
+    """Update the consecutive no-progress counter for the hunt loop's spin-abort.
+
+    The abort exists to stop rate-limit / empty-result SPIN — a provider returning
+    nothing, over and over. It must NOT abandon a rich worklist mid-coverage. A hunt
+    that actually RAN (produced a reply) is coverage even when it clears the endpoint
+    with no finding: distinct leads are already guarded by `is_tested` (so the old
+    hunt<->analyst same-lead oscillation can't recur) and the total is bounded by the
+    hunt budget. So any of {a reply produced, a candidate promoted, new surface found,
+    a fresh endpoint probed} resets the counter; only a genuinely empty hunt (no reply
+    at all) increments it, and NO_PROGRESS_CAP then fires on true provider spin alone."""
+    if raw or cand_gain or pivots or probed:
+        return 0
+    return prev + 1
+
+
 def _host_seed_url(host: str) -> str:
     """Root URL for a host-level hunt lead/seed. Honors the --target-base override
     (AMATERASU_TARGET_BASE — loopback/HTTP/nonstandard-port) so the hunter probes
@@ -731,7 +747,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             if vc:
                 sd.set_suspected(apply_directive_to_suspected(suspected, vc, d.get("hint")))
 
-    max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]))
+    # Budget scales with hosts AND with the ranked surface actually seeded (mined SPA
+    # API, crawl, etc.) so a single rich host isn't starved by the 1-host floor.
+    max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]),
+                                    surface_leads=len(seed_surface or []))
     hunts = 0
     unhunted = 0   # ranked leads left unhunted when the global budget ran out (W4)
     from amaterasu.agent.strategist_effects import (PendingLeads,
@@ -877,6 +896,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             for intel in fresh_intel:
                 apex.add_intel(intel)
             cands_before = len(sd.state.get("candidates", []))
+            probes_before = len(sd.state.get("probe_memory", []))
             _set_phase("hunt")
             hunts += 1
             host_mem = sd.state.get("probe_memory", [])
@@ -1032,16 +1052,18 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             elog.emit("pivot", host=sub["host"], phase="hunt",
                       detail={"found": len(new_leads), "accepted": accepted,
                               "depth": lead.depth + 1, "lead_key": lk})
-            # No-progress loop guard: reset when a real candidate was promoted OR new
-            # in-scope surface was discovered; break when consecutive failures hit
-            # NO_PROGRESS_CAP. Hypothesis-only turns do NOT count as progress.
-            made_progress = (bool(hres.get("raw")) and
-                             (len(sd.state.get("candidates", [])) > cands_before
-                              or accepted > 0))
-            if made_progress:
-                no_progress = 0
-            else:
-                no_progress += 1
+            # No-progress loop guard: reset on a promoted candidate, newly discovered
+            # in-scope surface (pivots), OR real coverage (a fresh endpoint probed);
+            # break only when genuine spin (empty/no-op hunts) hits NO_PROGRESS_CAP.
+            # Hypothesis-only turns do NOT count as progress. Probing a distinct
+            # ranked endpoint IS coverage, so it must not trip the abort while a rich
+            # worklist remains — the budget (not the spin-abort) bounds coverage.
+            cand_gain = len(sd.state.get("candidates", [])) > cands_before
+            made_progress = bool(hres.get("raw")) and (cand_gain or accepted > 0)
+            probed = len(sd.state.get("probe_memory", [])) > probes_before
+            no_progress = _next_no_progress(
+                no_progress, raw=bool(hres.get("raw")),
+                cand_gain=cand_gain, pivots=accepted, probed=probed)
             # --- one terminal verdict per closed lead (W1) ---
             outcome, cut = _lead_outcome(data, made_progress,
                                          cands_after=len(sd.state.get("candidates", [])),
@@ -1055,7 +1077,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
             _reflect("impact_promoted" if len(sd.state.get("candidates", [])) > cands_before
                      else "probe_interval", lk)
-            if not made_progress and no_progress >= NO_PROGRESS_CAP:
+            if no_progress >= NO_PROGRESS_CAP:
                 elog.emit("loop_detected", host=sub["host"], phase="hunt",
                           detail={"reason": "consecutive_no_progress",
                                   "consecutive": no_progress,
@@ -1337,6 +1359,10 @@ def main(argv: list[str] | None = None) -> int:
     context_text = _read_context(args.scope)
     phases = args.phases.split(",") if args.phases else None
     out_base = Path(args.out_dir) if args.out_dir else TARGETS_DIR
+    # Resolve the apex dir up front (unconditionally) — recon seed-surface (crawl +
+    # js-catalog) and session load all key off it, and the js-catalog branch now runs
+    # for a loopback target even without --session/--crawl.
+    apex_dir_resolved = out_base / resolve_apex_dir(args.apex, out_base)
 
     # Load the (optional) saved AuthContext up front — resolved against the
     # same apex dir the rest of main()/run() uses — so both the deterministic
@@ -1344,7 +1370,6 @@ def main(argv: list[str] | None = None) -> int:
     sess = None
     if args.session:
         from amaterasu.agent import session as session_mod
-        apex_dir_resolved = out_base / resolve_apex_dir(args.apex, out_base)
         sess = session_mod.load(apex_dir_resolved, args.session)
         if sess is None:
             raise SystemExit(
@@ -1422,10 +1447,13 @@ def main(argv: list[str] | None = None) -> int:
         crawl_seed = _crawl_seed_surface(args.apex, in_scope=in_scope, out_scope=out_scope,
                                          apex_dir=apex_dir_resolved, provider=provider, sess=sess,
                                          browser_driver=args.browser_driver)
-    # JS-bundle API-catalog mining (default-on): fetch the site's bundles over the
-    # egress proxy, mine the endpoint templates, seed them money/PII-first. Off with
-    # --no-js-mine, skipped when egress is off (no bare-IP fetch) or under --mock.
-    if getattr(args, "js_mine", True) and not args.mock and eff_egress != "off":
+    # JS-bundle API-catalog mining (default-on): fetch the site's bundles, mine the
+    # endpoint templates, seed them money/PII-first. Off with --no-js-mine or under
+    # --mock. Skipped when egress is off (no bare-IP fetch) EXCEPT for a loopback
+    # target-base (localhost:PORT) — that traffic never leaves the host, so it is
+    # mined directly (the eval + any local target now get their full REST surface).
+    from amaterasu.agent.targeturl import loopback_host_egress as _loopback
+    if getattr(args, "js_mine", True) and not args.mock and (eff_egress != "off" or _loopback()):
         js_seed = _js_catalog_seed_surface(args.apex, apex_dir=apex_dir_resolved)
         if js_seed:
             crawl_seed = (crawl_seed or []) + js_seed
@@ -1722,7 +1750,7 @@ def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] 
     return seed or None
 
 
-def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None) -> list[dict] | None:
+def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None, base_url=None) -> list[dict] | None:
     """Recon surface-expansion: mine the API catalog straight from the site's JS
     bundles — the endpoint templates the SPA compiles in but may never call while
     we watch — and seed them into the hunt worklist, ranked money/PII-first. Fetches
@@ -1731,10 +1759,19 @@ def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None) -> list[dict
     error returns None so the hunt still runs on the fingerprint surface."""
     import json as _json
     from amaterasu.agent import js_api_miner as jm
-    fetch = fetch_fn or jm._proxy_get
+    from amaterasu.agent.targeturl import loopback_host_egress, target_url
+    # Honor --target-base (AMATERASU_TARGET_BASE): mine the REAL base URL, so an
+    # HTTP / loopback / nonstandard-port target (e.g. the eval's localhost:3000) is
+    # mined instead of a hardwired https://<host>. A loopback target is fetched
+    # DIRECTLY (the egress proxy/container can't see the host's localhost:PORT).
+    base = (base_url or target_url(apex_host)).rstrip("/")
+    if fetch_fn is not None:
+        fetch = fetch_fn
+    else:
+        fetch = jm._direct_get if loopback_host_egress(base) else jm._proxy_get
     try:
-        html = fetch(f"https://{apex_host}/")
-        res = jm.mine_site(html, apex_host, body_fn=fetch)
+        html = fetch(base + "/")
+        res = jm.mine_site(html, base, body_fn=fetch)
     except Exception as exc:
         print(f"js-catalog: mining {apex_host} failed ({exc!r}); fingerprint surface only")
         return None
@@ -1744,7 +1781,7 @@ def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None) -> list[dict
         (recon_dir / "api_catalog.json").write_text(_json.dumps(res, indent=1), encoding="utf-8")
     except Exception:
         pass
-    surface = jm.catalog_to_surface(res.get("catalog", []), apex_host)
+    surface = jm.catalog_to_surface(res.get("catalog", []), apex_host, base_url=base)
     print(f"js-catalog: mined {res.get('scanned', 0)} bundles -> "
           f"{len(res.get('catalog', []))} endpoints, {len(surface)} surface items, "
           f"api hosts: {', '.join(res.get('hosts', [])) or '(none)'}")

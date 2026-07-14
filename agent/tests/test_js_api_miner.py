@@ -47,6 +47,28 @@ def test_mine_ignores_non_api_noise():
     assert M.mine_endpoints(js) == set()
 
 
+def test_mine_verb_call_with_concat_base():
+    # Angular/React/Vue bundles build URLs as base+"/path" — the http verb call
+    # arg is NOT a bare quoted path. Must still mine the path template.
+    js = 'e.get(this.hostServer+"/rest/user/whoami");t.post(this.host+"/rest/user/login",b)'
+    got = M.mine_endpoints(js)
+    assert ("GET", "/rest/user/whoami") in got
+    assert ("POST", "/rest/user/login") in got
+
+
+def test_mine_api_root_string_literals():
+    # Generic CRUD wrappers reference routes only as string constants (no verb at
+    # the call site). Literals under a real API root (/api,/rest,/graphql,/vN,...)
+    # are mined; client routes and assets are not.
+    js = 'const u="/api/Feedbacks"; const r="/rest/products/search"; ' \
+         'const route="/administration"; const img="/assets/x.png";'
+    got = M.mine_endpoints(js)
+    assert ("GET", "/api/Feedbacks") in got
+    assert ("GET", "/rest/products/search") in got
+    assert not any(p == "/administration" for _, p in got)   # Angular client route, not API
+    assert not any(p.endswith(".png") for _, p in got)       # asset, not API
+
+
 def test_mine_dedups_across_repeats():
     js = 'e.get(`/a/${x}`);e.get(`/a/${y}`)'
     assert M.mine_endpoints(js) == {("GET", "/a/{id}")}
@@ -156,6 +178,15 @@ def test_catalog_to_surface_empty_is_empty():
     assert M.catalog_to_surface([], "x.com") == []
 
 
+def test_catalog_to_surface_honors_full_base_url():
+    # HTTP/loopback/nonstandard-port target: surface urls must use the real base,
+    # not a hardwired https://host (else the hunter probes the wrong scheme+port).
+    cat = [{"method": "GET", "path": "/rest/products/search", "sensitive": False}]
+    items = M.catalog_to_surface(cat, "localhost", base_url="http://localhost:3000")
+    assert items[0]["url"] == "http://localhost:3000/rest/products/search"
+    assert items[0]["host"] == "localhost"
+
+
 # ── mine_site (page HTML -> catalog, over injected body_fn) ────────────────────
 
 def test_mine_site_extracts_srcs_resolves_and_mines():
@@ -168,3 +199,20 @@ def test_mine_site_extracts_srcs_resolves_and_mines():
     assert res["scanned"] == 2
     assert {"method": "POST", "path": "/users/{id}/payouts/settings", "sensitive": True} in res["catalog"]
     assert {"method": "GET", "path": "/api/front/models/count", "sensitive": False} in res["catalog"]
+
+
+def test_mine_site_resolves_relative_srcs_against_full_base_url():
+    # base is a full scheme://host:port URL (loopback eval): relative <script src>
+    # must resolve against it, not against https://localhost.
+    html = '<script src="/main.js"></script>'
+    bodies = {"http://localhost:3000/main.js": 'e.get(`/rest/products/${id}/reviews`)'}
+    res = M.mine_site(html, "http://localhost:3000", body_fn=lambda u: bodies[u])
+    assert res["scanned"] == 1
+    assert {"method": "GET", "path": "/rest/products/{id}/reviews", "sensitive": False} in res["catalog"]
+
+
+def test_resolve_honors_http_base():
+    assert M._resolve("/main.js", "http://localhost:3000") == "http://localhost:3000/main.js"
+    assert M._resolve("main.js", "http://localhost:3000") == "http://localhost:3000/main.js"
+    # bare host stays https (back-compat with internet targets)
+    assert M._resolve("/main.js", "stripchat.com") == "https://stripchat.com/main.js"
