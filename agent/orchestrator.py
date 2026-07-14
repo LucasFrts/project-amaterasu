@@ -28,7 +28,6 @@ from amaterasu.agent import impact_validation
 from amaterasu.agent import triage as triage_mod
 from amaterasu.agent import evidence as evidence_mod
 from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, url_to_endpoint
-from amaterasu.agent.vuln_catalog import always_on_leads
 from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budget,
@@ -357,18 +356,6 @@ def _host_seed_url(host: str) -> str:
     the real target; falls back to https://<host>/ for normal internet targets
     (base unset), leaving multi-host runs unchanged."""
     return fingerprint_mod.target_url(host).rstrip("/") + "/"
-
-
-def _append_always_on(raw_items, seen, *, host, seed_url):
-    """Append one lead per always-on catalog class, deduped by the worklist key."""
-    for al in always_on_leads(host):
-        lead = {"url": seed_url, "host": host, "param": "",
-                 "vuln_class": al["vuln_class"], "seed": al, "case": "always_on"}
-        k = (lead["url"], lead["param"], lead["vuln_class"])
-        if k not in seen:
-            seen.add(k)
-            raw_items.append(lead)
-    return raw_items
 
 
 def _persist_inflight(sd, *, lead_key, carry, lap):
@@ -862,30 +849,16 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 if k not in _seen:
                     _seen.add(k)
                     raw_items.append(lead)
-            raw_items = _append_always_on(
-                raw_items, _seen, host=sub["host"], seed_url=_host_seed_url(sub["host"]))
         elif suspected:
             raw_items = cve_seeds + [{"url": _host_seed_url(sub["host"]), "host": sub["host"],
                          "param": "", "vuln_class": s["vuln_class"], "seed": s,
                          "case": "suspected"}
                         for s in suspected]
-            _seen = {(r.get("url", ""), r.get("param", ""), r.get("vuln_class", ""))
-                     for r in raw_items}
-            raw_items = _append_always_on(
-                raw_items, _seen, host=sub["host"], seed_url=_host_seed_url(sub["host"]))
         elif cve_seeds:
             raw_items = cve_seeds
-            _seen = {(r.get("url", ""), r.get("param", ""), r.get("vuln_class", ""))
-                     for r in raw_items}
-            raw_items = _append_always_on(
-                raw_items, _seen, host=sub["host"], seed_url=_host_seed_url(sub["host"]))
         else:
             raw_items = [{"url": _host_seed_url(sub["host"]), "host": sub["host"],
                          "param": "", "vuln_class": "", "seed": None, "case": "root"}]
-            _seen = {(r.get("url", ""), r.get("param", ""), r.get("vuln_class", ""))
-                     for r in raw_items}
-            raw_items = _append_always_on(
-                raw_items, _seen, host=sub["host"], seed_url=_host_seed_url(sub["host"]))
 
         # Budget already spent by higher-ranked hosts — this host's ranked leads go
         # unhunted. Record them so session_end is honest instead of a bare "done".
@@ -903,18 +876,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 _cve_id = (_it.get("seed") or {}).get("cve_id", "")
                 if _cve_id:
                     _param = _cve_id
-            _lead = pivots_mod.make_lead(
+            seed_leads.append(pivots_mod.make_lead(
                 url=_it.get("url", ""), host=_it.get("host", sub["host"]),
                 param=_param, vuln_class=_it.get("vuln_class", ""),
-                seed=_it.get("seed"), case=_it.get("case", "ranked"))
-            if _it.get("case") == "always_on":
-                # Baseline classes are cheap fallback checks, never a substitute for
-                # a real signal — every non-baseline lead has priority <= 0 (impact
-                # weight + confidence + signal bonus are all >= 0), so a small
-                # positive floor guarantees always-on leads never starve a real
-                # seeded/suspected/cve lead out of a scarce hunt budget.
-                _lead.priority = max(_lead.priority, 0.0) + 0.1
-            seed_leads.append(_lead)
+                seed=_it.get("seed"), case=_it.get("case", "ranked")))
         worklist = pivots_mod.Worklist(
             seed_leads, is_tested=sd.is_tested, in_scope=gate.allows)
 
@@ -1002,13 +967,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     briefing=(strategist.current_briefing() if strategist else "")),
                 in_scope, provider=provider,
                 model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
-                # always_on leads are confidence-tiered baseline probes, not real
-                # signal — route them through the same confidence-tiered turn
-                # budget as "suspected" so a baseline check never earns the full
-                # 40-turn budget reserved for a real seed/cve lead.
-                max_turns=hunt_max_turns(
-                    case=("suspected" if item.get("case") == "always_on" else item.get("case")),
-                    seed=item.get("seed")),
+                max_turns=hunt_max_turns(case=item.get("case"), seed=item.get("seed")),
                 lap_turns=HUNT_LAP_MAX_TURNS, compaction=compaction,
                 vuln_class=item.get("vuln_class"),
                 on_lap=_on_lap,
