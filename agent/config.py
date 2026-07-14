@@ -62,6 +62,14 @@ MATRIX_CLASSES_PER_ENDPOINT = 4   # max leads emitted per endpoint by endpoint_m
                                   # bug), regressing sqli/nosqli body coverage. +1
                                   # keeps the classics AND the new class. Broader cap
                                   # calibration remains Spec 3's job.
+
+# Lead `case`s that BYPASS the breadth quota and pop best-first (Spec 3): a
+# confirmed CVE (impact-first must not defer it) and a live-spawned pivot (the
+# hunt is actively on it — promising continuation). Keys on case, NOT absolute
+# priority: a high impact_weight already yields a very negative priority, so a
+# priority threshold would wrongly preempt breadth for the most impactful classes.
+QUOTA_EXEMPT_CASES = {"cve", "pivot"}
+
 TRIAGE_MAX_TURNS = 3            # fast triage agent — low turn budget (cut from
                                   # 8: triage was spending its full budget doing
                                   # hunt-style path enumeration instead of a

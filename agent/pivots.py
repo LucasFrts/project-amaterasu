@@ -42,11 +42,13 @@ class Worklist:
     scope and dedup (vs already-tested and already-queued keys)."""
 
     def __init__(self, seeds: list[Lead], *, is_tested: Callable[[str], bool],
-                 in_scope: Callable[[str], bool]):
+                 in_scope: Callable[[str], bool], diversity: bool = True):
         self._is_tested = is_tested
         self._in_scope = in_scope
         self._queued: set[str] = set()
         self._heap: list[Lead] = []
+        self._served: set[str] = set()      # vuln_class values already given a lead
+        self._diversity = diversity
         for lead in seeds:
             self.push(lead)
 
@@ -70,7 +72,34 @@ class Worklist:
     def pop(self) -> Lead | None:
         if not self._heap:
             return None
-        return heapq.heappop(self._heap)
+        if not self._diversity:
+            return heapq.heappop(self._heap)
+        # PREEMPTION: any lead whose case is in QUOTA_EXEMPT_CASES ("cve" confirmed /
+        # "pivot" live-spawned) bypasses breadth coverage and pops best-first among
+        # exempt leads — regardless of a more-negative-priority COLD seed elsewhere
+        # in the heap (a high impact_weight already yields a very negative priority,
+        # so checking only the heap root would let a cold high-impact seed block an
+        # exempt lead from ever preempting; scan the whole heap instead). Keys on
+        # case, NOT absolute priority (see config.QUOTA_EXEMPT_CASES).
+        exempt = [l for l in self._heap if l.case in config.QUOTA_EXEMPT_CASES]
+        if exempt:
+            chosen = min(exempt, key=lambda l: l.priority)
+            self._heap = [l for l in self._heap if l is not chosen]   # identity-safe
+            heapq.heapify(self._heap)
+            self._served.add(chosen.vuln_class)
+            return chosen
+        # COVERAGE PHASE: while any class is unserved, pop the BEST lead of an
+        # unserved class (best-class-first). Else fall through to best-first depth.
+        unserved = [l for l in self._heap if l.vuln_class not in self._served]
+        if not unserved:
+            lead = heapq.heappop(self._heap)
+            self._served.add(lead.vuln_class)
+            return lead
+        chosen = min(unserved, key=lambda l: l.priority)
+        self._heap = [l for l in self._heap if l is not chosen]   # identity-safe
+        heapq.heapify(self._heap)
+        self._served.add(chosen.vuln_class)
+        return chosen
 
     def __len__(self) -> int:
         return len(self._heap)
