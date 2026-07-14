@@ -345,7 +345,17 @@ git commit -m "feat(triage): KB-grounded react/next/angular -> +rce/+supply-chai
 
 ---
 
-### Task 4: Wire the always-on baseline into the hunt worklist
+### Task 4: Wire the always-on baseline into the hunt worklist — DEFERRED TO SPEC 3
+
+> **DEFERRED 2026-07-14 (implementation discovery).** Wiring `always_on_leads` into the
+> worklist adds 4 low-priority leads/host that contend for the GLOBAL `max_hunts` budget
+> and per-class analyst computation. With no quota yet (Spec 3), this caused real
+> regressions — a cross-host spawned lead was starved (never hunted) and the analyst ran
+> 4× — not just fixture count changes. Per design §9 ("nothing regresses" before Spec 3),
+> the always-on **orchestrator wiring moves to Spec 3**, where the breadth quota reserves
+> budget for real leads first. The catalog data (`always_on_leads`, Task 1) stays; only
+> the orchestrator wiring below is deferred. Reverted commit: 65c6861e → ea80c35.
+> The steps below are retained for Spec 3 to pick up.
 
 **Files:**
 - Modify: `agent/orchestrator.py` (worklist build, ~lines 826-861)

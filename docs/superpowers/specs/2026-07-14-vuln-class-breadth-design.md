@@ -111,6 +111,10 @@ Detailed spec: `2026-07-14-spec2-kb-grounded-matching-design.md`.
 Round-robin the worklist by class (each applicable class gets ≥1 lead before any
 class deepens) + raise the width caps in a calibrated way. Kills the injection/auth
 dogpile so the wider vocabulary from Spec 2 actually gets hunted.
+**Also lands the always-on baseline wiring** deferred out of Spec 2: appending
+baseline leads only regresses hunting without a quota (proven in Spec 2 impl — a
+spawned lead was starved, analyst ran 4×), so `always_on_leads` gets wired into the
+worklist here, budget-reserved behind real leads.
 
 ### Spec 4 — Parallel dedicated hunts (focus = vuln-class)
 Partition leads into N concurrent workers, each a **dedicated agent focused on one

@@ -136,12 +136,20 @@ Add rules for the missing classes (classic clear signals FIRST, then alternative
 New param/path token sets live as DATA next to the existing `_FILE_PARAMS` /
 `_REDIRECT_PARAMS` / `_REFLECT_PARAMS` sets so adding a class stays a one-line edit.
 
-### 5.3 Always-on baseline
+### 5.3 Always-on baseline — data here, WIRING DEFERRED TO SPEC 3
 
-A new small function (host-level) emits the `always-on` classes as leads for every
-in-scope host, independent of fingerprint/endpoints. Seeded into the worklist the
-same way `suspected` classes are today (`orchestrator.py:844`). Deduped by the
-existing Worklist key.
+The catalog function `always_on_leads(host)` (data, Task 1) emits the `always-on`
+classes as suspected-shaped leads for every in-scope host, independent of
+fingerprint/endpoints.
+
+**Wiring into the worklist is deferred to Spec 3** (discovered during Spec 2
+implementation 2026-07-14): appending 4 baseline leads/host contends for the GLOBAL
+`max_hunts` budget and per-class analyst computation, and — with no quota yet — caused
+real regressions (a cross-host spawned lead starved, analyst run 4×), not just count
+changes. Per §9 ("nothing regresses" before Spec 3), the orchestrator wiring lands in
+Spec 3, where the breadth quota reserves budget for real leads first. The data
+(`always_on_leads`) is shipped and unit-tested in Spec 2; only the `orchestrator.py`
+worklist append waits for Spec 3.
 
 ## 6. Part 2b — runtime KB feeder (bounded LLM/RAG judgment)
 
