@@ -145,6 +145,24 @@ $(location
 
 12. **Validate in target browser** — Always confirm in a real browser before reporting. Many payloads echo back in Burp but fail to execute in a real browser due to CSP, output encoding, framework auto-escaping, context mismatch, WAF normalization, or browser HTML-parsing differences. (Note: Chrome's XSS Auditor was removed in Chrome 78 / Oct 2019 and no shipping browser has one — never attribute a failed PoC to an "XSS auditor".)
 
+### Execution semantics & the confirmation bar (read before claiming any XSS)
+
+**"The payload appears unescaped in the DOM" is a CANDIDATE, not a confirmation.** Whether it *runs* depends on the sink, and the wrong payload for the sink silently no-ops:
+
+- **`innerHTML` / `insertAdjacentHTML` / jQuery `.html()` / Angular `bypassSecurityTrustHtml` (DOM-XSS via a JS sink):** the HTML5 parser inserts the nodes but **does NOT run** `<script>` and does **NOT** fire `onerror`/`onload` on an `<img>`/`<script>` created this way. Payloads that DO execute through these sinks:
+  - `<iframe src="javascript:alert(document.domain)">`  ← the reliable DOM-XSS primitive (this is the OWASP Juice Shop DOM-XSS solution)
+  - `<svg onload=alert(document.domain)>` / `<svg/onload=alert(document.domain)>`
+  - `<img src=x onerror=alert(1)>` **only** when the HTML is set by a parser that runs it (server-reflected into markup, `document.write`, direct attribute injection) — NOT via `innerHTML`.
+  So if you tested `<img onerror>` through an `innerHTML`/SPA search sink and "saw it in the DOM", it almost certainly never executed — switch to the `<iframe javascript:>` / `<svg onload>` form and re-test.
+- **`document.write` / server-reflected into raw markup:** `<script>` and `<img onerror>` both run. `<svg onload>` runs too.
+- **Attribute context:** break out first (`"><svg onload=...>` or `" onmouseover=alert(1) x="`), then the same sink rules apply.
+
+**Confirmation bar (non-negotiable — this is what the 7-Q gate wants):** a reflected/DOM XSS is CONFIRMED only when you have **observed execution**, not inferred it:
+- a captured JavaScript dialog (drive the browser, submit the payload, and catch the `alert`/`confirm` via the browser's dialog handler), OR
+- a side effect the payload caused that you can read back (a `fetch()` your payload issued appearing in network logs, a value it wrote to `document.title`/the console).
+
+Never write "executed JavaScript" from the fact that the string is in the page source. If you cannot capture execution, downgrade the finding to a hypothesis and record WHY (sink didn't run the payload, CSP blocked it, framework sanitized it).
+
 ---
 
 ## Payload & Detection Patterns
