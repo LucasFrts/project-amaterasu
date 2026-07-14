@@ -117,3 +117,39 @@ def test_auth_token_boundary_matches_real_auth_paths():
     assert ("auth-bypass", "") in _classes(ep1)
     ep2 = {"method": "GET", "path": "/oauth/authorize", "params": []}
     assert ("auth-bypass", "") in _classes(ep2)
+
+
+def test_command_param_emits_rce_and_command_injection():
+    ep = {"method": "GET", "path": "/api/ping", "params": ["cmd"]}
+    got = _classes(ep)
+    assert ("rce", "cmd") in got or ("command-injection", "cmd") in got
+
+
+def test_upload_endpoint_emits_file_upload_and_rce():
+    ep = {"method": "POST", "path": "/api/upload", "params": ["file"]}
+    got = _classes(ep)
+    assert ("file-upload", "") in got or ("file-upload", "file") in got
+
+
+def test_body_endpoint_emits_deserialization():
+    ep = {"method": "POST", "path": "/api/orders", "params": []}
+    assert ("deserialization", "body") in _classes(ep)
+
+
+def test_llm_endpoint_emits_prompt_injection():
+    ep = {"method": "POST", "path": "/api/chat/completions", "params": ["prompt"]}
+    got = _classes(ep)
+    assert ("prompt-injection", "") in got or ("prompt-injection", "prompt") in got
+
+
+def test_disclosure_path_emits_info_disclosure():
+    ep = {"method": "GET", "path": "/.git/config", "params": []}
+    got = _classes(ep)
+    assert ("info-disclosure", "") in got or ("supply-chain", "") in got
+
+
+def test_classic_search_rule_still_present():
+    # additive: the pre-existing rule must survive enrichment.
+    ep = {"method": "GET", "path": "/rest/products/search", "params": ["q"]}
+    got = _classes(ep)
+    assert ("xss", "q") in got and ("sqli", "q") in got

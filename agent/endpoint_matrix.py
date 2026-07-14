@@ -27,6 +27,20 @@ _REDIRECT_PARAMS = {"redirect", "redirect_uri", "redirecturl", "url", "uri", "ne
 _REFLECT_PARAMS = {"q", "query", "search", "term", "keyword", "s", "name",
                    "message", "comment", "title", "text"}
 _FILE_PARAMS = {"file", "path", "doc", "template", "page", "include", "filename", "dir"}
+# tier-1 strong shell signals; network-tool params go tier-2 to avoid phantom
+# tier-1 RCE leads on benign host/ip endpoints (pre-flight decision 2026-07-14).
+_CMD_PARAMS = {"cmd", "exec", "command", "run", "shell", "code"}
+_CMD_NET_PARAMS = {"ping", "host", "ip", "dns"}
+_UPLOAD_PARAMS = {"file", "avatar", "attachment", "upload", "document", "image", "import", "profile_picture"}
+_UPLOAD_PATHS = ("/upload", "/avatar", "/profile-picture", "/attachment", "/import")
+_LLM_TOKENS = ("chat", "completion", "prompt", "/ai", "assistant", "llm", "agent", "summariz", "generate")
+# hunt-source-leak crown-jewel artifacts (report_count 31):
+_DISCLOSURE_PATHS = (".git", ".env", ".svn", ".ds_store", "package.json", "composer.lock",
+                     "yarn.lock", ".well-known", ".htaccess", "web.config", ".gitlab-ci",
+                     ".github/workflows", "dockerfile", "swagger.json", "openapi.json",
+                     ".map", "asset-manifest.json", "jwks.json", "build-info")
+# hunt-deserialization endpoint signals (Java remoting/JMX consoles):
+_DESERIAL_PATHS = ("/remoting/", "/invoker/", "/jmx-console/", "/wls-wsat/", "/_next/data/")
 
 _SENSITIVE = re.compile(
     r"age-verif|email|phone|kyc|document|payout|billing|card|balance|wallet|"
@@ -98,6 +112,12 @@ def _raw_classes(ep: dict) -> list[tuple[str, str, int, int]]:
             out += [("idor", p, 2, 2)]
         inj_tier = 1 if (sens or lp in _REFLECT_PARAMS) else 2   # design §3
         out += [("xss", p, inj_tier, 1), ("sqli", p, inj_tier, 1)]
+        if lp in _CMD_PARAMS:
+            out += [("rce", p, 1, 3), ("command-injection", p, 1, 3)]
+        if lp in _CMD_NET_PARAMS:
+            out += [("rce", p, 2, 1), ("command-injection", p, 2, 1)]
+        if lp in _UPLOAD_PARAMS:
+            out += [("file-upload", p, 1, 2), ("rce", p, 2, 1)]
 
     if state:                                    # body-accepting (POST/PUT/PATCH/DELETE)
         out += [("sqli", "body", 2, 1), ("nosqli", "body", 2, 1), ("csrf", "", 2, 1)]
@@ -109,6 +129,16 @@ def _raw_classes(ep: dict) -> list[tuple[str, str, int, int]]:
         out += [("auth-bypass", "", 1, 3), ("sqli", "", 1, 2)]
     if lpath.endswith(".xml") or "xml" in n["resource"].lower():
         out += [("xxe", "body", 2, 1)]
+    if state:                                    # body -> deserialization (KB: RCE/auth-bypass)
+        out += [("deserialization", "body", 2, 1)]
+    if any(tok in lpath for tok in _LLM_TOKENS):  # LLM/AI endpoint (hunt-llm-ai)
+        out += [("prompt-injection", "", 1, 3), ("ssrf", "", 2, 1)]
+    if any(tok in lpath for tok in _UPLOAD_PATHS):
+        out += [("file-upload", "", 1, 2), ("rce", "", 2, 1)]
+    if any(tok in lpath for tok in _DISCLOSURE_PATHS):
+        out += [("info-disclosure", "", 2, 2), ("supply-chain", "", 2, 1)]
+    if any(tok in lpath for tok in _DESERIAL_PATHS):  # Java remoting/JMX (hunt-deserialization)
+        out += [("deserialization", "", 1, 3), ("rce", "", 1, 2)]
     return out
 
 
