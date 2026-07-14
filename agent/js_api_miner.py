@@ -22,7 +22,7 @@ import re
 from collections.abc import Iterable
 from urllib.parse import urljoin, urlparse
 
-from amaterasu.agent.endpoint_matrix import is_sensitive
+from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, is_sensitive
 
 # service-definition forms the bundlers emit:
 #   {path:`/x/${id}/y`,method:"GET"}   {path:"/x",method:"POST"}
@@ -196,47 +196,26 @@ def mine_site(html: str, base: str, *, body_fn) -> dict:
 
 # ── catalog -> ranked hunt surface ────────────────────────────────────────────
 
-_STATE = {"POST", "PUT", "PATCH", "DELETE"}
-
-
-def classify_catalog_entry(entry: dict) -> dict:
-    """Deterministic {method,path,sensitive} -> {vuln_class, impact_tier, rank_boost}.
-    impact_tier 1 = hunted first. A state-changing call on a money/PII endpoint is
-    the top surface (business-logic money mutation); a state-changing id endpoint is
-    tier-1 IDOR; a read on an id endpoint is tier-2 IDOR; a sensitive read is tier-2
-    business-logic; everything else floors. Rules only — never LLM."""
-    path = entry.get("path") or ""
-    method = (entry.get("method") or "GET").upper()
-    has_id = "{id}" in path
-    state = method in _STATE
-    sensitive = bool(entry.get("sensitive"))
-    if state and (has_id or sensitive):
-        return {"vuln_class": "business-logic" if sensitive else "idor",
-                "impact_tier": 1, "rank_boost": 3}
-    if has_id:
-        return {"vuln_class": "idor", "impact_tier": 2, "rank_boost": 2}
-    if sensitive:
-        return {"vuln_class": "business-logic", "impact_tier": 2, "rank_boost": 1}
-    return {"vuln_class": "generic", "impact_tier": 3, "rank_boost": 0}
-
-
 def catalog_to_surface(catalog: list[dict], host: str, *, base_url: str | None = None) -> list[dict]:
-    """Convert a mined catalog into hunt surface items the blackboard understands.
-    One item per endpoint template; carries the deterministic vuln_class + impact
-    ranking so `rank_surface` probes the money/PII endpoints first. The `{id}`
-    template stays in the url (the hunter resolves it). URLs are built against
-    `base_url` (a full scheme://host[:port] for HTTP/loopback/nonstandard-port
-    targets); when omitted, `host` yields the internet default `https://<host>`."""
+    """Convert a mined catalog into ranked hunt surface items via the shared matrix.
+    One item per (vuln_class, param) the endpoint exposes (capped per endpoint), so an
+    endpoint's full vuln-class SET is hunted, not one class. The `{id}` template stays
+    in the url (the hunter resolves it). URLs build against `base_url` (a full
+    scheme://host[:port]); when omitted, `host` yields the internet default https://."""
     base = _as_base(base_url or host)
     out: list[dict] = []
     for e in catalog or []:
-        cls = classify_catalog_entry(e)
         path = e.get("path") or ""
-        out.append({
-            "url": urljoin(base + "/", path.lstrip("/")), "host": host, "param": "",
-            "vuln_class": cls["vuln_class"], "impact_tier": cls["impact_tier"],
-            "rank_boost": cls["rank_boost"], "method": (e.get("method") or "GET").upper(),
-            "resource": path, "case": "js-catalog", "source": "js_api_miner"})
+        url = urljoin(base + "/", path.lstrip("/"))
+        method = (e.get("method") or "GET").upper()
+        ep = {"method": method, "path": path, "params": e.get("params") or [],
+              "sensitive": e.get("sensitive"), "resource": path}
+        for cls, param, tier, rank in endpoint_vuln_classes(ep):
+            out.append({"url": url, "host": host, "param": param,
+                        "vuln_class": cls, "impact_tier": tier, "rank_boost": rank,
+                        "method": method, "resource": path,
+                        "case": "js-catalog", "source": "js_api_miner"})
+    print(f"js-catalog matrix: {len(catalog or [])} endpoints -> {len(out)} leads")
     return out
 
 

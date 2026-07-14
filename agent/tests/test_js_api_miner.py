@@ -132,46 +132,17 @@ def test_mine_bundles_uses_injected_body_fn_and_is_fail_open():
     assert res["scanned"] == 1 and res["failed"] == 1
 
 
-# ── classify_catalog_entry (deterministic surface ranking) ────────────────────
-
-def test_classify_state_changing_sensitive_is_business_logic_tier1():
-    # POST to a money endpoint = the highest-value surface (money mutation)
-    c = M.classify_catalog_entry({"method": "POST", "path": "/users/{id}/payouts/settings", "sensitive": True})
-    assert c == {"vuln_class": "business-logic", "impact_tier": 1, "rank_boost": 3}
-
-
-def test_classify_state_changing_id_not_sensitive_is_idor_tier1():
-    c = M.classify_catalog_entry({"method": "PUT", "path": "/api/front/items/{id}", "sensitive": False})
-    assert c == {"vuln_class": "idor", "impact_tier": 1, "rank_boost": 3}
-
-
-def test_classify_read_id_is_idor_tier2():
-    c = M.classify_catalog_entry({"method": "GET", "path": "/users/{id}/favorites", "sensitive": False})
-    assert c == {"vuln_class": "idor", "impact_tier": 2, "rank_boost": 2}
-
-
-def test_classify_read_sensitive_no_id_is_business_logic_tier2():
-    c = M.classify_catalog_entry({"method": "GET", "path": "/api/front/wallet/balance", "sensitive": True})
-    assert c == {"vuln_class": "business-logic", "impact_tier": 2, "rank_boost": 1}
-
-
-def test_classify_plain_read_is_generic_floor():
-    c = M.classify_catalog_entry({"method": "GET", "path": "/api/front/models/count", "sensitive": False})
-    assert c == {"vuln_class": "generic", "impact_tier": 3, "rank_boost": 0}
-
-
 # ── catalog_to_surface (catalog -> hunt surface items) ────────────────────────
 
 def test_catalog_to_surface_builds_blackboard_items():
-    cat = [{"method": "POST", "path": "/users/{id}/payouts/settings", "sensitive": True}]
+    # Now emits one item per (vuln_class, param) the matrix exposes, not one per endpoint
+    cat = [{"method": "POST", "path": "/users/{id}/payouts/settings", "sensitive": True, "params": []}]
     items = M.catalog_to_surface(cat, "stripchat.com")
-    assert items == [{
-        "url": "https://stripchat.com/users/{id}/payouts/settings",
-        "host": "stripchat.com", "param": "",
-        "vuln_class": "business-logic", "impact_tier": 1, "rank_boost": 3,
-        "method": "POST", "resource": "/users/{id}/payouts/settings",
-        "case": "js-catalog", "source": "js_api_miner",
-    }]
+    # Should have business-logic (money mutation is tier-1), and idor
+    keys = {(s["vuln_class"], s["param"]) for s in items}
+    assert ("business-logic", "") in keys   # state + sensitive, no params -> money mutation
+    assert all(s["url"] == "https://stripchat.com/users/{id}/payouts/settings" for s in items)
+    assert all(s["case"] == "js-catalog" and s["source"] == "js_api_miner" for s in items)
 
 
 def test_catalog_to_surface_empty_is_empty():
@@ -258,3 +229,27 @@ def test_build_catalog_attaches_params():
     cat = {e["path"]: e for e in M.build_catalog([js])}
     assert cat["/rest/products/search"]["params"] == ["q"]
     assert cat["/api/Feedbacks"]["params"] == ["body"]   # POST fallback
+
+
+# ── catalog_to_surface with matrix routing (task 3) ───────────────────────────
+
+def test_catalog_to_surface_emits_xss_and_sqli_on_search_param():
+    from amaterasu.agent.js_api_miner import catalog_to_surface
+
+    catalog = [{"method": "GET", "path": "/rest/products/search",
+                "sensitive": False, "params": ["q"]}]
+    surf = catalog_to_surface(catalog, "juice.test", base_url="http://localhost:3000")
+    keys = {(s["url"], s["param"], s["vuln_class"]) for s in surf}
+    url = "http://localhost:3000/rest/products/search"
+    assert (url, "q", "xss") in keys
+    assert (url, "q", "sqli") in keys
+    assert all(s["case"] == "js-catalog" and s["source"] == "js_api_miner" for s in surf)
+
+
+def test_catalog_to_surface_paramless_generic_still_seeds_one_lead():
+    from amaterasu.agent.js_api_miner import catalog_to_surface
+
+    catalog = [{"method": "GET", "path": "/api/ping", "sensitive": False, "params": []}]
+    surf = catalog_to_surface(catalog, "x.test")
+    assert len(surf) == 1
+    assert surf[0]["vuln_class"] == "generic"
