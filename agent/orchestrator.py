@@ -27,6 +27,7 @@ from amaterasu.agent import session as session_mod
 from amaterasu.agent import impact_validation
 from amaterasu.agent import triage as triage_mod
 from amaterasu.agent import evidence as evidence_mod
+from amaterasu.agent.vector_feeder import propose_classes
 from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, url_to_endpoint
 from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent.blackboard import Apex
@@ -499,6 +500,15 @@ def _resolve_auth_transport(args) -> str:
     return getattr(args, "auth_transport", "browser")
 
 
+def _merge_feeder_suspected(suspected, *, host, fingerprint, endpoints,
+                            provider, rag_query_fn, cache):
+    """Union feeder-proposed KB classes into the suspected list (mock-safe)."""
+    extra = propose_classes(
+        host, fingerprint, endpoints, provider=provider, rag_query_fn=rag_query_fn,
+        existing_classes={s["vuln_class"] for s in suspected}, cache=cache)
+    return triage_mod.merge_suspected(suspected, extra) if extra else suspected
+
+
 def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = None,
         base: Path = TARGETS_DIR, provider, runner_fn, query_fn,
         seed_surface: list[dict] | None = None, model: str | None = None,
@@ -682,6 +692,18 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     # can't burn the whole phase budget on a wide-scope program.
     if "triage" in phases:
         _set_phase("triage")
+        from amaterasu.agent.provider import FakeProvider
+        mock = isinstance(provider, FakeProvider)
+        _feeder_cache: dict = {}
+        if mock:
+            _rag_query_fn = None
+        else:
+            from amaterasu.rag.query import query as _rq
+            from amaterasu.rag.embed import Embedder
+            from amaterasu.rag.store import Store
+            _emb, _store = Embedder(), Store()
+            def _rag_query_fn(text, k=6):
+                return _rq(text, k=k, embedder=_emb, store=_store)
         eligible = [sub for sub in apex.state["subdomains"]
                     if apex.subdomain(sub["host"]).state.get("fingerprint")]
 
@@ -715,6 +737,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             for sub in chunk:
                 sd = apex.subdomain(sub["host"])
                 suspected = results.get(sub["host"], [])
+                suspected = _merge_feeder_suspected(
+                    suspected, host=sub["host"],
+                    fingerprint=sd.state.get("fingerprint") or {},
+                    endpoints=sd.state.get("surface", []),
+                    provider=(None if mock else provider),
+                    rag_query_fn=_rag_query_fn, cache=_feeder_cache)
                 sd.set_suspected(suspected)
                 elog.emit("triage_batch", host=sub["host"], phase="triage",
                           parent=llm_call_id,
