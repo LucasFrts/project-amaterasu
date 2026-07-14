@@ -59,7 +59,7 @@ def propose_classes(host, fingerprint, endpoints, *, provider, rag_query_fn,
                 result.append({
                     "vuln_class": vc,
                     "signal": f"KB-grounded vector for {stack}",
-                    "confidence": round(float(row.get("confidence", CATALOG[vc]["base_conf"])), 2),
+                    "confidence": round(min(1.0, max(0.0, float(row.get("confidence", CATALOG[vc]["base_conf"])))), 2),
                     "evidence": catalog_kb[vc],
                 })
         result = result[:max_extra]

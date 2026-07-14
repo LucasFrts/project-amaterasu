@@ -27,20 +27,23 @@ _REDIRECT_PARAMS = {"redirect", "redirect_uri", "redirecturl", "url", "uri", "ne
 _REFLECT_PARAMS = {"q", "query", "search", "term", "keyword", "s", "name",
                    "message", "comment", "title", "text"}
 _FILE_PARAMS = {"file", "path", "doc", "template", "page", "include", "filename", "dir"}
-# tier-1 strong shell signals; network-tool params go tier-2 to avoid phantom
-# tier-1 RCE leads on benign host/ip endpoints (pre-flight decision 2026-07-14).
-_CMD_PARAMS = {"cmd", "exec", "command", "run", "shell", "code"}
-_CMD_NET_PARAMS = {"ping", "host", "ip", "dns"}
+# tier-1 strong shell signals; network-tool + noisy params go tier-2 to avoid phantom
+# tier-1 RCE leads on benign host/ip/OAuth/promo-code endpoints (pre-flight decision
+# 2026-07-14; narrowed 2026-07-14 final review).
+_CMD_PARAMS = {"cmd", "exec", "command", "shell"}
+# tier-2 command-ish params (network tools + noisy `run`/`code`) — kept out of
+# tier-1 to avoid phantom RCE on OAuth/promo/verification-code endpoints.
+_CMD_NET_PARAMS = {"ping", "host", "ip", "dns", "run", "code"}
 _UPLOAD_PARAMS = {"file", "avatar", "attachment", "upload", "document", "image", "import", "profile_picture"}
 _UPLOAD_PATHS = ("/upload", "/avatar", "/profile-picture", "/attachment", "/import")
-_LLM_TOKENS = ("chat", "completion", "prompt", "/ai", "assistant", "llm", "agent", "summariz", "generate")
+_LLM_TOKENS = ("chat", "completion", "prompt", "/ai", "assistant", "llm", "summariz")
 # hunt-source-leak crown-jewel artifacts (report_count 31):
 _DISCLOSURE_PATHS = (".git", ".env", ".svn", ".ds_store", "package.json", "composer.lock",
-                     "yarn.lock", ".well-known", ".htaccess", "web.config", ".gitlab-ci",
+                     "yarn.lock", ".htaccess", "web.config", ".gitlab-ci",
                      ".github/workflows", "dockerfile", "swagger.json", "openapi.json",
                      ".map", "asset-manifest.json", "jwks.json", "build-info")
 # hunt-deserialization endpoint signals (Java remoting/JMX consoles):
-_DESERIAL_PATHS = ("/remoting/", "/invoker/", "/jmx-console/", "/wls-wsat/", "/_next/data/")
+_DESERIAL_PATHS = ("/remoting/", "/invoker/", "/jmx-console/", "/wls-wsat/")
 
 _SENSITIVE = re.compile(
     r"age-verif|email|phone|kyc|document|payout|billing|card|balance|wallet|"
