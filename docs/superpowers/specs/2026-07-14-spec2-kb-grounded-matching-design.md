@@ -76,6 +76,26 @@ params AND tech-conditional on React AND kb-proposed for exotic stacks).
 
 ## 5. Part 2a — enrich the deterministic rules (design-time, grounded)
 
+### 5.0 Additive principle (non-negotiable)
+
+Enrichment is **strictly additive**. Every classic, clear, high-signal rule is
+KEPT or ADDED; advanced/alternative vectors are appended as EXTRA leads, never as
+replacements, and carry lower confidence so they act as a secondary alert rather
+than crowding out the obvious ones.
+
+Worked example — **RCE**:
+- KEEP/ADD the classic clear signals: a **command-like param** (`cmd`, `exec`,
+  `command`, `run`, `ping`, `host`, `ip`, `dns`, `query`, `code`) → `rce` /
+  `command-injection` (t1); a **file-upload endpoint** (multipart, `/upload`,
+  `file`/`avatar`/`attachment` params) → `file-upload` (t1) + `rce` (t2).
+- THEN append the KB alternatives from §3: deserialization body, SSTI render
+  context, prototype-pollution gadget, SSRF→internal, React SSR (all lower conf).
+
+Note: the *current* `_raw_classes` has **no `rce`/`command-injection` rule and no
+`file-upload` rule at all** — so the classic signals are among the additions here,
+not just the advanced ones. Same additive rule holds for every class: classic
+clear signal first, KB alternatives as extra alerts.
+
 ### 5.1 `TRIAGE_TECH_RULES` (host tech → classes)
 
 Add the documented alternative vectors. Illustrative (final list in the plan):
@@ -95,8 +115,13 @@ signals — but present, so quota (Spec 3) can give them a slot.
 
 ### 5.2 `endpoint_matrix._raw_classes` (endpoint → classes)
 
-Add rules for the missing classes:
+Add rules for the missing classes (classic clear signals FIRST, then alternatives):
 
+- **command-like param** (`cmd`, `exec`, `command`, `run`, `ping`, `host`, `ip`,
+  `dns`, `code`; new `_CMD_PARAMS` data set) → `rce`/`command-injection` (t1) —
+  classic, currently absent.
+- **file-upload endpoint** (multipart, `/upload` path, `file`/`avatar`/`attachment`
+  params) → `file-upload` (t1) + `rce` (t2) — classic, currently absent.
 - **body-accepting (POST/PUT/PATCH/DELETE)** → append `deserialization` (t2) to the
   existing `sqli/nosqli/csrf`.
 - **render/template signals** (path or param hinting a template/render/preview) →

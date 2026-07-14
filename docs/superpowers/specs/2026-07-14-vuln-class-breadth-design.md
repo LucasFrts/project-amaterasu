@@ -95,14 +95,17 @@ Per-host state writes serialized by a lock; candidates merged at validate.
 
 ## 4. Order & dependencies
 
-`Spec 1 → Spec 2 → Spec 4 → Spec 3`
+`Spec 1 → Spec 2 → Spec 3 → Spec 4`
 
 - Spec 1 first gives an honest metric to judge every later change against.
 - Spec 2 is the substance (wider, grounded vocabulary).
-- Spec 4 buys the wall-time headroom that a wider surface will consume.
-- Spec 3 tunes selection once the vocabulary (2) and throughput (4) exist.
+- Spec 3 immediately after unlocks that vocabulary — without the quota, Spec 2's
+  wider class set is starved by the 25-lead best-first budget, so the coverage
+  gain is invisible until Spec 3 lands. Pairing 2+3 shows the real coverage jump.
+- Spec 4 buys the wall-time headroom the now-wider, now-unstarved surface consumes.
 
-(User directive: author the **detailed** spec starting at Spec 2.)
+(User directives: author the **detailed** spec starting at Spec 2; sequence Spec 3
+immediately after Spec 2.)
 
 ## 5. Design philosophy constraints
 
