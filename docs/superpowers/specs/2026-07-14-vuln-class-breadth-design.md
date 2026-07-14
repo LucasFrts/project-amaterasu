@@ -54,6 +54,19 @@ Root-cause analysis (not a depth problem — a breadth problem):
    blocking provider call; the hunt loop pops one lead at a time. ~76min/run on a
    single host. It is I/O-bound → parallelizable.
 
+7. **Most skill content never reaches the agent** (injection audit 2026-07-14).
+   Only hunt/auth_hunt (via a `vuln_class`→`skill_dir_for` match) + 4 fixed-role
+   skills inject a skill; a class with no emitting rule → its skill is dead.
+   Result: **35/67 skills (52%) are decorative** (never injected unless the agent
+   proactively `rag_search`es them). And `load_skill` returns only the
+   frontmatter-stripped **head[:6000]** (`SKILL_BUDGET_CHARS`), so **51/67 skills
+   (76%) are truncated** — the depth (payloads, chains, validation gates, which
+   live *after* the intro) is cut. web-vuln-reference loses 92%, rce-injection 80%,
+   xss-hunting 79%. Enriching skill *content* is wasted until injection is fixed.
+   (Some decorative skills are legitimately rag-only references — methodology,
+   google-dorks, sector-intel, platform-knowledge, evidence-hygiene,
+   scope-management — so the fix is to categorize, not force-inject all 67.)
+
 ## 2. Goal
 
 Make the agent attempt a **broad, KB-grounded gamut of vulnerability classes**
@@ -64,9 +77,20 @@ Not every class applies to every target. Some are **always-on** (tested almost
 everywhere), some are **conditional** on a deterministic scenario rule, and some
 are **proposed at runtime** by grounding the target's scenario against the KB.
 
-## 3. Decomposition — four specs
+## 3. Decomposition — five specs
 
 Each is an independently-shippable unit with its own tests.
+
+**Key architectural thread — the dedicated per-vuln agent.** By the end of the
+roadmap the hunt runs as **dedicated agents, one focused on a single vuln-class**
+(Spec 4 makes "focus" = vuln-class → a dedicated per-class hunter). This resolves
+the skill-injection problem *by design*: a dedicated agent carries exactly **one**
+relevant skill, so that skill can be injected **in full** (or richly section-aware)
+without competing for prompt budget with other skills. The truncation problem only
+exists because today one generic hunt prompt tries to be all classes at once. So
+the fix is not "cram many skills" — it is "spawn a dedicated agent per class and
+give it its one skill, complete." Spec 4 (dedicated agents) and Spec 5 (correct
+per-agent skill context) are wired together for this.
 
 ### Spec 1 — Eval measures the hunt *(small; unblocks the metric)*
 Add `validate` to the eval phase-set so hunt candidates are promoted/scored. Today
@@ -88,24 +112,50 @@ Round-robin the worklist by class (each applicable class gets ≥1 lead before a
 class deepens) + raise the width caps in a calibrated way. Kills the injection/auth
 dogpile so the wider vocabulary from Spec 2 actually gets hunted.
 
-### Spec 4 — Parallel hunts by distinct focus
-Partition leads into N concurrent workers by focus (e.g. injection /
-access-control / recon-disclosure). `run_agent` is I/O-bound → real concurrency.
-Per-host state writes serialized by a lock; candidates merged at validate.
+### Spec 4 — Parallel dedicated hunts (focus = vuln-class)
+Partition leads into N concurrent workers, each a **dedicated agent focused on one
+vuln-class** (the unit of "focus"). `run_agent` is I/O-bound → real concurrency.
+Per-host state writes serialized by a lock; candidates merged at validate. Because
+each worker is single-class, it is the natural carrier for one full skill (Spec 5).
+
+### Spec 5 — Skill & signal enrichment + correct injection
+Make the skills genuinely reach the agent, and be worth reaching. Three pillars:
+- **5-inject — fix the injection pipeline.** Leverage the dedicated per-class agent
+  (Spec 4): inject its single matching skill in full / richly section-aware (not a
+  6000-char head-cut). Categorize skills as `{auto-inject-by-class, rag-reference}`;
+  add a reachability test asserting every auto-inject skill is emittable by ≥1 rule
+  (kills the 52%-decorative gap for orphan classes: race, websocket, ldap,
+  parameter-pollution, subdomain-takeover, ato, cors).
+- **5-content — enrich thin skills** from the sibling corpus `recon-skills/redteam`
+  (Tier 1: request-smuggling 90→520L, wordpress, race, ato, mfa, ssti, cors, grpc,
+  supabase, firebase; Tier 2 cherry-pick modern/report-backed vectors into xss/rce/
+  idor). Then re-ingest into RAG.
+- **5-harvest — structural harvest.** The `Attack Surface Signals` sections (59
+  recon-skills + 30 amaterasu skills) feed the deterministic matching rules
+  (Spec 2); the `Gate 0 / OOB-or-it-didn't-happen` sections feed the 7-Q validate
+  gate; the `Chains & Compositions` sections feed the Strategist/senior consult.
+
+Reference mapping: see `project_external_ref_skills_for_breadth` memory + Spec 2 §10.
 
 ## 4. Order & dependencies
 
-`Spec 1 → Spec 2 → Spec 3 → Spec 4`
+`Spec 1 → Spec 2 → Spec 3 → Spec 4 → Spec 5`
 
 - Spec 1 first gives an honest metric to judge every later change against.
 - Spec 2 is the substance (wider, grounded vocabulary).
 - Spec 3 immediately after unlocks that vocabulary — without the quota, Spec 2's
   wider class set is starved by the 25-lead best-first budget, so the coverage
   gain is invisible until Spec 3 lands. Pairing 2+3 shows the real coverage jump.
-- Spec 4 buys the wall-time headroom the now-wider, now-unstarved surface consumes.
+- Spec 4 buys the wall-time headroom the now-wider, now-unstarved surface consumes
+  — and its dedicated per-class agents are the vehicle Spec 5 injects into.
+- Spec 5 last: with dedicated agents in place (Spec 4), one full skill per agent is
+  cheap, so enriching + correctly injecting skills pays off instead of being
+  truncated. 5-harvest also feeds back into Spec 2's rules (iterative).
 
 (User directives: author the **detailed** spec starting at Spec 2; sequence Spec 3
-immediately after Spec 2.)
+immediately after Spec 2; **author Spec 5's detailed spec next** — including the
+skill-injection audit/fix — even though it executes late, because its findings
+reshape the earlier specs' wiring.)
 
 ## 5. Design philosophy constraints
 
@@ -122,4 +172,9 @@ immediately after Spec 2.)
   classes; ≥1 previously-zero class (xss / idor / xxe) produces a candidate.
 - Class vocabulary reachable as leads expands from ~12 to the full skill catalog.
 - Wall-time per run drops materially via parallel foci (Spec 4).
+- **Every auto-inject skill reaches its dedicated agent in full** — 0 decorative
+  auto-inject skills (reachability test green), no silent head-truncation of the
+  matching skill (Spec 5).
+- Thin skills (request-smuggling, wordpress, ato, race, mfa, ...) reach parity with
+  the `recon-skills/redteam` references; re-ingested into RAG (Spec 5).
 - No regression in false-positives (stays 0) or scope safety.
