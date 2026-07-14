@@ -57,7 +57,37 @@ def test_loop_stops_at_max_turns():
     out = run_loop(lambda m: forever, _executor(),
                    messages=[{"role": "user", "content": "go"}],
                    max_turns=3, timeout=30)
-    assert out == ""        # never produced a final content block
+    assert out == ""        # never produced a final content block (no harvest_fn)
+
+
+def test_loop_harvests_on_exhaustion_when_harvest_fn_given():
+    """A hunter that tool-calls until the turn cap used to be discarded (returns "").
+    With a harvest_fn, one final tools-off call turns its observations into a
+    structured finding instead of throwing the whole session away."""
+    forever = _Msg(tool_calls=[_TC("c", "shell", '{"command": "curl https://api.t.com/"}')])
+    harvest = _Msg(content='```json\n[{"vuln_class": "sqli", "url": "https://api.t.com/login"}]\n```')
+    msgs = [{"role": "user", "content": "go"}]
+    used = []
+    out = run_loop(lambda m: forever, _executor(), messages=msgs,
+                   max_turns=3, timeout=30,
+                   harvest_fn=lambda m: (used.append(1), harvest)[1],
+                   usage_sink=None)
+    assert '"sqli"' in out                       # harvested, not discarded
+    assert used == [1]                           # harvest_fn was called exactly once
+    # the harvest instruction was appended to the transcript before the final call
+    assert any(isinstance(m, dict) and m.get("role") == "user"
+               and "budget" in str(m.get("content", "")).lower() for m in msgs)
+
+
+def test_loop_harvest_records_thoughts():
+    """The harvest call is a real LLM call — its output must reach thoughts_sink so
+    telemetry (and the cost/num_turns accounting) stays honest."""
+    forever = _Msg(tool_calls=[_TC("c", "shell", '{"command": "curl https://api.t.com/"}')])
+    harvest = _Msg(content='```json\n[]\n```')
+    thoughts = []
+    run_loop(lambda m: forever, _executor(), messages=[{"role": "user", "content": "go"}],
+             max_turns=2, timeout=30, harvest_fn=lambda m: harvest, thoughts_sink=thoughts)
+    assert thoughts and "harvest" in json.dumps(thoughts[-1]).lower()
 
 
 def test_loop_tolerates_malformed_tool_arguments():

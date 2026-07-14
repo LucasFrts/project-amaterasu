@@ -107,9 +107,11 @@ class DeepSeekProvider:
         client = self._client_or_build()
 
         def create_fn(messages):
-            kwargs = dict(model=model, messages=messages, tools=tools,
+            kwargs = dict(model=model, messages=messages,
                           extra_body={"thinking":
                                       {"type": "enabled" if enabled else "disabled"}})
+            if tools:            # omit when empty — the harvest call runs tools-off,
+                kwargs["tools"] = tools   # and some APIs reject an empty tools list
             if enabled:
                 kwargs["reasoning_effort"] = effort
             for attempt in range(_MAX_RETRIES):
@@ -139,13 +141,18 @@ class DeepSeekProvider:
                  timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
         tools = self._executor.schemas()
         create_fn = self._make_create_fn(model, tools, thinking)
+        # Tools-off variant for the forced-harvest call: an empty tools list makes
+        # the API return a text answer, so a session that ran out of turns while
+        # still tool-calling still yields its findings instead of being discarded.
+        harvest_fn = self._make_create_fn(model, [], thinking)
         messages = [{"role": "user", "content": prompt}]
         usage_sink: list = []
         thoughts_sink: list = []
         try:
             text = run_loop(create_fn, self._executor, messages,
                             max_turns=max_turns, timeout=timeout,
-                            usage_sink=usage_sink, thoughts_sink=thoughts_sink)
+                            usage_sink=usage_sink, thoughts_sink=thoughts_sink,
+                            harvest_fn=harvest_fn)
         except LimitHit as exc:
             self._emit_limit(str(exc))
             return ""
