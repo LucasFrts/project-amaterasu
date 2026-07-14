@@ -69,6 +69,8 @@ while hunts < max_hunts:
 
 `Worklist` gains a served-classes set and a coverage-aware `pop()`:
 
+`QUOTA_EXEMPT_CASES = {"cve", "pivot"}` and coverage state live on the `Worklist`:
+
 ```python
 class Worklist:
     def __init__(self, seeds, *, is_tested, in_scope, diversity=True):
@@ -79,18 +81,32 @@ class Worklist:
     def pop(self) -> Lead | None:
         if not self._heap:
             return None
-        # DEPTH OVERRIDE: a strongly-promising lead (boosted well below the
-        # real-signal floor of 0) preempts coverage — see §5.
+        # PREEMPTION: a lead bypasses breadth coverage and pops best-first when its
+        # CASE marks it high-value — case in QUOTA_EXEMPT_CASES = {"cve", "pivot"}:
+        #  - "cve"   = a CONFIRMED CVE; impact-first must never defer it for a
+        #              speculative baseline class.
+        #  - "pivot" = a lead SPAWNED DURING HUNTING from a live positive signal
+        #              (reflection / stack trace / agent-proposed follow-up) — the
+        #              promising-continuation path (§5.2); the hunt is actively on it.
+        # Coverage governs only the COLD speculative surface (seed/suspected/
+        # always_on/root). NB: preemption keys on `case`, NOT on absolute priority —
+        # a high base impact_weight already yields a very negative priority, so an
+        # absolute threshold would wrongly preempt on impact and defeat breadth for
+        # the most impactful classes.
         best = self._heap[0]
-        if not self._diversity or best.priority <= PROMISING_PRIORITY:
+        if not self._diversity or best.case in config.QUOTA_EXEMPT_CASES:
             lead = heapq.heappop(self._heap)
             self._served.add(lead.vuln_class)
             return lead
         # COVERAGE PHASE: if any lead's class is unserved, pop the BEST such lead
         # (best-class-first). Otherwise fall through to global best (depth phase).
         unserved = [l for l in self._heap if l.vuln_class not in self._served]
-        chosen = min(unserved) if unserved else self._heap[0]
-        self._heap.remove(chosen)
+        if not unserved:
+            lead = heapq.heappop(self._heap)
+            self._served.add(lead.vuln_class)
+            return lead
+        chosen = min(unserved, key=lambda l: l.priority)   # best of unserved classes
+        self._heap = [l for l in self._heap if l is not chosen]   # identity-safe remove
         heapq.heapify(self._heap)
         self._served.add(chosen.vuln_class)
         return chosen
@@ -104,6 +120,12 @@ class Worklist:
   remaining budget (depth phase). No explicit rotation counter needed.
 - **Empty class (`""`)** — root / unclassified crawled leads — is treated as one
   bucket like any other: it gets one coverage slot, then competes in depth.
+- **Case-based exemption.** `config.QUOTA_EXEMPT_CASES = {"cve", "pivot"}` — a
+  confirmed-CVE lead OR a live-spawned pivot pops best-first, never deferred behind a
+  speculative always-on class. Two confirmed CVEs of the *same* placeholder class
+  (`known-cve`) are both real findings, so neither may be starved by the breadth
+  rotation (impact-first); a pivot is a lead the hunt just spawned from a positive
+  signal, so it continues rather than yielding to cold breadth (§5.2).
 - **Dynamic pushes are handled for free.** A pivot/theory lead pushed mid-hunt in a
   *new* class re-enters coverage; in a *served* class it goes to depth. `_served`
   persists across the host's whole hunt loop.
@@ -136,34 +158,32 @@ bounds so a live thread genuinely runs:
   candidate / found surface). A stalled lead still dies at `NO_PROGRESS_CAP`. So raising
   the ceiling spends turns only on leads the LLM says are paying off.
 
-### 5.2 Cross-pop preemption (the depth override in §4.1)
+### 5.2 Cross-pop preemption (the pivot exemption in §4.1)
 
-A promising lead that yields back to the heap (e.g. a theory/reflect boost re-enqueues
-a follow-up, or a candidate-bearing lead spawns `new_leads`) must be able to preempt
-the breadth rotation instead of waiting behind every unserved class. Mechanism:
-`make_lead` scores a real signal at `priority ≤ 0` (impact weight + confidence +
-bonus, all ≥0, negated). Theory/reflect effects *subtract* from priority (orch:937,
-`apply_theory_effects`; pivots `boost_bonus`), pushing a strongly-promising lead well
-below 0. Define:
+A promising lead that yields back to the heap must be able to preempt the breadth
+rotation instead of waiting behind every unserved class. The deterministic marker for
+"the hunt is actively on this" is `case == "pivot"`: `pivots.extract_pivots` /
+`pivots.from_agent` build a lead **only** from a live positive signal during a
+hunt — a reflected param (`_reflected_params` → xss), a SQL/stack error
+(`_STACK_RE` → sqli), a traceback (`_TRACE_RE` → rce), a redirect location, or an
+agent-proposed `pivots[]` entry. Every such lead already carries `case="pivot"` and
+`signal=True`. Adding `"pivot"` to `QUOTA_EXEMPT_CASES` (§4.1) makes these leads pop
+best-first the moment they enter the heap, so a hot thread continues instead of
+yielding to cold breadth.
 
-```python
-PROMISING_PRIORITY = -1.0   # config.py; a lead boosted this far below the
-                            # real-signal floor (0) preempts breadth coverage.
-```
-
-A lead at or below this threshold pops immediately regardless of coverage (§4.1
-first branch). This is the deterministic proxy for "the LLM/strategist thinks this is
-hot": only the strategist's theory effects and progress boosts push a lead past it.
-Unproven fresh leads (priority ≥ 0) never trip it → breadth still governs the cold
-surface.
+This keys on **case, not absolute priority**: a high base `impact_weight` already makes
+a lead's priority very negative, so an absolute-priority threshold would wrongly treat
+a plain high-impact seed as "promising" and preempt breadth for the very classes we
+want covered. `case` distinguishes *spawned-from-live-signal* from *high-base-impact*
+cleanly.
 
 ### 5.3 Why this satisfies the directive
 
 - Breadth coverage happens on **cold, unproven** leads (priority ≥ 0) — exactly where
   we were previously dogpiling.
 - A lead the hunt LLM is actively advancing either (a) stays in-dispatch across laps
-  (§5.1), or (b) if it re-enqueues, is boosted below `PROMISING_PRIORITY` and preempts
-  (§5.2). Either way "promising continues."
+  (§5.1), or (b) if it spawns a follow-up, that follow-up is a `case="pivot"` lead and
+  preempts breadth (§5.2). Either way "promising continues."
 - Token relaxation is bounded to *progress-gated* work, so cost tracks payoff even
   before the multi-provider (DeepSeek/Ollama/Kimi) split lands.
 
@@ -201,6 +221,12 @@ drop the two hacks it needed** because the quota now handles ordering:
   fall through to the full 40-turn budget — map `always_on` → `suspected` tiering at the
   call site (as `65c6861` did). This is correct and unrelated to the quota.
 - **Dedup unchanged** — by the existing `(url, param, vuln_class)` worklist key.
+- **Injectable seam.** `run()` gains `always_on: bool = True`; the four
+  `_append_always_on` calls are guarded on it. Default-on in production and the
+  dedicated wiring test; unit tests asserting an *orthogonal* property (cross-host
+  drain, prompt-intel isolation, analyst dedup) pass `always_on=False` so the baseline
+  noise doesn't perturb their exact counts. This is a genuine dep seam (a `--no-baseline`
+  run mode is a natural future use), not a test-only flag.
 
 ### 6.3 The two real regressions from `65c6861` — resolved by design
 
@@ -220,8 +246,10 @@ drop the two hacks it needed** because the quota now handles ordering:
   `{sqli×3, xss×1, idor×1}`; assert first 3 pops are `{sqli, xss, idor}` (one per class,
   best-class order) before any 2nd `sqli`; then depth phase is pure best-first. A
   `diversity=False` case asserts the exact old min-heap order (back-compat).
-- **Depth override:** a lead at `priority = -1.5` (< `PROMISING_PRIORITY`) pops before
-  an unserved-class lead at `priority = 0`. A lead at `-0.5` does **not** preempt.
+- **Case preemption:** a `case="pivot"` lead and a `case="cve"` lead each pop before an
+  unserved-class cold lead (`case="seed"`), even when the cold lead's class is unserved;
+  a plain high-impact `case="seed"` lead with a very negative priority does **not**
+  preempt (proves preemption keys on case, not absolute priority).
 - **Empty-class bucket:** `""`-class leads get one coverage slot, not starved and not
   privileged.
 - **Always-on wiring:** every hunted host's worklist contains one lead per always-on
@@ -229,9 +257,14 @@ drop the two hacks it needed** because the quota now handles ordering:
   the suspected-tier budget, not 40.
 - **Cap calibration:** `compute_hunt_budget` / surface-band tests updated to the new
   `HUNT_SURFACE_BUDGET_CAP`; `SPECIALIZED_PER_HOST` slice test updated to 8.
-- **Count-hardcoded tests (the 5 from `65c6861`):** updated to the new intended
-  dispatch/analyst counts that *include* baseline coverage — with a comment tying each
-  new count to the always-on class set, so the change is auditable, not silent.
+- **Count-hardcoded tests (the 5 from `65c6861`):** each updated to its *intent*, not a
+  brittle new count. Three test an orthogonal property → pass `always_on=False`
+  (`test_cross_host_spawn_drains_and_is_hunted`, `test_hunt_prompt_carries_only_current_query_intel_not_full_run_history`,
+  `test_memory_ingest_fires_once_per_analyst_cache_miss`) so their exact counts are
+  restored. Two keep always-on on and assert the property, not the tally:
+  `test_clean_probes_do_not_abort_a_rich_worklist` → `>= len(seed_surface)` (all real
+  seeds still covered); `test_two_confirmed_cves_both_get_hunted` → both CVE ids appear
+  in the hunt prompts (membership), which the confirmed-CVE exemption guarantees.
 - **End-to-end (mock, `$0`):** a host with mixed tier-1/tier-2 suspected classes now
   produces ≥1 hunt per class in the mock provider's call log (the coverage guarantee),
   where before only tier-1 classes were dispatched.
@@ -241,8 +274,9 @@ drop the two hacks it needed** because the quota now handles ordering:
 
 | unit | file | responsibility | deps |
 |---|---|---|---|
-| diversity-pop | `agent/pivots.py` `Worklist` | coverage-first + depth-override pop | none (pure heap + config const) |
-| depth override const | `agent/config.py` `PROMISING_PRIORITY` | threshold a boosted lead preempts at | none |
+| diversity-pop | `agent/pivots.py` `Worklist` | coverage-first pop + case-exempt preemption | none (pure heap + config const) |
+| quota-exempt cases | `agent/config.py` `QUOTA_EXEMPT_CASES` | lead `case`s that bypass coverage (`{"cve","pivot"}`) | none |
+| always-on seam | `agent/orchestrator.py` `run(always_on=True)` | guard the 4 `_append_always_on` calls | none |
 | cap raise | `agent/config.py` | `SPECIALIZED_PER_HOST`, `HUNT_SURFACE_BUDGET_CAP`, `HUNT_LEAD_LAP_CAP` | none |
 | always-on wiring | `agent/orchestrator.py` `_append_always_on` | append baseline leads to all 4 branches, no floor | `vuln_catalog.always_on_leads` |
 | turn-budget map | `agent/orchestrator.py` hunt call site | `always_on`→`suspected` tiering | `config.hunt_max_turns` |
@@ -252,10 +286,10 @@ new behavior, tests can opt out with `diversity=False`.
 
 ## 9. Risks & mitigations
 
-- **Coverage steals budget from a strong tier-1 lead on a tiny budget.** Mitigated: the
-  depth override (§5.2) lets a genuinely hot (boosted) lead preempt; and cold tier-1
-  leads still sort first *within* coverage, so they are covered before tier-2 anyway.
-  Only the *2nd..Nth* tier-1 lead waits — which is the intended anti-dogpile behavior.
+- **Coverage steals budget from a strong tier-1 lead on a tiny budget.** Mitigated:
+  confirmed CVEs and live pivots preempt (§4.1); and cold tier-1 leads still sort first
+  *within* coverage, so they are covered before tier-2 anyway. Only the *2nd..Nth*
+  tier-1 lead of the same class waits — which is the intended anti-dogpile behavior.
 - **Raised caps increase per-run cost.** Accepted per the user directive (token frugality
   relaxed now; multi-provider split later). Bounded by the unchanged `HUNT_BUDGET_CAP`
   global ceiling and the progress-gated lap extension.
@@ -263,9 +297,9 @@ new behavior, tests can opt out with `diversity=False`.
   real class (lower score) and carry the suspected turn-budget, so they consume the tail
   of the budget, not the head. On a budget-starved host they may not pop at all — which
   is correct (real surface first).
-- **`PROMISING_PRIORITY` mis-tuned.** It only gates *preemption order*, never whether a
-  lead is hunted, so a wrong value degrades ordering, not correctness. Unit-tested at the
-  boundary.
+- **Preemption via `case` too broad/narrow.** `QUOTA_EXEMPT_CASES` only gates
+  *preemption order*, never whether a lead is hunted, so a wrong set degrades ordering,
+  not correctness. Unit-tested at the boundary (pivot/cve preempt; seed does not).
 
 ## 10. Explicit non-goals
 
