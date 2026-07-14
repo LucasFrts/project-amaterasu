@@ -1,4 +1,4 @@
-from amaterasu.agent.orchestrator import _fingerprint_endpoint_surface
+from amaterasu.agent.orchestrator import _fingerprint_endpoint_surface, _credential_surface
 
 
 def test_fingerprint_endpoints_routed_through_matrix():
@@ -13,3 +13,10 @@ def test_fingerprint_endpoints_routed_through_matrix():
 
 def test_fingerprint_endpoint_surface_empty_when_no_endpoints():
     assert _fingerprint_endpoint_surface({"js": {"endpoints": []}}, "h.test") == []
+
+
+def test_credential_like_secret_seeds_a_surface_lead():
+    secs = [{"rule": "internal-api-base", "url": "https://h.test/config.js",
+             "value": "https://internal-api.h.test/v1"}]
+    surf = _credential_surface(secs, "h.test")
+    assert any(s["source"] == "fingerprint-secret" for s in surf)

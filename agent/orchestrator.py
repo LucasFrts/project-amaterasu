@@ -646,6 +646,17 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         recon_surf = _fingerprint_endpoint_surface(fp, host)
                         if recon_surf:
                             sd.add_surface(recon_surf)
+                        secs = (fp.get("js", {}) or {}).get("secrets", []) or []
+                        if secs:
+                            if memory_writer is not None:
+                                try:
+                                    from amaterasu.agent.memory.intel_ingest import secret_records
+                                    memory_writer.store.add(secret_records(host, secs))
+                                except Exception:
+                                    pass
+                            cred_surf = _credential_surface(secs, host)
+                            if cred_surf:
+                                sd.add_surface(cred_surf)
                         tech = fingerprint_mod.flat_tech(fp)
                         sub = next(s for s in apex.state["subdomains"] if s["host"] == host)
                         sub["tech"] = tech
@@ -1741,6 +1752,28 @@ def _fingerprint_endpoint_surface(fp: dict, host: str) -> list[dict]:
                             "case": "recon-endpoint", "source": "fingerprint"})
         except Exception:
             continue   # fail-open per endpoint
+    return out
+
+
+_CRED_ENDPOINT_HINT = ("api", "endpoint", "base", "url", "uri", "host", "graphql")
+
+
+def _credential_surface(secrets: list[dict], host: str) -> list[dict]:
+    """A secret that is itself an endpoint (an internal API base) also seeds ONE
+    generic surface lead so the hunter probes it. Value must look like an http(s) URL."""
+    import re as _re
+    out: list[dict] = []
+    for s in secrets or []:
+        if not isinstance(s, dict):
+            continue
+        rule = str(s.get("rule", "")).lower()
+        val = str(s.get("value", "") or s.get("match", ""))
+        m = _re.search(r"https?://[^\s\"']+", val)
+        if m and any(h in rule for h in _CRED_ENDPOINT_HINT):
+            out.append({"url": m.group(0), "host": host, "param": "",
+                        "vuln_class": "generic", "impact_tier": 2, "rank_boost": 1,
+                        "method": "GET", "resource": "", "case": "recon-endpoint",
+                        "source": "fingerprint-secret"})
     return out
 
 

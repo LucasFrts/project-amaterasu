@@ -26,3 +26,19 @@ def intel_records(host: str, vuln_class: str, intel: list[dict]) -> list[MemoryR
             claim=_claim(hit), text=json.dumps(hit, default=str, sort_keys=True)[:800],
             ts=""))
     return out
+
+
+def secret_records(host: str, secrets: list[dict]) -> list[MemoryRecord]:
+    """leaklens/crawl secret hits -> `secret`-tagged intel records so the
+    retrieval-first hunter recalls 'this host leaked an API key/token/URL' when it
+    orients a lead. Same MemoryWriter path as analyst intel — no new channel."""
+    out = []
+    for s in secrets or []:
+        if not isinstance(s, dict):
+            continue
+        rule = s.get("rule") or "secret"
+        out.append(MemoryRecord(
+            host=host or "", vuln_class="", kind="secret",
+            claim=f"leaked {rule}",
+            text=json.dumps(s, default=str, sort_keys=True)[:800], ts=""))
+    return out

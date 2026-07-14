@@ -1,4 +1,4 @@
-from amaterasu.agent.memory.intel_ingest import intel_records
+from amaterasu.agent.memory.intel_ingest import intel_records, secret_records
 
 
 def test_intel_records_one_per_hit():
@@ -20,3 +20,16 @@ def test_intel_records_tolerates_sparse_hit():
 
 def test_intel_records_empty():
     assert intel_records("h", "idor", []) == []
+
+
+def test_secret_records_tags_kind_secret():
+    secs = [{"rule": "aws-key", "url": "https://h.test/main.js", "validation": ""}]
+    recs = secret_records("h.test", secs)
+    assert len(recs) == 1
+    assert recs[0].kind == "secret"
+    assert recs[0].host == "h.test"
+    assert "aws-key" in recs[0].claim
+
+
+def test_secret_records_skips_non_dict():
+    assert secret_records("h.test", ["oops", None]) == []
