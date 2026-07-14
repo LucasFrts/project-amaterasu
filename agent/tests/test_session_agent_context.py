@@ -12,12 +12,12 @@ def test_agent_body_carries_session_headers():
 def test_hunt_body_prepends_session_block_when_session_set():
     from amaterasu.agent.orchestrator import _hunt_body
     session = {"cookies": {"sid": "abc"}, "headers": {}}
-    body = _hunt_body({"vuln_class": "xss", "url": "https://x/y", "param": "q"}, [],
+    body = _hunt_body({"vuln_class": "xss", "url": "https://x/y", "param": "q"},
                        session=session)
     assert "Cookie: sid=abc" in body
     assert body.startswith("\n# AUTHENTICATED SESSION")
 
-    body_no_session = _hunt_body({"vuln_class": "xss", "url": "https://x/y", "param": "q"}, [])
+    body_no_session = _hunt_body({"vuln_class": "xss", "url": "https://x/y", "param": "q"})
     assert "AUTHENTICATED SESSION" not in body_no_session
 
 

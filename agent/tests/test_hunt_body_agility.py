@@ -12,7 +12,7 @@ def _item():
 
 
 def test_orientation_is_bounded_to_once_then_execute():
-    body = _hunt_body(_item(), [])
+    body = _hunt_body(_item())
     low = body.lower()
     # the orientation tools are still available...
     assert "mcp__memory__recall" in body
@@ -25,7 +25,7 @@ def test_orientation_is_bounded_to_once_then_execute():
 
 
 def test_lead_has_a_crisp_objective():
-    body = _hunt_body(_item(), [])
+    body = _hunt_body(_item())
     low = body.lower()
     # a bounded, decisive action directive (a small number of requests, then decide)
     assert "decisive" in low or "2-4" in low or "2-3" in low

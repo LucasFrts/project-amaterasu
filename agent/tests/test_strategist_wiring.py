@@ -27,15 +27,15 @@ def _res(out=""):
 
 def test_hunt_body_renders_briefing_above_pull():
     body = orchestrator._hunt_body(
-        {"url": "https://h/x", "vuln_class": "ssrf", "param": "u"}, [],
+        {"url": "https://h/x", "vuln_class": "ssrf", "param": "u"},
         briefing="BRIEFING (from the Strategist): focus ssrf\n")
     assert "BRIEFING (from the Strategist): focus ssrf" in body
     assert body.index("BRIEFING") < body.index("mcp__memory__recall")   # above pull
 
 
 def test_hunt_body_empty_briefing_is_unchanged():
-    a = orchestrator._hunt_body({"url": "https://h/x", "vuln_class": "ssrf"}, [])
-    b = orchestrator._hunt_body({"url": "https://h/x", "vuln_class": "ssrf"}, [], briefing="")
+    a = orchestrator._hunt_body({"url": "https://h/x", "vuln_class": "ssrf"})
+    b = orchestrator._hunt_body({"url": "https://h/x", "vuln_class": "ssrf"}, briefing="")
     assert a == b
 
 

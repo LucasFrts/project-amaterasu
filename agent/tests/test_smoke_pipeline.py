@@ -167,7 +167,7 @@ def test_probe_memory_accepted_but_not_rendered():
     from amaterasu.agent import orchestrator as orch
     mem = [{"param": "u", "vuln_class": "ssrf", "observed": "302 to localhost", "verdict": "hypothesis"}]
     body = orch._hunt_body({"url": "https://h/x", "vuln_class": "ssrf", "param": "u"},
-                           [], probe_memory=mem)
+                           probe_memory=mem)
     assert "ALREADY PROBED ON THIS HOST" not in body
     assert "302 to localhost" not in body
     assert "mcp__memory__recall" in body
@@ -175,7 +175,7 @@ def test_probe_memory_accepted_but_not_rendered():
 
 def test_probe_memory_empty_no_block():
     from amaterasu.agent import orchestrator as orch
-    body = orch._hunt_body({"url": "https://h/x", "vuln_class": "ssrf"}, [], probe_memory=[])
+    body = orch._hunt_body({"url": "https://h/x", "vuln_class": "ssrf"}, probe_memory=[])
     assert "ALREADY PROBED" not in body
 
 

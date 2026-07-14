@@ -85,9 +85,27 @@ class _Hit:
         self.snippet, self.title = "note", ref
 
 
-def test_run_mock_end_to_end(tmp_path):
+def test_run_mock_end_to_end(tmp_path, monkeypatch):
     # recon finds one in-scope subdomain with one surface item; hunt returns a
     # candidate; validate confirms it; report runs. All offline via fakes.
+
+    # Spy on the live intel path (RunMemory), which replaced the deleted
+    # write-only apex.state["intel"] blackboard copy.
+    ingested = []
+
+    class _SpyStore:
+        def add(self, records):
+            ingested.extend(records)
+
+    class _SpyWriter:
+        def __init__(self, store):
+            self.store = store
+
+    store = _SpyStore()
+    monkeypatch.setattr(
+        "amaterasu.agent.orchestrator.build_run_memory",
+        lambda apex_dir, run_id: (store, _SpyWriter(store)))
+
     def runner_fn(tool, target):
         if tool == "subfinder":
             return _Res("api.t.com\nevil.com\n")          # evil.com filtered by scope
@@ -119,8 +137,10 @@ def test_run_mock_end_to_end(tmp_path):
     # evil.com was scope-filtered; api.t.com is a subdomain
     hosts = [s["host"] for s in apex.state["subdomains"]]
     assert "api.t.com" in hosts and "evil.com" not in hosts
-    # intel was written by the deterministic analyst
-    assert any(i["ref"] == "CVE-1" for i in apex.state["intel"])
+    # intel was written by the deterministic analyst into RunMemory (the live
+    # intel path) — not into the (now-deleted) blackboard apex.state["intel"]
+    # write-only copy.
+    assert any(rec.claim == "CVE-1" for rec in ingested)
     # the confirmed finding rolled up to the apex
     assert len(apex.state["confirmed"]) == 1
     assert apex.state["confirmed"][0]["host"] == "api.t.com"
@@ -917,3 +937,14 @@ def test_read_scope_splits_allow_and_deny(tmp_path):
     assert gate.allows("https://ads.tiktok.com/")
     assert not gate.allows("https://usds.tiktok.com/")
     assert not gate.allows("https://usdsjv.tiktok.com/")
+
+
+def test_apex_state_has_no_intel_key(tmp_path):
+    from amaterasu.agent.blackboard import Apex
+    apex = Apex(tmp_path / "t")
+    assert "intel" not in apex.state
+
+
+def test_apex_has_no_add_intel():
+    from amaterasu.agent.blackboard import Apex
+    assert not hasattr(Apex, "add_intel")

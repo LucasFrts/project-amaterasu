@@ -98,7 +98,7 @@ class Apex:
         else:
             self.state = {"name": self.dir.name, "phase": "init", "created": _now(),
                           "scope": {"in": [], "out": []},
-                          "subdomains": [], "intel": [], "confirmed": []}
+                          "subdomains": [], "confirmed": []}
             self.save()
 
     def save(self) -> None:
@@ -127,17 +127,6 @@ class Apex:
             s["variant_of"] = vmap.get(s["host"])
         self.save()
         return vmap
-
-    def add_intel(self, item: dict) -> None:
-        # Dedup on all stable identifying fields so analyst hits (target/ref/source)
-        # AND manual intel (target/cve/skill) each dedup correctly — without
-        # collapsing distinct RAG hits from one query down to a single entry.
-        def _key(d: dict):
-            return (d.get("target"), d.get("ref"), d.get("cve"),
-                    d.get("skill"), d.get("source"))
-        if _key(item) not in {_key(i) for i in self.state["intel"]}:
-            self.state["intel"].append(item)
-            self.save()
 
     def subdomain(self, host: str) -> Subdomain:
         return Subdomain(self.dir, host)

@@ -11,23 +11,11 @@ def test_apex_init_and_resume(tmp_path):
     assert b.state["scope"]["in"] == ["*.petiko.com"]
 
 
-def test_add_subdomain_and_intel_dedup(tmp_path):
+def test_add_subdomain_dedup(tmp_path):
     a = Apex(tmp_path / "t")
     a.add_subdomain("box.t.com", live=True, tech=["Grafana 8.3.0"])
     a.add_subdomain("box.t.com", live=True, tech=["Grafana 8.3.0"])     # dup
     assert len(a.state["subdomains"]) == 1
-    a.add_intel({"target": "Grafana 8.3.0", "cve": "CVE-2021-43798", "skill": "lfi"})
-    a.add_intel({"target": "Grafana 8.3.0", "cve": "CVE-2021-43798", "skill": "lfi"})  # dup
-    assert len(a.state["intel"]) == 1
-
-
-def test_add_intel_keeps_distinct_analyst_hits(tmp_path):
-    # analyst hits share a target but differ by ref/source — must NOT collapse to one
-    a = Apex(tmp_path / "t2")
-    a.add_intel({"target": "Grafana lfi", "ref": "CVE-1", "source": "watchstack"})
-    a.add_intel({"target": "Grafana lfi", "ref": "lfi-skill", "source": "arsenal"})
-    a.add_intel({"target": "Grafana lfi", "ref": "CVE-1", "source": "watchstack"})  # dup
-    assert len(a.state["intel"]) == 2
 
 
 def test_subdomain_surface_tested_candidate_confirm(tmp_path):

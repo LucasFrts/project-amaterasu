@@ -432,7 +432,7 @@ def test_model_override_forces_uniform(tmp_path):
 
 def test_hunt_body_mentions_consult_option():
     from amaterasu.agent.orchestrator import _hunt_body
-    body = _hunt_body({"vuln_class": "ssrf", "url": "https://h/", "param": ""}, [])
+    body = _hunt_body({"vuln_class": "ssrf", "url": "https://h/", "param": ""})
     assert "consult" in body.lower()
 
 

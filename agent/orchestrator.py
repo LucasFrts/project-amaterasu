@@ -63,13 +63,12 @@ def _session_context_block(session: dict | None) -> str:
             "(you are logged in as this user):\n" + lines + "\n")
 
 
-def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
+def _hunt_body(item: dict, *, carry: str | None = None,
                allow_continue: bool = False, probe_memory: list[dict] | None = None,
                session: dict | None = None, briefing: str = "") -> str:
     # Retrieval-first (spec §4): no probe_memory dump, no raw intel dump. The
-    # hunter PULLS what it needs. `intel`/`probe_memory` are accepted for call-site
-    # compatibility but no longer rendered — analyst hits + prior probes are in
-    # RunMemory, reachable via mcp__memory__recall.
+    # hunter PULLS what it needs — analyst hits + prior probes are in RunMemory,
+    # reachable via mcp__memory__recall.
     session_block = _session_context_block(session)
     app = str(item.get("app", "") or "").strip()
     app_line = ""
@@ -232,7 +231,7 @@ def _hunt_body_with_advice(item: dict, intel: list[dict], advice: dict, *,
                      "Do NOT consult again on this lead — run it or return your candidate. ")
     else:
         directive = f"SENIOR ADVICE (follow this): {advice}. "
-    return session_block + directive + _hunt_body(item, intel)
+    return session_block + directive + _hunt_body(item)
 
 
 def _is_impact(vuln_class) -> bool:
@@ -940,8 +939,6 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     from amaterasu.agent.memory.intel_ingest import intel_records
                     memory_writer.store.add(
                         intel_records(sub["host"], item.get("vuln_class", ""), fresh_intel))
-            for intel in fresh_intel:
-                apex.add_intel(intel)
             cands_before = len(sd.state.get("candidates", []))
             probes_before = len(sd.state.get("probe_memory", []))
             _set_phase("hunt")
@@ -963,7 +960,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 return stalls["n"] < NO_PROGRESS_CAP
             hres = run_hunt(
                 lambda carry, _r=resumed: _hunt_body(
-                    item, fresh_intel,
+                    item,
                     carry=(carry if carry is not None else _r),
                     allow_continue=compaction, probe_memory=host_mem,
                     session=session,
