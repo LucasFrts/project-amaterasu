@@ -27,6 +27,7 @@ from amaterasu.agent import session as session_mod
 from amaterasu.agent import impact_validation
 from amaterasu.agent import triage as triage_mod
 from amaterasu.agent import evidence as evidence_mod
+from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, url_to_endpoint
 from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budget,
@@ -642,6 +643,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                             continue
                         sd = apex.subdomain(host)
                         sd.set_fingerprint(fp)
+                        recon_surf = _fingerprint_endpoint_surface(fp, host)
+                        if recon_surf:
+                            sd.add_surface(recon_surf)
                         tech = fingerprint_mod.flat_tech(fp)
                         sub = next(s for s in apex.state["subdomains"] if s["host"] == host)
                         sub["tech"] = tech
@@ -1720,6 +1724,24 @@ def _record_auth_candidates(sd, host, item, hres, gate, elog):
             continue
         cand["evidence_source"] = g["evidence_source"]
         sd.add_candidate(cand)
+
+
+def _fingerprint_endpoint_surface(fp: dict, host: str) -> list[dict]:
+    """Turn a host's fingerprint.js.endpoints (katana/ffuf/gau in-scope URLs) into
+    ranked, class-tagged hunt surface through the shared matrix — the third surface
+    source. Deduped against crawl/js-catalog by the Worklist key at add_surface."""
+    out: list[dict] = []
+    for u in (fp.get("js", {}) or {}).get("endpoints", []) or []:
+        try:
+            ep = url_to_endpoint(u)
+            for cls, param, tier, rank in endpoint_vuln_classes(ep):
+                out.append({"url": u, "host": host, "param": param,
+                            "vuln_class": cls, "impact_tier": tier, "rank_boost": rank,
+                            "method": "GET", "resource": ep.get("path", ""),
+                            "case": "recon-endpoint", "source": "fingerprint"})
+        except Exception:
+            continue   # fail-open per endpoint
+    return out
 
 
 def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] | None,
