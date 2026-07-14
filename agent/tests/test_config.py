@@ -153,6 +153,13 @@ def test_hunt_max_turns_scales_with_lead_strength():
     assert sus_hi > sus_lo
     # unknown case falls back to the full budget (never silently truncate a lead).
     assert hunt_max_turns(case=None) == HUNT_MAX_TURNS
+    # a mined js-catalog endpoint is a FOCUSED probe, not a 40-turn "real lead" — it
+    # gets a tighter base budget (progress-gated laps still extend a promising one),
+    # so a rich SPA worklist doesn't burn ~10 min/hunt research-spinning.
+    from amaterasu.agent.config import HUNT_ENDPOINT_MAX_TURNS
+    js = hunt_max_turns(case="js-catalog")
+    assert js == HUNT_ENDPOINT_MAX_TURNS
+    assert sus_lo <= js < seed          # more than a weak guess, less than a full lead
 
 
 def test_consult_budget_is_proportional():

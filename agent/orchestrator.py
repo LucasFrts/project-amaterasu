@@ -94,17 +94,23 @@ def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
             'what you ruled out, the exact next request to try>"} and you will '
             "resume with a fresh turn budget. ")
     pull_line = (
-        "# PULL, don't wait to be told: before you craft a payload, ASK your memory "
-        "and the knowledge base.\n"
-        "- mcp__memory__recall(\"<param/host/class you're about to test>\") — did a "
-        "prior lead already probe this? what died here? (a `stale` hit is from an "
-        "older run — re-check, don't trust blindly)\n"
-        "- mcp__rag__rag_search(\"<tech + vuln_class + context>\") — which CVEs / "
-        "writeups apply here? build the payload FROM the hit, then validate.\n")
+        "# ORIENT ONCE, then EXECUTE. You already carry the matching skill and the "
+        "arsenal — your turns are for SENDING requests and reading responses, NOT for "
+        "searching. Spend AT MOST one orientation step on this lead:\n"
+        "- Optionally call mcp__memory__recall(\"<param/host/class>\") ONCE (did a "
+        "prior lead die here? a `stale` hit is from an older run — re-check) and/or "
+        "mcp__rag__rag_search(\"<tech + vuln_class>\") ONCE to choose your payloads.\n"
+        "- Then STOP searching. Do NOT re-query memory or the knowledge base between "
+        "payloads — pick the highest-signal payloads for this class and fire them.\n")
+    objective_line = (
+        f"# THIS LEAD: prove {item.get('vuln_class')} at {item.get('url')} "
+        f"(param={item.get('param')}). Send 2-4 DECISIVE requests, read each full "
+        "response, then decide: confirmed / dead / continue. Do not wander to other "
+        "classes or endpoints — this lead only.\n")
     return (session_block +
             (briefing + "\n" if briefing else "") +
-            f"Hunt {item.get('vuln_class')} at {item.get('url')} "
-            f"(param={item.get('param')}). {app_line}{seed_line}{carry_line}"
+            objective_line +
+            f"{app_line}{seed_line}{carry_line}"
             + pull_line +
             "Send requests with whatever HTTP tool is available: mcp__burp if "
             "present, otherwise mcp__replay (pass a raw-string body) or a shell "

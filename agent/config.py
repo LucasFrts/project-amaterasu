@@ -121,6 +121,10 @@ HUNT_MAX_TURNS = 40               # full budget: real leads (seed / confirmed-CV
 HUNT_ROOT_MAX_TURNS = 10          # no-signal generic root probe
 HUNT_SUSPECTED_MAX_TURNS = 18     # triage-suspected, low confidence
 HUNT_SUSPECTED_HI_MAX_TURNS = 26  # triage-suspected, confidence >= HUNT_CONF_CUT
+HUNT_ENDPOINT_MAX_TURNS = 20      # a mined/crawled endpoint (js-catalog): a FOCUSED
+                                  # probe, not a 40-turn full lead. Progress-gated laps
+                                  # still extend one that shows a real signal, so a rich
+                                  # SPA worklist covers fast instead of spinning per hunt.
 # Intra-session compaction (docs/bounded-hunt-context.md Part B). When on, a hunt's
 # turn budget is spent as a chain of short laps instead of one long session: each
 # lap starts with a near-empty transcript seeded only by a compact carry-forward
@@ -232,6 +236,8 @@ def hunt_max_turns(*, case: str | None = None, seed: dict | None = None) -> int:
     "root" (no signal) -> tight. Unknown/None -> full (never truncate a lead)."""
     if case == "root":
         return HUNT_ROOT_MAX_TURNS
+    if case == "js-catalog":
+        return HUNT_ENDPOINT_MAX_TURNS
     if case == "suspected":
         conf = (seed or {}).get("confidence", 0)
         return (HUNT_SUSPECTED_HI_MAX_TURNS if conf >= HUNT_CONF_CUT
