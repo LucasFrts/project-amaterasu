@@ -131,6 +131,11 @@ def main(argv=None) -> int:
         raise RuntimeError("Juice Shop did not become healthy")
 
     def reset_fn():
+        # Reap orphaned agents from a prior run FIRST — before the fresh container +
+        # the caller's clean-check. An orphaned chrome-devtools-mcp keeps driving
+        # exploits against whatever is on :3000, so if it outlives its run it re-solves
+        # challenges on the new container and the clean-check aborts ("reset unclean").
+        _kill_orphan_agents()
         subprocess.run(["docker", "compose", "-f", str(compose), "down"], check=True)
         subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d"], check=True)
         wait_healthy_fn()
