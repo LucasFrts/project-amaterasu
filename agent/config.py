@@ -60,6 +60,11 @@ TRIAGE_BATCH_MAX_TURNS = 2      # single-shot text analysis; +1 turn margin in
                                   # despite the no-probing instruction
 MAX_HUNTS = 8
 HUNT_PER_HOST = 3               # leads allotted per live host when --max-hunts unset
+HUNT_SURFACE_BUDGET_CAP = 25    # a single rich host's surface-driven budget clamps
+                                # here: money/PII-first ranking puts the wins in the
+                                # top slice, so hunting the long tail at full LLM depth
+                                # is steep diminishing returns (eval: 55 hunts vs 8 =
+                                # +1 challenge at ~30x cost). --max-hunts overrides.
 HUNT_BUDGET_CAP = 4000          # global safety ceiling only — compaction (W3) makes
                                 # each hunt cheap, so the real limiter is ranked
                                 # coverage + no-progress, not a tiny flat cap.
@@ -315,7 +320,8 @@ def compute_hunt_budget(explicit, live_hosts: int, surface_leads: int = 0) -> in
     if explicit is not None:
         return explicit
     host_band = max(MAX_HUNTS, live_hosts, min(HUNT_BUDGET_CAP, ceil(live_hosts * HUNT_PER_HOST)))
-    return min(HUNT_BUDGET_CAP, max(host_band, max(0, surface_leads)))
+    surface_band = min(HUNT_SURFACE_BUDGET_CAP, max(0, surface_leads))
+    return min(HUNT_BUDGET_CAP, max(host_band, surface_band))
 
 
 def compute_auth_hunt_budget(explicit, live_contexts: int) -> int:

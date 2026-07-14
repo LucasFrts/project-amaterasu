@@ -22,16 +22,21 @@ def test_unset_clamps_at_cap():
 
 
 def test_budget_scales_with_ranked_surface_on_a_single_rich_host():
-    # A single host with a rich mined surface (e.g. Juice Shop: 55 js-catalog
-    # endpoints) must get budget to cover it, not the flat 1-host floor of 8.
-    assert compute_hunt_budget(None, 1, surface_leads=55) == 55
+    # A single host with a rich mined surface must get budget well above the flat
+    # 1-host floor of 8 — up to the surface cap (money-first ranking covers the wins).
+    assert compute_hunt_budget(None, 1, surface_leads=20) == 20
+    assert compute_hunt_budget(None, 1, surface_leads=55) == 25   # clamped at the cap
     # no seeded surface -> unchanged host-count floor (back-compat)
     assert compute_hunt_budget(None, 1, surface_leads=0) == MAX_HUNTS
     assert compute_hunt_budget(None, 1) == MAX_HUNTS
     # explicit --max-hunts still wins over a rich surface
     assert compute_hunt_budget(7, 1, surface_leads=55) == 7
-    # surface term clamps at the safety cap
-    assert compute_hunt_budget(None, 1, surface_leads=99999) == HUNT_BUDGET_CAP
+    # the single-host surface term clamps at HUNT_SURFACE_BUDGET_CAP so one rich
+    # host can't spend hundreds of full-depth hunts on its long tail (money-first
+    # ranking means the wins are in the top slice); the multi-host band is unaffected.
+    from amaterasu.agent.config import HUNT_SURFACE_BUDGET_CAP
+    assert compute_hunt_budget(None, 1, surface_leads=99999) == HUNT_SURFACE_BUDGET_CAP
+    assert HUNT_SURFACE_BUDGET_CAP < 99999
 
 
 def test_large_program_gets_room_for_hosts_not_flat_40():
