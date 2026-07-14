@@ -1758,17 +1758,25 @@ def _fingerprint_endpoint_surface(fp: dict, host: str) -> list[dict]:
 _CRED_ENDPOINT_HINT = ("api", "endpoint", "base", "url", "uri", "host", "graphql")
 
 
-def _credential_surface(secrets: list[dict], host: str) -> list[dict]:
-    """A secret that is itself an endpoint (an internal API base) also seeds ONE
-    generic surface lead so the hunter probes it. Value must look like an http(s) URL."""
+def _credential_surface(secrets: list, host: str) -> list[dict]:
+    """A secret that is itself an endpoint URL (an internal API base) seeds ONE
+    generic surface lead so the hunter probes it. Accepts the fingerprint
+    producer's rendered `str` lines (see agent/fingerprint.py::_leaklens_secrets)
+    and the crawl producer's `{rule,url,...}` dicts. Emits only when the value
+    has an http(s) URL AND the rule name hints an endpoint (so it never sprays a
+    lead per secret)."""
     import re as _re
     out: list[dict] = []
     for s in secrets or []:
-        if not isinstance(s, dict):
+        if isinstance(s, str):
+            blob = s
+            rule = s.split(":", 1)[0].lower()
+        elif isinstance(s, dict):
+            rule = str(s.get("rule", "")).lower()
+            blob = str(s.get("value", "") or s.get("match", "") or s.get("url", ""))
+        else:
             continue
-        rule = str(s.get("rule", "")).lower()
-        val = str(s.get("value", "") or s.get("match", ""))
-        m = _re.search(r"https?://[^\s\"']+", val)
+        m = _re.search(r"https?://[^\s\"']+", blob)
         if m and any(h in rule for h in _CRED_ENDPOINT_HINT):
             out.append({"url": m.group(0), "host": host, "param": "",
                         "vuln_class": "generic", "impact_tier": 2, "rank_boost": 1,

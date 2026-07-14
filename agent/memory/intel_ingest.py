@@ -28,17 +28,27 @@ def intel_records(host: str, vuln_class: str, intel: list[dict]) -> list[MemoryR
     return out
 
 
-def secret_records(host: str, secrets: list[dict]) -> list[MemoryRecord]:
+def secret_records(host: str, secrets: list) -> list[MemoryRecord]:
     """leaklens/crawl secret hits -> `secret`-tagged intel records so the
-    retrieval-first hunter recalls 'this host leaked an API key/token/URL' when it
-    orients a lead. Same MemoryWriter path as analyst intel — no new channel."""
+    retrieval-first hunter recalls a leaked key/token/URL when orienting a lead.
+    Accepts both the fingerprint producer's rendered `str` lines (see
+    agent/fingerprint.py::_leaklens_secrets) and the crawl producer's
+    `{rule,url,...}` dicts. Same MemoryWriter path as analyst intel — no new
+    channel."""
     out = []
     for s in secrets or []:
-        if not isinstance(s, dict):
-            continue
-        rule = s.get("rule") or "secret"
-        out.append(MemoryRecord(
-            host=host or "", vuln_class="", kind="secret",
-            claim=f"leaked {rule}",
-            text=json.dumps(s, default=str, sort_keys=True)[:800], ts=""))
+        if isinstance(s, str):
+            line = s.strip()
+            if not line:
+                continue
+            rule = line.split(":", 1)[0].strip() or "secret"
+            out.append(MemoryRecord(
+                host=host or "", vuln_class="", kind="secret",
+                claim=f"leaked {rule}", text=line[:800], ts=""))
+        elif isinstance(s, dict):
+            rule = s.get("rule") or "secret"
+            out.append(MemoryRecord(
+                host=host or "", vuln_class="", kind="secret",
+                claim=f"leaked {rule}",
+                text=json.dumps(s, default=str, sort_keys=True)[:800], ts=""))
     return out

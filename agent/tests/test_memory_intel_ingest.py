@@ -31,5 +31,13 @@ def test_secret_records_tags_kind_secret():
     assert "aws-key" in recs[0].claim
 
 
-def test_secret_records_skips_non_dict():
-    assert secret_records("h.test", ["oops", None]) == []
+def test_secret_records_skips_non_str_non_dict():
+    assert secret_records("h.test", [None, 42, ""]) == []
+
+
+def test_secret_records_accepts_leaklens_str_line():
+    # real producer: agent/fingerprint.py::_leaklens_secrets returns rendered str lines
+    recs = secret_records("h.test", ["aws-key: https://h.test/main.js [valid]"])
+    assert len(recs) == 1
+    assert recs[0].kind == "secret"
+    assert "aws-key" in recs[0].claim

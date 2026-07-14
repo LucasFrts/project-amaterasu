@@ -20,3 +20,18 @@ def test_credential_like_secret_seeds_a_surface_lead():
              "value": "https://internal-api.h.test/v1"}]
     surf = _credential_surface(secs, "h.test")
     assert any(s["source"] == "fingerprint-secret" for s in surf)
+
+
+def test_credential_surface_accepts_leaklens_str_line_with_endpoint_hint():
+    # real producer: agent/fingerprint.py::_leaklens_secrets returns rendered str lines
+    secs = ["internal-api-base: https://internal-api.h.test/v1"]
+    surf = _credential_surface(secs, "h.test")
+    assert len(surf) == 1
+    assert surf[0]["source"] == "fingerprint-secret"
+    assert surf[0]["url"] == "https://internal-api.h.test/v1"
+
+
+def test_credential_surface_skips_plain_key_str_line_no_endpoint_hint():
+    # plain leaked key, rule has no endpoint hint -> must NOT over-emit a lead
+    secs = ["aws-key: https://h.test/main.js [valid]"]
+    assert _credential_surface(secs, "h.test") == []
