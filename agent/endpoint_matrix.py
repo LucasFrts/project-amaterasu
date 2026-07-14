@@ -41,10 +41,19 @@ def is_sensitive(path: str) -> bool:
 
 
 def _is_id_param(name: str) -> bool:
-    n = (name or "").lower()
-    return (n == "id" or n.endswith("_id") or n.endswith("id")
-            or n in ("uid", "uuid", "ref", "oid", "pid", "gid", "account",
-                     "order", "invoice", "file", "doc", "object", "key"))
+    n = name or ""
+    nl = n.lower()
+    return (nl in ("id", "uid", "uuid", "ref", "oid", "pid", "gid", "account",
+                   "order", "invoice", "file", "doc", "object", "key")
+            or nl.endswith("_id")
+            or n.endswith("Id"))   # camelCase userId/productId, NOT valid/paid
+
+
+def _has_auth_token(lpath: str) -> bool:
+    """A path 'contains an auth token' only when the token is a whole word bounded by
+    /._- or string ends — so /rest/user/login and /oauth/authorize match, but
+    /api/authors and /api/lessons do NOT."""
+    return any(re.search(rf"(^|[/._-]){tok}([/._-]|$)", lpath) for tok in _AUTH_TOKENS)
 
 
 def _is_static(lpath: str, resource: str) -> bool:
@@ -96,7 +105,7 @@ def _raw_classes(ep: dict) -> list[tuple[str, str, int, int]]:
         out += [("idor", "", 2, 2)]
     if state and sens:                           # money/PII mutation
         out += [("business-logic", "", 1, 3)]
-    if any(tok in lpath for tok in _AUTH_TOKENS):   # auth surface
+    if _has_auth_token(lpath):                      # auth surface
         out += [("auth-bypass", "", 1, 3), ("sqli", "", 1, 2)]
     if lpath.endswith(".xml") or "xml" in n["resource"].lower():
         out += [("xxe", "body", 2, 1)]

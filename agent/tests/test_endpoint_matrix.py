@@ -86,3 +86,34 @@ def test_url_to_endpoint_extracts_query_params():
 def test_is_sensitive():
     assert is_sensitive("/api/payout/confirm")
     assert not is_sensitive("/api/ping")
+
+
+def test_id_param_boundary_does_not_overmatch_ordinary_words():
+    # "valid" and "paid" end in "id" but are not id params
+    ep = {"method": "GET", "path": "/api/check", "params": ["valid", "paid"]}
+    got = _classes(ep)
+    assert ("idor", "valid") not in got
+    assert ("idor", "paid") not in got
+
+
+def test_id_param_boundary_matches_real_id_params():
+    ep = {"method": "GET", "path": "/api/resource",
+          "params": ["userId", "user_id", "id"]}
+    got = _classes(ep)
+    assert ("idor", "userId") in got
+    assert ("idor", "user_id") in got
+    assert ("idor", "id") in got
+
+
+def test_auth_token_boundary_does_not_overmatch_ordinary_paths():
+    # "/api/authors" contains "auth" as a substring but is not an auth path
+    ep = {"method": "GET", "path": "/api/authors", "params": []}
+    got = _classes(ep)
+    assert ("auth-bypass", "") not in got
+
+
+def test_auth_token_boundary_matches_real_auth_paths():
+    ep1 = {"method": "GET", "path": "/rest/user/login", "params": []}
+    assert ("auth-bypass", "") in _classes(ep1)
+    ep2 = {"method": "GET", "path": "/oauth/authorize", "params": []}
+    assert ("auth-bypass", "") in _classes(ep2)
