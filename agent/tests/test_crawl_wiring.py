@@ -29,8 +29,12 @@ def test_crawl_seed_surface_converts_endpoints(monkeypatch):
     monkeypatch.setattr(crawl_mod, "crawl_live", fake_crawl_live)
     seed = _crawl_seed_surface("t.com", in_scope=["t.com"], out_scope=[],
                                apex_dir=Path("/tmp/x"), provider=None, sess=None)
-    assert seed and seed[0]["vuln_class"] == "idor" and seed[0]["source"] == "crawl"
-    assert seed[0]["param"] == "id" and seed[0]["case"] == "authed-endpoint"
+    # POST to a sensitive ('order') endpoint -> the matrix ranks the money/PII
+    # mutation (business-logic) tier-1 first; injection on the id param is also tier-1
+    # (sensitive endpoint), so the per-endpoint cap keeps those over tier-2 idor.
+    assert seed and seed[0]["source"] == "crawl" and seed[0]["case"] == "authed-endpoint"
+    assert seed[0]["vuln_class"] == "business-logic" and seed[0]["impact_tier"] == 1
+    assert any(s["param"] == "id" and s["vuln_class"] in ("sqli", "xss") for s in seed)
 
 
 def test_crawl_seed_surface_failopen(monkeypatch):
@@ -60,7 +64,8 @@ def test_js_catalog_seed_surface_seeds_and_persists(tmp_path):
     assert seed[0]["url"] == "https://t.com/users/{id}/payouts/settings"
     # catalog persisted under recon/ for the report + later runs
     saved = json.loads((tmp_path / "recon" / "api_catalog.json").read_text())
-    assert {"method": "POST", "path": "/users/{id}/payouts/settings", "sensitive": True} in saved["catalog"]
+    assert {"method": "POST", "path": "/users/{id}/payouts/settings",
+            "sensitive": True, "params": ["id"]} in saved["catalog"]
 
 
 def test_js_catalog_seed_surface_failopen(tmp_path):
