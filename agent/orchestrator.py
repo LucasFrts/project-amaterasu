@@ -657,6 +657,19 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                             cred_surf = _credential_surface(secs, host)
                             if cred_surf:
                                 sd.add_surface(cred_surf)
+                        maps = (fp.get("js", {}) or {}).get("sourcemaps", []) or []
+                        if maps:
+                            try:
+                                from amaterasu.agent import js_api_miner as _jm
+                                from amaterasu.agent.targeturl import (
+                                    loopback_host_egress as _lb, target_url as _turl)
+                                _base = _turl(host).rstrip("/")
+                                _fetch = _jm._direct_get if _lb(_base) else _jm._proxy_get
+                                sm_surf = _sourcemap_surface(maps, host, base_url=_base, fetch_fn=_fetch)
+                                if sm_surf:
+                                    sd.add_surface(sm_surf)
+                            except Exception:
+                                pass
                         tech = fingerprint_mod.flat_tech(fp)
                         sub = next(s for s in apex.state["subdomains"] if s["host"] == host)
                         sub["tech"] = tech
@@ -1782,6 +1795,24 @@ def _credential_surface(secrets: list, host: str) -> list[dict]:
                         "vuln_class": "generic", "impact_tier": 2, "rank_boost": 1,
                         "method": "GET", "resource": "", "case": "recon-endpoint",
                         "source": "fingerprint-secret"})
+    return out
+
+
+def _sourcemap_surface(maps, host, *, base_url, fetch_fn) -> list[dict]:
+    """Mine in-scope `.map` bodies with the js miner (a source map inlines the
+    un-minified source, whose call-sites `mine_endpoints` parses) -> ranked surface
+    via the matrix. Fail-open per map. Deduped against the bundle catalog downstream."""
+    from amaterasu.agent import js_api_miner as jm
+    out: list[dict] = []
+    for mp in maps or []:
+        try:
+            res = jm.mine_bundles([mp], body_fn=fetch_fn)
+            for it in jm.catalog_to_surface(res.get("catalog", []), host, base_url=base_url):
+                it["case"] = "recon-endpoint"
+                it["source"] = "sourcemap"
+                out.append(it)
+        except Exception:
+            continue
     return out
 
 

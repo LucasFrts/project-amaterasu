@@ -1,4 +1,5 @@
-from amaterasu.agent.orchestrator import _fingerprint_endpoint_surface, _credential_surface
+from amaterasu.agent.orchestrator import (
+    _fingerprint_endpoint_surface, _credential_surface, _sourcemap_surface)
 
 
 def test_fingerprint_endpoints_routed_through_matrix():
@@ -35,3 +36,19 @@ def test_credential_surface_skips_plain_key_str_line_no_endpoint_hint():
     # plain leaked key, rule has no endpoint hint -> must NOT over-emit a lead
     secs = ["aws-key: https://h.test/main.js [valid]"]
     assert _credential_surface(secs, "h.test") == []
+
+
+def test_sourcemap_mining_yields_endpoints():
+    body = 'foo.get(base+"/rest/adminonly")'   # a path the minified bundle hid
+    surf = _sourcemap_surface(["https://h.test/main.js.map"], "h.test",
+                              base_url="https://h.test", fetch_fn=lambda u: body)
+    paths = {s["resource"] for s in surf}
+    assert "/rest/adminonly" in paths
+    assert all(s["source"] == "sourcemap" for s in surf)
+
+
+def test_sourcemap_mining_failopen():
+    def boom(u):
+        raise RuntimeError("no fetch")
+    assert _sourcemap_surface(["https://h.test/x.map"], "h.test",
+                              base_url="https://h.test", fetch_fn=boom) == []
