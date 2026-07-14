@@ -49,7 +49,9 @@ ROLES_DIR = _PKG / "agent" / "roles"
 SKILLS_DIR = _PKG / "arsenal" / "skills"
 SKILL_BUDGET_CHARS = 6000          # cap inline skill text to bound prompt size
 PHASES = ["recon", "fingerprint", "triage", "cve_analyst", "hunt", "auth_hunt", "validate", "report"]
-SPECIALIZED_PER_HOST = 3        # Top-N suspected classes hunted per host
+SPECIALIZED_PER_HOST = 8        # Top-N suspected classes hunted per host (Spec 3:
+                                # 3->8; the breadth quota rotates them, so a wider
+                                # per-host class set no longer dogpiles tier-1).
 MATRIX_CLASSES_PER_ENDPOINT = 4   # max leads emitted per endpoint by endpoint_matrix
                                   # (highest-tier first) so one endpoint can't
                                   # monopolize the surface budget (25).
@@ -80,11 +82,10 @@ TRIAGE_BATCH_MAX_TURNS = 2      # single-shot text analysis; +1 turn margin in
                                   # despite the no-probing instruction
 MAX_HUNTS = 8
 HUNT_PER_HOST = 3               # leads allotted per live host when --max-hunts unset
-HUNT_SURFACE_BUDGET_CAP = 25    # a single rich host's surface-driven budget clamps
-                                # here: money/PII-first ranking puts the wins in the
-                                # top slice, so hunting the long tail at full LLM depth
-                                # is steep diminishing returns (eval: 55 hunts vs 8 =
-                                # +1 challenge at ~30x cost). --max-hunts overrides.
+HUNT_SURFACE_BUDGET_CAP = 40    # a single rich host's surface-driven budget clamps
+                                # here (Spec 3: 25->40). The breadth quota spends the
+                                # budget one-per-class first, so it needs room for the
+                                # wider vocabulary PLUS depth. --max-hunts overrides.
 HUNT_BUDGET_CAP = 4000          # global safety ceiling only — compaction (W3) makes
                                 # each hunt cheap, so the real limiter is ranked
                                 # coverage + no-progress, not a tiny flat cap.
@@ -154,9 +155,12 @@ HUNT_ENDPOINT_MAX_TURNS = 20      # a mined/crawled endpoint (js-catalog): a FOC
 # session path.
 HUNT_COMPACTION = True
 HUNT_LAP_MAX_TURNS = 10           # turns per lap when compaction is on
-HUNT_LEAD_LAP_CAP = 6             # hard ceiling on laps a single promising lead may
-                                  # earn via 'continue' — bounds progress-gated
-                                  # extension so it cannot run away (see W3).
+HUNT_LEAD_LAP_CAP = 10            # hard ceiling on laps a single promising lead may
+                                  # earn via 'continue' (Spec 3: 6->10). Laps only
+                                  # extend WHILE the lead keeps promoting candidates
+                                  # (progress-gated); a stall still dies at
+                                  # NO_PROGRESS_CAP, so this spends turns only on
+                                  # leads the LLM says are paying off.
 # Tool-observation cap (DeepSeek path only — we own that tool loop). A single tool
 # result is truncated to head+tail before it is appended to the agent transcript,
 # so a full page/JSON dump can't balloon context every turn regardless of whether

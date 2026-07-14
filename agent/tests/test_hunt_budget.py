@@ -25,7 +25,7 @@ def test_budget_scales_with_ranked_surface_on_a_single_rich_host():
     # A single host with a rich mined surface must get budget well above the flat
     # 1-host floor of 8 — up to the surface cap (money-first ranking covers the wins).
     assert compute_hunt_budget(None, 1, surface_leads=20) == 20
-    assert compute_hunt_budget(None, 1, surface_leads=55) == 25   # clamped at the cap
+    assert compute_hunt_budget(None, 1, surface_leads=55) == 40   # clamped at the cap (Spec 3: 25->40)
     # no seeded surface -> unchanged host-count floor (back-compat)
     assert compute_hunt_budget(None, 1, surface_leads=0) == MAX_HUNTS
     assert compute_hunt_budget(None, 1) == MAX_HUNTS
