@@ -1,0 +1,121 @@
+"""Shared endpoint → vuln-class matrix (design 2026-07-14).
+
+Generalizes the old single-class `crawl.classify_endpoint` into ONE function that
+returns the FULL set of (vuln_class, param, impact_tier, rank_boost) an endpoint's
+(method, path, params) exposes. Both surface builders (crawl + js-catalog) and the
+fingerprint-endpoint source route through it, so coverage is systematic instead of
+one-class-per-endpoint. Deterministic + pure — the rules are DATA, so adding a class
+is a one-line edit, not control-flow. Only classes that resolve to a real skill are
+emitted; unknowns are dropped, never dispatched.
+"""
+from __future__ import annotations
+
+import re
+from urllib.parse import parse_qs, urlparse
+
+from amaterasu.agent.config import MATRIX_CLASSES_PER_ENDPOINT
+from amaterasu.agent.personas import skill_dir_for
+
+_STATE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_STATIC_EXT = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
+               ".woff", ".woff2", ".ttf", ".map", ".mp4", ".webp", ".avif")
+_AUTH_TOKENS = ("login", "logout", "auth", "oauth", "sso", "saml", "token",
+                "session", "password", "passwd", "reset", "mfa", "otp", "2fa")
+_REDIRECT_PARAMS = {"redirect", "redirect_uri", "redirecturl", "url", "uri", "next",
+                    "return", "returnurl", "callback", "continue", "dest",
+                    "destination", "goto"}
+_REFLECT_PARAMS = {"q", "query", "search", "term", "keyword", "s", "name",
+                   "message", "comment", "title", "text"}
+_FILE_PARAMS = {"file", "path", "doc", "template", "page", "include", "filename", "dir"}
+
+_SENSITIVE = re.compile(
+    r"age-verif|email|phone|kyc|document|payout|billing|card|balance|wallet|"
+    r"payment|address|password|2fa|token|session|verif|private|messag|"
+    r"conversation|transaction|order|withdraw|admin|role|permission|impersonat|"
+    r"refund|invoice|ssn|tax|bank|payin", re.I)
+
+
+def is_sensitive(path: str) -> bool:
+    """True if the path looks security-relevant (PII / money / auth / messaging)."""
+    return bool(_SENSITIVE.search(path or ""))
+
+
+def _is_id_param(name: str) -> bool:
+    n = (name or "").lower()
+    return (n == "id" or n.endswith("_id") or n.endswith("id")
+            or n in ("uid", "uuid", "ref", "oid", "pid", "gid", "account",
+                     "order", "invoice", "file", "doc", "object", "key"))
+
+
+def _is_static(lpath: str, resource: str) -> bool:
+    return (lpath.endswith(_STATIC_EXT)
+            or (resource or "").lower() in ("script", "stylesheet", "image", "font", "media"))
+
+
+def url_to_endpoint(url: str, method: str = "GET") -> dict:
+    """Full/relative URL string -> normalized endpoint {method, path, params, url}.
+    Query keys become params so the matrix can attack them (recon/gau/katana URLs)."""
+    pr = urlparse(url or "")
+    return {"method": (method or "GET").upper(), "path": pr.path or "/",
+            "params": sorted(parse_qs(pr.query).keys()), "url": url}
+
+
+def _norm(ep: dict) -> dict:
+    path = ep.get("path") or ""
+    return {"path": path, "lpath": path.lower(),
+            "method": (ep.get("method") or "GET").upper(),
+            "params": [str(p) for p in (ep.get("params") or []) if str(p)],
+            "sensitive": bool(ep.get("sensitive")) or is_sensitive(path),
+            "resource": ep.get("resource") or ""}
+
+
+def _raw_classes(ep: dict) -> list[tuple[str, str, int, int]]:
+    """All (class, param, tier, rank) an endpoint exposes — before skill-filter/cap."""
+    n = _norm(ep)
+    if _is_static(n["lpath"], n["resource"]):
+        return [("generic", "", 4, 0)]
+    out: list[tuple[str, str, int, int]] = []
+    state = n["method"] in _STATE_METHODS
+    sens = n["sensitive"]
+    lpath = n["lpath"]
+
+    for p in n["params"]:                        # per-param (injection) rules
+        lp = p.lower()
+        if lp in _FILE_PARAMS:
+            out += [("lfi", p, 2, 2), ("ssti", p, 2, 2)]
+        if lp in _REDIRECT_PARAMS:
+            out += [("ssrf", p, 2, 2), ("open-redirect", p, 2, 1)]
+        if _is_id_param(p):
+            out += [("idor", p, 2, 2)]
+        inj_tier = 1 if (sens or lp in _REFLECT_PARAMS) else 2   # design §3
+        out += [("xss", p, inj_tier, 1), ("sqli", p, inj_tier, 1)]
+
+    if state:                                    # body-accepting (POST/PUT/PATCH/DELETE)
+        out += [("sqli", "body", 2, 1), ("nosqli", "body", 2, 1), ("csrf", "", 2, 1)]
+    if "{id}" in lpath:                          # id in path
+        out += [("idor", "", 2, 2)]
+    if state and sens:                           # money/PII mutation
+        out += [("business-logic", "", 1, 3)]
+    if any(tok in lpath for tok in _AUTH_TOKENS):   # auth surface
+        out += [("auth-bypass", "", 1, 3), ("sqli", "", 1, 2)]
+    if lpath.endswith(".xml") or "xml" in n["resource"].lower():
+        out += [("xxe", "body", 2, 1)]
+    return out
+
+
+def endpoint_vuln_classes(ep: dict) -> list[tuple[str, str, int, int]]:
+    """The capped, skill-filtered, deduped, best-first list of (class, param, tier,
+    rank) for one endpoint. Never empty — an endpoint matching no rule (or only
+    unknown classes) falls back to a single generic lead (back-compat)."""
+    best: dict[tuple[str, str], tuple[str, str, int, int]] = {}
+    for cls, param, tier, rank in _raw_classes(ep):
+        if cls != "generic" and not skill_dir_for(cls):
+            continue
+        k = (cls, param)
+        cur = best.get(k)
+        if cur is None or (tier, -rank) < (cur[2], -cur[3]):
+            best[k] = (cls, param, tier, rank)
+    items = sorted(best.values(), key=lambda t: (t[2], -t[3], t[0], t[1]))
+    if not items:
+        return [("generic", "", 3, 0)]   # back-compat floor: no rule matched
+    return items[:MATRIX_CLASSES_PER_ENDPOINT]

@@ -50,6 +50,9 @@ SKILLS_DIR = _PKG / "arsenal" / "skills"
 SKILL_BUDGET_CHARS = 6000          # cap inline skill text to bound prompt size
 PHASES = ["recon", "fingerprint", "triage", "cve_analyst", "hunt", "auth_hunt", "validate", "report"]
 SPECIALIZED_PER_HOST = 3        # Top-N suspected classes hunted per host
+MATRIX_CLASSES_PER_ENDPOINT = 3   # max leads emitted per endpoint by endpoint_matrix
+                                  # (highest-tier first) so one endpoint can't
+                                  # monopolize the surface budget (25).
 TRIAGE_MAX_TURNS = 3            # fast triage agent — low turn budget (cut from
                                   # 8: triage was spending its full budget doing
                                   # hunt-style path enumeration instead of a
