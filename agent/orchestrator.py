@@ -106,7 +106,20 @@ def _hunt_body(item: dict, intel: list[dict], *, carry: str | None = None,
             f"Hunt {item.get('vuln_class')} at {item.get('url')} "
             f"(param={item.get('param')}). {app_line}{seed_line}{carry_line}"
             + pull_line +
-            "Send all requests via mcp__burp and read the full response. "
+            "Send requests with whatever HTTP tool is available: mcp__burp if "
+            "present, otherwise mcp__replay (pass a raw-string body) or a shell "
+            "`curl -i` — and read the full response. "
+            "RETURN THE MOMENT YOU HAVE ONE CONFIRMED PoC. As soon as a single "
+            "request demonstrates the bug (SQLi returns extra rows or a schema, IDOR "
+            "returns another user's data, XSS reflects your payload unescaped, an "
+            "auth check is bypassed), STOP and return that ONE finding with its exact "
+            "request+response as proof. Do NOT keep extracting more data, escalating "
+            "impact, or hunting other classes before you return — one proven, "
+            "in-scope PoC IS a finding, and a hunt that ends without returning its "
+            "proof scores nothing. If you have a real signal but need more turns to "
+            'reach first proof, return {"status":"continue","carry_forward":"<what '
+            'you confirmed, what is left, the next request>"} to earn a fresh turn '
+            "budget instead of stopping empty. "
             "Return a JSON array of candidate findings, each with "
             "vuln_class, url, poc, proof_note, AND the exact request you sent + the "
             "response you got (fields `request`, `response`) — a confirmed impact-class "
