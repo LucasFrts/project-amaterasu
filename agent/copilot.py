@@ -16,6 +16,7 @@ from amaterasu.agent import replay as replay_mod
 from amaterasu.agent import session as session_mod
 from amaterasu.agent.config import COPILOT_MAX_STEPS, COPILOT_WALLCLOCK_S
 from amaterasu.agent.dispatch import extract_json
+from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes
 
 
 def observe_once(backend, *, in_scope_fn, origin_apex, apex_dir,
@@ -55,21 +56,20 @@ def observe_once(backend, *, in_scope_fn, origin_apex, apex_dir,
 
 def suggest(surface, *, provider=None, query_fn=None) -> list[dict]:
     """Advisory probe cards for the operator (SP4 §7.1). Deterministic base:
-    classify_endpoint over each IN-SCOPE endpoint (generic dropped), impact-ranked.
+    endpoint_vuln_classes over each IN-SCOPE endpoint (generic dropped), impact-ranked.
     Optional ONE bounded LLM enrich annotates `why`; any error falls back to the
     deterministic cards (fail-open — a missing suggestion is never fatal)."""
     cards: list[dict] = []
     for ep in surface or []:
         if not ep.get("in_scope"):
             continue
-        cls = crawl_mod.classify_endpoint(ep)
-        if cls.get("vuln_class") == "generic":
-            continue
-        params = ep.get("params") or []
-        cards.append({"vuln_class": cls["vuln_class"], "url": ep.get("url", ""),
-                      "param": params[0] if params else "",
-                      "impact_tier": cls["impact_tier"], "rank_boost": cls["rank_boost"],
-                      "why": "", "confidence": "lead"})
+        for cls, param, tier, rank in endpoint_vuln_classes(ep):
+            if cls == "generic":
+                continue
+            cards.append({"vuln_class": cls, "url": ep.get("url", ""),
+                          "param": param,
+                          "impact_tier": tier, "rank_boost": rank,
+                          "why": "", "confidence": "lead"})
     cards = rank_mod.rank_surface(cards)
     if provider is not None and cards:
         try:

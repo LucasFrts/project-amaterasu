@@ -16,6 +16,7 @@ from amaterasu.agent.config import (CRAWL_MAX_DEPTH, CRAWL_PER_PAGE_REQUESTS,
                                     FLOW_WALK_MAX_CLICKS, MAX_REPLAY_INSTANCES,
                                     OBJECT_REF_KEYS, REDACT_QUERY_KEYS)
 from amaterasu.agent import session as session_mod
+from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes
 from amaterasu.agent.targeturl import target_url
 
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
@@ -400,74 +401,19 @@ def leaklens_filescan_to_json(stdout: str, location: str = "") -> str:
 
 # ── endpoint classification + surface conversion (SP2 §3.2) ──────────────────
 
-_STATIC_EXT = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
-               ".woff", ".woff2", ".ttf", ".map", ".mp4", ".webp", ".avif")
-_STATE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
-_AUTH_TOKENS = ("login", "logout", "auth", "oauth", "sso", "saml", "token",
-                "session", "password", "passwd", "reset", "mfa", "otp", "2fa")
-_REDIRECT_PARAMS = ("redirect", "redirect_uri", "redirecturl", "url", "next",
-                    "return", "returnurl", "callback", "continue", "dest",
-                    "destination", "goto")
-_REFLECT_PARAMS = ("q", "query", "search", "term", "keyword", "s", "name",
-                   "message", "comment", "title", "text")
-
-
-def _is_id_param(name: str) -> bool:
-    n = (name or "").lower()
-    return (n == "id" or n.endswith("_id") or n.endswith("id")
-            or n in ("uid", "uuid", "ref", "oid", "pid", "gid", "account",
-                     "order", "invoice", "file", "doc", "object", "key"))
-
-
-def _is_static(ep: dict) -> bool:
-    path = (ep.get("path") or "").lower()
-    return (path.endswith(_STATIC_EXT)
-            or (ep.get("resource") or "").lower() in ("script", "stylesheet", "image", "font", "media"))
-
-
-def classify_endpoint(ep: dict) -> dict:
-    """Deterministic endpoint-shape -> {vuln_class, impact_tier, rank_boost}.
-    impact_tier: 1 highest (hunted first), 4 floor. rank_boost breaks ties within a
-    tier (higher first). Rules only — never LLM."""
-    path = (ep.get("path") or "").lower()
-    method = (ep.get("method") or "GET").upper()
-    params = [str(p) for p in (ep.get("params") or [])]
-    state = method in _STATE_METHODS
-    has_id = any(_is_id_param(p) for p in params)
-
-    if _is_static(ep):
-        return {"vuln_class": "generic", "impact_tier": 4, "rank_boost": 0}
-    if any(tok in path for tok in _AUTH_TOKENS):
-        return {"vuln_class": "auth-bypass", "impact_tier": 1, "rank_boost": 3}
-    if any(p.lower() in _REDIRECT_PARAMS for p in params):
-        return {"vuln_class": "open-redirect", "impact_tier": 2, "rank_boost": 2}
-    if state and has_id:
-        return {"vuln_class": "idor", "impact_tier": 1, "rank_boost": 3}
-    if has_id:
-        return {"vuln_class": "idor", "impact_tier": 2, "rank_boost": 2}
-    if any(p.lower() in _REFLECT_PARAMS for p in params):
-        return {"vuln_class": "xss", "impact_tier": 2, "rank_boost": 1}
-    if state:
-        return {"vuln_class": "business-logic", "impact_tier": 2, "rank_boost": 1}
-    return {"vuln_class": "generic", "impact_tier": 3, "rank_boost": 0}
-
-
 def endpoints_to_surface(endpoints: list[dict], host: str) -> list[dict]:
-    """Convert harvested Endpoints into hunt surface items the blackboard already
-    understands. One item per param (param-bearing) or one bare item. Carries the
-    deterministic vuln_class + impact_tier + rank_boost so rank_surface orders the
-    authenticated surface best-first."""
+    """Convert harvested Endpoints into ranked hunt surface via the shared matrix.
+    One item per (vuln_class, param) the endpoint exposes (capped per endpoint), so
+    the authenticated surface is hunted across its full vuln-class set, not one class."""
     out: list[dict] = []
     for ep in endpoints or []:
-        cls = classify_endpoint(ep)
-        params = [str(p) for p in (ep.get("params") or [])] or [""]
-        for p in params:
+        method = ep.get("method", "GET")
+        for cls, param, tier, rank in endpoint_vuln_classes(ep):
             out.append({
-                "url": ep.get("url", ""), "host": host, "param": p,
-                "vuln_class": cls["vuln_class"], "impact_tier": cls["impact_tier"],
-                "rank_boost": cls["rank_boost"], "method": ep.get("method", "GET"),
-                "resource": ep.get("resource", ""), "case": "authed-endpoint",
-                "source": "crawl"})
+                "url": ep.get("url", ""), "host": host, "param": param,
+                "vuln_class": cls, "impact_tier": tier, "rank_boost": rank,
+                "method": method, "resource": ep.get("resource", ""),
+                "case": "authed-endpoint", "source": "crawl"})
     return out
 
 

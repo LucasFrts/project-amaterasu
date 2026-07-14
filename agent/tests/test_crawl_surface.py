@@ -1,4 +1,5 @@
 from amaterasu.agent import crawl as C
+from amaterasu.agent.crawl import endpoints_to_surface
 from amaterasu.agent.rank import rank_surface
 
 
@@ -8,48 +9,27 @@ def _ep(method="GET", path="/x", params=None, resource="xhr", url=None):
             "url": url or ("https://app.t.com" + path)}
 
 
-# ── Task 1: classify_endpoint ────────────────────────────────────────────────
-
-def test_classify_state_changing_id_is_idor_top():
-    c = C.classify_endpoint(_ep(method="POST", path="/api/order/12", params=["id"]))
-    assert c["vuln_class"] == "idor" and c["impact_tier"] == 1 and c["rank_boost"] >= 2
-
-
-def test_classify_auth_path():
-    c = C.classify_endpoint(_ep(path="/account/password/reset", params=[]))
-    assert c["vuln_class"] == "auth-bypass" and c["impact_tier"] == 1
-
-
-def test_classify_redirect_param():
-    c = C.classify_endpoint(_ep(path="/go", params=["redirect_uri"]))
-    assert c["vuln_class"] == "open-redirect" and c["impact_tier"] == 2
-
-
-def test_classify_reflect_param():
-    c = C.classify_endpoint(_ep(path="/search", params=["q"]))
-    assert c["vuln_class"] == "xss" and c["impact_tier"] == 2
-
-
-def test_classify_static_is_floor():
-    c = C.classify_endpoint(_ep(path="/static/app.js", params=[], resource="script"))
-    assert c["impact_tier"] >= 4 and c["rank_boost"] == 0
-
-
-def test_classify_generic_default():
-    c = C.classify_endpoint(_ep(path="/about", params=[]))
-    assert c["vuln_class"] == "generic" and c["impact_tier"] == 3
+def test_endpoints_to_surface_search_param_emits_xss_and_sqli():
+    eps = [{"url": "https://h.test/search?q=x", "path": "/search",
+            "method": "GET", "params": ["q"], "resource": "document"}]
+    surf = endpoints_to_surface(eps, "h.test")
+    got = {(s["param"], s["vuln_class"]) for s in surf}
+    assert ("q", "xss") in got
+    assert ("q", "sqli") in got
+    assert all(s["case"] == "authed-endpoint" and s["source"] == "crawl" for s in surf)
 
 
 # ── Task 2: endpoints_to_surface ─────────────────────────────────────────────
 
-def test_endpoints_to_surface_one_item_per_param():
+def test_endpoints_to_surface_one_item_per_class_param():
     eps = [_ep(method="POST", path="/api/order/1", params=["id", "note"])]
     items = C.endpoints_to_surface(eps, "app.t.com")
-    assert {i["param"] for i in items} == {"id", "note"}
+    # One item per (class, param) combination via the shared matrix
+    params = {i["param"] for i in items}
+    assert "id" in params and "note" in params  # At minimum, both params present
     for i in items:
         assert i["host"] == "app.t.com" and i["case"] == "authed-endpoint"
-        assert i["source"] == "crawl" and i["vuln_class"] == "idor"
-        assert i["impact_tier"] == 1
+        assert i["source"] == "crawl"
 
 
 def test_endpoints_to_surface_bare_when_no_params():

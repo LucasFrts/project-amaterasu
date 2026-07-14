@@ -26,7 +26,7 @@ def test_suggest_llm_enrich_failopen_keeps_deterministic():
             raise RuntimeError("llm down")
 
     cards = copilot.suggest(surface, provider=_BoomProvider(), query_fn=lambda *a, **k: [])
-    assert len(cards) == 1 and cards[0]["vuln_class"] != "generic"  # survived enrich failure
+    assert len(cards) >= 1 and all(c["vuln_class"] != "generic" for c in cards)  # survived enrich failure, matrix returns 1+ classes per endpoint
 
 
 def test_suggest_empty_surface_is_empty():
