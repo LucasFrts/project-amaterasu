@@ -90,6 +90,44 @@ def test_reset_wipes_target_memory_and_verifies(tmp_path):
     assert not apex.exists()                        # target-memory + all state gone
 
 
+def test_reset_until_zero_soft_reset_when_already_clean():
+    """The happy path: reap orphans, one soft reset, target is clean -> done, no
+    hard reset needed."""
+    calls = []
+    run_eval._reset_until_zero(
+        reap=lambda: calls.append("reap"),
+        soft=lambda: calls.append("soft"),
+        hard=lambda: calls.append("hard"),
+        wait=lambda: None,
+        fetch_solved=lambda: [],                     # 0 solved after soft reset
+    )
+    assert calls == ["reap", "soft"]                 # reaped, soft-reset, no hard reset
+
+
+def test_reset_until_zero_escalates_to_hard_when_still_solved():
+    """An orphan re-solved / state persisted through the soft reset -> escalate to a
+    hard reset (down -v), which zeroes it."""
+    state = {"solved": ["Login Admin"]}
+    calls = []
+    def fetch_solved():
+        return state["solved"]
+    def hard():
+        calls.append("hard"); state["solved"] = []   # hard reset zeroes it
+    run_eval._reset_until_zero(
+        reap=lambda: calls.append("reap"), soft=lambda: calls.append("soft"),
+        hard=hard, wait=lambda: None, fetch_solved=fetch_solved)
+    assert calls == ["reap", "soft", "hard"]
+
+
+def test_reset_until_zero_raises_if_never_zeroes():
+    """If the target still shows solved challenges after the hard reset, the run must
+    NOT start — a run that begins pre-solved measures nothing. Raise loudly."""
+    with pytest.raises(RuntimeError, match="could not zero"):
+        run_eval._reset_until_zero(
+            reap=lambda: None, soft=lambda: None, hard=lambda: None,
+            wait=lambda: None, fetch_solved=lambda: ["Login Admin", "Database Schema"])
+
+
 def test_reset_fails_loudly_when_memory_wipe_incomplete(tmp_path, monkeypatch):
     """If the wipe leaves the apex dir behind (an orphaned MCP still holding chroma's
     sqlite lock), the reset must RAISE — never silently run on stale memory."""

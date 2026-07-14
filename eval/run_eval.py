@@ -82,6 +82,25 @@ def _reset_agent_workdir(workdir: Path, *, reap=_kill_orphan_agents):
             f"and retry.")
 
 
+def _reset_until_zero(*, reap, soft, hard, wait, fetch_solved):
+    """Bring the target up and PROVE 0 challenges solved before a run starts, so every
+    run measures only what THIS run finds — never a challenge left solved by a prior
+    run or a lingering exploiter. Reap orphaned agents, soft-reset (down/up); if
+    anything is still solved, escalate to a hard reset (down -v); raise if it still
+    won't zero. `fetch_solved()` returns the list of currently-solved challenge names."""
+    reap()
+    for step in (soft, hard):
+        step()
+        wait()
+        solved = list(fetch_solved() or [])
+        if not solved:
+            return
+    raise RuntimeError(
+        f"could not zero Juice Shop before the run — refusing to start on a "
+        f"pre-solved target (a run beginning pre-solved measures nothing). Still "
+        f"solved: {solved}. Kill any orphaned chrome-devtools-mcp and retry.")
+
+
 def _default_pipeline_fn(scope_file: Path, workdir: Path):
     def _run():
         # Start each run from a clean agent workdir. The orchestrator resumes
@@ -130,15 +149,21 @@ def main(argv=None) -> int:
                 time.sleep(2)
         raise RuntimeError("Juice Shop did not become healthy")
 
+    def _compose(*args):
+        subprocess.run(["docker", "compose", "-f", str(compose), *args], check=True)
+
     def reset_fn():
-        # Reap orphaned agents from a prior run FIRST — before the fresh container +
-        # the caller's clean-check. An orphaned chrome-devtools-mcp keeps driving
-        # exploits against whatever is on :3000, so if it outlives its run it re-solves
-        # challenges on the new container and the clean-check aborts ("reset unclean").
-        _kill_orphan_agents()
-        subprocess.run(["docker", "compose", "-f", str(compose), "down"], check=True)
-        subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d"], check=True)
-        wait_healthy_fn()
+        # GUARANTEE a zeroed target before the run (not just abort if dirty): reap
+        # orphaned agents, soft-reset, and if anything is still solved (an orphan
+        # re-solved, or state persisted) escalate to a hard `down -v` recreate. Raises
+        # if it still won't zero — a run must never start on a pre-solved target.
+        _reset_until_zero(
+            reap=_kill_orphan_agents,
+            soft=lambda: (_compose("down"), _compose("up", "-d")),
+            hard=lambda: (_compose("down", "-v"), _compose("up", "-d")),
+            wait=wait_healthy_fn,
+            fetch_solved=lambda: [c.get("name") for c in fetch_challenges_fn()
+                                  if c.get("solved")])
 
     def fetch_challenges_fn():
         return _http_json(f"{base}/api/Challenges")["data"]
