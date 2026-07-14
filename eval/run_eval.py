@@ -49,12 +49,47 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
 
 # ----- production default I/O (not exercised by the offline wiring test) -----
 
+def _kill_orphan_agents():
+    """Reap a prior run's orphaned agent subprocesses. When the orchestrator exits
+    (or is killed) its MCP servers + headless browser can survive and keep the
+    per-target chroma sqlite open; a later rmtree(ignore_errors) then silently fails
+    and STALE per-target memory — findings/recalls for already-solved challenges —
+    leaks into the next run as false positives. Best-effort (pkill absent -> no-op).
+    Patterns are tight so a real concurrent hunt / the user's own browser is untouched.
+    See memory project_orphaned_browser_mcp_on_kill."""
+    for pat in ("amaterasu.agent.mcp.memory_mcp_server",
+                "amaterasu.agent.mcp.replay_mcp_server",
+                "chrome-devtools-mcp", "chrome-profile"):
+        try:
+            subprocess.run(["pkill", "-9", "-f", pat], check=False)
+        except FileNotFoundError:
+            return
+
+
+def _reset_agent_workdir(workdir: Path, *, reap=_kill_orphan_agents):
+    """Guarantee a clean slate before each run: reap orphaned agents (which would
+    lock chroma), wipe the apex dir (state.json, events.jsonl AND both memory tiers
+    all live under it), then VERIFY it is gone. Raises rather than silently running
+    on stale memory — a validation harness must have zero cross-run carryover."""
+    reap()
+    target = Path(workdir) / "localhost"
+    shutil.rmtree(target, ignore_errors=True)
+    if target.exists():
+        raise RuntimeError(
+            f"eval reset could not wipe {target} — stale memory would leak into this "
+            f"run as false positives. An orphaned agent (memory_mcp_server / "
+            f"chrome-devtools-mcp) is likely holding chroma's sqlite open; kill it "
+            f"and retry.")
+
+
 def _default_pipeline_fn(scope_file: Path, workdir: Path):
     def _run():
         # Start each run from a clean agent workdir. The orchestrator resumes
         # state.json and appends events.jsonl; without this, re-runs stack into one
         # trace and the scorecard (scored over accumulated events) is contaminated.
-        shutil.rmtree(workdir / "localhost", ignore_errors=True)
+        # This ALSO wipes both memory tiers (they live under workdir/localhost) so a
+        # prior run's already-solved-challenge memory can't produce false positives.
+        _reset_agent_workdir(workdir)
         subprocess.run(
             [sys.executable, "-m", "amaterasu.agent.orchestrator", "localhost",
              "--scope", str(scope_file), "--egress", "off",

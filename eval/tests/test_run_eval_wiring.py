@@ -68,10 +68,36 @@ def test_default_pipeline_resets_stale_workdir(tmp_path, monkeypatch):
         ran["called"] = True
 
     monkeypatch.setattr(run_eval.subprocess, "run", fake_run)
+    monkeypatch.setattr(run_eval, "_kill_orphan_agents", lambda: None)
     run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path)()
     assert ran["called"]                          # pipeline still spawned
     assert not (apex / "state.json").exists()      # stale state cleared first
     assert not (apex / "events.jsonl").exists()
+
+
+def test_reset_wipes_target_memory_and_verifies(tmp_path):
+    """A validation harness must never carry per-target memory across runs — stale
+    'already-solved challenge' memory surfaces as false-positive recalls. Both memory
+    tiers live under the apex dir, so wiping it clears them; orphaned agents (which
+    would hold chroma's sqlite lock) are reaped first."""
+    apex = tmp_path / "localhost"
+    (apex / "memory" / "chroma").mkdir(parents=True)
+    (apex / "memory" / "chroma" / "chroma.sqlite3").write_bytes(b"stale finding")
+    (apex / "run-0001" / "run-memory").mkdir(parents=True)
+    reaped = {"n": 0}
+    run_eval._reset_agent_workdir(tmp_path, reap=lambda: reaped.__setitem__("n", 1))
+    assert reaped["n"] == 1                         # orphaned agents reaped first
+    assert not apex.exists()                        # target-memory + all state gone
+
+
+def test_reset_fails_loudly_when_memory_wipe_incomplete(tmp_path, monkeypatch):
+    """If the wipe leaves the apex dir behind (an orphaned MCP still holding chroma's
+    sqlite lock), the reset must RAISE — never silently run on stale memory."""
+    apex = tmp_path / "localhost"
+    (apex / "memory").mkdir(parents=True)
+    monkeypatch.setattr(run_eval.shutil, "rmtree", lambda *a, **k: None)  # simulate a lock
+    with pytest.raises(RuntimeError, match="stale memory|could not wipe"):
+        run_eval._reset_agent_workdir(tmp_path, reap=lambda: None)
 
 
 def test_run_benchmark_fails_on_unclean_reset(tmp_path):
