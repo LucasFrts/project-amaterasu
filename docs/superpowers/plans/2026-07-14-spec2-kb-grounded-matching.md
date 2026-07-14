@@ -219,7 +219,10 @@ from `hunt-llm-ai`, `_DISCLOSURE_PATHS` from `hunt-source-leak`, `_DESERIAL_PATH
 from `hunt-deserialization` Attack-Surface-Signals.
 
 ```python
-_CMD_PARAMS = {"cmd", "exec", "command", "run", "ping", "host", "ip", "dns", "code", "shell", "query"}
+# tier-1 strong shell signals; network-tool params go tier-2 to avoid phantom
+# tier-1 RCE leads on benign host/ip endpoints (pre-flight decision 2026-07-14).
+_CMD_PARAMS = {"cmd", "exec", "command", "run", "shell", "code"}
+_CMD_NET_PARAMS = {"ping", "host", "ip", "dns"}
 _UPLOAD_PARAMS = {"file", "avatar", "attachment", "upload", "document", "image", "import", "profile_picture"}
 _UPLOAD_PATHS = ("/upload", "/avatar", "/profile-picture", "/attachment", "/import")
 _LLM_TOKENS = ("chat", "completion", "prompt", "/ai", "assistant", "llm", "agent", "summariz", "generate")
@@ -237,6 +240,8 @@ In `_raw_classes`, inside the per-param loop (after the existing xss/sqli line 1
 ```python
         if lp in _CMD_PARAMS:
             out += [("rce", p, 1, 3), ("command-injection", p, 1, 3)]
+        if lp in _CMD_NET_PARAMS:
+            out += [("rce", p, 2, 1), ("command-injection", p, 2, 1)]
         if lp in _UPLOAD_PARAMS:
             out += [("file-upload", p, 1, 2), ("rce", p, 2, 1)]
 ```
