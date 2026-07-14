@@ -165,3 +165,21 @@ def test_wordpress_fingerprint_injects_wordpress_skill_end_to_end():
     ctx = build_context("hunt", "wordpress")
     assert "# SKILL: wordpress-hunting" in ctx
     assert len(ctx) > 500                       # real skill text inlined, not empty
+
+
+from amaterasu.agent.personas import tech_signals
+
+
+def _classes_for(tech_token):
+    fp = {"client": {"frameworks": [{"name": tech_token}]}}
+    return {s["vuln_class"] for s in tech_signals(fp)}
+
+
+def test_react_now_flags_rce_and_supply_chain():
+    got = _classes_for("react")
+    assert {"xss", "prototype-pollution"} <= got   # classic kept
+    assert "rce" in got and "supply-chain" in got  # KB alternatives added
+
+
+def test_angular_flags_supply_chain():
+    assert "supply-chain" in _classes_for("angular")
