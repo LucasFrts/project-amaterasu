@@ -110,8 +110,8 @@ def test_build_catalog_sorted_deduped_with_flags():
     b = 'x({path:"/api/front/models/count",method:"GET"})'
     cat = M.build_catalog([a, b])
     assert cat == [
-        {"method": "GET", "path": "/api/front/models/count", "sensitive": False},
-        {"method": "GET", "path": "/users/{id}/payouts/settings", "sensitive": True},
+        {"method": "GET", "path": "/api/front/models/count", "sensitive": False, "params": []},
+        {"method": "GET", "path": "/users/{id}/payouts/settings", "sensitive": True, "params": ["id"]},
     ]
 
 
@@ -128,7 +128,7 @@ def test_mine_bundles_uses_injected_body_fn_and_is_fail_open():
             raise RuntimeError("fetch failed")
         return v
     res = M.mine_bundles(list(bodies), body_fn=body_fn)
-    assert {"method": "POST", "path": "/users/{id}/verify", "sensitive": True} in res["catalog"]
+    assert {"method": "POST", "path": "/users/{id}/verify", "sensitive": True, "params": ["id"]} in res["catalog"]
     assert res["scanned"] == 1 and res["failed"] == 1
 
 
@@ -197,8 +197,8 @@ def test_mine_site_extracts_srcs_resolves_and_mines():
     }
     res = M.mine_site(html, "stripchat.com", body_fn=lambda u: bodies[u])
     assert res["scanned"] == 2
-    assert {"method": "POST", "path": "/users/{id}/payouts/settings", "sensitive": True} in res["catalog"]
-    assert {"method": "GET", "path": "/api/front/models/count", "sensitive": False} in res["catalog"]
+    assert {"method": "POST", "path": "/users/{id}/payouts/settings", "sensitive": True, "params": ["id"]} in res["catalog"]
+    assert {"method": "GET", "path": "/api/front/models/count", "sensitive": False, "params": []} in res["catalog"]
 
 
 def test_mine_site_resolves_relative_srcs_against_full_base_url():
@@ -208,7 +208,7 @@ def test_mine_site_resolves_relative_srcs_against_full_base_url():
     bodies = {"http://localhost:3000/main.js": 'e.get(`/rest/products/${id}/reviews`)'}
     res = M.mine_site(html, "http://localhost:3000", body_fn=lambda u: bodies[u])
     assert res["scanned"] == 1
-    assert {"method": "GET", "path": "/rest/products/{id}/reviews", "sensitive": False} in res["catalog"]
+    assert {"method": "GET", "path": "/rest/products/{id}/reviews", "sensitive": False, "params": ["id"]} in res["catalog"]
 
 
 def test_resolve_honors_http_base():
@@ -216,3 +216,45 @@ def test_resolve_honors_http_base():
     assert M._resolve("main.js", "http://localhost:3000") == "http://localhost:3000/main.js"
     # bare host stays https (back-compat with internet targets)
     assert M._resolve("/main.js", "stripchat.com") == "https://stripchat.com/main.js"
+
+
+# ── extract_query_params, infer_params, build_catalog params ────────────────────
+
+def test_extract_query_params_single():
+    js = 'this.http.get(base+"/rest/products/search?q=")'
+    assert M.extract_query_params(js).get("/rest/products/search") == ["q"]
+
+
+def test_extract_query_params_multiple():
+    js = 'client.get("/api/list?a=1&b=2")'
+    assert M.extract_query_params(js).get("/api/list") == ["a", "b"]
+
+
+def test_extract_query_params_template_literal_key_dropped():
+    # a `${x}` VALUE is fine; only real static keys are captured
+    js = 'e.get(`/x?limit=${n}&sort=asc`)'
+    got = M.extract_query_params(js).get("/x")
+    assert got == ["limit", "sort"]
+
+
+def test_extract_query_params_none():
+    assert M.extract_query_params('e.get("/x")') == {}
+
+
+def test_infer_params_id_path():
+    assert M.infer_params("GET", "/users/{id}") == ["id"]
+
+
+def test_infer_params_search_path():
+    assert M.infer_params("GET", "/products/search") == ["q"]
+
+
+def test_infer_params_post_body():
+    assert M.infer_params("POST", "/feedback") == ["body"]
+
+
+def test_build_catalog_attaches_params():
+    js = 'e.get(base+"/rest/products/search?q=") ; e.post("/api/Feedbacks")'
+    cat = {e["path"]: e for e in M.build_catalog([js])}
+    assert cat["/rest/products/search"]["params"] == ["q"]
+    assert cat["/api/Feedbacks"]["params"] == ["body"]   # POST fallback

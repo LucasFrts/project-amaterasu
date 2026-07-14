@@ -22,6 +22,8 @@ import re
 from collections.abc import Iterable
 from urllib.parse import urljoin, urlparse
 
+from amaterasu.agent.endpoint_matrix import is_sensitive
+
 # service-definition forms the bundlers emit:
 #   {path:`/x/${id}/y`,method:"GET"}   {path:"/x",method:"POST"}
 _PATH_METHOD = re.compile(
@@ -33,6 +35,9 @@ _PATH_METHOD = re.compile(
 _VERB_CALL = re.compile(
     r"""\.(?P<method>get|post|put|delete|patch)\([^)]*?(?P<q>[`"'])(?P<path>/[^`"']+?)(?P=q)"""
 )
+#   .verb(base+"/path?a=&b=") — capture the query string so params survive
+_VERB_QUERY = re.compile(
+    r"""\.(?:get|post|put|delete|patch)\([^)]*?['"`](?P<path>/[^'"`?]+)\?(?P<qs>[^'"`]+)['"`]""")
 #   Bare API-route string constants ("/api/Feedbacks", "/rest/products") a generic
 #   CRUD wrapper consumes with no verb at the call site. Restricted to real API
 #   roots so client routes ("/administration") and assets ("/x.png") are excluded.
@@ -43,13 +48,9 @@ _API_LITERAL = re.compile(
 # a param placeholder in any of the forms a bundle/spec uses -> {id}
 _PARAM = re.compile(r"\$\{[^}]+\}|\{[^}]+\}|:[A-Za-z_][A-Za-z0-9_]*")
 
-_SENSITIVE = re.compile(
-    r"age-verif|email|phone|kyc|document|payout|billing|card|balance|wallet|"
-    r"payment|address|password|2fa|token|session|verif|private|messag|"
-    r"conversation|transaction|order|withdraw|admin|role|permission|impersonat|"
-    r"refund|invoice|ssn|tax|bank|payin|payout",
-    re.I,
-)
+_SEARCH_HINT = ("search", "find", "query", "lookup", "list", "filter")
+_STATE_VERBS = {"POST", "PUT", "PATCH"}
+_QKEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-]*$")
 
 _SCRIPT_SRC = re.compile(r"""<script[^>]*\bsrc=["']([^"']+)["']""", re.I)
 
@@ -77,6 +78,44 @@ def mine_endpoints(js_text: str) -> set[tuple[str, str]]:
     return out
 
 
+def _param_names(qs: str) -> list[str]:
+    """Static param keys from a query string, dropping `${…}`/`{…}` template noise."""
+    names: list[str] = []
+    for kv in re.split(r"[&;]", qs or ""):
+        key = kv.split("=", 1)[0]
+        key = re.sub(r"\$\{[^}]*\}|\{[^}]*\}", "", key).strip()
+        if key and _QKEY.match(key) and key not in names:
+            names.append(key)
+    return names
+
+
+def extract_query_params(js_text: str) -> dict[str, list[str]]:
+    """Normalized-path -> ordered unique query keys the SPA appends at call-sites."""
+    out: dict[str, list[str]] = {}
+    for m in _VERB_QUERY.finditer(js_text or ""):
+        path = normalize_path(m.group("path"))
+        bucket = out.setdefault(path, [])
+        for p in _param_names(m.group("qs")):
+            if p not in bucket:
+                bucket.append(p)
+    return out
+
+
+def infer_params(method: str, path: str) -> list[str]:
+    """Fallback params when no literal query is visible: `{id}` path -> id; a
+    search/list path -> the conventional `q`; a POST/PUT/PATCH -> a `body` sentinel
+    so body-injection classes still get a lead."""
+    lp = (path or "").lower()
+    params: list[str] = []
+    if "{id}" in lp:
+        params.append("id")
+    if any(h in lp for h in _SEARCH_HINT):
+        params.append("q")
+    if not params and (method or "GET").upper() in _STATE_VERBS:
+        params.append("body")
+    return params
+
+
 def discover_api_hosts(js_text: str) -> set[str]:
     """Hosts that serve an API in this bundle — any absolute URL whose path starts
     with `/api`. Surfaces separate backends (e.g. ext.stripchat.com) the SPA
@@ -100,22 +139,26 @@ def extract_script_srcs(html: str) -> list[str]:
     return out
 
 
-def is_sensitive(path: str) -> bool:
-    """True if the path looks security-relevant (PII / money / auth / messaging) —
-    used to rank the catalog so the hunter probes the juicy endpoints first."""
-    return bool(_SENSITIVE.search(path or ""))
-
-
 def build_catalog(js_texts: Iterable[str]) -> list[dict]:
     """Aggregate endpoint templates across bundles into a sorted, deduped catalog:
-    `[{method, path, sensitive}]`, ordered by path then method."""
+    `[{method, path, sensitive, params}]`, ordered by path then method. `params` are
+    the literal query keys seen at call-sites, or an inferred fallback."""
+    texts = list(js_texts)
     eps: set[tuple[str, str]] = set()
-    for txt in js_texts:
+    qparams: dict[str, list[str]] = {}
+    for txt in texts:
         eps |= mine_endpoints(txt)
-    return [
-        {"method": meth, "path": path, "sensitive": is_sensitive(path)}
-        for path, meth in sorted((p, m) for (m, p) in eps)
-    ]
+        for path, ps in extract_query_params(txt).items():
+            bucket = qparams.setdefault(path, [])
+            for p in ps:
+                if p not in bucket:
+                    bucket.append(p)
+    out = []
+    for path, meth in sorted((p, m) for (m, p) in eps):
+        params = qparams.get(path) or infer_params(meth, path)
+        out.append({"method": meth, "path": path,
+                    "sensitive": is_sensitive(path), "params": params})
+    return out
 
 
 def mine_bundles(bundle_urls: list[str], *, body_fn) -> dict:
