@@ -213,13 +213,23 @@ Expected: FAIL (new rules not implemented). `test_classic_search_rule_still_pres
 
 In `agent/endpoint_matrix.py`, add near the other param sets (after line 29):
 
+Data sets below are GROUNDED in the external reference skills (see spec §10
+Reference Sources): `_UPLOAD_PARAMS`/paths from `hunt-file-upload`, `_LLM_TOKENS`
+from `hunt-llm-ai`, `_DISCLOSURE_PATHS` from `hunt-source-leak`, `_DESERIAL_PATHS`
+from `hunt-deserialization` Attack-Surface-Signals.
+
 ```python
-_CMD_PARAMS = {"cmd", "exec", "command", "run", "ping", "host", "ip", "dns", "code"}
-_UPLOAD_PARAMS = {"file", "avatar", "attachment", "upload", "document", "image"}
-_LLM_TOKENS = ("chat", "completion", "prompt", "/ai", "assistant", "llm", "agent", "generate")
-_DISCLOSURE_PATHS = (".git", ".env", ".svn", "package.json", "composer.lock",
-                     "yarn.lock", ".well-known", ".htaccess", "web.config",
-                     ".gitlab-ci", ".github/workflows", "dockerfile")
+_CMD_PARAMS = {"cmd", "exec", "command", "run", "ping", "host", "ip", "dns", "code", "shell", "query"}
+_UPLOAD_PARAMS = {"file", "avatar", "attachment", "upload", "document", "image", "import", "profile_picture"}
+_UPLOAD_PATHS = ("/upload", "/avatar", "/profile-picture", "/attachment", "/import")
+_LLM_TOKENS = ("chat", "completion", "prompt", "/ai", "assistant", "llm", "agent", "summariz", "generate")
+# hunt-source-leak crown-jewel artifacts (report_count 31):
+_DISCLOSURE_PATHS = (".git", ".env", ".svn", ".ds_store", "package.json", "composer.lock",
+                     "yarn.lock", ".well-known", ".htaccess", "web.config", ".gitlab-ci",
+                     ".github/workflows", "dockerfile", "swagger.json", "openapi.json",
+                     ".map", "asset-manifest.json", "jwks.json", "build-info")
+# hunt-deserialization endpoint signals (Java remoting/JMX consoles):
+_DESERIAL_PATHS = ("/remoting/", "/invoker/", "/jmx-console/", "/wls-wsat/", "/_next/data/")
 ```
 
 In `_raw_classes`, inside the per-param loop (after the existing xss/sqli line 100), add:
@@ -236,15 +246,22 @@ After the `if state:` block (after line 103), add:
 ```python
     if state:                                    # body -> deserialization (KB: RCE/auth-bypass)
         out += [("deserialization", "body", 2, 1)]
-    if any(tok in lpath for tok in _LLM_TOKENS):  # LLM/AI endpoint
+    if any(tok in lpath for tok in _LLM_TOKENS):  # LLM/AI endpoint (hunt-llm-ai)
         out += [("prompt-injection", "", 1, 3), ("ssrf", "", 2, 1)]
-    if "/upload" in lpath or lpath.endswith("/upload"):
+    if any(tok in lpath for tok in _UPLOAD_PATHS):
         out += [("file-upload", "", 1, 2), ("rce", "", 2, 1)]
     if any(tok in lpath for tok in _DISCLOSURE_PATHS):
         out += [("info-disclosure", "", 2, 2), ("supply-chain", "", 2, 1)]
+    if any(tok in lpath for tok in _DESERIAL_PATHS):  # Java remoting/JMX (hunt-deserialization)
+        out += [("deserialization", "", 1, 3), ("rce", "", 1, 2)]
 ```
 
 (Keep every existing line — this is additive.)
+
+Note: deserialization also has strong **header/cookie** signals (`Content-Type:
+application/x-java-serialized-object`, cookies `rO0=`/`rememberMe`/`_VIEWSTATE`)
+which are fingerprint-level, not endpoint-level — captured as a follow-up in
+`fingerprint.py`/`TRIAGE_TECH_RULES`, out of scope for the pure endpoint matrix.
 
 - [ ] **Step 4: Run tests to verify they pass**
 

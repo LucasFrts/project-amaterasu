@@ -198,7 +198,33 @@ the feeder takes injectable `rag`/`provider` (fake in tests).
 - **False-positive risk from exotic classes** → the 7-Q validate gate is unchanged
   and still owns promote; wider *leads* don't mean wider *confirmed*.
 
-## 10. Explicit non-goals
+## 10. Reference sources (external corpora — grounding for §5 rules)
+
+Useful references found in sibling projects for the classes amaterasu's rules
+under-cover. `recon-skills/redteam/hunt-*` are the richest (dedicated per-class,
+`report_count`-backed); `Claude-Red/Skills/web/offensive-*` and `hexstrike-ai`
+add exploit primitives. `claude-bug-bounty/skills/web2-vuln-classes` is a single
+consolidated file — low added value vs the per-class skills. Paths relative to
+`/home/lucas/projects/bug-bounty/`.
+
+| amaterasu class (thin/absent) | best external ref | concrete signals harvested into §5 rules |
+|---|---|---|
+| deserialization | `recon-skills/redteam/hunt-deserialization` (177L) · `Claude-Red/Skills/web/offensive-deserialization` · hexstrike `DeserializationExploit` | endpoints `/remoting/ /invoker/ /jmx-console/ /wls-wsat/`; header CT `application/x-java-serialized-object`; cookies `rO0=`(Java) `rememberMe`(Shiro) `_VIEWSTATE`(ASP.NET); PHP `O:8:`, pickle `\x80` (header/cookie → fingerprint) |
+| file-upload | `recon-skills/redteam/hunt-file-upload` (12 reports) · `Claude-Red/Skills/web/offensive-file-upload` · hexstrike `FileUploadTestingFramework` | endpoints `/upload /avatar /profile-picture /attachment /import`; 10 bypass techniques + magic-bytes table; SVG-XSS, DOCX-XXE, ZIP-slip |
+| ssti | `recon-skills/redteam/hunt-ssti` (14 reports) · `Claude-Red/Skills/web/offensive-ssti` | polyglot `{{7*7}}${7*7}#{7*7}<%= 7*7 %>*{7*7}`; engine fingerprint table; triggering contexts = email templates, PDF/report gen, CMS preview, error pages, profile bio (→ reflect params + render paths) |
+| prompt-injection (ai-llm-hunting) | `recon-skills/redteam/hunt-llm-ai` (426L, OWASP LLM 2025 + Agentic ASI 2026) | endpoints chat/completion/summariz/agent/RAG; direct+indirect injection payloads; **false-positive gate** (run-twice, OOB-exfil-or-nothing) — feed the validate gate |
+| supply-chain | `recon-skills/redteam/hunt-cicd` (18 reports) · `hunt-source-leak` | GitHub Actions pwnrequest, Jenkins `/script` console + CVE-2024-23897, JWT RS256→HS256 confusion; detection `X-Jenkins` header, `/.well-known/jwks.json` |
+| security-misconfig (web-vuln-reference) | `recon-skills/redteam/hunt-api-misconfig` (24 reports) · `hunt-cloud-misconfig` | mass assignment `{is_admin:true,role:admin}`; JWT alg=none / kid-traversal / JWK-inject; proto-pollution `__proto__`; HTTP verb tampering |
+| info-disclosure (recon-leak-hunting) | `recon-skills/redteam/hunt-source-leak` (31 reports) | artifacts `.js.map swagger.json openapi.json .env .git/ asset-manifest.json build-info .DS_Store`; faux-map guard (SPA serving HTML) |
+| react/next tech rule grounding | `recon-skills/redteam/hunt-nextjs` (CVE-2024-34351) | `/_next/image` SSRF, `/_next/data/*.json` IDOR, Server-Actions auth bypass, RSC leak; headers `x-nextjs-*`, `__NEXT_DATA__` |
+
+**Follow-up (separate effort, not this spec):** amaterasu's own SKILL.md bodies for
+these classes are thinner than the `recon-skills/redteam/hunt-*` equivalents.
+Porting/merging the richer external skill text into amaterasu's skills (then
+re-ingesting into RAG) is a distinct task — this spec only fixes *matching rules*,
+not skill *content*.
+
+## 11. Explicit non-goals
 
 - No change to selection order / budget / quota (Spec 3).
 - No concurrency (Spec 4).
