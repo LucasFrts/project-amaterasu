@@ -24,6 +24,13 @@ _SKILL_ALIASES = {
     "saml": "oauth-saml-sso", "sso": "oauth-saml-sso", "mfa": "mfa-bypass",
     "broken-access-control": "auth-bypass", "broken-auth": "auth-bypass",
     "ato": "account-takeover",
+    # Spec 2 — classes whose skill dir name differs from the class token:
+    "prompt-injection": "ai-llm-hunting",
+    "supply-chain": "supply-chain-recon",
+    "info-disclosure": "recon-leak-hunting",
+    "security-misconfig": "web-vuln-reference",
+    "deserialization": "deserialization",
+    "file-upload": "file-upload",
 }
 # Roles whose skill is fixed (always inlined).
 _ROLE_SKILL = {"validate": "finding-validation", "report": "report-writing",
