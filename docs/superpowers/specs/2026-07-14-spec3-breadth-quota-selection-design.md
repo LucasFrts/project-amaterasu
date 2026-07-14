@@ -81,23 +81,23 @@ class Worklist:
     def pop(self) -> Lead | None:
         if not self._heap:
             return None
-        # PREEMPTION: a lead bypasses breadth coverage and pops best-first when its
-        # CASE marks it high-value — case in QUOTA_EXEMPT_CASES = {"cve", "pivot"}:
-        #  - "cve"   = a CONFIRMED CVE; impact-first must never defer it for a
-        #              speculative baseline class.
-        #  - "pivot" = a lead SPAWNED DURING HUNTING from a live positive signal
-        #              (reflection / stack trace / agent-proposed follow-up) — the
-        #              promising-continuation path (§5.2); the hunt is actively on it.
-        # Coverage governs only the COLD speculative surface (seed/suspected/
-        # always_on/root). NB: preemption keys on `case`, NOT on absolute priority —
-        # a high base impact_weight already yields a very negative priority, so an
-        # absolute threshold would wrongly preempt on impact and defeat breadth for
-        # the most impactful classes.
-        best = self._heap[0]
-        if not self._diversity or best.case in config.QUOTA_EXEMPT_CASES:
-            lead = heapq.heappop(self._heap)
-            self._served.add(lead.vuln_class)
-            return lead
+        if not self._diversity:
+            return heapq.heappop(self._heap)          # exact old min-heap order
+        # PREEMPTION: a lead whose CASE is in QUOTA_EXEMPT_CASES = {"cve","pivot"}
+        # bypasses breadth coverage and pops best-first AMONG EXEMPT LEADS — even if
+        # a more-negative-priority COLD seed sits at the heap root. ("cve" = confirmed
+        # CVE, impact-first must not defer; "pivot" = lead spawned mid-hunt from a
+        # live signal, §5.2.) Scan the WHOLE heap, not just heap[0]: a high base
+        # impact_weight already yields a very negative priority, so an exempt lead
+        # is often NOT the root — checking only the root would let a cold high-impact
+        # seed permanently block preemption. Keys on `case`, never absolute priority.
+        exempt = [l for l in self._heap if l.case in config.QUOTA_EXEMPT_CASES]
+        if exempt:
+            chosen = min(exempt, key=lambda l: l.priority)
+            self._heap = [l for l in self._heap if l is not chosen]   # identity-safe
+            heapq.heapify(self._heap)
+            self._served.add(chosen.vuln_class)
+            return chosen
         # COVERAGE PHASE: if any lead's class is unserved, pop the BEST such lead
         # (best-class-first). Otherwise fall through to global best (depth phase).
         unserved = [l for l in self._heap if l.vuln_class not in self._served]
