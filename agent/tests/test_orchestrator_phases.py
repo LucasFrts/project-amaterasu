@@ -165,6 +165,41 @@ def test_hunt_dispatch_threads_per_case_turn_budget(tmp_path):
     assert all(t < 40 for t in hunt_turns)
 
 
+def test_suspected_union_survives_when_surface_exists(tmp_path):
+    # A host with BOTH seeded surface (xss, from seed_surface) AND a triage-suspected
+    # class (broken-auth) must hunt BOTH -- the old `if seeded: ... elif suspected:`
+    # threw the suspected class away whenever any seeded surface existed. This is the
+    # union fix: seeded surface + top suspected host-leads, deduped by Worklist key.
+    def runner_fn(tool, target):
+        import json
+        return {"subfinder": _Res("api.t.com\n"),
+                "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
+                "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
+    provider = FakeProvider([
+        't ```json\n[{"host": "api.t.com", "suspected": '
+        '[{"vuln_class":"broken-auth","signal":"u","confidence":0.8,"evidence":"e"}]}]\n```',
+        'h ```json\n[]\n```',   # seeded xss hunt -> no candidate
+        'h ```json\n[]\n```',   # suspected broken-auth hunt -> no candidate
+        'r ```json\n{}\n```',
+    ])
+    seed = [{"url": "https://api.t.com/x", "host": "api.t.com", "param": "f",
+             "vuln_class": "xss", "impact_tier": 0}]
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+        seed_surface=seed,
+        phases=["recon", "fingerprint", "triage", "hunt", "validate", "report"],
+        max_hunts=5)
+    hunt_prompts = [c for c in provider.calls if "# ROLE: hunt" in c]
+    skills_seen = set()
+    for c in hunt_prompts:
+        if "# SKILL: xss-hunting" in c:
+            skills_seen.add("xss")
+        if "# SKILL: auth-bypass" in c:
+            skills_seen.add("broken-auth")
+    assert "xss" in skills_seen           # seeded surface lead still hunted
+    assert "broken-auth" in skills_seen   # suspected class NOT dropped by the union
+
+
 def test_compaction_chains_hunt_laps_then_confirms(tmp_path):
     # With compaction on, a hunt that returns continue->candidate runs as two hunt
     # dispatches (laps), threading the carry-forward, and still confirms.

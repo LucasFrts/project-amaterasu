@@ -837,6 +837,19 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         if seeded:
             seeded = rank_surface(seeded)   # always rank — budget is spent best-first
             raw_items = cve_seeds + [{**s, "seed": None, "case": "seed"} for s in seeded]
+            # UNION (design §6): don't discard triage's suspected classes just because
+            # the host has mined surface. Append the top suspected host-leads, deduped
+            # by the Worklist key — ranking + budget decide order, not an `elif`.
+            _seen = {(r.get("url", ""), r.get("param", ""), r.get("vuln_class", ""))
+                     for r in raw_items}
+            for s in suspected:
+                lead = {"url": _host_seed_url(sub["host"]), "host": sub["host"],
+                        "param": "", "vuln_class": s["vuln_class"], "seed": s,
+                        "case": "suspected"}
+                k = (lead["url"], lead["param"], lead["vuln_class"])
+                if k not in _seen:
+                    _seen.add(k)
+                    raw_items.append(lead)
         elif suspected:
             raw_items = cve_seeds + [{"url": _host_seed_url(sub["host"]), "host": sub["host"],
                          "param": "", "vuln_class": s["vuln_class"], "seed": s,
