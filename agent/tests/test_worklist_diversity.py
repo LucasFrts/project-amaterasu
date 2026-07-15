@@ -61,6 +61,20 @@ def test_high_impact_seed_does_not_preempt_breadth():
     assert got == ["rce", "xss", "rce"]           # xss covered before 2nd rce
 
 
+def test_always_on_is_lowest_coverage_tier():
+    # A real seed class with priority WORSE (less negative) than a baseline class
+    # must still be covered before the baseline class (real-before-speculative).
+    leads = [
+        Lead(priority=-0.1, url="u1", host="h", vuln_class="xss", case="seed"),
+        Lead(priority=-0.3, url="u2", host="h", vuln_class="cors", case="always_on"),
+        Lead(priority=-0.3, url="u3", host="h", vuln_class="host-header", case="always_on"),
+    ]
+    wl = _wl(leads)
+    got = [wl.pop().vuln_class for _ in range(3)]
+    assert got[0] == "xss"                    # real class first despite worse priority
+    assert set(got[1:]) == {"cors", "host-header"}
+
+
 def test_empty_class_is_one_bucket():
     leads = [
         Lead(priority=-0.3, url="u1", host="h", vuln_class="", case="root"),

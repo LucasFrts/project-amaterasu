@@ -95,7 +95,12 @@ class Worklist:
             lead = heapq.heappop(self._heap)
             self._served.add(lead.vuln_class)
             return lead
-        chosen = min(unserved, key=lambda l: l.priority)
+        # always-on baseline is the LOWEST coverage tier: serve every real
+        # (non-baseline) unserved class before any baseline class, so a real
+        # low-impact seeded lead is never starved by a speculative baseline probe.
+        real_unserved = [l for l in unserved
+                         if l.case not in config.BASELINE_COVERAGE_CASES]
+        chosen = min(real_unserved or unserved, key=lambda l: l.priority)
         self._heap = [l for l in self._heap if l is not chosen]   # identity-safe
         heapq.heapify(self._heap)
         self._served.add(chosen.vuln_class)

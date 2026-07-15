@@ -72,6 +72,12 @@ MATRIX_CLASSES_PER_ENDPOINT = 4   # max leads emitted per endpoint by endpoint_m
 # priority threshold would wrongly preempt breadth for the most impactful classes.
 QUOTA_EXEMPT_CASES = {"cve", "pivot"}
 
+# Lead `case`s that form the LOWEST coverage tier in the breadth quota (Spec 3):
+# always-on baseline classes are speculative, so every REAL (non-baseline) unserved
+# class gets its coverage slot before any baseline class — a real low-impact seeded
+# lead is never starved by a generic baseline probe (impact-first).
+BASELINE_COVERAGE_CASES = {"always_on"}
+
 TRIAGE_MAX_TURNS = 3            # fast triage agent — low turn budget (cut from
                                   # 8: triage was spending its full budget doing
                                   # hunt-style path enumeration instead of a

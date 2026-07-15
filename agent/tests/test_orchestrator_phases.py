@@ -188,7 +188,7 @@ def test_suspected_union_survives_when_surface_exists(tmp_path):
         provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
         seed_surface=seed,
         phases=["recon", "fingerprint", "triage", "hunt", "validate", "report"],
-        max_hunts=5, always_on=False)
+        max_hunts=5)
     hunt_prompts = [c for c in provider.calls if "# ROLE: hunt" in c]
     skills_seen = set()
     for c in hunt_prompts:
