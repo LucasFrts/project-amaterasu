@@ -6,7 +6,7 @@ from __future__ import annotations
 from amaterasu.agent.vuln_catalog import normalize_vuln_class
 
 CATEGORIES = ("not-seen", "seen-not-dispatched", "dispatched-no-candidate",
-              "candidate-rejected")
+              "hunted-empty", "candidate-rejected")
 
 
 def _class_of(x: dict) -> str:
@@ -36,10 +36,16 @@ def categorize_misses(*, events: list[dict], state: dict,
             cat = "candidate-rejected"
         elif vc_verdicts:
             d = vc_verdicts[-1].get("detail", {})
-            reason = d.get("why_no_candidate") or d.get("reason") or "—"
-            if d.get("payloads_tried"):
-                reason = f"{reason} (tried: {', '.join(d['payloads_tried'][:4])})"
-            cat = "dispatched-no-candidate"
+            turns = d.get("turns_used")
+            if not turns:   # None or 0 — the hunt ran but returned nothing usable
+                cat, reason = "hunted-empty", (
+                    "lead hunted but returned empty (likely a weak/wrong lead for "
+                    "this class; a stronger param lead was never served)")
+            else:
+                reason = d.get("why_no_candidate") or d.get("reason") or "—"
+                if d.get("payloads_tried"):
+                    reason = f"{reason} (tried: {', '.join(d['payloads_tried'][:4])})"
+                cat = "dispatched-no-candidate"
         elif vc in surface_classes:
             reason = "lead existed but was never hunted (quota/budget)"
             cat = "seen-not-dispatched"

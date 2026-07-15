@@ -15,7 +15,7 @@ def test_dispatched_no_candidate_attaches_reasoning():
     ch = [{"name": "reflected-xss", "solved": False, "vuln_class": "xss"}]
     evs = _events(
         {"type": "hunt_verdict", "detail": {"vuln_class": "xss", "outcome": "killed",
-         "payloads_tried": ["<script>"], "surface_reached": True,
+         "turns_used": 3, "payloads_tried": ["<script>"], "surface_reached": True,
          "why_no_candidate": "reflected but sanitized"}})
     misses = categorize_misses(events=evs, state={"surface": [{"vuln_class": "xss"}]},
                                challenges=ch)
@@ -38,6 +38,21 @@ def test_candidate_rejected_when_finding_unconfirmed():
 def test_solved_challenge_is_not_a_miss():
     ch = [{"name": "login-admin", "solved": True, "vuln_class": "sqli"}]
     assert categorize_misses(events=[], state={"surface": []}, challenges=ch) == []
+
+
+def test_hunted_empty_distinguished_from_no_candidate():
+    ch = [{"name": "reflected-xss", "solved": False, "vuln_class": "xss"}]
+    empty = [{"type": "hunt_verdict", "detail": {"vuln_class": "xss",
+              "outcome": "capped", "turns_used": None}}]
+    m = categorize_misses(events=empty, state={"surface": [{"vuln_class": "xss"}]},
+                          challenges=ch)
+    assert m[0]["category"] == "hunted-empty"
+
+    real = [{"type": "hunt_verdict", "detail": {"vuln_class": "xss",
+             "outcome": "capped", "turns_used": 5, "why_no_candidate": "sanitized"}}]
+    m2 = categorize_misses(events=real, state={"surface": [{"vuln_class": "xss"}]},
+                           challenges=ch)
+    assert m2[0]["category"] == "dispatched-no-candidate"
 
 
 def test_render_md_has_rollup_and_rows():
