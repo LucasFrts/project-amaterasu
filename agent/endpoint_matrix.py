@@ -51,7 +51,7 @@ EMITTED_CLASSES = frozenset({
     "lfi", "ssti", "ssrf", "open-redirect", "idor", "xss", "sqli", "rce",
     "command-injection", "file-upload", "nosqli", "csrf", "business-logic",
     "auth-bypass", "xxe", "deserialization", "prompt-injection",
-    "info-disclosure", "supply-chain",
+    "info-disclosure", "supply-chain", "account-takeover", "race-condition",
 })
 
 _SENSITIVE = re.compile(
@@ -136,9 +136,14 @@ def _raw_classes(ep: dict) -> list[tuple[str, str, int, int]]:
     if "{id}" in lpath:                          # id in path
         out += [("idor", "", 2, 2)]
     if state and sens:                           # money/PII mutation
-        out += [("business-logic", "", 1, 3)]
+        # rank kept at 1 (not 2) so it doesn't outrank the classic sqli/nosqli(body)
+        # leads under the per-endpoint cap (Spec-2 additive principle: new class,
+        # no classic displaced).
+        out += [("business-logic", "", 1, 3), ("race-condition", "", 2, 1)]
     if _has_auth_token(lpath):                      # auth surface
         out += [("auth-bypass", "", 1, 3), ("sqli", "", 1, 2)]
+        if any(t in lpath for t in ("reset", "password", "email", "recover", "forgot")):
+            out += [("account-takeover", "", 1, 2)]
     if lpath.endswith(".xml") or "xml" in n["resource"].lower():
         out += [("xxe", "body", 2, 1)]
     if state:                                    # body -> deserialization (KB: RCE/auth-bypass)

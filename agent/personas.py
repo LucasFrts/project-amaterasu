@@ -260,6 +260,10 @@ TRIAGE_TECH_RULES = [
     ("react", ["xss", "prototype-pollution", "rce", "supply-chain"], 0.3),
     ("angular", ["xss", "prototype-pollution", "supply-chain"], 0.3),
     ("vue", ["xss", "prototype-pollution"], 0.3),
+    ("socket.io", ["websocket"], 0.5),
+    ("websocket", ["websocket"], 0.5),
+    ("ldap", ["ldap"], 0.5),
+    ("openldap", ["ldap"], 0.6),
 ]
 
 

@@ -1,6 +1,4 @@
 """Spec 5 Task 3 — no auto-inject skill is decorative: every one is rule-emittable."""
-import pytest
-
 from amaterasu.agent import personas as p
 from amaterasu.agent import vuln_catalog as vc
 
@@ -17,7 +15,6 @@ def test_role_skills_exist():
         assert (Path(SKILLS_DIR) / skill / "SKILL.md").exists(), f"missing role skill {skill}"
 
 
-@pytest.mark.xfail(reason="orphan vuln classes wired in Task 4", strict=True)
 def test_every_auto_inject_skill_is_emittable():
     # A skill is reachable iff some emittable class maps to it via skill_dir_for.
     reachable = {p.skill_dir_for(c) for c in p.emittable_classes()}
