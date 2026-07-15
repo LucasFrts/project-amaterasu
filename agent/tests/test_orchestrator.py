@@ -1057,3 +1057,43 @@ def test_wave_outcomes_carry_the_real_outcome_not_blank(monkeypatch, tmp_path):
     for entry in wave_outcomes:
         assert entry["outcome"] != ""              # was hardcoded blank before the fix
         assert entry["outcome"] == "no_candidate"   # the real terminal cut, threaded through
+
+
+# ---------------------------------------------------------------------------
+# Task 8 (PB4b): loop_detected fires ONCE per wave, not once per capped result.
+# ---------------------------------------------------------------------------
+
+def test_loop_detected_single_emit_per_wave(monkeypatch, tmp_path):
+    """A width>1 wave where BOTH results independently trip NO_PROGRESS_CAP must
+    still emit loop_detected exactly once — the emit belongs to the wave, not to
+    each capped result. Before the fix it fired once per capped result (2x here)."""
+    from amaterasu.agent.telemetry import parse_events
+    from amaterasu.agent import orchestrator
+
+    monkeypatch.setattr(orchestrator, "HUNT_WAVE_WIDTH", 2)     # force a real wave
+    monkeypatch.setattr(orchestrator, "NO_PROGRESS_CAP", 1)     # trip on the very first no-progress hunt
+
+    class _EmptyReplyProvider:
+        """Every hunt call returns an empty string (genuine spin) -> both leads in
+        the wave count as no-progress and each independently satisfies the cap."""
+        def complete(self, prompt, *, model="", max_turns=0, timeout=0,
+                     tools_on=False, thinking=None) -> str:
+            return ""
+
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+
+    seed_surface = [
+        {"url": "https://api.t.com/a", "param": "a", "vuln_class": "lfi", "impact_tier": 0},
+        {"url": "https://api.t.com/b", "param": "b", "vuln_class": "ssti", "impact_tier": 0},
+    ]
+
+    apex = run(
+        "t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=_EmptyReplyProvider(), runner_fn=runner_fn, query_fn=lambda t: [],
+        seed_surface=seed_surface, max_hunts=2, phases=["recon", "hunt"],
+    )
+    recs = parse_events(apex.dir / "events.jsonl")
+
+    loops = [e for e in recs if e["type"] == "loop_detected"]
+    assert len(loops) == 1, f"expected exactly one loop_detected per wave, got {len(loops)}"

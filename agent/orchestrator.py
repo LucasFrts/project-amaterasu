@@ -1266,11 +1266,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 wave_outcomes.append({"vuln_class": p["item"].get("vuln_class", ""),
                                        "outcome": _outcome})
                 if no_progress >= NO_PROGRESS_CAP:
-                    elog.emit("loop_detected", host=sub["host"], phase="hunt",
-                              detail={"reason": "consecutive_no_progress",
-                                      "consecutive": no_progress,
-                                      "phase": "hunt", "host": sub["host"]})
                     broke = True
+            if broke:
+                elog.emit("loop_detected", host=sub["host"], phase="hunt",
+                          detail={"reason": "consecutive_no_progress",
+                                  "consecutive": no_progress,
+                                  "phase": "hunt", "host": sub["host"]})
             _waves_this_host += 1
             if strategist is not None and _waves_this_host <= HUNT_WAVE_CAP:
                 _wave_outcomes = wave_outcomes   # built in the merge loop above,
