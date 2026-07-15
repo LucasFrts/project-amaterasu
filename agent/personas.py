@@ -68,11 +68,12 @@ def skill_dir_for(vuln_class: str | None) -> str | None:
 
 
 @lru_cache(maxsize=None)
-def load_skill(name: str) -> str:
+def load_skill(name: str, *, budget: int | None = None) -> str:
     p = Path(SKILLS_DIR) / name / "SKILL.md"
     if not p.exists():
         return ""
-    return _strip_frontmatter(p.read_text(encoding="utf-8"))[:SKILL_BUDGET_CHARS]
+    cut = SKILL_BUDGET_CHARS if budget is None else budget
+    return _strip_frontmatter(p.read_text(encoding="utf-8"))[:cut]
 
 
 def _first_mappable(vuln_class) -> str | None:
@@ -84,7 +85,8 @@ def _first_mappable(vuln_class) -> str | None:
     return classes[0] if classes else None
 
 
-def build_context(role: str, vuln_class=None) -> str:
+def build_context(role: str, vuln_class=None, *, dedicated: bool = False,
+                  skill_budget: int | None = None) -> str:
     """Persona + matching-skill block for a role, ready to prepend to a prompt."""
     parts: list[str] = []
     persona = load_role(role)
@@ -105,7 +107,7 @@ def build_context(role: str, vuln_class=None) -> str:
         inline.append(_ROLE_SKILL[role])
 
     for name in inline:
-        txt = load_skill(name)
+        txt = load_skill(name, budget=skill_budget)
         if txt:
             parts.append(f"# SKILL: {name}\n{txt}")
     if name_only:
