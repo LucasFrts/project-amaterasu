@@ -106,6 +106,29 @@ class Worklist:
         self._served.add(chosen.vuln_class)
         return chosen
 
+    def pop_wave(self, width: int) -> list["Lead"]:
+        """Pop up to `width` leads of DISTINCT vuln_class for one parallel wave, using
+        the same diversity/quota discipline as pop(). Same-class leads encountered
+        while filling a wave are deferred (re-queued) so a later pop still serves them.
+        Returns fewer than `width` when the worklist can't supply that many distinct
+        classes. Never returns two leads of the same class in one wave."""
+        wave: list[Lead] = []
+        seen_classes: set[str] = set()
+        deferred: list[Lead] = []
+        while len(wave) < max(1, width):
+            lead = self.pop()
+            if lead is None:
+                break
+            vc = lead.vuln_class or ""
+            if vc in seen_classes:
+                deferred.append(lead)      # same class this wave — serve it later
+                continue
+            seen_classes.add(vc)
+            wave.append(lead)
+        for lead in deferred:
+            heapq.heappush(self._heap, lead)   # key already in _queued; direct re-push
+        return wave
+
     def __len__(self) -> int:
         return len(self._heap)
 
