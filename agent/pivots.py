@@ -47,10 +47,19 @@ class Worklist:
         self._in_scope = in_scope
         self._queued: set[str] = set()
         self._heap: list[Lead] = []
-        self._served: set[str] = set()      # vuln_class values already given a lead
+        self._served: dict[str, int] = {}   # vuln_class -> leads already given
         self._diversity = diversity
         for lead in seeds:
             self.push(lead)
+
+    def _allowance(self, vc: str) -> int:
+        """Coverage slots for a class in the coverage phase: HIGH_VALUE_CLASSES
+        (PB2a) get COVERAGE_SLOTS_HIGH_VALUE, everything else gets 1."""
+        return (config.COVERAGE_SLOTS_HIGH_VALUE
+                if vc in config.HIGH_VALUE_CLASSES else 1)
+
+    def _covered(self, vc: str) -> bool:
+        return self._served.get(vc, 0) >= self._allowance(vc)
 
     def key(self, lead: Lead) -> str:
         return f"{lead.url}|{lead.param}|{lead.vuln_class}"
@@ -86,14 +95,15 @@ class Worklist:
             chosen = min(exempt, key=lambda l: l.priority)
             self._heap = [l for l in self._heap if l is not chosen]   # identity-safe
             heapq.heapify(self._heap)
-            self._served.add(chosen.vuln_class)
+            self._served[chosen.vuln_class] = self._served.get(chosen.vuln_class, 0) + 1
             return chosen
-        # COVERAGE PHASE: while any class is unserved, pop the BEST lead of an
-        # unserved class (best-class-first). Else fall through to best-first depth.
-        unserved = [l for l in self._heap if l.vuln_class not in self._served]
+        # COVERAGE PHASE: while any class is under its allowance (PB2a: HIGH_VALUE_
+        # CLASSES get COVERAGE_SLOTS_HIGH_VALUE slots, others 1), pop the BEST
+        # remaining lead of an uncovered class. Else fall through to best-first depth.
+        unserved = [l for l in self._heap if not self._covered(l.vuln_class)]
         if not unserved:
             lead = heapq.heappop(self._heap)
-            self._served.add(lead.vuln_class)
+            self._served[lead.vuln_class] = self._served.get(lead.vuln_class, 0) + 1
             return lead
         # always-on baseline is the LOWEST coverage tier: serve every real
         # (non-baseline) unserved class before any baseline class, so a real
@@ -103,7 +113,7 @@ class Worklist:
         chosen = min(real_unserved or unserved, key=lambda l: l.priority)
         self._heap = [l for l in self._heap if l is not chosen]   # identity-safe
         heapq.heapify(self._heap)
-        self._served.add(chosen.vuln_class)
+        self._served[chosen.vuln_class] = self._served.get(chosen.vuln_class, 0) + 1
         return chosen
 
     def pop_wave(self, width: int) -> list["Lead"]:

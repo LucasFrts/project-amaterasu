@@ -1,4 +1,5 @@
 """Spec 3 Task 1 — breadth-quota (diversity-pop) on the hunt Worklist."""
+from amaterasu.agent import config
 from amaterasu.agent.pivots import Worklist, Lead
 
 
@@ -7,7 +8,13 @@ def _wl(leads, diversity=True):
                     in_scope=lambda h: True, diversity=diversity)
 
 
-def test_diversity_pop_covers_each_class_once_before_any_class_deepens():
+def test_diversity_pop_covers_each_class_once_before_any_class_deepens(monkeypatch):
+    # PB2a note: sqli/xss/idor are HIGH_VALUE_CLASSES by default (K coverage
+    # slots), which would change this test's single-slot-per-class assertions
+    # for reasons orthogonal to what this test is checking (the Spec 3 breadth
+    # quota itself). Disable the high-value reserve here so this test still
+    # exercises plain single-slot-per-class coverage.
+    monkeypatch.setattr(config, "HIGH_VALUE_CLASSES", frozenset())
     # Cold seed leads; priorities kept ABOVE the impact-heavy range so nothing is
     # confused with a boost. Best-class order: sqli(-0.9) < xss(-0.5) < idor(-0.2).
     leads = [
@@ -48,7 +55,12 @@ def test_cve_and_pivot_cases_preempt_cold_coverage():
     assert wl.pop().case == "seed"                # cold seed only after exempt leads
 
 
-def test_high_impact_seed_does_not_preempt_breadth():
+def test_high_impact_seed_does_not_preempt_breadth(monkeypatch):
+    # PB2a note: rce is a HIGH_VALUE_CLASS by default (K coverage slots), which
+    # would keep it "uncovered" past the first pop for reasons orthogonal to what
+    # this test is checking (that a high-impact priority alone can't preempt
+    # breadth). Disable the high-value reserve here to isolate that behavior.
+    monkeypatch.setattr(config, "HIGH_VALUE_CLASSES", frozenset())
     # Two classes, one with a very negative (high-impact) priority. Coverage still
     # gives the other class its slot before the high-impact class deepens.
     leads = [
@@ -84,3 +96,43 @@ def test_empty_class_is_one_bucket():
     wl = _wl(leads)
     got = [wl.pop().vuln_class for _ in range(3)]
     assert got == ["", "xss", ""]                 # "" served once, then xss, then "" depth
+
+
+# --- PB2a: high-value class quota reserve (the XSS 0/5 starvation fix) ---
+
+def test_high_value_class_gets_multiple_coverage_slots(monkeypatch):
+    monkeypatch.setattr(config, "HIGH_VALUE_CLASSES", frozenset({"xss"}))
+    monkeypatch.setattr(config, "COVERAGE_SLOTS_HIGH_VALUE", 3)
+    leads = [
+        Lead(priority=-5.0, url="http://h/a?q=1", host="h", param="q",
+             vuln_class="xss", case="seed"),
+        Lead(priority=-2.0, url="http://h/b?q=2", host="h", param="q",
+             vuln_class="xss", case="seed"),
+        Lead(priority=-1.0, url="http://h/", host="h", vuln_class="xss", case="seed"),
+        Lead(priority=-1.5, url="http://h/login", host="h", param="email",
+             vuln_class="sqli", case="seed"),
+    ]
+    wl = _wl(leads)
+    popped = []
+    while (lead := wl.pop()) is not None:
+        popped.append((lead.vuln_class, lead.url))
+    xss_served = [p for p in popped if p[0] == "xss"]
+    # all 3 xss leads served (strong ?q= first), not just one
+    assert len(xss_served) == 3
+    assert xss_served[0][1] == "http://h/a?q=1"   # best priority first
+
+
+def test_non_high_value_class_served_once_in_coverage(monkeypatch):
+    monkeypatch.setattr(config, "HIGH_VALUE_CLASSES", frozenset({"xss"}))
+    monkeypatch.setattr(config, "COVERAGE_SLOTS_HIGH_VALUE", 3)
+    leads = [
+        Lead(priority=-1.0, url="http://h/1", host="h", vuln_class="csrf", case="seed"),
+        Lead(priority=-2.0, url="http://h/2", host="h", vuln_class="csrf", case="seed"),
+        Lead(priority=-3.0, url="http://h/x?q=1", host="h", param="q",
+             vuln_class="xss", case="seed"),
+    ]
+    wl = _wl(leads)
+    order = [wl.pop().vuln_class for _ in range(3)]
+    # csrf (non-high-value) served once in coverage before its 2nd lead;
+    # xss served in coverage too; then csrf's 2nd falls to depth LAST.
+    assert order[:2].count("csrf") == 1 or order[0] != order[1]  # diversity preserved

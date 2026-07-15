@@ -80,6 +80,14 @@ QUOTA_EXEMPT_CASES = {"cve", "pivot"}
 # lead is never starved by a generic baseline probe (impact-first).
 BASELINE_COVERAGE_CASES = {"always_on"}
 
+# Classes whose good leads are worth more than one coverage slot: they commonly
+# have several injectable endpoints (a param XSS, a body SQLi) and a single
+# best-class-first slot lands on a weak root lead, starving the strong ?param=
+# leads. Give them K coverage slots before depth. Named by security value, not
+# by any target's challenge list.
+HIGH_VALUE_CLASSES = frozenset({"xss", "sqli", "idor", "ssrf", "rce", "auth-bypass"})
+COVERAGE_SLOTS_HIGH_VALUE = 3
+
 TRIAGE_MAX_TURNS = 3            # fast triage agent — low turn budget (cut from
                                   # 8: triage was spending its full budget doing
                                   # hunt-style path enumeration instead of a
