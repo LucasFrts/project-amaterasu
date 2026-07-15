@@ -356,6 +356,19 @@ def _next_no_progress(prev: int, *, raw: bool, cand_gain: bool, pivots: int, pro
     return prev + 1
 
 
+def _verdict_reasoning(verdict: dict, hres: dict, *, why_stopped: str) -> dict:
+    """Structured reasoning for a hunt_verdict event, pulled from the hunter reply
+    (NO new LLM call). Fields default safely when the reply omitted them."""
+    v = verdict or {}
+    return {
+        "payloads_tried": list(v.get("payloads_tried") or []),
+        "surface_reached": bool(v.get("surface_reached", False)),
+        "why_no_candidate": str(v.get("kill_reason") or v.get("reason") or ""),
+        "why_stopped": why_stopped,
+        "turns_used": (hres or {}).get("turns_used"),
+    }
+
+
 def _host_seed_url(host: str) -> str:
     """Root URL for a host-level hunt lead/seed. Honors the --target-base override
     (AMATERASU_TARGET_BASE — loopback/HTTP/nonstandard-port) so the hunter probes
@@ -1020,7 +1033,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                   "reason": str(verdict.get("kill_reason") or "agent_killed"),
                                   "cut_reason": "killed_by_agent", "turns_used": hres.get("turns_used"),
                                   "lead_key": lk,
-                                  "vuln_class": normalize_vuln_class(item.get("vuln_class") or "")})
+                                  "vuln_class": normalize_vuln_class(item.get("vuln_class") or ""),
+                                  **_verdict_reasoning(verdict, hres, why_stopped="killed_by_agent")})
                 _persist_inflight(sd, lead_key=None, carry=None, lap=None)
                 mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
                 _reflect("impact_killed" if _is_impact(item.get("vuln_class")) else "probe_interval", lk)
@@ -1148,7 +1162,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
                       detail={"outcome": outcome, "reason": cut,
                               "cut_reason": cut, "turns_used": hres.get("turns_used"),
-                              "lead_key": lk, "vuln_class": normalize_vuln_class(item.get("vuln_class") or "")})
+                              "lead_key": lk, "vuln_class": normalize_vuln_class(item.get("vuln_class") or ""),
+                              **_verdict_reasoning(verdict or {}, hres or {}, why_stopped=cut)})
             _persist_inflight(sd, lead_key=None, carry=None, lap=None)  # lead closed
             mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
             _reflect("impact_promoted" if len(sd.state.get("candidates", [])) > cands_before
