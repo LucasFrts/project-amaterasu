@@ -524,6 +524,12 @@ def _merge_feeder_suspected(suspected, *, host, fingerprint, endpoints,
     return triage_mod.merge_suspected(suspected, extra) if extra else suspected
 
 
+def _dedup_seen(raw_items) -> set[tuple[str, str, str]]:
+    """The (url, param, vuln_class) key set the worklist uses to dedup leads."""
+    return {(r.get("url", ""), r.get("param", ""), r.get("vuln_class", ""))
+            for r in raw_items}
+
+
 def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = None,
         base: Path = TARGETS_DIR, provider, runner_fn, query_fn,
         seed_surface: list[dict] | None = None, model: str | None = None,
@@ -882,8 +888,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # UNION (design §6): don't discard triage's suspected classes just because
             # the host has mined surface. Append the top suspected host-leads, deduped
             # by the Worklist key — ranking + budget decide order, not an `elif`.
-            _seen = {(r.get("url", ""), r.get("param", ""), r.get("vuln_class", ""))
-                     for r in raw_items}
+            _seen = _dedup_seen(raw_items)
             for s in suspected:
                 lead = {"url": _host_seed_url(sub["host"]), "host": sub["host"],
                         "param": "", "vuln_class": s["vuln_class"], "seed": s,
@@ -901,30 +906,27 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                          "case": "suspected"}
                         for s in suspected]
             if always_on:
-                _seen = {(r.get("url", ""), r.get("param", ""), r.get("vuln_class", ""))
-                         for r in raw_items}
+                _seen = _dedup_seen(raw_items)
                 raw_items = _append_always_on(
                     raw_items, _seen, host=sub["host"], seed_url=_host_seed_url(sub["host"]))
         elif cve_seeds:
             raw_items = cve_seeds
             if always_on:
-                _seen = {(r.get("url", ""), r.get("param", ""), r.get("vuln_class", ""))
-                         for r in raw_items}
+                _seen = _dedup_seen(raw_items)
                 raw_items = _append_always_on(
                     raw_items, _seen, host=sub["host"], seed_url=_host_seed_url(sub["host"]))
         else:
             raw_items = [{"url": _host_seed_url(sub["host"]), "host": sub["host"],
                          "param": "", "vuln_class": "", "seed": None, "case": "root"}]
             if always_on:
-                _seen = {(r.get("url", ""), r.get("param", ""), r.get("vuln_class", ""))
-                         for r in raw_items}
+                _seen = _dedup_seen(raw_items)
                 raw_items = _append_always_on(
                     raw_items, _seen, host=sub["host"], seed_url=_host_seed_url(sub["host"]))
 
         # Budget already spent by higher-ranked hosts — this host's ranked leads go
         # unhunted. Record them so session_end is honest instead of a bare "done".
         if hunts >= max_hunts:
-            unhunted += sum(1 for r in raw_items if r.get("case") != "root")
+            unhunted += sum(1 for r in raw_items if r.get("case") not in ("root", "always_on"))
             continue
 
         seed_leads = []
