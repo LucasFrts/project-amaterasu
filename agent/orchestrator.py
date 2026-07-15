@@ -37,6 +37,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      CRAWL_UNAUTH_MAX_PAGES, IMPACT_CLASSES, MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, PHASES, PROOF_REQUIRED,
+                                     SKILL_BUDGET_CHARS_DEDICATED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
                                      HUNT_LAP_MAX_TURNS, HUNT_WAVE_WIDTH, HUNT_WAVE_CAP,
@@ -44,6 +45,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      model_for, thinking_for, triage_model_for)
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.hunt_runner import run_hunt
+from amaterasu.agent.personas import skill_dir_for
 from amaterasu.agent.memory.run_context import RunContext
 from amaterasu.agent.memory.live import build_run_memory
 from amaterasu.agent.memory.writer import MemoryWriter, NullMemoryWriter
@@ -539,6 +541,8 @@ def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
     main thread does all of that after the wave. This is the unit a wave runs in
     parallel. `on_lap` is injected: the sd-bound callback for width-1 (crash-durable,
     behavior-identical), a worker-local counter for width>1 (no shared-state read)."""
+    _vc = item.get("vuln_class")
+    _dedicated = bool(skill_dir_for(_vc))       # single-class agent w/ a real skill
     return run_hunt(
         lambda carry, _r=resumed: _hunt_body(
             item, carry=(carry if carry is not None else _r),
@@ -546,7 +550,9 @@ def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
             session=session, briefing=briefing),
         in_scope, provider=provider, model=model, max_turns=max_turns,
         lap_turns=HUNT_LAP_MAX_TURNS, compaction=compaction,
-        vuln_class=item.get("vuln_class"), on_lap=on_lap, thinking=thinking)
+        vuln_class=_vc, on_lap=on_lap, thinking=thinking,
+        dedicated=_dedicated,
+        skill_budget=(SKILL_BUDGET_CHARS_DEDICATED if _dedicated else None))
 
 
 def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = None,

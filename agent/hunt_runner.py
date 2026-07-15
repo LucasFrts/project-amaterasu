@@ -29,7 +29,8 @@ def extract_carry_forward(data) -> str | None:
 
 def run_hunt(body_fn, in_scope, *, provider, model, max_turns,
              lap_turns, compaction, vuln_class=None, thinking=None,
-             on_lap=None, lead_lap_cap=None, run_agent=_run_agent) -> dict:
+             on_lap=None, lead_lap_cap=None, run_agent=_run_agent,
+             dedicated=False, skill_budget=None) -> dict:
     """Drive one hunt as either a single session or a compacted lap-chain.
 
     body_fn(carry) -> the hunt prompt body for a lap; `carry` is None on the first
@@ -49,7 +50,7 @@ def run_hunt(body_fn, in_scope, *, provider, model, max_turns,
     if not compaction or max_turns <= lap_turns:
         last = run_agent("hunt", body_fn(None), in_scope, provider=provider,
                          model=model, max_turns=max_turns, vuln_class=vuln_class,
-                         thinking=thinking)
+                         thinking=thinking, dedicated=dedicated, skill_budget=skill_budget)
         last.setdefault("turns_used", None)
         return last
 
@@ -62,7 +63,7 @@ def run_hunt(body_fn, in_scope, *, provider, model, max_turns,
     while lap < min(base_laps if on_lap is None else cap, cap):
         last = run_agent("hunt", body_fn(carry), in_scope, provider=provider,
                          model=model, max_turns=lap_turns, vuln_class=vuln_class,
-                         thinking=thinking)
+                         thinking=thinking, dedicated=dedicated, skill_budget=skill_budget)
         data = last["data"]
         if is_consult(data):
             last.setdefault("turns_used", None)
