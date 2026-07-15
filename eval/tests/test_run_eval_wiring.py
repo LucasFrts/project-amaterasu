@@ -154,22 +154,34 @@ def test_run_benchmark_fails_on_unclean_reset(tmp_path):
 
 def test_default_pipeline_runs_scoring_phases_and_seeds_auth(tmp_path, monkeypatch):
     captured = {}
+    order = []  # Track ordering of reset, seed, subprocess
+
     def fake_subprocess_run(argv, **kw):
+        order.append("subprocess")
         captured["argv"] = argv
         class _R:  # stand-in CompletedProcess; check=True kwarg is ignored here
             returncode = 0
         return _R()
+
     seeded = {"n": 0}
     def fake_seed(workdir, base="http://localhost:3000"):
+        order.append("seed")
         seeded["n"] += 1
         seeded["workdir"] = workdir
         return ["eval-user-a", "eval-user-b"]
 
+    def fake_reset(wd):
+        order.append("reset")
+
     monkeypatch.setattr(run_eval.subprocess, "run", fake_subprocess_run)
-    monkeypatch.setattr(run_eval, "_reset_agent_workdir", lambda wd: None)
+    monkeypatch.setattr(run_eval, "_reset_agent_workdir", fake_reset)
     monkeypatch.setattr(run_eval, "_seed_auth_contexts", fake_seed)
 
     run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path / "wd")()
+
+    # Verify load-bearing constraint: reset BEFORE seed BEFORE subprocess
+    assert order == ["reset", "seed", "subprocess"], \
+        f"expected reset→seed→subprocess ordering, got {order}"
 
     argv = captured["argv"]
     phases = argv[argv.index("--phases") + 1].split(",")

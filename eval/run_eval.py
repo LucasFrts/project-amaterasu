@@ -91,7 +91,11 @@ _EVAL_USERS = [
 def _seed_auth_contexts(workdir: Path, base: str = "http://localhost:3000") -> list[str]:
     """Register the eval users over live HTTP and persist their AuthContexts under
     workdir/localhost/sessions so the orchestrator's auth_hunt has live cross-account
-    sessions. Black-box: only publicly-registerable credentials, never the source."""
+    sessions. Black-box: only publicly-registerable credentials, never the source.
+    If live auth provisioning fails, this raises and aborts the whole run (rather than
+    degrading to an unauth-only measurement), consistent with the harness's other
+    fail-loud reset guards — a run that cannot establish its auth contexts must not
+    emit a partial-coverage scorecard that reads as complete."""
     from amaterasu.eval.juiceshop_auth import seed_contexts
     return seed_contexts(Path(workdir) / "localhost", base, _EVAL_USERS)
 
