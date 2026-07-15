@@ -45,6 +45,15 @@ _DISCLOSURE_PATHS = (".git", ".env", ".svn", ".ds_store", "package.json", "compo
 # hunt-deserialization endpoint signals (Java remoting/JMX consoles):
 _DESERIAL_PATHS = ("/remoting/", "/invoker/", "/jmx-console/", "/wls-wsat/")
 
+# Every vuln_class _raw_classes can emit (excluding the "generic" floor). The
+# reachability test reads this; keep it in sync when adding an endpoint rule.
+EMITTED_CLASSES = frozenset({
+    "lfi", "ssti", "ssrf", "open-redirect", "idor", "xss", "sqli", "rce",
+    "command-injection", "file-upload", "nosqli", "csrf", "business-logic",
+    "auth-bypass", "xxe", "deserialization", "prompt-injection",
+    "info-disclosure", "supply-chain",
+})
+
 _SENSITIVE = re.compile(
     r"age-verif|email|phone|kyc|document|payout|billing|card|balance|wallet|"
     r"payment|address|password|2fa|token|session|verif|private|messag|"

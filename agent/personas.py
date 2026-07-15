@@ -40,6 +40,55 @@ _ROLE_SKILL = {"validate": "finding-validation", "report": "report-writing",
 # via rag_search after it recons and picks a class.
 _HUNT_DEFAULTS = ["methodology-mindset", "attack-surface-ranking"]
 
+# Skills that are rag-only references, NOT auto-injected by a class/role. These are
+# methodology/catalog docs (pulled via rag_search on demand) and vuln skills with no
+# cheap deterministic emit rule yet (wired in a later slice). A skill here is exempt
+# from the reachability guarantee; everything else must be emittable by a rule.
+_REFERENCE_ONLY = frozenset({
+    "methodology-mindset", "google-dorks-catalog", "sector-intel-reference",
+    "platform-knowledge", "evidence-hygiene", "scope-management",
+    "attack-patterns-reference", "target-intel", "osint", "recon-playbook",
+    "pentest-playbook", "web-recon-pipeline", "vuln-test-checklists",
+    "report-writing", "finding-validation", "hunt-memory", "hunt-orchestration",
+    "attack-surface-ranking", "external-tool-arsenal", "payloads-waf-bypass",
+    # recon-signal / weak-signal orphans deferred to a wiring slice:
+    "subdomain-takeover", "parameter-pollution",
+    # methodology/technique docs with no endpoint or fingerprint signal of their own
+    # (pulled via rag_search on demand, not class-driven):
+    "browser-automation", "cross-wave-delta-analysis", "framework-specific-hunting",
+    # vuln domains outside the web endpoint matrix (mobile app / on-chain surface,
+    # not reachable from an HTTP endpoint or tech fingerprint rule):
+    "mobile-pentest", "web3-audit",
+    # deferred vuln classes with no wired signal yet (candidates for a future
+    # wiring slice, same status as subdomain-takeover/parameter-pollution above):
+    "cloud-attack", "credential-attack", "enterprise-appliance-attack",
+    # always-injected tool for the auth_hunt role (hardcoded in build_context,
+    # not class-driven) — reachable in practice, exempted from the class model:
+    "idor-replay",
+})
+
+
+def _all_skill_dirs() -> set[str]:
+    return {d.name for d in Path(SKILLS_DIR).iterdir()
+            if (d / "SKILL.md").exists()}
+
+
+def auto_inject_skills() -> set[str]:
+    """Skill dirs that a class/role is expected to auto-inject (not rag-only)."""
+    return _all_skill_dirs() - _REFERENCE_ONLY
+
+
+def emittable_classes() -> set[str]:
+    """Every vuln_class token any deterministic rule can produce."""
+    from amaterasu.agent.vuln_catalog import CATALOG
+    from amaterasu.agent.endpoint_matrix import EMITTED_CLASSES
+    classes: set[str] = set(CATALOG.keys())
+    classes |= set(EMITTED_CLASSES)
+    classes |= set(_SKILL_ALIASES.keys())
+    for _needle, cls_list, _conf in TRIAGE_TECH_RULES:
+        classes |= set(cls_list)
+    return classes
+
 
 def _strip_frontmatter(text: str) -> str:
     if text.startswith("---"):
