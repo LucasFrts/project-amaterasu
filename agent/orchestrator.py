@@ -39,7 +39,8 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      NO_PROGRESS_CAP, PHASES, PROOF_REQUIRED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
-                                     HUNT_LAP_MAX_TURNS, HUNT_WAVE_WIDTH, hunt_max_turns,
+                                     HUNT_LAP_MAX_TURNS, HUNT_WAVE_WIDTH, HUNT_WAVE_CAP,
+                                     director_budget, hunt_max_turns,
                                      model_for, thinking_for, triage_model_for)
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.hunt_runner import run_hunt
@@ -854,7 +855,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     hunts = 0
     unhunted = 0   # ranked leads left unhunted when the global budget ran out (W4)
     from amaterasu.agent.strategist_effects import (PendingLeads,
-                                                    apply_theory_effects, reorder_hosts)
+                                                    apply_theory_effects, apply_wave_plan,
+                                                    reorder_hosts)
     pending = PendingLeads()
     analyst_cache: dict[tuple, list] = {}
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
@@ -873,6 +875,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         return _host_signal_score(apex.subdomain(h).state.get("fingerprint") or {})
     remaining = sorted(apex.state["subdomains"], key=lambda s: _host_score(s["host"]),
                        reverse=True)
+    _director_budget = director_budget(len(apex.state["subdomains"]))
     _hi = 0
     while _hi < len(remaining):
         sub = remaining[_hi]
@@ -880,6 +883,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         if sub.get("variant_of"):
             continue   # language variant — the canonical app is hunted instead
         sd = apex.subdomain(sub["host"])
+        _waves_this_host = 0
         if crawl_anon and not sub.get("variant_of"):
             sd.add_surface(_anon_nav_seed(
                 sub["host"], apex_dir=apex.dir, in_scope=in_scope,
@@ -1236,6 +1240,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                       "consecutive": no_progress,
                                       "phase": "hunt", "host": sub["host"]})
                     broke = True
+            _waves_this_host += 1
+            if strategist is not None and _waves_this_host <= HUNT_WAVE_CAP:
+                _wave_outcomes = [{"vuln_class": p["item"].get("vuln_class", ""),
+                                   "outcome": ""} for p, _h in results]
+                _plan = strategist.direct_wave(
+                    sub["host"], sd.state, _wave_outcomes, budget=_director_budget)
+                apply_wave_plan(_plan, worklist=worklist, pending=pending,
+                                current_host=sub["host"])
             if broke:
                 break
         sd.save()

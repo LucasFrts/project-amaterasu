@@ -73,6 +73,57 @@ def apply_theory_effects(theory, *, worklist, pending, current_host,
     return out
 
 
+def _host_of(url: str) -> str:
+    try:
+        return urlparse(url).netloc.split("@")[-1].split(":")[0]
+    except Exception:
+        return ""
+
+
+def apply_wave_plan(plan, *, worklist, pending, current_host,
+                    make_lead_fn=make_lead) -> dict:
+    """Translate a director WavePlan into deterministic, scope-gated worklist effects.
+    Reuses Worklist.reprioritize (boost/drop) and the scope-gated push/pending seam —
+    identical safety to apply_theory_effects. Never raises (effects are never load-
+    bearing); an out-of-scope spawn is silently refused by the push gate."""
+    out = {"reprioritized": 0, "dropped": 0, "spawned_here": 0, "spawned_pending": 0}
+    if not plan:
+        return out
+    try:
+        boost = ""
+        rep = [c for c in (plan.get("reprioritize") or []) if c]
+        if rep:
+            boost = rep[0]
+        deepen = [c for c in (plan.get("deepen") or []) if c]
+        if not boost and deepen:
+            boost = deepen[0]
+        out["dropped"] = worklist.reprioritize(
+            boost_class=boost, drop_classes=plan.get("drop") or set())
+        out["reprioritized"] = 1 if (boost or plan.get("drop")) else 0
+        spawns = list(plan.get("spawn") or [])
+        dl = plan.get("direct_lead")
+        if isinstance(dl, dict) and dl.get("url"):
+            spawns.append(dl)
+        for nl in spawns:
+            if not isinstance(nl, dict) or not nl.get("url"):
+                continue
+            host = nl.get("host") or _host_of(nl["url"])
+            lead = make_lead_fn(url=nl["url"], host=host, param=nl.get("param", ""),
+                                vuln_class=nl.get("vuln_class", ""), case="pivot",
+                                signal=True)
+            if not worklist._in_scope(lead.host):
+                continue                         # scope gate — out-of-scope refused
+            if lead.host == current_host:
+                if worklist.push(lead):
+                    out["spawned_here"] += 1
+            else:
+                pending.add(lead.host, [lead])
+                out["spawned_pending"] += 1
+    except Exception as exc:
+        print(f"director effects: apply failed ({exc}) — skipped")
+    return out
+
+
 def reorder_hosts(remaining, theory, *, score_fn, subdomain_state_fn):
     """Re-sort the not-yet-hunted host tail so hosts whose `suspected` contains the
     theory's focus_class rise (then by raw score_fn). Stable, deterministic; a no-op

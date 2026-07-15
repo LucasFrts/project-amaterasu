@@ -19,6 +19,8 @@ class _FakeStrategist:
         return "BRIEFING (from the Strategist): focus ssrf\n"
     def distill(self, *, confirmed_count, apex_host):
         return 0
+    def direct_wave(self, host, sd_state, wave_results, *, budget):
+        return None
 
 
 def _res(out=""):

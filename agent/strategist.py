@@ -178,6 +178,21 @@ def reflect_body(host: str, digest: str, recall_hits: list[dict]) -> str:
     )
 
 
+def direct_wave_body(host: str, digest: str, wave_outcomes: list[dict]) -> str:
+    import json as _json
+    return (
+        f"You are the offensive director for {host}. A parallel wave of per-class hunt "
+        f"agents just finished. Review the outcomes and the target state, then return a "
+        f"plan for the NEXT wave. Do NOT send traffic; you only steer.\n\n"
+        f"WAVE OUTCOMES: {_json.dumps(wave_outcomes)[:1500]}\n\n"
+        f"TARGET STATE DIGEST:\n{digest}\n\n"
+        f"Reply with a single ```json``` object: {{\"reprioritize\": [vuln_class...], "
+        f"\"drop\": [vuln_class...], \"spawn\": [{{\"url\":..,\"host\":\"{host}\","
+        f"\"param\":..,\"vuln_class\":..}}...], \"direct_lead\": {{same shape}}|null, "
+        f"\"deepen\": [vuln_class...]}}. Ground every choice in the state/outcomes; "
+        f"empty arrays if no change is warranted.")
+
+
 def distill_body(apex_host: str, memory_hits: list[dict]) -> str:
     lines = "\n".join(f"- {str(h.get('claim',''))[:120]}" for h in memory_hits) \
         or "(no reflections recorded)"
@@ -213,6 +228,7 @@ class Strategist:
         self._thinking = thinking
         self.current_theory = None
         self._reflections = 0
+        self._director_calls = 0
 
     def current_briefing(self) -> str:
         return self.current_theory.briefing() if self.current_theory else ""
@@ -274,6 +290,43 @@ class Strategist:
             return theory
         except Exception as exc:   # spec §6 — the reasoning layer is never load-bearing
             print(f"strategist: reflect failed ({exc}) — hunt continues without a new theory")
+            return None
+
+    def direct_wave(self, host, sd_state, wave_results, *, budget):
+        """Review a completed wave (its results + current theory + memory) and return a
+        WavePlan for the next wave, or None. Bounded by `budget` director calls/run;
+        beyond budget -> None (degrade to pure worklist order). Never raises."""
+        if budget is not None and self._director_calls >= budget:
+            return None
+        try:
+            digest = state_digest(sd_state)
+            outcomes = [{"vuln_class": (r or {}).get("vuln_class", ""),
+                         "outcome": (r or {}).get("outcome", "")}
+                        for r in (wave_results or [])]
+            res = self._run_agent(
+                "strategist", direct_wave_body(host, digest, outcomes), self.in_scope,
+                provider=self.provider, model=self.model,
+                thinking=self._thinking, tools_on=False)
+            data = res.get("data") if isinstance(res, dict) else None
+            if not isinstance(data, dict):
+                return None
+            self._director_calls += 1
+            plan = {"reprioritize": data.get("reprioritize") or [],
+                    "drop": data.get("drop") or [],
+                    "spawn": data.get("spawn") or [],
+                    "direct_lead": data.get("direct_lead"),
+                    "deepen": data.get("deepen") or []}
+            if self.elog is not None:
+                try:
+                    self.elog.emit("director", host=host, phase="hunt",
+                                   detail={"reprioritize": plan["reprioritize"],
+                                           "drop": plan["drop"],
+                                           "spawn": len(plan["spawn"]),
+                                           "call": self._director_calls})
+                except Exception:
+                    pass
+            return plan
+        except Exception:
             return None
 
     def distill(self, *, confirmed_count: int, apex_host: str) -> int:

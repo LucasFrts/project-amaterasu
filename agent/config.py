@@ -161,6 +161,13 @@ HUNT_ENDPOINT_MAX_TURNS = 20      # a mined/crawled endpoint (js-catalog): a FOC
 # session path.
 HUNT_COMPACTION = True
 HUNT_WAVE_WIDTH = 4    # dedicated per-class sub-agents run concurrently per wave
+HUNT_WAVE_CAP = 12     # max waves per host before the director stops steering that host
+
+
+def director_budget(n_hosts: int) -> int:
+    """Bounded director steering calls per run — proportional to host count."""
+    return max(1, math.ceil(max(0, n_hosts) / 3))
+
 HUNT_LAP_MAX_TURNS = 10           # turns per lap when compaction is on
 HUNT_LEAD_LAP_CAP = 10            # hard ceiling on laps a single promising lead may
                                   # earn via 'continue' (Spec 3: 6->10). Laps only
