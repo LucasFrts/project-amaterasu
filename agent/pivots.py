@@ -8,9 +8,19 @@ import heapq
 import re as _re
 from dataclasses import dataclass, field
 from typing import Callable
-from urllib.parse import urlparse as _urlparse, parse_qs as _parse_qs
+from urllib.parse import urlparse as _urlparse, parse_qs as _parse_qs, urlsplit as _urlsplit
 
 from amaterasu.agent import config
+
+
+def _looks_like_url(url: str) -> bool:
+    """A real endpoint has no whitespace and parses to http(s)://<netloc>. Tool
+    help-text / usage lines ("ffuf -u URL", "-oJ out.json", "Usage: ...") that a
+    producer mistook for an endpoint fail this and never reach the heap."""
+    if not url or url[:1] == "-" or any(c.isspace() for c in url):
+        return False
+    p = _urlsplit(url)
+    return p.scheme in ("http", "https") and bool(p.netloc)
 
 
 @dataclass(order=True)
@@ -66,6 +76,8 @@ class Worklist:
 
     def push(self, lead: Lead) -> bool:
         if lead is None or not lead.url or not lead.host:
+            return False
+        if not _looks_like_url(lead.url):
             return False
         if lead.depth > config.PIVOT_DEPTH_CAP:
             return False

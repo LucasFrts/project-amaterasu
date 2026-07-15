@@ -1,5 +1,24 @@
 """Spec 4 Task 2 — pop_wave: distinct-class leads per wave, diversity preserved."""
 from amaterasu.agent import pivots as pv
+from amaterasu.agent.pivots import Worklist, Lead
+
+
+def _wl_push():
+    return Worklist([], is_tested=lambda k: False, in_scope=lambda h: True)
+
+
+def test_push_rejects_garbage_recon_leads():
+    wl = _wl_push()
+    # tool help-text parsed as an "endpoint": has spaces / a flag / no scheme
+    assert wl.push(Lead(url="ffuf -u URL -w list", host="h", param="",
+                        vuln_class="xss", priority=1.0, depth=0, case="seed")) is False
+    assert wl.push(Lead(url="-oJ output.json", host="h", param="",
+                        vuln_class="xss", priority=1.0, depth=0, case="seed")) is False
+    assert wl.push(Lead(url="Usage: sqlmap [options]", host="h", param="",
+                        vuln_class="sqli", priority=1.0, depth=0, case="seed")) is False
+    # a real URL still enqueues
+    assert wl.push(Lead(url="http://h/a?q=1", host="h", param="q",
+                        vuln_class="xss", priority=1.0, depth=0, case="seed")) is True
 
 
 def _wl(classes):
