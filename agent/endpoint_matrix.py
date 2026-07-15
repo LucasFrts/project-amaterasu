@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 from amaterasu.agent.config import MATRIX_CLASSES_PER_ENDPOINT
 from amaterasu.agent.personas import skill_dir_for
+from amaterasu.agent.vuln_catalog import normalize_vuln_class
 
 _STATE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _STATIC_EXT = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
@@ -162,7 +163,7 @@ def _raw_classes(ep: dict) -> list[tuple[str, str, int, int]]:
         out += [("info-disclosure", "", 2, 2), ("supply-chain", "", 2, 1)]
     if any(tok in lpath for tok in _DESERIAL_PATHS):  # Java remoting/JMX (hunt-deserialization)
         out += [("deserialization", "", 1, 3), ("rce", "", 1, 2)]
-    return out
+    return [(normalize_vuln_class(cls), sub, tier, rank) for (cls, sub, tier, rank) in out]
 
 
 def endpoint_vuln_classes(ep: dict) -> list[tuple[str, str, int, int]]:

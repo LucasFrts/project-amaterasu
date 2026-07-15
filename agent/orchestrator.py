@@ -29,7 +29,7 @@ from amaterasu.agent import triage as triage_mod
 from amaterasu.agent import evidence as evidence_mod
 from amaterasu.agent.vector_feeder import propose_classes
 from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, url_to_endpoint
-from amaterasu.agent.vuln_catalog import always_on_leads
+from amaterasu.agent.vuln_catalog import always_on_leads, normalize_vuln_class
 from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.blackboard import Apex
@@ -1019,7 +1019,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                           detail={"outcome": "killed",
                                   "reason": str(verdict.get("kill_reason") or "agent_killed"),
                                   "cut_reason": "killed_by_agent", "turns_used": hres.get("turns_used"),
-                                  "lead_key": lk, "vuln_class": item.get("vuln_class")})
+                                  "lead_key": lk,
+                                  "vuln_class": normalize_vuln_class(item.get("vuln_class") or "")})
                 _persist_inflight(sd, lead_key=None, carry=None, lap=None)
                 mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
                 _reflect("impact_killed" if _is_impact(item.get("vuln_class")) else "probe_interval", lk)
@@ -1031,7 +1032,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 if not isinstance(cand, dict):
                     continue
                 responses.append(str(cand.get("response", "")))
-                vc = str(cand.get("vuln_class", "")).lower()
+                cand["vuln_class"] = normalize_vuln_class(cand.get("vuln_class") or "")
+                vc = cand["vuln_class"]
                 pc = _proof_check if vc in PROOF_REQUIRED else None
                 g = evidence_mod.gate(cand, gate.allows, proof_check=pc)
                 elog.emit("evidence", host=sub["host"], phase="hunt",
@@ -1088,7 +1090,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
                                 # Gate the re-hunt candidate exactly as the main loop
                                 # does — an evidence-less rc must not bypass the gate.
-                                vc = str(rc.get("vuln_class", "")).lower()
+                                rc["vuln_class"] = normalize_vuln_class(rc.get("vuln_class") or "")
+                                vc = rc["vuln_class"]
                                 pc = _proof_check if vc in PROOF_REQUIRED else None
                                 g = evidence_mod.gate(rc, gate.allows, proof_check=pc)
                                 sd.add_probe_memory({
@@ -1875,7 +1878,8 @@ def _record_auth_candidates(sd, host, item, hres, gate, elog):
     for cand in cands:
         if not isinstance(cand, dict):
             continue
-        vc = str(cand.get("vuln_class", "")).lower()
+        cand["vuln_class"] = normalize_vuln_class(cand.get("vuln_class") or "")
+        vc = cand["vuln_class"]
         pc = _proof_check if vc in PROOF_REQUIRED else None
         g = evidence_mod.gate(cand, gate.allows, proof_check=pc)
         elog.emit("evidence", host=host, phase="auth_hunt",
