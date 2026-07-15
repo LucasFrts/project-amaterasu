@@ -365,7 +365,6 @@ def _verdict_reasoning(verdict: dict, hres: dict, *, why_stopped: str) -> dict:
         "surface_reached": bool(v.get("surface_reached", False)),
         "why_no_candidate": str(v.get("kill_reason") or v.get("reason") or ""),
         "why_stopped": why_stopped,
-        "turns_used": (hres or {}).get("turns_used"),
     }
 
 

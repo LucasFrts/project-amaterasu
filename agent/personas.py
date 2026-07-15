@@ -12,9 +12,15 @@ from pathlib import Path
 
 from amaterasu.agent.config import (ROLES_DIR, SKILL_BUDGET_CHARS,
                                      SKILL_BUDGET_CHARS_DEDICATED, SKILLS_DIR)
+from amaterasu.agent.vuln_catalog import normalize_vuln_class
 
 # vuln_class -> skill dir for the non-obvious cases. The "<class>-hunting" and
 # bare "<class>" forms are tried automatically, so only aliases live here.
+# Class-collapsing aliases (e.g. broken-access-control -> auth-bypass) live
+# ONLY in vuln_catalog._CANON_ALIASES — skill_dir_for() normalizes the class
+# first, so they don't need to be duplicated here. This table holds only
+# class -> skill-dir-name mappings where the skill directory itself is named
+# differently from the (already-canonical) class token.
 _SKILL_ALIASES = {
     "rce": "rce-injection", "command-injection": "command-injection",
     "lfi": "lfi-path-traversal", "path-traversal": "lfi-path-traversal",
@@ -23,8 +29,6 @@ _SKILL_ALIASES = {
     "web-cache": "web-cache-poisoning", "cache-poisoning": "web-cache-poisoning",
     "graphql": "graphql-security", "oauth": "oauth-saml-sso",
     "saml": "oauth-saml-sso", "sso": "oauth-saml-sso", "mfa": "mfa-bypass",
-    "broken-access-control": "auth-bypass", "broken-auth": "auth-bypass",
-    "ato": "account-takeover",
     # Spec 2 — classes whose skill dir name differs from the class token:
     "prompt-injection": "ai-llm-hunting",
     "supply-chain": "supply-chain-recon",
@@ -108,6 +112,7 @@ def skill_dir_for(vuln_class: str | None) -> str | None:
     vc = (vuln_class or "").strip().lower()
     if not vc:
         return None
+    vc = normalize_vuln_class(vc)
     if vc in _SKILL_ALIASES:
         return _SKILL_ALIASES[vc]
     for cand in (f"{vc}-hunting", vc):

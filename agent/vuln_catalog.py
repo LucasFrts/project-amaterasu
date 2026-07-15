@@ -79,10 +79,6 @@ def normalize_vuln_class(vc: str) -> str:
     return _CANON_ALIASES.get(t, t)
 
 
-class _CanonicalClassesView(frozenset):
-    pass
-
-
 def __getattr__(name):  # module-level lazy attr for CANONICAL_CLASSES
     if name == "CANONICAL_CLASSES":
         return _canonical_set()

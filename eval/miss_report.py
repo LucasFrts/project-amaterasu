@@ -31,7 +31,7 @@ def categorize_misses(*, events: list[dict], state: dict,
         vc_rejects = [r for r in rejects if _class_of(r.get("detail", {})) == vc]
 
         if vc_findings and not any(f["detail"].get("confirmed") for f in vc_findings):
-            reason = (vc_rejects[0]["detail"].get("reason")
+            reason = (vc_rejects[-1]["detail"].get("reason")
                       if vc_rejects else "candidate raised, not confirmed")
             cat = "candidate-rejected"
         elif vc_verdicts:

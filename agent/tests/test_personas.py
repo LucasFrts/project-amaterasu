@@ -21,6 +21,16 @@ def test_skill_dir_for_maps_classes():
     assert skill_dir_for("totally-made-up-class") is None
 
 
+def test_class_collapsing_aliases_still_resolve_skill():
+    # after consolidating the alias maps (skill_dir_for normalizes via
+    # vuln_catalog._CANON_ALIASES first) these must still resolve the same
+    # skill dirs as before the refactor.
+    assert skill_dir_for("broken-access-control") == skill_dir_for("auth-bypass")
+    assert skill_dir_for("broken-auth") == skill_dir_for("auth-bypass")
+    assert skill_dir_for("ato") == skill_dir_for("account-takeover")
+    assert skill_dir_for("rce-injection") == skill_dir_for("rce")
+
+
 def test_build_context_hunt_with_class_inlines_skill():
     ctx = build_context("hunt", "ssrf")
     assert "AGENT PERSONA (hunt)" in ctx
