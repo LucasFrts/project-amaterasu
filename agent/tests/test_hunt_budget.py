@@ -25,7 +25,7 @@ def test_budget_scales_with_ranked_surface_on_a_single_rich_host():
     # A single host with a rich mined surface must get budget well above the flat
     # 1-host floor of 8 — up to the surface cap (money-first ranking covers the wins).
     assert compute_hunt_budget(None, 1, surface_leads=20) == 20
-    assert compute_hunt_budget(None, 1, surface_leads=55) == 40   # clamped at the cap (Spec 3: 25->40)
+    assert compute_hunt_budget(None, 1, surface_leads=55) == 55   # under the cap (Spec 3: 25->40->64 for reserve)
     # no seeded surface -> unchanged host-count floor (back-compat)
     assert compute_hunt_budget(None, 1, surface_leads=0) == MAX_HUNTS
     assert compute_hunt_budget(None, 1) == MAX_HUNTS
@@ -62,6 +62,16 @@ def test_no_progress_resets_when_hunt_actually_ran():
     assert _next_no_progress(3, raw=True, cand_gain=0, pivots=0, probed=False) == 0
     # genuinely empty hunt (no reply at all — provider spin) -> increment toward abort
     assert _next_no_progress(3, raw=False, cand_gain=0, pivots=0, probed=False) == 4
+
+
+def test_surface_budget_cap_admits_reserve():
+    # PB2b: the cap must be raised 40->64 to admit the high-value coverage reserve.
+    # 40 units were consumed serving ~20 classes once + depth, leaving no room for the
+    # new 3-slot reserve to run. 64 admits it without doubling cost.
+    from amaterasu.agent.config import HUNT_SURFACE_BUDGET_CAP
+    assert HUNT_SURFACE_BUDGET_CAP == 64
+    # a 228-lead surface is clamped to the cap, not the old 40
+    assert compute_hunt_budget(None, live_hosts=1, surface_leads=228) == 64
 
 
 def test_host_signal_score_picks_max_confidence(monkeypatch):

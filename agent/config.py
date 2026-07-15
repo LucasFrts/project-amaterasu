@@ -98,10 +98,11 @@ TRIAGE_BATCH_MAX_TURNS = 2      # single-shot text analysis; +1 turn margin in
                                   # despite the no-probing instruction
 MAX_HUNTS = 8
 HUNT_PER_HOST = 3               # leads allotted per live host when --max-hunts unset
-HUNT_SURFACE_BUDGET_CAP = 40    # a single rich host's surface-driven budget clamps
-                                # here (Spec 3: 25->40). The breadth quota spends the
+HUNT_SURFACE_BUDGET_CAP = 64    # a single rich host's surface-driven budget clamps
+                                # here (Spec 3: 25->40->64). The breadth quota spends the
                                 # budget one-per-class first, so it needs room for the
-                                # wider vocabulary PLUS depth. --max-hunts overrides.
+                                # wider vocabulary PLUS depth PLUS the 3-slot high-value
+                                # coverage reserve. --max-hunts overrides.
 HUNT_BUDGET_CAP = 4000          # global safety ceiling only — compaction (W3) makes
                                 # each hunt cheap, so the real limiter is ranked
                                 # coverage + no-progress, not a tiny flat cap.
