@@ -72,7 +72,8 @@ def test_memory_ingest_fires_once_per_analyst_cache_miss(tmp_path, monkeypatch):
     ])
     run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
         provider=provider, runner_fn=runner_fn, query_fn=lambda t: [_Hit()],
-        seed_surface=seed, phases=["recon", "hunt", "report"], max_hunts=5)
+        seed_surface=seed, phases=["recon", "hunt", "report"], max_hunts=5,
+        always_on=False)
 
     assert len(analyze_calls) == 1        # analyst computed once for the shared ac_key
     assert store.add_calls == 1           # memory ingested once, not once per lead

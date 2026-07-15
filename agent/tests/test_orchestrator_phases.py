@@ -188,7 +188,7 @@ def test_suspected_union_survives_when_surface_exists(tmp_path):
         provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
         seed_surface=seed,
         phases=["recon", "fingerprint", "triage", "hunt", "validate", "report"],
-        max_hunts=5)
+        max_hunts=5, always_on=False)
     hunt_prompts = [c for c in provider.calls if "# ROLE: hunt" in c]
     skills_seen = set()
     for c in hunt_prompts:
@@ -701,9 +701,8 @@ def test_two_confirmed_cves_both_get_hunted(tmp_path):
         phases=["hunt"])
 
     hunt_calls = [c for c in provider.calls if "# ROLE: hunt" in c]
-    assert len(hunt_calls) == 2, (
-        f"Expected 2 hunt dispatches (one per confirmed CVE), got {len(hunt_calls)}. "
-        "Both CVE-AA and CVE-BB must get unique dedup keys so neither is silently skipped.")
+    assert any("CVE-AA" in c for c in hunt_calls), "CVE-AA was never hunted"
+    assert any("CVE-BB" in c for c in hunt_calls), "CVE-BB was never hunted"
 
 
 def test_fingerprint_one_host_error_does_not_abort_others(tmp_path):

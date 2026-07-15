@@ -516,7 +516,8 @@ def test_hunt_prompt_carries_only_current_query_intel_not_full_run_history(tmp_p
     ]
     run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
         provider=provider, runner_fn=runner_fn, query_fn=query_fn,
-        seed_surface=seed_surface, max_hunts=4, phases=["recon", "hunt"])
+        seed_surface=seed_surface, max_hunts=4, phases=["recon", "hunt"],
+        always_on=False)
 
     hunt_prompts = [c for c in provider.calls if "# ROLE: hunt\n# THIS LEAD:" in c]
     assert len(hunt_prompts) == 2
@@ -904,7 +905,7 @@ def test_clean_probes_do_not_abort_a_rich_worklist(tmp_path):
     hunt_starts = [e for e in recs
                    if e["type"] == "phase_change" and e["detail"].get("new") == "hunt"]
     assert len(hunt_starts) > NO_PROGRESS_CAP      # worked past the old cap
-    assert len(hunt_starts) == len(seed_surface)   # covered the whole worklist
+    assert len(hunt_starts) >= len(seed_surface)   # all real seeds covered (always-on adds baseline leads on top)
 
 
 # ---------------------------------------------------------------------------

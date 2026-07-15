@@ -57,6 +57,7 @@ def test_theory_spawn_lands_and_is_hunted(tmp_path):
         APEX, in_scope=IN, base=tmp_path, provider=_Rec([]),
         runner_fn=lambda t, x: _res(), query_fn=lambda t: [], seed_surface=seed,
         phases=["hunt"], max_hunts=5, memory_writer=NullMemoryWriter(),
+        always_on=False,
         strategist=_SpawnStrategist())
     hunt_prompts = [p for p in seen if "# ROLE: hunt\n" in p]
     assert any("/spawned" in p for p in hunt_prompts)   # the theory-spawned lead was hunted
@@ -93,6 +94,7 @@ def test_cross_host_spawn_drains_and_is_hunted(tmp_path):
         APEX, in_scope=IN, base=tmp_path, provider=_Rec([]),
         runner_fn=lambda t, x: _res(), query_fn=lambda t: [], seed_surface=seed,
         phases=["hunt"], max_hunts=5, memory_writer=NullMemoryWriter(),
+        always_on=False,
         strategist=_SpawnStrategist(spawn_host=SECOND, origin_host=FIRST))
 
     hunt_prompts = [p for p in seen if "# ROLE: hunt\n" in p]
