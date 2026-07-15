@@ -16,8 +16,18 @@ from amaterasu.eval.manifest import load_manifest
 from amaterasu.eval.blackbox import assert_blackbox
 from amaterasu.eval.oracle_juiceshop import score_run
 from amaterasu.eval.scorecard import build_scorecard, write_scorecard
+from amaterasu.eval.miss_report import categorize_misses, render_miss_md
 
 _HERE = Path(__file__).resolve().parent
+
+
+def _compute_misses(*, events, state, challenges):
+    return categorize_misses(events=events, state=state, challenges=challenges)
+
+
+def _write_misses(misses, out_dir, date, target):
+    (Path(out_dir) / f"{date}-{target}-misses.md").write_text(
+        render_miss_md(misses), encoding="utf-8")
 
 
 def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir, date,
@@ -44,6 +54,11 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
     sc = build_scorecard(score=score, events=events, target="juice-shop",
                          pipeline_sha=pipeline_sha, wall_seconds=wall)
     write_scorecard(sc, out_dir, date)
+    try:
+        _misses = _compute_misses(events=events, state=state, challenges=challenges)
+        _write_misses(_misses, out_dir, date, "juice-shop")
+    except Exception as exc:   # a report bug must NEVER fail a measured run
+        print(f"miss report failed ({exc}) — scorecard already written")
     return sc
 
 

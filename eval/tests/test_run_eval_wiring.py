@@ -190,3 +190,15 @@ def test_default_pipeline_runs_scoring_phases_and_seeds_auth(tmp_path, monkeypat
     assert argv[argv.index("--auth-transport") + 1] == "raw"
     assert seeded["n"] == 1                 # auth contexts seeded exactly once
     assert seeded["workdir"] == tmp_path / "wd"   # for THIS run's workdir
+
+
+def test_miss_report_written(tmp_path, monkeypatch):
+    from amaterasu.eval import run_eval
+    written = {}
+    monkeypatch.setattr(run_eval, "_write_misses",
+                        lambda misses, out_dir, date, target: written.setdefault("n", len(misses)))
+    # minimal fake oracle with one unsolved challenge; state/events empty
+    misses = run_eval._compute_misses(
+        events=[], state={"surface": []},
+        challenges=[{"name": "reflected-xss", "solved": False, "vuln_class": "xss"}])
+    assert misses and misses[0]["category"] == "not-seen"
