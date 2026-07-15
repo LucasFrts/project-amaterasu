@@ -990,7 +990,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                      current_host=_host)
 
         def _process_hunt_result(hres, item, key, lk, cands_before, probes_before,
-                                  fresh_intel, no_progress):
+                                  fresh_intel, no_progress, lead):
             data = hres["data"]
             if consult_mod.is_consult(data):
                 # Hunter hit a key moment and asked the senior for help. The
@@ -1205,7 +1205,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             sd.mark_tested(key)
             no_progress = _process_hunt_result(
                 hres, item, key, lk, cands_before, probes_before, fresh_intel,
-                no_progress)
+                no_progress, lead)
             if no_progress >= NO_PROGRESS_CAP:
                 elog.emit("loop_detected", host=sub["host"], phase="hunt",
                           detail={"reason": "consecutive_no_progress",
