@@ -107,7 +107,11 @@ def apply_wave_plan(plan, *, worklist, pending, current_host,
         for nl in spawns:
             if not isinstance(nl, dict) or not nl.get("url"):
                 continue
-            host = nl.get("host") or _host_of(nl["url"])
+            # Scope must be enforced on the URL's real destination host, not the
+            # director's claimed "host" field — Worklist.push scope-gates on
+            # lead.host, so trusting a claimed host would let a plan entry with an
+            # in-scope host field but an out-of-scope url slip past the gate.
+            host = _host_of(nl["url"])
             lead = make_lead_fn(url=nl["url"], host=host, param=nl.get("param", ""),
                                 vuln_class=nl.get("vuln_class", ""), case="pivot",
                                 signal=True)
