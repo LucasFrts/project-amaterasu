@@ -44,3 +44,29 @@ def test_widthN_merge_order_is_input_order_for_deterministic_worker():
     seq = wave_mod.run_wave(leads, lambda x: ("r", x), width=1)
     par = wave_mod.run_wave(leads, lambda x: ("r", x), width=4)
     assert seq == par                        # width-independent for a pure worker
+
+
+# PB4c concurrency smoke — the exact width=4 anchors from the task-9 brief, locking
+# order-preservation + one-worker-error-doesn't-abort before HUNT_WAVE_WIDTH's
+# default flips from 1 to 4.
+
+def test_run_wave_width4_preserves_input_order_under_concurrency():
+    leads = list(range(8))
+
+    def hunt_one(x):            # returns aligned regardless of completion order
+        return x * 10
+
+    out = wave_mod.run_wave(leads, hunt_one, width=4)
+    assert [lead for lead, _ in out] == leads
+    assert [res for _, res in out] == [x * 10 for x in leads]
+
+
+def test_run_wave_one_worker_error_does_not_abort_wave():
+    def hunt_one(x):
+        if x == 3:
+            raise RuntimeError("boom")
+        return x
+
+    out = wave_mod.run_wave(list(range(5)), hunt_one, width=4)
+    assert out[3] == (3, None)                       # bad lead -> None slot
+    assert [r for _, r in out if r is not None] == [0, 1, 2, 4]

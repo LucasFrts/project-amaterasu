@@ -171,12 +171,15 @@ HUNT_ENDPOINT_MAX_TURNS = 20      # a mined/crawled endpoint (js-catalog): a FOC
 # --compact-hunt / compaction=False still available to force the old single-
 # session path.
 HUNT_COMPACTION = True
-HUNT_WAVE_WIDTH = 1    # dedicated per-class sub-agents per wave. SHIPPED AT 1 = byte-
-                       # equivalent to the sequential hunt (safe default). Raise to 4
-                       # (real parallelism) only after: (a) a real width=4 smoke run
-                       # confirms shared MCP/provider/session thread-safety, and (b) the
-                       # width>1 worker-local lap gate uses candidate-delta progress
-                       # (spec §5), not a flat NO_PROGRESS_CAP counter (final-review Important #1).
+HUNT_WAVE_WIDTH = 4    # dedicated per-class sub-agents per wave, run concurrently
+                       # (real parallelism, PB4c). width=1 remains the byte-equivalent
+                       # sequential anchor — still exercised by explicit
+                       # monkeypatch(HUNT_WAVE_WIDTH, 1) tests, never deleted. Flipped
+                       # to 4 only after: (a) a real width=4 concurrency smoke
+                       # (agent/tests/test_wave.py) confirmed shared MCP/provider/
+                       # session thread-safety, and (b) the width>1 worker-local lap
+                       # gate uses its own candidate-delta-free counter (spec §5), not
+                       # a shared-sd read, per final-review Important #1.
 HUNT_WAVE_CAP = 12     # max waves per host before the director stops steering that host
 
 

@@ -993,6 +993,26 @@ def test_lead_outcome_no_progress_unchanged():
 
 
 # ---------------------------------------------------------------------------
+# Task 9 (PB4c): characterize _next_no_progress's reset-on-cand_gain contract
+# (fast-follow #2) before flipping HUNT_WAVE_WIDTH's default 1 -> 4. No impl
+# change here — these lock existing behavior.
+# ---------------------------------------------------------------------------
+
+def test_next_no_progress_resets_on_cand_gain_alone():
+    # a candidate promoted this lap resets the spin counter even with no raw/pivot/probe
+    from amaterasu.agent.orchestrator import _next_no_progress
+
+    assert _next_no_progress(3, raw=False, cand_gain=True, pivots=0, probed=False) == 0
+
+
+def test_next_no_progress_increments_only_on_fully_empty_lap():
+    from amaterasu.agent.orchestrator import _next_no_progress
+
+    assert _next_no_progress(2, raw=False, cand_gain=False, pivots=0, probed=False) == 3
+    assert _next_no_progress(2, raw=True, cand_gain=False, pivots=0, probed=False) == 0
+
+
+# ---------------------------------------------------------------------------
 # Task 7 (PB4a): the real per-wave outcome must reach the director, not "".
 # ---------------------------------------------------------------------------
 
