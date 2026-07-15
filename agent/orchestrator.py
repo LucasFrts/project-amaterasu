@@ -530,6 +530,23 @@ def _dedup_seen(raw_items) -> set[tuple[str, str, str]]:
             for r in raw_items}
 
 
+def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
+                   in_scope, provider, model, max_turns, thinking, compaction) -> dict:
+    """Run ONE lead's hunt (the blocking run_hunt lap-chain) and return its result.
+    Pure w.r.t. shared state: no sd/worklist/elog mutation, no validate/consult — the
+    main thread does all of that after the wave. This is the unit a wave runs in
+    parallel. `on_lap` is injected: the sd-bound callback for width-1 (crash-durable,
+    behavior-identical), a worker-local counter for width>1 (no shared-state read)."""
+    return run_hunt(
+        lambda carry, _r=resumed: _hunt_body(
+            item, carry=(carry if carry is not None else _r),
+            allow_continue=compaction, probe_memory=host_mem,
+            session=session, briefing=briefing),
+        in_scope, provider=provider, model=model, max_turns=max_turns,
+        lap_turns=HUNT_LAP_MAX_TURNS, compaction=compaction,
+        vuln_class=item.get("vuln_class"), on_lap=on_lap, thinking=thinking)
+
+
 def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = None,
         base: Path = TARGETS_DIR, provider, runner_fn, query_fn,
         seed_surface: list[dict] | None = None, model: str | None = None,
@@ -1021,23 +1038,18 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     return True
                 stalls["n"] += 1
                 return stalls["n"] < NO_PROGRESS_CAP
-            hres = run_hunt(
-                lambda carry, _r=resumed: _hunt_body(
-                    item,
-                    carry=(carry if carry is not None else _r),
-                    allow_continue=compaction, probe_memory=host_mem,
-                    session=session,
-                    briefing=(strategist.current_briefing() if strategist else "")),
-                in_scope, provider=provider,
+            hres = _hunt_one_lead(
+                item, on_lap=_on_lap, resumed=resumed, host_mem=host_mem,
+                session=session,
+                briefing=(strategist.current_briefing() if strategist else ""),
+                in_scope=in_scope, provider=provider,
                 model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                 max_turns=hunt_max_turns(
                     case=("suspected" if item.get("case") == "always_on"
                           else item.get("case")),
                     seed=item.get("seed")),
-                lap_turns=HUNT_LAP_MAX_TURNS, compaction=compaction,
-                vuln_class=item.get("vuln_class"),
-                on_lap=_on_lap,
-                thinking=think("hunt", case=item.get("case"), seed=item.get("seed")))
+                thinking=think("hunt", case=item.get("case"), seed=item.get("seed")),
+                compaction=compaction)
             sd.mark_tested(key)
             data = hres["data"]
             if consult_mod.is_consult(data):
