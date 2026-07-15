@@ -160,7 +160,12 @@ HUNT_ENDPOINT_MAX_TURNS = 20      # a mined/crawled endpoint (js-catalog): a FOC
 # --compact-hunt / compaction=False still available to force the old single-
 # session path.
 HUNT_COMPACTION = True
-HUNT_WAVE_WIDTH = 4    # dedicated per-class sub-agents run concurrently per wave
+HUNT_WAVE_WIDTH = 1    # dedicated per-class sub-agents per wave. SHIPPED AT 1 = byte-
+                       # equivalent to the sequential hunt (safe default). Raise to 4
+                       # (real parallelism) only after: (a) a real width=4 smoke run
+                       # confirms shared MCP/provider/session thread-safety, and (b) the
+                       # width>1 worker-local lap gate uses candidate-delta progress
+                       # (spec §5), not a flat NO_PROGRESS_CAP counter (final-review Important #1).
 HUNT_WAVE_CAP = 12     # max waves per host before the director stops steering that host
 
 
