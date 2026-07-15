@@ -150,3 +150,31 @@ def test_run_benchmark_fails_on_unclean_reset(tmp_path):
             read_state_fn=lambda: {}, read_events_fn=lambda: [],
             read_report_fn=lambda: "", pipeline_sha="x", clock=lambda: next(ticks),
         )
+
+
+def test_default_pipeline_runs_scoring_phases_and_seeds_auth(tmp_path, monkeypatch):
+    captured = {}
+    def fake_subprocess_run(argv, **kw):
+        captured["argv"] = argv
+        class _R:  # stand-in CompletedProcess; check=True kwarg is ignored here
+            returncode = 0
+        return _R()
+    seeded = {"n": 0}
+    def fake_seed(workdir, base="http://localhost:3000"):
+        seeded["n"] += 1
+        seeded["workdir"] = workdir
+        return ["eval-user-a", "eval-user-b"]
+
+    monkeypatch.setattr(run_eval.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(run_eval, "_reset_agent_workdir", lambda wd: None)
+    monkeypatch.setattr(run_eval, "_seed_auth_contexts", fake_seed)
+
+    run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path / "wd")()
+
+    argv = captured["argv"]
+    phases = argv[argv.index("--phases") + 1].split(",")
+    for p in ("hunt", "auth_hunt", "validate", "report"):
+        assert p in phases, f"phase {p} missing from {phases}"
+    assert argv[argv.index("--auth-transport") + 1] == "raw"
+    assert seeded["n"] == 1                 # auth contexts seeded exactly once
+    assert seeded["workdir"] == tmp_path / "wd"   # for THIS run's workdir

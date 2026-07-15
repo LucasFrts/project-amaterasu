@@ -82,6 +82,20 @@ def _reset_agent_workdir(workdir: Path, *, reap=_kill_orphan_agents):
             f"and retry.")
 
 
+_EVAL_USERS = [
+    ("eval-user-a", "eval-user-a@juice.sh", "evalPassw0rd!A"),
+    ("eval-user-b", "eval-user-b@juice.sh", "evalPassw0rd!B"),
+]
+
+
+def _seed_auth_contexts(workdir: Path, base: str = "http://localhost:3000") -> list[str]:
+    """Register the eval users over live HTTP and persist their AuthContexts under
+    workdir/localhost/sessions so the orchestrator's auth_hunt has live cross-account
+    sessions. Black-box: only publicly-registerable credentials, never the source."""
+    from amaterasu.eval.juiceshop_auth import seed_contexts
+    return seed_contexts(Path(workdir) / "localhost", base, _EVAL_USERS)
+
+
 def _reset_until_zero(*, reap, soft, hard, wait, fetch_solved):
     """Bring the target up and PROVE 0 challenges solved before a run starts, so every
     run measures only what THIS run finds — never a challenge left solved by a prior
@@ -109,10 +123,15 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path):
         # This ALSO wipes both memory tiers (they live under workdir/localhost) so a
         # prior run's already-solved-challenge memory can't produce false positives.
         _reset_agent_workdir(workdir)
+        # Provision live AuthContexts AFTER the wipe, BEFORE the run, so auth_hunt has
+        # cross-account sessions to test authenticated surface.
+        _seed_auth_contexts(workdir)
         subprocess.run(
             [sys.executable, "-m", "amaterasu.agent.orchestrator", "localhost",
              "--scope", str(scope_file), "--egress", "off",
-             "--phases", "recon,fingerprint,triage,hunt", "--burp", "off",
+             "--phases", "recon,fingerprint,triage,hunt,auth_hunt,validate,report",
+             "--auth-transport", "raw",
+             "--burp", "off",
              "--target-base", "http://localhost:3000",
              "--out-dir", str(workdir)],
             cwd=str(Path(__file__).resolve().parents[2]), check=True,
