@@ -990,3 +990,70 @@ def test_lead_outcome_no_progress_unchanged():
     outcome, cut = _lead_outcome({}, made_progress=False,
                                  cands_after=0, cands_before=0, no_progress=True)
     assert (outcome, cut) == ("capped", "no_progress")
+
+
+# ---------------------------------------------------------------------------
+# Task 7 (PB4a): the real per-wave outcome must reach the director, not "".
+# ---------------------------------------------------------------------------
+
+def test_wave_outcomes_carry_the_real_outcome_not_blank(monkeypatch, tmp_path):
+    # _process_hunt_result is a closure nested inside run() (it needs sd/elog/
+    # gate/etc from the per-host scope) so it cannot be imported and unit-tested
+    # directly like _lead_outcome. Instead this drives it through run() with an
+    # injected fake Strategist and asserts on what direct_wave actually received
+    # — the real regression surface (director reprioritizing on outcome="" blind).
+    from amaterasu.agent import orchestrator
+    monkeypatch.setattr(orchestrator, "HUNT_WAVE_WIDTH", 2)   # force a real wave
+
+    calls = []
+
+    class _FakeStrategist:
+        current_theory = None
+
+        def current_briefing(self):
+            return ""
+
+        def direct_wave(self, host, sd_state, wave_outcomes, *, budget):
+            calls.append(wave_outcomes)
+            return None
+
+        def reflect(self, *a, **kw):
+            return None
+
+        def consult(self, call_fn):
+            return call_fn()
+
+        def distill(self, *, confirmed_count, apex_host):
+            return 0
+
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+
+    class _EmptyReplyProvider:
+        """Every hunt call returns an empty-candidate reply -> both leads in the
+        wave close as ("capped", "no_candidate") — deterministic regardless of
+        which of the two parallel workers services which lead."""
+        def __init__(self):
+            self.calls: list[str] = []
+
+        def complete(self, prompt, *, model="", max_turns=0, timeout=0,
+                     tools_on=False, thinking=None) -> str:
+            self.calls.append(prompt)
+            return '```json\n[]\n```'
+
+    seed_surface = [
+        {"url": "https://api.t.com/a", "param": "a", "vuln_class": "lfi", "impact_tier": 0},
+        {"url": "https://api.t.com/b", "param": "b", "vuln_class": "ssti", "impact_tier": 0},
+    ]
+
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=_EmptyReplyProvider(), runner_fn=runner_fn, query_fn=lambda t: [],
+        seed_surface=seed_surface, max_hunts=2, phases=["recon", "hunt"],
+        strategist=_FakeStrategist())
+
+    assert calls, "director (direct_wave) was never invoked"
+    wave_outcomes = calls[0]
+    assert len(wave_outcomes) == 2
+    for entry in wave_outcomes:
+        assert entry["outcome"] != ""              # was hardcoded blank before the fix
+        assert entry["outcome"] == "no_candidate"   # the real terminal cut, threaded through

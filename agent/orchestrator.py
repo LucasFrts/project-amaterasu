@@ -1037,7 +1037,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 _persist_inflight(sd, lead_key=None, carry=None, lap=None)
                 mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
                 _reflect("impact_killed" if _is_impact(item.get("vuln_class")) else "probe_interval", lk)
-                return no_progress  # dead lead — explicit, no silent no_probe→found=0
+                # dead lead — explicit, no silent no_probe→found=0. "killed_by_agent"
+                # mirrors the cut_reason already emitted above for this same branch.
+                return no_progress, "killed_by_agent"
             cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
             cands = [c for c in cands if not consult_mod.is_consult(c)]
             responses = []
@@ -1167,7 +1169,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
             _reflect("impact_promoted" if len(sd.state.get("candidates", [])) > cands_before
                      else "probe_interval", lk)
-            return no_progress
+            # `cut` is the fine-grained terminal classification (_lead_outcome above) —
+            # the director consumes it as free-text context, same vocabulary already
+            # used in the hunt_verdict event's cut_reason field. Single source.
+            return no_progress, cut
 
         while hunts < max_hunts:
             wave = worklist.pop_wave(min(HUNT_WAVE_WIDTH, max_hunts - hunts))
@@ -1249,14 +1254,17 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             results = wave_mod.run_wave(prepared, _run_one, width=HUNT_WAVE_WIDTH)
             # MAIN THREAD: merge each result in wave order.
             broke = False
+            wave_outcomes = []
             for p, hres in results:
                 if hres is None:
                     continue                 # worker error on this lead — skip its merge
                 hunts += 1
                 sd.mark_tested(p["key"])
-                no_progress = _process_hunt_result(
+                no_progress, _outcome = _process_hunt_result(
                     hres, p["item"], p["key"], p["key"], p["cands_before"],
                     p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
+                wave_outcomes.append({"vuln_class": p["item"].get("vuln_class", ""),
+                                       "outcome": _outcome})
                 if no_progress >= NO_PROGRESS_CAP:
                     elog.emit("loop_detected", host=sub["host"], phase="hunt",
                               detail={"reason": "consecutive_no_progress",
@@ -1265,8 +1273,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     broke = True
             _waves_this_host += 1
             if strategist is not None and _waves_this_host <= HUNT_WAVE_CAP:
-                _wave_outcomes = [{"vuln_class": p["item"].get("vuln_class", ""),
-                                   "outcome": ""} for p, _h in results]
+                _wave_outcomes = wave_outcomes   # built in the merge loop above,
+                                                  # one {vuln_class, outcome} per processed result
                 _plan = strategist.direct_wave(
                     sub["host"], sd.state, _wave_outcomes, budget=_director_budget)
                 apply_wave_plan(_plan, worklist=worklist, pending=pending,
