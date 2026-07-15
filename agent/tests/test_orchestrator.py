@@ -971,3 +971,22 @@ def test_apex_state_has_no_intel_key(tmp_path):
 def test_apex_has_no_add_intel():
     from amaterasu.agent.blackboard import Apex
     assert not hasattr(Apex, "add_intel")
+
+
+def test_lead_outcome_hunted_empty_is_no_candidate_not_budget():
+    # hunted, no candidate, not stalled, not killed -> the catch-all must NOT
+    # claim "budget_exhausted" (that mislabel fooled the miss diagnosis).
+    from amaterasu.agent.orchestrator import _lead_outcome
+
+    outcome, cut = _lead_outcome({}, made_progress=False,
+                                 cands_after=0, cands_before=0, no_progress=False)
+    assert outcome == "capped"
+    assert cut == "no_candidate"
+
+
+def test_lead_outcome_no_progress_unchanged():
+    from amaterasu.agent.orchestrator import _lead_outcome
+
+    outcome, cut = _lead_outcome({}, made_progress=False,
+                                 cands_after=0, cands_before=0, no_progress=True)
+    assert (outcome, cut) == ("capped", "no_progress")

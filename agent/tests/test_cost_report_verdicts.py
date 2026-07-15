@@ -5,7 +5,7 @@ def test_flags_leads_without_verdict_and_capped_progress():
     events = [
         {"type": "pivot", "host": "h", "detail": {"lead_key": "a", "found": 0}},
         {"type": "hunt_verdict", "host": "h",
-         "detail": {"lead_key": "b", "outcome": "capped", "cut_reason": "budget_exhausted"}},
+         "detail": {"lead_key": "b", "outcome": "capped", "cut_reason": "no_candidate"}},
         {"type": "pivot", "host": "h", "detail": {"lead_key": "b", "found": 0}},
     ]
     out = analyze_run(events)

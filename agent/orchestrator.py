@@ -337,7 +337,7 @@ def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress
         return ("killed", str(data.get("kill_reason") or "agent_killed"))
     if no_progress:  # stalled without a candidate
         return ("capped", "no_progress")
-    return ("capped", "budget_exhausted")
+    return ("capped", "no_candidate")  # hunted, produced nothing — NOT a budget event
 
 
 def _next_no_progress(prev: int, *, raw: bool, cand_gain: bool, pivots: int, probed: bool) -> int:
