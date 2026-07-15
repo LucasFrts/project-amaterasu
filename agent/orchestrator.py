@@ -1148,7 +1148,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
                       detail={"outcome": outcome, "reason": cut,
                               "cut_reason": cut, "turns_used": hres.get("turns_used"),
-                              "lead_key": lk, "vuln_class": item.get("vuln_class")})
+                              "lead_key": lk, "vuln_class": normalize_vuln_class(item.get("vuln_class") or "")})
             _persist_inflight(sd, lead_key=None, carry=None, lap=None)  # lead closed
             mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
             _reflect("impact_promoted" if len(sd.state.get("candidates", [])) > cands_before
