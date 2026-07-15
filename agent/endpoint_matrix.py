@@ -139,7 +139,13 @@ def _raw_classes(ep: dict) -> list[tuple[str, str, int, int]]:
         # rank kept at 1 (not 2) so it doesn't outrank the classic sqli/nosqli(body)
         # leads under the per-endpoint cap (Spec-2 additive principle: new class,
         # no classic displaced).
-        out += [("business-logic", "", 1, 3), ("race-condition", "", 2, 1)]
+        out += [("business-logic", "", 1, 3),
+                # race-condition IS wired here (reachability guard green), but at
+                # tier-2/rank-1 it is structurally dropped by MATRIX_CLASSES_PER_ENDPOINT
+                # on dense money endpoints (csrf/deserialization/nosqli fill the tier-2
+                # slots). Surfacing it in production needs money-endpoint cap/rerank
+                # calibration — a Spec-3 follow-up. See progress ledger.
+                ("race-condition", "", 2, 1)]
     if _has_auth_token(lpath):                      # auth surface
         out += [("auth-bypass", "", 1, 3), ("sqli", "", 1, 2)]
         if any(t in lpath for t in ("reset", "password", "email", "recover", "forgot")):
