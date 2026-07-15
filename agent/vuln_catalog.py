@@ -42,3 +42,48 @@ def always_on_leads(host: str) -> list[dict]:
          "evidence": ""}
         for c in always_on_classes()
     ]
+
+
+# Canonical vocabulary = the emit-rule classes plus the catalog keys. Kept as a
+# module-level import to avoid a cycle: endpoint_matrix imports vuln_catalog, so we
+# import EMITTED_CLASSES lazily inside the function on first use.
+_CANON_ALIASES = {
+    # named duplicates the LLM emits in long form:
+    "sql-injection": "sqli",
+    "rce-injection": "rce",
+    "command-injection-rce": "command-injection",
+    # class-collapsing aliases (mirror personas._SKILL_ALIASES so class == skill):
+    "broken-access-control": "auth-bypass",
+    "broken-auth": "auth-bypass",
+    "broken-authentication": "auth-bypass",
+    "ato": "account-takeover",
+    "source-code-disclosure": "info-disclosure",
+}
+
+_CANONICAL_CLASSES: "frozenset[str] | None" = None
+
+
+def _canonical_set() -> "frozenset[str]":
+    global _CANONICAL_CLASSES
+    if _CANONICAL_CLASSES is None:
+        from amaterasu.agent.endpoint_matrix import EMITTED_CLASSES
+        _CANONICAL_CLASSES = frozenset(EMITTED_CLASSES) | frozenset(CATALOG)
+    return _CANONICAL_CLASSES
+
+
+def normalize_vuln_class(vc: str) -> str:
+    """Canonical class token. Collapses known long-form/alias spellings into the
+    single form used by the emit rules (EMITTED_CLASSES) and CATALOG; unknown
+    tokens pass through lower-cased and stripped. Idempotent."""
+    t = (vc or "").strip().lower()
+    return _CANON_ALIASES.get(t, t)
+
+
+class _CanonicalClassesView(frozenset):
+    pass
+
+
+def __getattr__(name):  # module-level lazy attr for CANONICAL_CLASSES
+    if name == "CANONICAL_CLASSES":
+        return _canonical_set()
+    raise AttributeError(name)
