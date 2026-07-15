@@ -84,7 +84,6 @@ def emittable_classes() -> set[str]:
     from amaterasu.agent.endpoint_matrix import EMITTED_CLASSES
     classes: set[str] = set(CATALOG.keys())
     classes |= set(EMITTED_CLASSES)
-    classes |= set(_SKILL_ALIASES.keys())
     for _needle, cls_list, _conf in TRIAGE_TECH_RULES:
         classes |= set(cls_list)
     return classes
