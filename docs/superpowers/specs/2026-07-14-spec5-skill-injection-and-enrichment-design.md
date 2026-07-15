@@ -74,10 +74,17 @@ Replace the head-cut with a section-aware loader. Parse SKILL.md into `## `/`###
 sections; emit sections by a priority order until the budget, dropping intro/prose:
 
 ```
+# Updated 2026-07-15 to the ACTUAL canonical headings in arsenal/skills (verified):
 PRIORITY = ["Attack Surface Signals", "Payload & Detection Patterns",
-            "Step-by-Step Hunting Methodology", "Gate 0"/"validation",
-            "Bypass Techniques", "Chains & Compositions", "Common Root Causes"]
+            "Step-by-Step Hunting Methodology", "Gate 0 Validation",
+            "OOB-Or-It-Didn't-Happen Gate", "Bypass Techniques",
+            "Chains & Compositions", "Common Root Causes",
+            "Crown Jewel Targets", "Real Impact Examples"]
 ```
+Matching is case-insensitive substring on the heading text (so "Gate 0 Validation"
+and "Chains & Compositions (Senior Hunting)" both match). Thin skills that do NOT use
+these headings (request-smuggling `## 17. ...`, account-takeover `### Path N`) yield no
+priority sections → the loader falls back to the head-cut (graceful degradation, tested).
 
 - For a **dedicated per-class agent** (Spec 4): a larger per-agent budget
   (`SKILL_BUDGET_CHARS_DEDICATED`, e.g. 16–20k) — one skill, no competition — so it
@@ -176,3 +183,54 @@ a follow-on sub-slice once 5-inject + 5-content land.
 - 5-harvest deep integration into strategist is a follow-on slice, not blocking
   5-inject/5-content.
 - No new vuln classes invented — only reaching + enriching existing skills.
+
+## 10. Adaptation to the landed Spec-4 context (2026-07-15)
+
+This design predates Spec 4's implementation. Reconciled to what actually shipped:
+
+**A. The seam already exists (no-op) — Spec 5 FILLS it, doesn't create it.**
+Spec 4 (commit `ab95971`) shipped, byte-identical to today's 6000-char head-cut:
+- `personas.load_skill(name, *, budget: int | None = None)` — `budget` overrides the cut.
+- `personas.build_context(role, vuln_class=None, *, dedicated=False, skill_budget=None)`
+  — threads `skill_budget` into the single `load_skill(...)` call at `personas.py:110`.
+- `dispatch.run_agent(..., dedicated=False, skill_budget=None)` — forwards both to `build_context`.
+So 3.3's "section-aware loader" is implemented as a NEW `load_skill_sections(name, budget)`
+that `build_context` calls **only when `dedicated=True`**; the `dedicated=False` path stays
+the exact head-cut (Spec-4 regression anchor — do not change it).
+
+**B. GAP to close — the hunt path does not thread the seam yet.** `hunt_runner.run_hunt`
+calls `run_agent("hunt", …)` WITHOUT `dedicated`/`skill_budget`. A wave hunt is ALWAYS
+single-class (carries one `vuln_class`), so it is the dedicated agent. Spec 5 threads
+`dedicated=True` + `skill_budget=SKILL_BUDGET_CHARS_DEDICATED` from the wave worker
+(`orchestrator._hunt_one_lead`) → `run_hunt` → `run_agent("hunt", …)`, so the resolved
+single skill is injected in full. `dedicated` is set only when a concrete skill resolved
+(`skill_dir_for(vuln_class)` is not None); a no-class root hunt stays on the head-cut/name-only
+path. `auth_hunt` (which also inlines `idor-replay`) keeps the head-cut for its second skill.
+
+**C. Catalog source of truth = `agent/vuln_catalog.CATALOG`** (Spec 2, 11 classes; each has a
+`skill`). The reachability test (3.2) asserts: every skill referenced by `CATALOG`, by
+`personas._ROLE_SKILL`, and by any `auto-inject`-kinded skill resolves via `skill_dir_for`
+AND is emittable by ≥1 rule across `CATALOG` ∪ `TRIAGE_TECH_RULES` ∪ `endpoint_matrix._raw_classes`
+∪ `_SKILL_ALIASES` targets. Skills reachable ONLY as `_HUNT_DEFAULTS`/rag pulls are `reference`.
+
+**D. Real orphan set** (skills with a dir but no emitting rule → decorative unless marked
+`reference`): confirmed candidates `race-condition, websocket-hunting, ldap-injection,
+parameter-pollution, subdomain-takeover, account-takeover`. `cors-misconfig` is already
+reachable (CATALOG always-on). For each orphan, the reachability test forces a decision:
+either add a minimal emitting rule (endpoint_matrix / TRIAGE_TECH_RULES / fingerprint signal,
+per 3.2) or mark it `inject: reference`. Do NOT auto-inject an unreachable skill.
+
+**E. Scope of the FIRST Spec-5 plan = pillar 5-inject only** (section loader + dedicated
+budget + thread-through + categorization + reachability + orphan decisions). Pillars
+**5-content** (enrich thin skills from `recon-skills/redteam`) and **5-harvest** (structural
+sections → rules/validate/strategist) are SEPARATE follow-on plans — larger, content-heavy,
+independently reviewable. This keeps the wiring plan tight and mock-safe.
+
+**F. Relation to Spec-4 width.** Spec 5 makes each dedicated agent carry its full skill — the
+reason parallel width>1 pays off. But enabling `HUNT_WAVE_WIDTH=4` remains a SEPARATE Spec-4
+fast-follow gated on the MCP/provider concurrency smoke; 5-inject works at width=1 (dedicated
+full-skill injection is orthogonal to concurrency). Do not flip the width default in this plan.
+
+**G. `--mock` unaffected.** The loader + reachability are pure/deterministic; no LLM, no
+network. `load_skill_sections` degrades to head-cut on non-canonical skills. `SKILL_BUDGET_CHARS_DEDICATED`
+lives in `config.py` (~16–20k).
