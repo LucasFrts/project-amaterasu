@@ -200,7 +200,7 @@ def test_suspected_union_survives_when_surface_exists(tmp_path):
     assert "broken-auth" in skills_seen   # suspected class NOT dropped by the union
 
 
-def test_compaction_chains_hunt_laps_then_confirms(tmp_path):
+def test_compaction_chains_hunt_laps_then_confirms(monkeypatch, tmp_path):
     # With compaction on, a hunt that returns continue->candidate runs as two hunt
     # dispatches (laps), threading the carry-forward, and still confirms.
     import json
@@ -216,6 +216,11 @@ def test_compaction_chains_hunt_laps_then_confirms(tmp_path):
         'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET https://api.t.com/?u=x"}\n```',
         'r ```json\n{}\n```',
     ])
+    # Pinned to width=1: a shared-queue FakeProvider scripted for a strict
+    # lock-step lap chain races against always-on baseline leads sharing the wave
+    # at width>1 (see test_run_mock_end_to_end in test_orchestrator.py).
+    from amaterasu.agent import orchestrator as _orch
+    monkeypatch.setattr(_orch, "HUNT_WAVE_WIDTH", 1)
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
                phases=["recon", "fingerprint", "triage", "hunt", "validate", "report"],
@@ -388,7 +393,7 @@ def test_default_tier_cascade_excludes_internal_from_hunt(tmp_path):
     assert hunt_calls and any("api.t.com" in c for c in hunt_calls)
 
 
-def test_per_phase_models_selected(tmp_path):
+def test_per_phase_models_selected(monkeypatch, tmp_path):
     from amaterasu.agent.provider import FakeProvider
     from amaterasu.agent.config import MODEL_MID, MODEL_CHEAP
     def runner_fn(tool, target):
@@ -405,6 +410,12 @@ def test_per_phase_models_selected(tmp_path):
         'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET https://api.t.com/?u=x"}\n```',
         'r ```json\n{}\n```',
     ])
+    # Pinned to width=1: asserts an exact index into provider.models by CALL
+    # ORDER — meaningful only under single-threaded dispatch. At width>1, the
+    # always-on baseline leads sharing the wave race the same call-order list
+    # (see test_run_mock_end_to_end in test_orchestrator.py).
+    from amaterasu.agent import orchestrator as _orch
+    monkeypatch.setattr(_orch, "HUNT_WAVE_WIDTH", 1)
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
                max_hunts=5)        # model=None -> policy
@@ -436,9 +447,15 @@ def test_hunt_body_mentions_consult_option():
     assert "consult" in body.lower()
 
 
-def test_hunt_consult_dispatches_senior_and_rehunts(tmp_path):
+def test_hunt_consult_dispatches_senior_and_rehunts(monkeypatch, tmp_path):
     from amaterasu.agent.provider import FakeProvider
     from amaterasu.agent.config import MODEL_HEAVY
+    # Pinned to width=1: a shared-queue FakeProvider scripted for a strict
+    # lock-step (hunt -> consult -> senior -> rehunt) races against always-on
+    # baseline leads sharing the wave at width>1 (see test_run_mock_end_to_end
+    # in test_orchestrator.py).
+    from amaterasu.agent import orchestrator as _orch
+    monkeypatch.setattr(_orch, "HUNT_WAVE_WIDTH", 1)
     def runner_fn(tool, target):
         import json
         return {"subfinder": _Res("api.t.com\n"),

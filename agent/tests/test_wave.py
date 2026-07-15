@@ -36,3 +36,11 @@ def test_worker_exception_isolates_to_its_slot():
 
 def test_empty_leads_returns_empty():
     assert wave_mod.run_wave([], lambda x: x, width=4) == []
+
+
+def test_widthN_merge_order_is_input_order_for_deterministic_worker():
+    # A deterministic worker + input-order merge => same result sequence at any width.
+    leads = list(range(6))
+    seq = wave_mod.run_wave(leads, lambda x: ("r", x), width=1)
+    par = wave_mod.run_wave(leads, lambda x: ("r", x), width=4)
+    assert seq == par                        # width-independent for a pure worker

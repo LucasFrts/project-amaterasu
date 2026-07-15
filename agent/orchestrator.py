@@ -31,6 +31,7 @@ from amaterasu.agent.vector_feeder import propose_classes
 from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, url_to_endpoint
 from amaterasu.agent.vuln_catalog import always_on_leads
 from amaterasu.agent import pivots as pivots_mod
+from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budget,
                                      CRAWL_UNAUTH_MAX_PAGES, IMPACT_CLASSES, MAX_HUNTS,
@@ -38,7 +39,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      NO_PROGRESS_CAP, PHASES, PROOF_REQUIRED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
-                                     HUNT_LAP_MAX_TURNS, hunt_max_turns,
+                                     HUNT_LAP_MAX_TURNS, HUNT_WAVE_WIDTH, hunt_max_turns,
                                      model_for, thinking_for, triage_model_for)
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.hunt_runner import run_hunt
@@ -1142,75 +1143,100 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             return no_progress
 
         while hunts < max_hunts:
-            lead = worklist.pop()
-            if lead is None:
+            wave = worklist.pop_wave(min(HUNT_WAVE_WIDTH, max_hunts - hunts))
+            if not wave:
                 break
-            item = {"url": lead.url, "host": lead.host, "param": lead.param,
-                    "vuln_class": lead.vuln_class, "seed": lead.seed, "case": lead.case,
-                    "app": (sd.state.get("fingerprint", {}).get("server", {}) or {}).get("title", "")}
-            key = worklist.key(lead)
-            lk = key
-            if sd.is_tested(key) or "hunt" not in phases:
+            # MAIN THREAD: prepare each lead (analyst intel, carry, on_lap, snapshots).
+            prepared = []
+            for lead in wave:
+                item = {"url": lead.url, "host": lead.host, "param": lead.param,
+                        "vuln_class": lead.vuln_class, "seed": lead.seed, "case": lead.case,
+                        "app": (sd.state.get("fingerprint", {}).get("server", {}) or {})
+                               .get("title", "")}
+                key = worklist.key(lead)
+                if sd.is_tested(key) or "hunt" not in phases:
+                    continue
+                # analyst (deterministic RAG) is now a sub-step of hunt — it runs only
+                # when we actually hunt, and with real tech from the fingerprint so the
+                # query is specific instead of empty.
+                _set_phase("analyst")
+                tech = " ".join(sub.get("tech", []))
+                ac_key = (sub["host"], item.get("vuln_class", ""))
+                fresh_intel = analyst_cache.get(ac_key)
+                if fresh_intel is None:
+                    fresh_intel = analyst_mod.analyze(
+                        f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
+                    analyst_cache[ac_key] = fresh_intel
+                    # Ingest into RunMemory exactly once per distinct analyst
+                    # computation (cache miss), not once per lead sharing this
+                    # (host, vuln_class) ac_key — re-embedding the same text on
+                    # every lead would be redundant work.
+                    if memory_writer is not None and fresh_intel:
+                        from amaterasu.agent.memory.intel_ingest import intel_records
+                        memory_writer.store.add(
+                            intel_records(sub["host"], item.get("vuln_class", ""), fresh_intel))
+                cands_before = len(sd.state.get("candidates", []))
+                probes_before = len(sd.state.get("probe_memory", []))
+                # Emitted once per lead (not once per wave) so phase_change telemetry
+                # keeps its per-hunt granularity regardless of HUNT_WAVE_WIDTH.
+                _set_phase("hunt")
+                # Crash-durable carry: if a prior run died mid-chain on this exact lead,
+                # seed the first lap from the persisted carry-forward instead of scratch.
+                resumed = _resume_carry(sd, key)
+                host_mem = sd.state.get("probe_memory", [])
+                # on_lap: sd-bound for width-1 (crash-durable, byte-identical), worker-
+                # local counter for width>1 (no shared-sd read under concurrency).
+                if HUNT_WAVE_WIDTH <= 1:
+                    stalls = {"n": 0}
+                    def _on_lap(carry, i, _lk=key, _cb=cands_before, _st=stalls):
+                        _persist_inflight(sd, lead_key=_lk, carry=carry, lap=i)
+                        if _last_lap_made_progress(sd, _cb):
+                            _st["n"] = 0
+                            return True
+                        _st["n"] += 1
+                        return _st["n"] < NO_PROGRESS_CAP
+                else:
+                    _st = {"n": 0}
+                    def _on_lap(carry, i, _st=_st):
+                        _st["n"] += 1
+                        return _st["n"] < NO_PROGRESS_CAP
+                prepared.append({
+                    "lead": lead, "item": item, "key": key,
+                    "fresh_intel": fresh_intel, "resumed": resumed, "host_mem": host_mem,
+                    "on_lap": _on_lap, "cands_before": cands_before,
+                    "probes_before": probes_before,
+                    "model": pick("hunt", case=item.get("case"), seed=item.get("seed")),
+                    "max_turns": hunt_max_turns(
+                        case=("suspected" if item.get("case") == "always_on"
+                              else item.get("case")), seed=item.get("seed")),
+                    "thinking": think("hunt", case=item.get("case"), seed=item.get("seed"))})
+            if not prepared:
                 continue
-            # analyst (deterministic RAG) is now a sub-step of hunt — it runs only
-            # when we actually hunt, and with real tech from the fingerprint so the
-            # query is specific instead of empty.
-            _set_phase("analyst")
-            tech = " ".join(sub.get("tech", []))
-            ac_key = (sub["host"], item.get("vuln_class", ""))
-            fresh_intel = analyst_cache.get(ac_key)
-            if fresh_intel is None:
-                fresh_intel = analyst_mod.analyze(
-                    f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
-                analyst_cache[ac_key] = fresh_intel
-                # Ingest into RunMemory exactly once per distinct analyst
-                # computation (cache miss), not once per lead sharing this
-                # (host, vuln_class) ac_key — re-embedding the same text on
-                # every lead would be redundant work.
-                if memory_writer is not None and fresh_intel:
-                    from amaterasu.agent.memory.intel_ingest import intel_records
-                    memory_writer.store.add(
-                        intel_records(sub["host"], item.get("vuln_class", ""), fresh_intel))
-            cands_before = len(sd.state.get("candidates", []))
-            probes_before = len(sd.state.get("probe_memory", []))
-            _set_phase("hunt")
-            hunts += 1
-            host_mem = sd.state.get("probe_memory", [])
-            # Crash-durable carry: if a prior run died mid-chain on this exact lead,
-            # seed the first lap from the persisted carry-forward instead of scratch.
-            resumed = _resume_carry(sd, key)
-            # Progress-gated extension: a 'continue' earns another lap only while the
-            # lead is still promoting candidates; a stall bounded by NO_PROGRESS_CAP
-            # ends the chain. Each lap's carry is persisted for crash resume.
-            stalls = {"n": 0}
-            def _on_lap(carry, i, _sd=sd, _lk=key, _cb=cands_before):
-                _persist_inflight(_sd, lead_key=_lk, carry=carry, lap=i)
-                if _last_lap_made_progress(_sd, _cb):
-                    stalls["n"] = 0
-                    return True
-                stalls["n"] += 1
-                return stalls["n"] < NO_PROGRESS_CAP
-            hres = _hunt_one_lead(
-                item, on_lap=_on_lap, resumed=resumed, host_mem=host_mem,
-                session=session,
-                briefing=(strategist.current_briefing() if strategist else ""),
-                in_scope=in_scope, provider=provider,
-                model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
-                max_turns=hunt_max_turns(
-                    case=("suspected" if item.get("case") == "always_on"
-                          else item.get("case")),
-                    seed=item.get("seed")),
-                thinking=think("hunt", case=item.get("case"), seed=item.get("seed")),
-                compaction=compaction)
-            sd.mark_tested(key)
-            no_progress = _process_hunt_result(
-                hres, item, key, lk, cands_before, probes_before, fresh_intel,
-                no_progress, lead)
-            if no_progress >= NO_PROGRESS_CAP:
-                elog.emit("loop_detected", host=sub["host"], phase="hunt",
-                          detail={"reason": "consecutive_no_progress",
-                                  "consecutive": no_progress,
-                                  "phase": "hunt", "host": sub["host"]})
+            _briefing = strategist.current_briefing() if strategist else ""
+            def _run_one(p, _b=_briefing):
+                return _hunt_one_lead(
+                    p["item"], on_lap=p["on_lap"], resumed=p["resumed"],
+                    host_mem=p["host_mem"], session=session, briefing=_b,
+                    in_scope=in_scope, provider=provider, model=p["model"],
+                    max_turns=p["max_turns"], thinking=p["thinking"], compaction=compaction)
+            results = wave_mod.run_wave(prepared, _run_one, width=HUNT_WAVE_WIDTH)
+            # MAIN THREAD: merge each result in wave order.
+            broke = False
+            for p, hres in results:
+                if hres is None:
+                    continue                 # worker error on this lead — skip its merge
+                hunts += 1
+                sd.mark_tested(p["key"])
+                no_progress = _process_hunt_result(
+                    hres, p["item"], p["key"], p["key"], p["cands_before"],
+                    p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
+                if no_progress >= NO_PROGRESS_CAP:
+                    elog.emit("loop_detected", host=sub["host"], phase="hunt",
+                              detail={"reason": "consecutive_no_progress",
+                                      "consecutive": no_progress,
+                                      "phase": "hunt", "host": sub["host"]})
+                    broke = True
+            if broke:
                 break
         sd.save()
         if strategist is not None and strategist.current_theory is not None:

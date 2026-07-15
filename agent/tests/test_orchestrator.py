@@ -128,6 +128,13 @@ def test_run_mock_end_to_end(tmp_path, monkeypatch):
     # one surface item is seeded so hunt has something to chew on
     seed_surface = [{"url": "https://api.t.com/x", "param": "f", "vuln_class": "lfi", "impact_tier": 0}]
 
+    # Pinned to width=1: FakeProvider is a single shared response QUEUE scripted
+    # for one hunt-per-lead lock-step (triage -> hunt -> validate -> report). At
+    # width>1 the always-on baseline leads share this wave with the seeded lead
+    # and both threads race the same queue non-deterministically — a test-fixture
+    # artifact, not a real concurrency bug (real providers are independent calls).
+    from amaterasu.agent import orchestrator as _orch
+    monkeypatch.setattr(_orch, "HUNT_WAVE_WIDTH", 1)
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[],
                base=tmp_path, provider=provider, runner_fn=runner_fn,
                query_fn=query_fn, seed_surface=seed_surface, max_hunts=4)
@@ -177,7 +184,7 @@ def test_run_emits_session_and_phase_events(tmp_path):
     assert types[-1] == "session_end"
 
 
-def test_run_emits_finding_event_on_confirm(tmp_path):
+def test_run_emits_finding_event_on_confirm(monkeypatch, tmp_path):
     from amaterasu.agent.orchestrator import run
     from amaterasu.agent.provider import FakeProvider
 
@@ -196,6 +203,10 @@ def test_run_emits_finding_event_on_confirm(tmp_path):
         '```json\n{}\n```',
     ])
 
+    # Pinned to width=1: see test_run_mock_end_to_end — a shared-queue FakeProvider
+    # scripted lock-step races against always-on baseline leads sharing the wave.
+    from amaterasu.agent import orchestrator as _orch
+    monkeypatch.setattr(_orch, "HUNT_WAVE_WIDTH", 1)
     apex = run("t.com", in_scope=["*.t.com"], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=query_fn)
 
@@ -205,7 +216,7 @@ def test_run_emits_finding_event_on_confirm(tmp_path):
     assert any(f["detail"].get("confirmed") for f in findings)
 
 
-def test_hunt_emits_reasoning_parenting_the_finding(tmp_path):
+def test_hunt_emits_reasoning_parenting_the_finding(monkeypatch, tmp_path):
     # hunt returns one candidate; a reasoning event must precede & parent the
     # hunt finding (causal chain host -> reasoning -> finding). validate's
     # decision then parents off that reasoning, and the confirmed finding off
@@ -222,6 +233,10 @@ def test_hunt_emits_reasoning_parenting_the_finding(tmp_path):
         '```json\n{}\n```',
     ])
     seed = [{"url": "https://api.t.com/x", "param": "q", "vuln_class": "xss", "impact_tier": 0}]
+    # Pinned to width=1: see test_run_mock_end_to_end — a shared-queue FakeProvider
+    # scripted lock-step races against always-on baseline leads sharing the wave.
+    from amaterasu.agent import orchestrator as _orch
+    monkeypatch.setattr(_orch, "HUNT_WAVE_WIDTH", 1)
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
                seed_surface=seed, max_hunts=4)
@@ -819,7 +834,7 @@ def test_confirmed_cve_seeds_empty():
 # Task 18: No-progress loop guard
 # ---------------------------------------------------------------------------
 
-def test_worklist_breaks_after_consecutive_empty_hunts(tmp_path):
+def test_worklist_breaks_after_consecutive_empty_hunts(monkeypatch, tmp_path):
     """Genuine provider spin — every hunt returns an EMPTY reply (no text at all,
     i.e. a rate-limited / dead LLM) — must break the worklist after NO_PROGRESS_CAP
     consecutive empty hunts, emit loop_detected, and stop well before exhausting the
@@ -827,6 +842,13 @@ def test_worklist_breaks_after_consecutive_empty_hunts(tmp_path):
     test below.)"""
     from amaterasu.agent.telemetry import parse_events
     from amaterasu.agent.config import NO_PROGRESS_CAP
+    from amaterasu.agent import orchestrator
+    # Pinned to width=1: the no-progress cap is checked only after a whole WAVE's
+    # worth of already-dispatched hunts is merged, so at width>1 the exact count is
+    # allowed to overshoot the cap by up to (width-1) — a documented, deliberate
+    # consequence of parallel dispatch (Spec 4), not something width=1's precise
+    # per-lead cap-check can express. This test asserts the precise sequential count.
+    monkeypatch.setattr(orchestrator, "HUNT_WAVE_WIDTH", 1)
 
     class _EmptyReplyProvider:
         """Simulates a rate-limited / dead LLM: every call returns an empty string

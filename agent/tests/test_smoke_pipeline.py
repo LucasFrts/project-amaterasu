@@ -84,9 +84,15 @@ _IN_SCOPE = ["*.test.com"]
 
 
 @pytest.fixture
-def run_pipeline(tmp_path):
+def run_pipeline(monkeypatch, tmp_path):
     """Thin harness: one pre-seeded in-scope host, injected FakeProvider,
     hunt+validate phases only. Returns apex with _provider_calls attached."""
+    # Pinned to width=1: FakeProvider is a single shared response QUEUE scripted
+    # for a strict hunt-then-validate lock-step; at width>1 always-on baseline
+    # leads share the wave with the seeded lead and race the same queue
+    # non-deterministically — a test-fixture artifact, not a real concurrency
+    # bug (real providers are independent calls, not a shared local list).
+    monkeypatch.setattr(orchestrator, "HUNT_WAVE_WIDTH", 1)
     def _run(hunt_reply=None, hunt_replies=None, validate_reply=None):
         # Pre-seed apex state so the hunt phase finds a subdomain without recon.
         pre = _Apex(tmp_path / _APEX)
@@ -183,7 +189,7 @@ def test_probe_memory_empty_no_block():
 # Critical #1 regression: forced-consult re-hunt evidence gate
 # ---------------------------------------------------------------------------
 
-def test_forced_consult_rehunt_evidence_less_rc_not_confirmed(tmp_path):
+def test_forced_consult_rehunt_evidence_less_rc_not_confirmed(monkeypatch, tmp_path):
     """Evidence-less candidate returned by a forced-consult re-hunt must be gated
     to hypothesis — NOT promoted to confirmed.
 
@@ -226,6 +232,11 @@ def test_forced_consult_rehunt_evidence_less_rc_not_confirmed(tmp_path):
     seed = [{"url": f"https://{HOST}/", "param": "cmd", "vuln_class": "rce",
              "impact_tier": 0}]
 
+    # Pinned to width=1: a shared-queue FakeProvider scripted for a strict 5-step
+    # lock-step (hunt -> validate -> consult -> rehunt -> validate) races against
+    # always-on baseline leads sharing the wave at width>1 (see run_pipeline
+    # fixture above / test_run_mock_end_to_end in test_orchestrator.py).
+    monkeypatch.setattr(orchestrator, "HUNT_WAVE_WIDTH", 1)
     apex = orchestrator.run(
         APEX_HOST, in_scope=IN_SCOPE,
         base=tmp_path,

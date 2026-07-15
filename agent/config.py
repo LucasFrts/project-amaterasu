@@ -160,6 +160,7 @@ HUNT_ENDPOINT_MAX_TURNS = 20      # a mined/crawled endpoint (js-catalog): a FOC
 # --compact-hunt / compaction=False still available to force the old single-
 # session path.
 HUNT_COMPACTION = True
+HUNT_WAVE_WIDTH = 4    # dedicated per-class sub-agents run concurrently per wave
 HUNT_LAP_MAX_TURNS = 10           # turns per lap when compaction is on
 HUNT_LEAD_LAP_CAP = 10            # hard ceiling on laps a single promising lead may
                                   # earn via 'continue' (Spec 3: 6->10). Laps only
