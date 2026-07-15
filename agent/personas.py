@@ -10,7 +10,8 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from amaterasu.agent.config import ROLES_DIR, SKILL_BUDGET_CHARS, SKILLS_DIR
+from amaterasu.agent.config import (ROLES_DIR, SKILL_BUDGET_CHARS,
+                                     SKILL_BUDGET_CHARS_DEDICATED, SKILLS_DIR)
 
 # vuln_class -> skill dir for the non-obvious cases. The "<class>-hunting" and
 # bare "<class>" forms are tried automatically, so only aliases live here.
@@ -76,6 +77,69 @@ def load_skill(name: str, *, budget: int | None = None) -> str:
     return _strip_frontmatter(p.read_text(encoding="utf-8"))[:cut]
 
 
+# Actionable section headings, best-first, matched case-insensitively as a substring
+# of a "## "/"### " heading (verified against arsenal/skills). Intro/prose sections
+# not on this list are dropped first when budget is tight.
+_SKILL_PRIORITY = [
+    "attack surface signals", "payload & detection patterns",
+    "step-by-step hunting methodology", "gate 0 validation",
+    "oob-or-it-didn't-happen gate", "bypass techniques",
+    "chains & compositions", "common root causes",
+    "crown jewel targets", "real impact examples",
+]
+
+
+def _split_sections(body: str) -> list[tuple[str, str]]:
+    """Split a SKILL.md body into (heading_line, section_text) at `## `/`### ` marks.
+    Text before the first heading is returned under an empty heading."""
+    import re as _re
+    out: list[tuple[str, str]] = []
+    lines = body.splitlines(keepends=True)
+    cur_head, buf = "", []
+    for ln in lines:
+        if _re.match(r"^#{2,3} ", ln):
+            out.append((cur_head, "".join(buf)))
+            cur_head, buf = ln.rstrip("\n"), [ln]
+        else:
+            buf.append(ln)
+    out.append((cur_head, "".join(buf)))
+    return out
+
+
+@lru_cache(maxsize=None)
+def load_skill_sections(name: str, *, budget: int) -> str:
+    """Section-aware skill text: emit the actionable sections (by `_SKILL_PRIORITY`)
+    up to `budget` chars, dropping intro/prose. Deterministic. Falls back to the
+    head-cut (`load_skill(name, budget=budget)`) for skills lacking canonical
+    headings, so a thin/non-canonical skill degrades gracefully."""
+    pth = Path(SKILLS_DIR) / name / "SKILL.md"
+    if not pth.exists():
+        return ""
+    body = _strip_frontmatter(pth.read_text(encoding="utf-8"))
+    sections = _split_sections(body)
+
+    def _rank(head: str) -> int:
+        h = head.lower()
+        for i, key in enumerate(_SKILL_PRIORITY):
+            if key in h:
+                return i
+        return len(_SKILL_PRIORITY) + 1     # non-priority sections last
+
+    ranked = [(h, t) for (h, t) in sections if h and _rank(h) <= len(_SKILL_PRIORITY)]
+    if not ranked:
+        return load_skill(name, budget=budget)   # no canonical section -> head-cut
+    ranked.sort(key=lambda ht: _rank(ht[0]))
+    out, used = [], 0
+    for _h, text in ranked:
+        if used + len(text) > budget:
+            break
+        out.append(text)
+        used += len(text)
+    if not out:                                  # first section alone exceeds budget
+        return load_skill(name, budget=budget)
+    return "".join(out)
+
+
 def _first_mappable(vuln_class) -> str | None:
     """From a class (or list of classes), return the first that maps to a skill."""
     classes = vuln_class if isinstance(vuln_class, (list, tuple)) else [vuln_class]
@@ -106,8 +170,12 @@ def build_context(role: str, vuln_class=None, *, dedicated: bool = False,
     elif role in _ROLE_SKILL:
         inline.append(_ROLE_SKILL[role])
 
+    ded_budget = skill_budget or SKILL_BUDGET_CHARS_DEDICATED
     for name in inline:
-        txt = load_skill(name, budget=skill_budget)
+        if dedicated and role in ("hunt", "auth_hunt"):
+            txt = load_skill_sections(name, budget=ded_budget)
+        else:
+            txt = load_skill(name, budget=skill_budget)
         if txt:
             parts.append(f"# SKILL: {name}\n{txt}")
     if name_only:

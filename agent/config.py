@@ -48,6 +48,8 @@ MEMORY_STALE_DAYS = 30        # a TargetMemory hit older than this may be flagge
 ROLES_DIR = _PKG / "agent" / "roles"
 SKILLS_DIR = _PKG / "arsenal" / "skills"
 SKILL_BUDGET_CHARS = 6000          # cap inline skill text to bound prompt size
+SKILL_BUDGET_CHARS_DEDICATED = 18000   # a single-class (dedicated) agent gets its one
+                                       # skill nearly whole, section-prioritized (Spec 5)
 PHASES = ["recon", "fingerprint", "triage", "cve_analyst", "hunt", "auth_hunt", "validate", "report"]
 SPECIALIZED_PER_HOST = 8        # Top-N suspected classes hunted per host (Spec 3:
                                 # 3->8; the breadth quota rotates them, so a wider
