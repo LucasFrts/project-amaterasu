@@ -6,6 +6,7 @@ intelligence-design.md §3)
 """
 from __future__ import annotations
 
+import re
 import yaml
 from functools import lru_cache
 from pathlib import Path
@@ -160,7 +161,6 @@ def format_playbook(recs: list[dict]) -> str:
 
 
 # --- per-tool playbooks (static files, mined offline) --------------------
-import re as _re
 
 REQUIRED_SECTIONS = ("WHEN", "INVOKE", "READ", "CONFIRM", "PITFALLS", "SOURCES")
 IN_SCOPE_TOOLS = frozenset({
@@ -179,7 +179,7 @@ def load_tool_playbook(tool: str) -> str:
     -> '' (fail-soft, never raises)."""
     try:
         raw = (_PLAYBOOK_DIR / f"{tool}.md").read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return ""
     if raw.startswith("---"):
         parts = raw.split("---", 2)
@@ -197,7 +197,7 @@ def playbook_sections(tool: str) -> dict:
     cur = None
     buf: list[str] = []
     for line in body.splitlines():
-        m = _re.match(r"^##\s+([A-Z][A-Z ]+?)\s*$", line)
+        m = re.match(r"^##\s+([A-Z][A-Z ]+?)\s*$", line)
         if m:
             if cur:
                 out[cur] = "\n".join(buf).strip()
@@ -254,5 +254,7 @@ def render_playbooks(vuln_class, fp: dict | None = None, *, char_budget: int = 2
 
 
 def playbook_classes() -> set[str]:
-    """Vuln classes that resolve to at least one existing in-scope playbook file."""
-    return {cls for cls in VULN_CLASS_TOOLS if playbooks_for(cls)}
+    """Vuln classes that resolve to at least one existing in-scope playbook file.
+    Includes client-side-only classes (e.g. csrf) that have no VULN_CLASS_TOOLS
+    entry but resolve via the CLIENT_SIDE_CLASSES special-case in playbooks_for."""
+    return {cls for cls in (set(VULN_CLASS_TOOLS) | CLIENT_SIDE_CLASSES) if playbooks_for(cls)}

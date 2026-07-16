@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from amaterasu.agent import tool_playbook as tp
 
 
@@ -38,5 +40,20 @@ def test_missing_playbook_is_fail_soft():
     assert tp.load_tool_playbook("does_not_exist") == ""
 
 
+def test_corrupt_playbook_invalid_utf8_is_fail_soft():
+    corrupt_path = Path(tp._PLAYBOOK_DIR) / "__corrupt_test_tool__.md"
+    corrupt_path.write_bytes(b"## WHEN\n\xff\xfe invalid utf-8 bytes \x80\x81")
+    try:
+        tp.load_tool_playbook.cache_clear()
+        assert tp.load_tool_playbook("__corrupt_test_tool__") == ""
+    finally:
+        corrupt_path.unlink(missing_ok=True)
+        tp.load_tool_playbook.cache_clear()
+
+
 def test_playbook_classes_nonempty():
     assert "xss" in tp.playbook_classes()
+
+
+def test_playbook_classes_includes_csrf_client_side_only():
+    assert "csrf" in tp.playbook_classes()
