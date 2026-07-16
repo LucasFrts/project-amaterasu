@@ -546,6 +546,21 @@ def _dedup_seen(raw_items) -> set[tuple[str, str, str]]:
             for r in raw_items}
 
 
+def _retain_suspected(suspected_all, cap, playbook_classes):
+    """Top-`cap` non-sector suspected classes, plus any class sliced off by the cap
+    that has a tool playbook (so an injected playbook is guaranteed a dispatch slot).
+    Bounded: never exceeds cap + number of distinct playbook classes present."""
+    non_sector = [s for s in suspected_all if s.get("vuln_class") != "sector-intel"]
+    kept = non_sector[:cap]
+    kept_classes = {s.get("vuln_class") for s in kept}
+    for s in non_sector[cap:]:
+        vc = s.get("vuln_class")
+        if vc in playbook_classes and vc not in kept_classes:
+            kept.append(s)
+            kept_classes.add(vc)
+    return kept
+
+
 def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
                    in_scope, provider, model, max_turns, thinking, compaction) -> dict:
     """Run ONE lead's hunt (the blocking run_hunt lap-chain) and return its result.
@@ -919,8 +934,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                   if s.get("auth_level", "unauth") != "authed"]
         if not seeded and not sd.state.get("fingerprint"):
             continue   # internal-tier host deferred this run (no seed, no fingerprint -> no hunt)
-        suspected = [s for s in sd.state.get("suspected", [])
-                     if s.get("vuln_class") != "sector-intel"][:SPECIALIZED_PER_HOST]
+        from amaterasu.agent import tool_playbook as _tp
+        suspected = _retain_suspected(sd.state.get("suspected", []),
+                                      SPECIALIZED_PER_HOST, _tp.playbook_classes())
         cve_seeds = _confirmed_cve_seeds(sd.state.get("definitive_cves", []), sub["host"])
         if seeded:
             seeded = rank_surface(seeded)   # always rank — budget is spent best-first
