@@ -136,3 +136,56 @@ def test_non_high_value_class_served_once_in_coverage(monkeypatch):
     # csrf (non-high-value) served once in coverage before its 2nd lead;
     # xss served in coverage too; then csrf's 2nd falls to depth LAST.
     assert order[:2].count("csrf") == 1 or order[0] != order[1]  # diversity preserved
+
+
+# --- FF-1: pop_wave must not charge a coverage slot for a deferred lead (T4) ---
+
+def test_pop_wave_serves_all_high_value_leads_across_waves(monkeypatch):
+    monkeypatch.setattr(config, "HIGH_VALUE_CLASSES", frozenset({"xss"}))
+    monkeypatch.setattr(config, "COVERAGE_SLOTS_HIGH_VALUE", 3)
+    leads = [
+        Lead(priority=-1.0, url="http://h/a?q=1", host="h", param="q",
+             vuln_class="xss", case="seed"),
+        Lead(priority=-2.0, url="http://h/b?q=2", host="h", param="q",
+             vuln_class="xss", case="seed"),
+        Lead(priority=-3.0, url="http://h/c?q=3", host="h", param="q",
+             vuln_class="xss", case="seed"),
+        Lead(priority=-1.5, url="http://h/login", host="h", param="email",
+             vuln_class="sqli", case="seed"),
+    ]
+    wl = _wl(leads)
+    served = []
+    while True:
+        wave = wl.pop_wave(4)
+        if not wave:
+            break
+        served.extend(l.url for l in wave if l.vuln_class == "xss")
+    # all THREE xss leads get served across waves — none dropped by the deferral leak
+    assert sorted(served) == ["http://h/a?q=1", "http://h/b?q=2", "http://h/c?q=3"]
+
+
+def test_pop_wave_reserve_composes_with_exempt_and_baseline(monkeypatch):
+    monkeypatch.setattr(config, "HIGH_VALUE_CLASSES", frozenset({"xss"}))
+    monkeypatch.setattr(config, "COVERAGE_SLOTS_HIGH_VALUE", 2)
+    # one exempt (preempts) + one baseline (lowest tier) + a 2-lead high-value class
+    seeds = [
+        Lead(priority=-5.0, url="http://h/a?q=1", host="h", param="q",
+             vuln_class="xss", case="seed"),
+        Lead(priority=-6.0, url="http://h/b?q=2", host="h", param="q",
+             vuln_class="xss", case="seed"),
+    ]
+    exempt = Lead(priority=-9.0, url="http://h/cve", host="h", vuln_class="rce",
+                  case=sorted(config.QUOTA_EXEMPT_CASES)[0])
+    baseline = Lead(priority=0.0, url="http://h/probe", host="h", vuln_class="csrf",
+                    case=sorted(config.BASELINE_COVERAGE_CASES)[0])
+    wl = _wl([*seeds, exempt, baseline])
+    order = []
+    while True:
+        wave = wl.pop_wave(4)
+        if not wave:
+            break
+        order.append([l.vuln_class for l in wave])
+    flat = [vc for w in order for vc in w]
+    assert flat[0] == "rce"                 # exempt preempts first
+    assert flat.count("xss") == 2           # both high-value leads still served
+    assert flat[-1] == "csrf"               # baseline is lowest tier

@@ -143,8 +143,21 @@ class Worklist:
                 break
             vc = lead.vuln_class or ""
             if vc in seen_classes:
+                # this lead is going back to the heap UNHUNTED — undo the coverage
+                # slot pop() just charged to its class, else deferrals silently exhaust
+                # a high-value class's allowance (PB2a reserve leak).
+                self._served[vc] = max(0, self._served.get(vc, 0) - 1)
                 deferred.append(lead)      # same class this wave — serve it later
                 continue
+            if deferred and lead.case in config.BASELINE_COVERAGE_CASES:
+                # a real class's lead was deferred earlier THIS wave (its coverage
+                # is still open, just invisible to pop() while sitting in `deferred`
+                # instead of the heap) — don't let a lowest-tier baseline lead jump
+                # the queue ahead of it. End the wave short; the deferred real lead
+                # is visible again (and served) on the next pop_wave/pop call.
+                self._served[vc] = max(0, self._served.get(vc, 0) - 1)
+                deferred.append(lead)
+                break
             seen_classes.add(vc)
             wave.append(lead)
         for lead in deferred:
