@@ -55,6 +55,21 @@ def test_hunted_empty_distinguished_from_no_candidate():
     assert m2[0]["category"] == "dispatched-no-candidate"
 
 
+def test_candidate_rejected_reports_most_recent_reason():
+    ch = [{"name": "login-admin", "solved": False, "vuln_class": "sqli"}]
+    evs = _events(
+        {"type": "finding", "detail": {"vuln_class": "sqli", "confirmed": False}},
+        {"type": "decision", "phase": "validate", "detail": {"vuln_class": "sqli",
+         "reason": "first-reason"}},
+        {"type": "decision", "phase": "validate", "detail": {"vuln_class": "sqli",
+         "reason": "second-reason"}})
+    misses = categorize_misses(events=evs, state={"surface": [{"vuln_class": "sqli"}]},
+                               challenges=ch)
+    m = misses[0]
+    assert m["category"] == "candidate-rejected"
+    assert "second-reason" in m["reason"]  # [-1], not [0]
+
+
 def test_render_md_has_rollup_and_rows():
     misses = [{"challenge": "reflected-xss", "vuln_class": "xss",
                "category": "dispatched-no-candidate", "reason": "sanitized"}]
