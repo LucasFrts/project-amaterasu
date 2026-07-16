@@ -11,6 +11,7 @@ from typing import Callable
 from urllib.parse import urlparse as _urlparse, parse_qs as _parse_qs, urlsplit as _urlsplit
 
 from amaterasu.agent import config
+from amaterasu.agent.vuln_catalog import normalize_vuln_class
 
 
 def _looks_like_url(url: str) -> bool:
@@ -64,9 +65,11 @@ class Worklist:
 
     def _allowance(self, vc: str) -> int:
         """Coverage slots for a class in the coverage phase: HIGH_VALUE_CLASSES
-        (PB2a) get COVERAGE_SLOTS_HIGH_VALUE, everything else gets 1."""
+        (PB2a) get COVERAGE_SLOTS_HIGH_VALUE, everything else gets 1. Normalize the
+        membership test so a non-canonical alias still earns the reserve (FF-3)."""
+        canon = normalize_vuln_class(vc)
         return (config.COVERAGE_SLOTS_HIGH_VALUE
-                if vc in config.HIGH_VALUE_CLASSES else 1)
+                if canon in config.HIGH_VALUE_CLASSES else 1)
 
     def _covered(self, vc: str) -> bool:
         return self._served.get(vc, 0) >= self._allowance(vc)

@@ -1,6 +1,7 @@
 """Spec 3 Task 1 — breadth-quota (diversity-pop) on the hunt Worklist."""
 from amaterasu.agent import config
 from amaterasu.agent.pivots import Worklist, Lead
+from amaterasu.agent.vuln_catalog import normalize_vuln_class
 
 
 def _wl(leads, diversity=True):
@@ -189,3 +190,19 @@ def test_pop_wave_reserve_composes_with_exempt_and_baseline(monkeypatch):
     assert flat[0] == "rce"                 # exempt preempts first
     assert flat.count("xss") == 2           # both high-value leads still served
     assert flat[-1] == "csrf"               # baseline is lowest tier
+
+
+# --- FF-3: _allowance must normalize before the HIGH_VALUE_CLASSES membership test ---
+
+def test_alias_class_gets_high_value_reserve(monkeypatch):
+    monkeypatch.setattr(config, "HIGH_VALUE_CLASSES", frozenset({"sqli"}))
+    monkeypatch.setattr(config, "COVERAGE_SLOTS_HIGH_VALUE", 3)
+    # real alias: normalize_vuln_class("sql-injection") -> "sqli" (canonical,
+    # a default HIGH_VALUE_CLASS). Verify the mapping holds before relying on it.
+    alias = "sql-injection"
+    assert normalize_vuln_class(alias) == "sqli", (
+        "expected alias no longer normalizes to sqli — pick another alias or monkeypatch one"
+    )
+    wl = Worklist([], is_tested=lambda k: False, in_scope=lambda h: True)
+    assert wl._allowance(alias) == config.COVERAGE_SLOTS_HIGH_VALUE
+    assert wl._allowance("csrf") == 1
