@@ -7,10 +7,15 @@ target, e.g. the eval harness's `http://localhost:3000`."""
 from __future__ import annotations
 
 import os
+from urllib.parse import urlsplit
 
 
 def target_url(host: str, base: str | None = None) -> str:
     base = base or os.environ.get("AMATERASU_TARGET_BASE")
+    if base and urlsplit(base).scheme not in ("http", "https"):
+        print(f"targeturl: --target-base {base!r} has no scheme; assuming http:// "
+              "(a scheme-less base would drop every lead at the url guard).")
+        base = "http://" + base
     return base if base else "https://" + host
 
 
