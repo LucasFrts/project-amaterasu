@@ -51,9 +51,12 @@ WAF_TOKENS = {"cloudflare", "akamai", "incapsula", "sucuri", "imperva",
 # vuln_class -> preferred tools (biased up in recommend_tools). Shipped tools only;
 # absent ones (wpscan, x8) are filtered at runtime by the catalog intersection.
 VULN_CLASS_TOOLS: dict[str, list[str]] = {
-    "sqli": ["sqlmap"], "xss": ["dalfox"], "wordpress": ["wpscan"],
+    "sqli": ["sqlmap"], "xss": ["dalfox", "xsstrike", "chrome"],
+    "dom-xss": ["dalfox", "chrome"], "wordpress": ["wpscan"],
     "idor": ["arjun", "x8"], "ssrf": ["nuclei"], "lfi": ["ffuf"],
     "rce": ["nuclei"], "open-redirect": ["nuclei"], "graphql": ["nuclei"],
+    "auth-bypass": ["byp4xx", "jwt_tool"], "ato": ["jwt_tool"],
+    "info-disclosure": ["katana", "linkfinder"],
 }
 
 # Tokens that must NEVER appear in a profile/override (DoS / over-aggressive).
@@ -61,7 +64,8 @@ _BANNED_FLAGS = ["-T5", "--min-rate", "risk=3", "risk=4", "--level=5"]
 
 # Table tools that amaterasu does NOT ship (intentional forward-refs); the
 # drift-guard test (Task 2) allows these to be absent from tools.yaml.
-_KNOWN_ABSENT = {"gobuster", "wpscan", "x8", "jaeles", "nmap"}
+# "chrome" is MCP-based (mcp__chrome__*), never a tools.yaml CLI entry.
+_KNOWN_ABSENT = {"gobuster", "wpscan", "x8", "jaeles", "nmap", "chrome"}
 
 _API_HINTS = ("/api", "/graphql", "/rest", "/v1", "/v2", "grpc", "swagger", "openapi")
 
@@ -153,3 +157,102 @@ def format_playbook(recs: list[dict]) -> str:
     return "\n".join(
         f"{r['tool']} ({r['score']}, {r['profile']}): {' '.join(r['params'])}".rstrip()
         for r in recs)
+
+
+# --- per-tool playbooks (static files, mined offline) --------------------
+import re as _re
+
+REQUIRED_SECTIONS = ("WHEN", "INVOKE", "READ", "CONFIRM", "PITFALLS", "SOURCES")
+IN_SCOPE_TOOLS = frozenset({
+    "dalfox", "xsstrike", "sqlmap", "jwt_tool", "byp4xx", "arjun",
+    "ffuf", "katana", "linkfinder", "nuclei", "chrome"})
+CLIENT_SIDE_CLASSES = frozenset({"xss", "dom-xss", "csrf"})
+# section render priority when trimming to char_budget (keep the actionable head)
+_SECTION_PRIORITY = ("WHEN", "INVOKE", "CONFIRM", "READ", "PITFALLS", "SOURCES")
+
+_PLAYBOOK_DIR = Path(__file__).resolve().parent / "playbooks"
+
+
+@lru_cache(maxsize=32)
+def load_tool_playbook(tool: str) -> str:
+    """Body of agent/playbooks/<tool>.md (YAML frontmatter stripped). Missing/corrupt
+    -> '' (fail-soft, never raises)."""
+    try:
+        raw = (_PLAYBOOK_DIR / f"{tool}.md").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    if raw.startswith("---"):
+        parts = raw.split("---", 2)
+        if len(parts) == 3:
+            return parts[2].strip()
+    return raw.strip()
+
+
+def playbook_sections(tool: str) -> dict:
+    """Parse '## SECTION' blocks of a tool playbook into {SECTION: text}. {} if none."""
+    body = load_tool_playbook(tool)
+    if not body:
+        return {}
+    out: dict[str, str] = {}
+    cur = None
+    buf: list[str] = []
+    for line in body.splitlines():
+        m = _re.match(r"^##\s+([A-Z][A-Z ]+?)\s*$", line)
+        if m:
+            if cur:
+                out[cur] = "\n".join(buf).strip()
+            cur = m.group(1).strip()
+            buf = []
+        elif cur:
+            buf.append(line)
+    if cur:
+        out[cur] = "\n".join(buf).strip()
+    return out
+
+
+def playbooks_for(vuln_class, fp: dict | None = None) -> list[str]:
+    """Ordered tool names whose playbook serves this class. CLI tools filtered by the
+    shipped catalog; chrome added for client-side classes (it is not a CLI tool)."""
+    cls = (vuln_class or "").strip().lower()
+    if not cls:
+        return []
+    catalog = _load_catalog(str(TOOLS_YAML))
+    out: list[str] = []
+    for t in VULN_CLASS_TOOLS.get(cls, []):
+        if t == "chrome" or t in catalog:
+            if t in IN_SCOPE_TOOLS and t not in out and load_tool_playbook(t):
+                out.append(t)
+    if cls in CLIENT_SIDE_CLASSES and "chrome" not in out and load_tool_playbook("chrome"):
+        out.append("chrome")
+    return out
+
+
+def render_playbooks(vuln_class, fp: dict | None = None, *, char_budget: int = 2400) -> str:
+    """Concatenated per-tool playbook blocks for a class, section-priority-trimmed to
+    char_budget. '' when no class / no matching tool / no content."""
+    tools = playbooks_for(vuln_class, fp)
+    if not tools:
+        return ""
+    blocks: list[str] = []
+    used = 0
+    for tool in tools:
+        secs = playbook_sections(tool)
+        if not secs:
+            continue
+        lines = [f"## {tool}"]
+        for sec in _SECTION_PRIORITY:
+            text = secs.get(sec)
+            if not text:
+                continue
+            chunk = f"### {sec}\n{text}"
+            if used + len(chunk) > char_budget and sec not in ("WHEN", "INVOKE"):
+                continue          # over budget: keep only the actionable head
+            lines.append(chunk)
+            used += len(chunk)
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks).strip()
+
+
+def playbook_classes() -> set[str]:
+    """Vuln classes that resolve to at least one existing in-scope playbook file."""
+    return {cls for cls in VULN_CLASS_TOOLS if playbooks_for(cls)}
