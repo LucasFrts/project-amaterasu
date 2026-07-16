@@ -934,9 +934,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                   if s.get("auth_level", "unauth") != "authed"]
         if not seeded and not sd.state.get("fingerprint"):
             continue   # internal-tier host deferred this run (no seed, no fingerprint -> no hunt)
-        from amaterasu.agent import tool_playbook as _tp
         suspected = _retain_suspected(sd.state.get("suspected", []),
-                                      SPECIALIZED_PER_HOST, _tp.playbook_classes())
+                                      SPECIALIZED_PER_HOST, tool_playbook_mod.playbook_classes())
         cve_seeds = _confirmed_cve_seeds(sd.state.get("definitive_cves", []), sub["host"])
         if seeded:
             seeded = rank_surface(seeded)   # always rank — budget is spent best-first

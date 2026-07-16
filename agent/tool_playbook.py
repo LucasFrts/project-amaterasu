@@ -228,8 +228,10 @@ def playbooks_for(vuln_class, fp: dict | None = None) -> list[str]:
 
 
 def render_playbooks(vuln_class, fp: dict | None = None, *, char_budget: int = 2400) -> str:
-    """Concatenated per-tool playbook blocks for a class, section-priority-trimmed to
-    char_budget. '' when no class / no matching tool / no content."""
+    """Concatenated per-tool playbook blocks for a class. WHEN and INVOKE are always
+    included (the actionable head); READ/CONFIRM/PITFALLS/SOURCES are trimmed to keep
+    total optional-section length within char_budget. '' when no class / no matching
+    tool / no content."""
     tools = playbooks_for(vuln_class, fp)
     if not tools:
         return ""
