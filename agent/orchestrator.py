@@ -1269,6 +1269,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             results = wave_mod.run_wave(prepared, _run_one, width=HUNT_WAVE_WIDTH)
             # MAIN THREAD: merge each result in wave order.
             broke = False
+            trip_consecutive = 0
             wave_outcomes = []
             for p, hres in results:
                 if hres is None:
@@ -1280,12 +1281,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
                 wave_outcomes.append({"vuln_class": p["item"].get("vuln_class", ""),
                                        "outcome": _outcome})
-                if no_progress >= NO_PROGRESS_CAP:
+                if no_progress >= NO_PROGRESS_CAP and not broke:
+                    trip_consecutive = no_progress
                     broke = True
             if broke:
                 elog.emit("loop_detected", host=sub["host"], phase="hunt",
                           detail={"reason": "consecutive_no_progress",
-                                  "consecutive": no_progress,
+                                  "consecutive": trip_consecutive,
                                   "phase": "hunt", "host": sub["host"]})
             _waves_this_host += 1
             if strategist is not None and _waves_this_host <= HUNT_WAVE_CAP:

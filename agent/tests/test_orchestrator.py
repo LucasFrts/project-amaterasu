@@ -1117,3 +1117,49 @@ def test_loop_detected_single_emit_per_wave(monkeypatch, tmp_path):
 
     loops = [e for e in recs if e["type"] == "loop_detected"]
     assert len(loops) == 1, f"expected exactly one loop_detected per wave, got {len(loops)}"
+
+
+def test_loop_detected_reports_tripping_consecutive(monkeypatch, tmp_path):
+    """The FIRST-processed lead in the wave trips NO_PROGRESS_CAP (empty reply);
+    a LATER lead in the same wave returns a real reply, which resets no_progress
+    to 0. The single loop_detected emit for the wave must still report the value
+    AT THE MOMENT the cap tripped (NO_PROGRESS_CAP), not the end-of-loop value (0)
+    left behind by the later, progress-making lead."""
+    from amaterasu.agent.telemetry import parse_events
+    from amaterasu.agent import orchestrator
+
+    monkeypatch.setattr(orchestrator, "HUNT_WAVE_WIDTH", 2)     # force a real wave
+    monkeypatch.setattr(orchestrator, "NO_PROGRESS_CAP", 1)     # trip on the first no-progress hunt
+
+    class _MixedReplyProvider:
+        """Lead on /a gets an empty reply (genuine spin -> trips the cap). Lead on
+        /b gets a real (non-empty) reply -> `raw` is truthy -> no_progress resets
+        to 0 for that lead. Differentiated by URL in the prompt body, not by call
+        order, since wave workers may service leads in either order."""
+        def complete(self, prompt, *, model="", max_turns=0, timeout=0,
+                     tools_on=False, thinking=None) -> str:
+            if "/a" in prompt:
+                return ""
+            return "no findings on this lead, but a real reply was sent"
+
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+
+    seed_surface = [
+        {"url": "https://api.t.com/a", "param": "a", "vuln_class": "lfi", "impact_tier": 0},
+        {"url": "https://api.t.com/b", "param": "b", "vuln_class": "ssti", "impact_tier": 0},
+    ]
+
+    apex = run(
+        "t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=_MixedReplyProvider(), runner_fn=runner_fn, query_fn=lambda t: [],
+        seed_surface=seed_surface, max_hunts=2, phases=["recon", "hunt"],
+    )
+    recs = parse_events(apex.dir / "events.jsonl")
+
+    loops = [e for e in recs if e["type"] == "loop_detected"]
+    assert len(loops) == 1, f"expected exactly one loop_detected per wave, got {len(loops)}"
+    assert loops[0]["detail"]["consecutive"] == 1, (
+        "consecutive must be the value AT THE TRIP (NO_PROGRESS_CAP=1), not the "
+        f"end-of-loop value left by the later, progress-making lead; got "
+        f"{loops[0]['detail']['consecutive']!r}")
