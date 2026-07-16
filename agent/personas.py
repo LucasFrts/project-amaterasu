@@ -235,6 +235,13 @@ def build_context(role: str, vuln_class=None, *, dedicated: bool = False,
         parts.append("# SKILLS TO PULL via rag_search: " + ", ".join(name_only)
                      + "\nRecon the surface, identify the likely vuln class, then pull "
                        "the matching skill with rag_search before probing.")
+    if role in ("hunt", "auth_hunt") and vuln_class:
+        from amaterasu.agent import tool_playbook as _tp
+        pb = _tp.render_playbooks(_first_mappable(vuln_class))
+        if pb:
+            parts.append(
+                "# TOOL PLAYBOOKS (drive these to CONFIRM this class — WHEN to reach, "
+                "exact INVOKE, how to READ output, what CONFIRMS vs noise)\n" + pb)
     return "\n\n".join(parts)
 
 
