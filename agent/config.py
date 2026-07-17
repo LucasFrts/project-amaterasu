@@ -181,6 +181,12 @@ HUNT_WAVE_WIDTH = 4    # dedicated per-class sub-agents per wave, run concurrent
                        # gate uses its own candidate-delta-free counter (spec §5), not
                        # a shared-sd read, per final-review Important #1.
 HUNT_WAVE_CAP = 12     # max waves per host before the director stops steering that host
+# Wall-clock cap on the TOTAL wait for one wave (run_wave). A hunt already self-bounds
+# between turns (run_loop `timeout`=HUNT_TIMEOUT) now that every primitive is bounded
+# (API DS_API_TIMEOUT, MCP _read_line, subprocess), so this is the safety net at the
+# wave boundary: a lead still running past it is skipped (None) instead of freezing the
+# loop. > HUNT_TIMEOUT + one API overhang so a legitimately busy hunt is never cut.
+HUNT_WAVE_WALL_S = HUNT_TIMEOUT + DS_API_TIMEOUT + 60   # 780s
 
 
 def director_budget(n_hosts: int) -> int:

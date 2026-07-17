@@ -41,6 +41,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
                                      HUNT_LAP_MAX_TURNS, HUNT_WAVE_WIDTH, HUNT_WAVE_CAP,
+                                     HUNT_WAVE_WALL_S,
                                      director_budget, hunt_max_turns,
                                      model_for, thinking_for, triage_model_for)
 from amaterasu.agent.dispatch import run_agent
@@ -1266,7 +1267,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     host_mem=p["host_mem"], session=session, briefing=_b,
                     in_scope=in_scope, provider=provider, model=p["model"],
                     max_turns=p["max_turns"], thinking=p["thinking"], compaction=compaction)
-            results = wave_mod.run_wave(prepared, _run_one, width=HUNT_WAVE_WIDTH)
+            results = wave_mod.run_wave(prepared, _run_one, width=HUNT_WAVE_WIDTH,
+                                        wall=HUNT_WAVE_WALL_S)
             # MAIN THREAD: merge each result in wave order.
             broke = False
             trip_consecutive = 0
@@ -1625,6 +1627,13 @@ def main(argv: list[str] | None = None) -> int:
             return 3
 
         bundle = Path(__file__).parent / "mcp" / "amaterasu-mcp.json"
+        # For a loopback target with egress off (the eval), the egress proxy fronts a
+        # VPN exit node that cannot see the host's localhost:PORT, so a proxied chrome
+        # nav hangs. Swap in a de-proxied bundle there; real targets keep the proxy
+        # (IP-leak guard). See targeturl.materialize_chrome_bundle.
+        from amaterasu.agent.targeturl import materialize_chrome_bundle
+        apex_dir_resolved.mkdir(parents=True, exist_ok=True)
+        bundle = materialize_chrome_bundle(bundle, apex_dir_resolved)
         burp_url = os.environ.get("BURP_MCP_URL", "http://localhost:9876")
         try:
             pf = preflight(burp_mode=args.burp, burp_url=burp_url,
