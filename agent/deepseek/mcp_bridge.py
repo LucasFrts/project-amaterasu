@@ -9,6 +9,7 @@ import os
 import re
 import select
 import subprocess
+import threading
 import time
 from typing import Callable
 
@@ -45,38 +46,69 @@ class McpStdioSession:
                                       stdout=subprocess.PIPE, text=True, bufsize=1)
         self._id = 0
         self._timeout = timeout
+        self._rbuf = b""                       # unparsed stdout bytes (see _read_line)
+        # One session is shared across the concurrent hunt threads of a width>1 wave.
+        # A JSON-RPC request+response is one indivisible transaction over this stdio
+        # pair (shared _id, shared stdin, single readline stream), so serialize the
+        # whole exchange — else threads interleave writes / steal each other's
+        # responses and the read loop drops a mismatched-id line, hanging both calls.
+        self._lock = threading.Lock()
         self._rpc("initialize", {"protocolVersion": "2024-11-05",
                                  "capabilities": {}, "clientInfo":
                                  {"name": "amaterasu", "version": "1"}})
         self._notify("notifications/initialized", {})
 
     def _rpc(self, method: str, params: dict) -> dict:
-        self._id += 1
-        msg = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params}
-        self._proc.stdin.write(json.dumps(msg) + "\n")
-        self._proc.stdin.flush()
-        deadline = time.monotonic() + self._timeout
+        with self._lock:
+            self._id += 1
+            rid = self._id
+            msg = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
+            self._proc.stdin.write(json.dumps(msg) + "\n")
+            self._proc.stdin.flush()
+            deadline = time.monotonic() + self._timeout
+            while True:
+                line = self._read_line(deadline, method)
+                if line is None:
+                    return {}                  # EOF
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("id") == rid:
+                    return obj.get("result", {})
+
+    def _read_line(self, deadline: float, method: str) -> str | None:
+        """Read one newline-terminated line from stdout, fully bounded by `deadline`.
+
+        select()+os.read on the raw fd, buffering bytes until a '\\n'. NEVER a
+        blocking readline(): select() only guarantees SOME data is ready, so a
+        wedged server that writes a partial line (no newline) makes readline() block
+        forever — the chrome-devtools-mcp hang. Here a partial line just loops back to
+        select() and hits the deadline. Returns the line without its newline, or None
+        on EOF; raises TimeoutError at the deadline."""
+        fd = self._proc.stdout.fileno()
         while True:
+            nl = self._rbuf.find(b"\n")
+            if nl >= 0:
+                line = self._rbuf[:nl]
+                self._rbuf = self._rbuf[nl + 1:]
+                return line.decode("utf-8", "replace")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"MCP rpc '{method}' timed out after {self._timeout}s")
-            ready, _, _ = select.select([self._proc.stdout], [], [], remaining)
+            ready, _, _ = select.select([fd], [], [], remaining)
             if not ready:
-                continue                       # loop re-checks remaining -> raises at deadline
-            line = self._proc.stdout.readline()
-            if not line:
-                return {}
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if obj.get("id") == self._id:
-                return obj.get("result", {})
+                continue                       # re-check remaining -> raises at deadline
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return None                    # EOF
+            self._rbuf += chunk
 
     def _notify(self, method: str, params: dict) -> None:
         msg = {"jsonrpc": "2.0", "method": method, "params": params}
-        self._proc.stdin.write(json.dumps(msg) + "\n")
-        self._proc.stdin.flush()
+        with self._lock:
+            self._proc.stdin.write(json.dumps(msg) + "\n")
+            self._proc.stdin.flush()
 
     def close(self) -> None:
         """Terminate the subprocess and wait for it to exit."""

@@ -69,6 +69,7 @@ def test_resolve_default_substitution():
 
 
 import os
+import threading
 import time
 import pytest
 from amaterasu.agent.deepseek.mcp_bridge import McpStdioSession
@@ -91,6 +92,8 @@ def test_rpc_raises_on_stalled_server(monkeypatch):
     sess._proc = _StalledProc()
     sess._id = 0
     sess._timeout = 0.2
+    sess._lock = threading.Lock()
+    sess._rbuf = b""
     t0 = time.monotonic()
     with pytest.raises(TimeoutError):
         sess._rpc("tools/call", {"name": "x", "arguments": {}})
@@ -115,5 +118,7 @@ def test_rpc_returns_result_when_response_ready():
     sess._proc = _ReadyProc(r)
     sess._id = 0
     sess._timeout = 2.0
+    sess._lock = threading.Lock()
+    sess._rbuf = b""
     result = sess._rpc("tools/call", {"name": "x", "arguments": {}})
     assert result == {"ok": True}
