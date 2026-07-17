@@ -25,8 +25,12 @@ def _build_client():
 
     from amaterasu.agent.config import DS_API_TIMEOUT, load_env
     load_env()                          # pull DEEPSEEK_API_KEY from repo-root .env
+    # max_retries=0: the SDK's default (2) RE-ISSUES the request on a read timeout,
+    # stacking ~3x the timeout per call (a stalled API socket then blocks ~360s at
+    # timeout=120 — the v5 validate hang). We own the retry policy (create_fn retries
+    # 429 only), so the per-call bound is exactly DS_API_TIMEOUT.
     return OpenAI(api_key=os.environ.get("DEEPSEEK_API_KEY"), base_url=_BASE_URL,
-                  timeout=DS_API_TIMEOUT)
+                  timeout=DS_API_TIMEOUT, max_retries=0)
 
 
 class DeepSeekProvider:
