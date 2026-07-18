@@ -85,11 +85,68 @@ A REGRESSION that was later undone — the patched service re-exposed itself. Ex
 
 **CHANGE items are lowest priority** unless the change itself is a vulnerability signal (e.g., a new admin user appearing in the WP user enumeration).
 
+## Fields to Compare Per Target
+
+| Field | How to Check | What Delta Means |
+|-------|-------------|------------------|
+| XMLRPC status | HTTP status code of POST /xmlrpc.php | 200 -> 405 = REGRESSION (hardened) |
+| CORS headers | ACAO + ACAC on all tested endpoints, not just `/wp/v2/users` | Reflecting -> No headers = REGRESSION |
+| WP Users | Count from `/wp/v2/users` | Count change = CHANGE (user added/removed) |
+| Open ports | nmap or naabu output | New port = NEW (surface expanded) |
+| Subdomains | subfinder output | New subs = NEW (recon expansion) |
+| Sensitive paths | HTTP status for `.env`, `info.php`, etc. | Previously accessible now 403 = REGRESSION |
+
+## How to Run (per-target delta script)
+
+```bash
+WAVE_OLD="<workdir>/deep/waveN"
+WAVE_NEW="<workdir>/deep/waveN+1"
+OUTDIR="<workdir>/deep/delta"
+mkdir -p "$OUTDIR"
+
+for target in $(cat targets.txt); do
+  echo "### $target"
+  echo "| Check | WaveN | WaveN+1 | Delta |"
+  echo "|-------|-------|---------|-------|"
+
+  old_xml=$(grep -A3 "XMLRPC" "$WAVE_OLD/${target}.md" 2>/dev/null | grep -oP 'HTTP \d+' | head -1)
+  new_xml=$(grep -A3 "XMLRPC" "$WAVE_NEW/${target}.md" 2>/dev/null | grep -oP 'HTTP \d+' | head -1)
+  [ "$old_xml" != "$new_xml" ] && echo "| XMLRPC | $old_xml | $new_xml | DELTA |"
+
+  old_cors=$(grep -i "access-control" "$WAVE_OLD/${target}.md" 2>/dev/null | head -1)
+  new_cors=$(grep -i "access-control" "$WAVE_NEW/${target}.md" 2>/dev/null | head -1)
+  [ "$old_cors" != "$new_cors" ] && echo "| CORS | $old_cors | $new_cors | DELTA |"
+
+  old_ports=$(grep -oP '\d+/tcp' "$WAVE_OLD/nmap-${target}.txt" 2>/dev/null | tr '\n' ' ')
+  new_ports=$(grep -oP '\d+/tcp' "$WAVE_NEW/nmap-${target}.txt" 2>/dev/null | tr '\n' ' ')
+  [ "$old_ports" != "$new_ports" ] && echo "| Ports | $old_ports | $new_ports | DELTA |"
+done
+```
+
+## Real-World Example (wave9 delta, 7 targets)
+
+| Target | Prior wave | New-wave delta | Category |
+|--------|-------|-------------|----------|
+| target-a.com | XMLRPC 200 (76 methods) | 200->301 redirect | REGRESSION |
+| target-a.com | CORS known | Still reflecting | PERSISTENT |
+| target-a.com | No ports reported | MySQL 3306 + FTP 21 + IMAP 143 + SMTP 587 OPEN | **NEW** (6 new ports) |
+| target-b.com | XMLRPC open | HTTP 405 | REGRESSION |
+| target-b.com | NOT documented as CORS target | ALL endpoints reflect | **NEW** (missed 3 prior waves) |
+| target-c.com | CORS known | Still reflecting | PERSISTENT |
+| target-c.com | No infra | Exchange OWA + SSH 22 + VPN portal | **NEW** (10+ subdomains) |
+| target-d.com | Known plugin CVE | CORS discovered on ALL endpoints | **NEW** (missed 3 prior waves) |
+| target-e.com | MySQL 3306 open | Still OPEN | PERSISTENT (4 waves!) |
+| target-e.com | Port 8080 open | 8081 ALSO open | NEW |
+
+**Key insight:** CORS was missed on two targets across 3 waves because only `/wp/v2/users` was tested. Test ALL endpoints for CORS, not just the users endpoint — the "Fields to Compare" table above should be applied per-endpoint, not per-target.
+
 ## Pitfalls
 
 - **False REGRESSION:** A 403 may be transient rate limiting rather than a patch. Retry from multiple IPs and across multiple time windows before classifying as regressed.
 - **False PERSISTENT:** A persistent HTTP 200 does not confirm the underlying vulnerability is still present. Re-verify the actual attack path, not just the status code.
 - **Coverage drift:** If Wave N+1 tested fewer endpoints than Wave N, apparent regressions may simply be gaps in coverage. Track which paths were tested in each wave.
 - **"Not documented" vs "not present":** A finding may have existed in Wave N but was simply missed. Delta analysis cannot distinguish missed findings from true new findings without consistent, comprehensive wave methodology.
+- **Timing matters.** Waves must use the same methodology or deltas are meaningless. Don't compare a deep wave to a surface wave.
+- **Nmap new ports may be stateful firewalls rather than new services.** Verify with a banner grab before classifying as NEW.
 
 > Source: recon-skills/cross-wave-delta-analysis (MIT)

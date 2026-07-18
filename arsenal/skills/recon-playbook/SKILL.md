@@ -194,4 +194,57 @@ curl -sk --resolve "TARGET:443:ORIGIN_IP" "https://TARGET/path"
 
 ---
 
+## Parallel Execution Strategy (empirical from 9 waves)
+
+### Optimal Threading Limits
+
+| Operation | Max Threads | Reasoning | Block Rate |
+|-----------|------------|-----------|------------|
+| HTTP probing (httpx) | 50-100 | I/O bound, no rate limiting on default | 0% |
+| CORS testing | 20-30 | Simple HEAD/GET requests | 0% |
+| WordPress user enum | 10 | JSON parse + output per target | 5% with curl UA |
+| XMLRPC method enum | 5 | XML POST + response parse per target | High if sequential |
+| Source leak scanning | 20-50 | Multiple paths x targets, HEAD/GET | 5% |
+| JS bundle download | 2-3 | Large files (500KB+), bandwidth bound | 0% |
+| Error log download | 1 (serial) | HUGE files (896MB observed!) | Wait 30s between |
+
+### UA Rotation (empirical block rates from wave9_playbook)
+
+| User Agent | Block Rate | Notes |
+|-----------|-----------|-------|
+| Chrome/125 macOS | 0% (0/200) | Best overall — use for all scanning |
+| Chrome/125 Windows | 0% (0/200) | Tied with macOS |
+| curl/8.4 | 5% (10/200) | Blocked by GoDaddy/Cloudflare |
+| Python urllib | 15% (30/200) | Blocked by Cloudflare/WP Engine |
+
+### Rate Limiting Evasion (from 600+ targets)
+
+```bash
+# What triggers rate limiting:
+# - REST /wp/v2/* x 50/min: Medium likelihood on WP Engine
+# - XMLRPC sequential POSTs: High — space them 5s apart
+# - XMLRPC system.multicall: Very Low (single req = 1000 attempts — the evasion IS the amplification)
+
+# HTTP/1.0 for WP Engine bypass
+curl -sk --http1.0 "https://TARGET/wp-json/wp/v2/users"
+
+# Random 2-4s jitter between targets (wave6 standard)
+sleep $(python3 -c "import random; print(round(random.uniform(2,4),1))")
+
+# Rotate User-Agents
+USER_AGENTS=(
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+)
+
+# Use --resolve to bypass CDN to origin
+curl -sk --resolve "TARGET:443:ORIGIN_IP" "https://TARGET/path"
+```
+
+Output paths above are generic (`<workdir>/...`) — substitute your run's working directory.
+
+---
+
 > Source: recon-skills/meta/recon-playbook (MIT)

@@ -107,6 +107,39 @@ Field-validated catalog of 25 attack patterns (P-01..P-25), 18 WordPress abuse p
 7. **IMDS data via pingback** — faultCode 0 confirms reachability but NEVER returns body data; OOB callback required.
 8. **WP install page on production** — Only found on STAGING. Production sites block or have already completed setup.
 
+### Non-Standard Pattern: Third-Party CORS Reflection
+
+`ACAO` reflecting a third-party domain (not the attacker's origin, not the target's own domain) indicates a misconfigured third-party integration where the server hardcodes the wrong origin. Not directly exploitable on the target itself, but signals poor CORS hygiene and points at the third-party service as a possible secondary target.
+
+## Sector Attack Matrices
+
+### Tier 1 sectors (highest yield: 15–25% vulnerability rate)
+
+- **Law firms (~25%):** top patterns WP-01 (user enum), P-06 (CORS auth endpoints), P-17 (source leaks). Often hosted on shared platforms with minimal, brochure-style sites; check for staff email exposure.
+- **Pest control (~20%):** top patterns WP-01, P-02 (CORS reflection), P-08 (XMLRPC SSRF). Franchise model → many subdomain targets.
+- **Landscaping (~20–26%):** top patterns WP-01, P-02, P-17. Highest raw finding count due to sector size; common plugins Elementor, Essential Grid.
+- **Pool services (~20–25%):** top patterns WP-01, P-02, P-17 — similar profile to landscaping (small business, DIY WordPress).
+
+### Tier 2 sectors (medium yield: 10–15%)
+
+Dental clinics, gyms, real estate, roofing, HVAC/plumbing, auto repair, photography, funeral homes. Funeral homes in particular show WordPress + user enumeration as the dominant pattern.
+
+### Tier 3 sectors (low/zero yield)
+
+Car dealerships, furniture retail, insurance, travel agencies — larger brands in these sectors are typically behind Cloudflare/WAF (403/429 on all probes); only smaller independent sites in the sector are worth probing, and even those often come back clean.
+
+## Cross-Wave Evolution
+
+| Wave range | New techniques introduced | Key discovery |
+|------|---------------|---------------|
+| Early | WP-01, WP-04, P-02 | WordPress + CORS is epidemic on shared hosting |
+| Mid | Sector recon skills standardized | Consistent skill format across sectors |
+| Mid | P-13, P-18, P-11 | Staging is the soft underbelly |
+| Late | P-08 (SSRF confirmed), P-15 | Error logs = treasure maps |
+| Late | P-09 (IMDS guessing), P-12 | Deep probes beat surface scans |
+| Late | P-14 (install pages), P-22 | Forgotten installs = free real estate |
+| Current | Full P-01..P-25 catalog | 25 patterns, 18 WP patterns, 8 CORS variants stabilized |
+
 ## Pitfalls
 
 - Pattern IDs are internal tracking labels — map to CWE/CVSS for actual reports.
@@ -114,6 +147,7 @@ Field-validated catalog of 25 attack patterns (P-01..P-25), 18 WordPress abuse p
 - CORS wildcard (V3) is not submittable alone; chain with data exposure proof.
 - Cross-wave evolution means patterns age; pre-2024 patterns may not work on modern WP versions.
 - CORS variants require browser PoC confirmation, not just curl header inspection.
+- Failed/saturated patterns are tested dead ends — don't revisit without new intelligence.
 
 ## Cross-attack chains (bb context)
 
