@@ -1165,12 +1165,23 @@ def test_loop_detected_reports_tripping_consecutive(monkeypatch, tmp_path):
         f"{loops[0]['detail']['consecutive']!r}")
 
 
-def test_make_provider_ollama_returns_hybrid_wrapping_deepseek():
+def test_make_provider_hybrid_returns_hybrid_wrapping_deepseek():
     from amaterasu.agent import orchestrator
     from amaterasu.agent.ollama_provider import HybridProvider
     from amaterasu.agent.deepseek.provider import DeepSeekProvider
 
     provider = orchestrator._make_provider(
-        "ollama", in_scope=["api.t.com"], mcp_config=None, allowed_tools=None)
+        "hybrid", in_scope=["api.t.com"], mcp_config=None, allowed_tools=None)
     assert isinstance(provider, HybridProvider)
+    assert isinstance(provider._deepseek, DeepSeekProvider)
+
+
+def test_make_provider_ollama_returns_ollamaprovider_wrapping_deepseek():
+    from amaterasu.agent import orchestrator
+    from amaterasu.agent.ollama_provider import OllamaProvider
+    from amaterasu.agent.deepseek.provider import DeepSeekProvider
+
+    provider = orchestrator._make_provider(
+        "ollama", in_scope=["api.t.com"], mcp_config=None, allowed_tools=None)
+    assert isinstance(provider, OllamaProvider)
     assert isinstance(provider._deepseek, DeepSeekProvider)

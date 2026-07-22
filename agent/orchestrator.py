@@ -1446,14 +1446,21 @@ def _make_provider(name: str, *, in_scope, mcp_config, allowed_tools):
     if name == "claude-code":
         from amaterasu.agent.provider import ClaudeCodeProvider
         return ClaudeCodeProvider(mcp_config=mcp_config, allowed_tools=allowed_tools)
-    if name == "ollama":
+    if name == "hybrid":
         from amaterasu.agent.config import OLLAMA_BASE_URL, OLLAMA_MODEL
         from amaterasu.agent.deepseek.provider import DeepSeekProvider
         from amaterasu.agent.ollama_provider import HybridProvider
         ds = DeepSeekProvider(in_scope, mcp_config=mcp_config,
                               allowed_tools=allowed_tools)
         return HybridProvider(ds, base_url=OLLAMA_BASE_URL, model=OLLAMA_MODEL)
-    raise ValueError(f"unknown provider '{name}' (have: deepseek, claude-code, ollama)")
+    if name == "ollama":
+        from amaterasu.agent.config import OLLAMA_BASE_URL, OLLAMA_MODEL
+        from amaterasu.agent.deepseek.provider import DeepSeekProvider
+        from amaterasu.agent.ollama_provider import OllamaProvider
+        ds = DeepSeekProvider(in_scope, mcp_config=mcp_config,
+                              allowed_tools=allowed_tools)
+        return OllamaProvider(ds, base_url=OLLAMA_BASE_URL, model=OLLAMA_MODEL)
+    raise ValueError(f"unknown provider '{name}' (have: deepseek, claude-code, hybrid, ollama)")
 
 
 def _build_runner_fn(run_tool_fn, *, scope_check, exec_fn, egress: str,
@@ -1481,7 +1488,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default=None,
                    help="override: force one model on every phase. Unset = per-phase policy.")
     p.add_argument("--provider", default="deepseek",
-                   choices=["deepseek", "claude-code", "ollama"])
+                   choices=["deepseek", "claude-code", "hybrid", "ollama"])
     p.add_argument("--phases", default=None,
                     help="comma list, e.g. recon,fingerprint,triage,hunt,validate,report")
     p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
