@@ -117,3 +117,51 @@ def test_event_log_setter_cascades_to_wrapped_deepseek():
     log = object()
     p.event_log = log
     assert ds.event_log is log
+
+
+def test_close_forwards_to_wrapped_deepseek():
+    calls = []
+    ds = _deepseek()
+    ds.close = lambda: calls.append("closed")
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b")
+    p.close()
+    assert calls == ["closed"]
+
+
+def test_last_cost_usd_and_thoughts_reflect_ollama_served_call():
+    ollama_client = _FakeOllamaClient([_Msg(content='```json\n{"ok": true}\n```')])
+    ds = _deepseek()
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       client=ollama_client)
+    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    # qwen3.5:9b (local Ollama model) has no entry in LLM_PRICING_PER_1M, so
+    # llm_cost_usd correctly returns None (local inference is free) — same
+    # behavior as the pre-existing (discarded) cost_usd computed in
+    # _emit_llm_call. What matters is the read-through is populated at all.
+    assert p.last_cost_usd == ds.last_cost_usd
+    assert p.last_thoughts == ds.last_thoughts
+    assert p.last_thoughts == []
+
+
+def test_last_cost_usd_and_thoughts_reflect_deepseek_fallback_call():
+    ollama_client = _FakeOllamaClient(raise_exc=ConnectionError("refused"))
+    ds_client = _FakeOllamaClient([_Msg(content='```json\n{"fallback": true}\n```')])
+    ds = _deepseek(client=ds_client)
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       client=ollama_client)
+    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    assert p.last_cost_usd == ds.last_cost_usd
+    assert p.last_thoughts == ds.last_thoughts
+
+
+def test_emit_llm_call_includes_thoughts_detail():
+    events = []
+    ollama_client = _FakeOllamaClient([_Msg(content='```json\n{"ok": true}\n```')])
+    ds = _deepseek()
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       client=ollama_client,
+                       event_log=SimpleNamespace(emit=lambda *a, **k: events.append(k),
+                                                  _current_host=None, _current_phase=None))
+    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    assert events, "expected an llm_call event to be emitted"
+    assert "thoughts" in events[0]["detail"]

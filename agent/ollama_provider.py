@@ -30,6 +30,20 @@ class HybridProvider:
         self._event_log = value
         self._deepseek.event_log = value
 
+    @property
+    def last_cost_usd(self):
+        return self._deepseek.last_cost_usd
+
+    @property
+    def last_thoughts(self):
+        return self._deepseek.last_thoughts
+
+    def close(self):
+        """Forward to the wrapped DeepSeekProvider so its spawned MCP bridge
+        subprocesses (rag/memory/replay, burp/caido) are always terminated,
+        even on a --provider ollama run."""
+        return self._deepseek.close()
+
     def _client_or_build(self):
         if self._client is None:
             from openai import OpenAI
@@ -50,7 +64,7 @@ class HybridProvider:
             return m
         return create_fn
 
-    def _emit_llm_call(self, usage_sink: list) -> None:
+    def _emit_llm_call(self, usage_sink: list, thoughts_sink: list) -> None:
         if self._event_log is None:
             return
         in_tok = sum(getattr(u, "prompt_tokens", 0) or 0 for u in usage_sink)
@@ -62,7 +76,8 @@ class HybridProvider:
             detail={"model": self._ollama_model, "input_tokens": in_tok,
                     "output_tokens": out_tok,
                     "cost_usd": llm_cost_usd(self._ollama_model, in_tok, out_tok),
-                    "num_turns": len(usage_sink)})
+                    "num_turns": len(usage_sink),
+                    "thoughts": thoughts_sink[-15:]})
 
     def _complete_ollama(self, prompt: str, *, max_turns: int, timeout: int) -> str:
         tools = self._executor.schemas()
@@ -70,10 +85,18 @@ class HybridProvider:
         harvest_fn = self._make_create_fn([])
         messages = [{"role": "user", "content": prompt}]
         usage_sink: list = []
+        thoughts_sink: list = []
         text = run_loop(create_fn, self._executor, messages, max_turns=max_turns,
-                        timeout=timeout, usage_sink=usage_sink, thoughts_sink=[],
-                        harvest_fn=harvest_fn)
-        self._emit_llm_call(usage_sink)
+                        timeout=timeout, usage_sink=usage_sink,
+                        thoughts_sink=thoughts_sink, harvest_fn=harvest_fn)
+        # Mirror DeepSeekProvider's own bookkeeping onto the wrapped instance so
+        # last_cost_usd/last_thoughts read-through is meaningful for calls
+        # actually served by Ollama, not just DeepSeek fallback/non-cheap calls.
+        in_tok = sum(getattr(u, "prompt_tokens", 0) or 0 for u in usage_sink)
+        out_tok = sum(getattr(u, "completion_tokens", 0) or 0 for u in usage_sink)
+        self._deepseek.last_cost_usd = llm_cost_usd(self._ollama_model, in_tok, out_tok)
+        self._deepseek.last_thoughts = list(thoughts_sink)
+        self._emit_llm_call(usage_sink, thoughts_sink)
         return text
 
     def complete(self, prompt: str, *, model: str, max_turns: int = 40,
