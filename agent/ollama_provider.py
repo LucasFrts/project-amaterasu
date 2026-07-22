@@ -1,8 +1,18 @@
-"""Hybrid LLM provider: routes the MODEL_CHEAP tier to a local Ollama model,
-falling back to DeepSeek on any failure (connection error, timeout, empty
-result). MID/HEAVY always go straight to DeepSeek — never touch Ollama.
+"""LLM providers that route calls to a local Ollama model.
 
-See docs/superpowers/specs/2026-07-22-ollama-hybrid-provider-design.md.
+_OllamaCaller is the shared plumbing (client construction, the run_loop/
+ToolExecutor wiring, llm_call telemetry, close()/last_cost_usd/last_thoughts
+delegation to the wrapped DeepSeekProvider) used by both:
+
+- HybridProvider: routes only the MODEL_CHEAP tier to Ollama, falling back
+  to DeepSeek on any failure (connection error, timeout, empty result).
+  MID/HEAVY always go straight to DeepSeek — never touch Ollama.
+- OllamaProvider: routes EVERY tier to Ollama, no fallback — any failure
+  propagates as a real exception. A validation-only tool for measuring the
+  local model's true hunt-quality; not the production default.
+
+See docs/superpowers/specs/2026-07-22-ollama-hybrid-provider-design.md and
+docs/superpowers/specs/2026-07-22-ollama-full-provider-design.md.
 Ollama's OpenAI-compatible endpoint: https://github.com/ollama/ollama/blob/main/docs/api.md
 """
 from __future__ import annotations
@@ -11,7 +21,10 @@ from amaterasu.agent.config import MODEL_CHEAP, OLLAMA_API_TIMEOUT, llm_cost_usd
 from amaterasu.agent.deepseek.agent_loop import run_loop
 
 
-class HybridProvider:
+class _OllamaCaller:
+    """Shared Ollama-call plumbing. Not itself an LLMProvider — HybridProvider
+    and OllamaProvider each define complete() on top of this."""
+
     def __init__(self, deepseek, *, base_url: str, model: str, client=None,
                  event_log=None):
         self._deepseek = deepseek
@@ -41,7 +54,7 @@ class HybridProvider:
     def close(self):
         """Forward to the wrapped DeepSeekProvider so its spawned MCP bridge
         subprocesses (rag/memory/replay, burp/caido) are always terminated,
-        even on a --provider ollama run."""
+        even on a --provider hybrid/ollama run."""
         return self._deepseek.close()
 
     def _client_or_build(self):
@@ -99,6 +112,8 @@ class HybridProvider:
         self._emit_llm_call(usage_sink, thoughts_sink)
         return text
 
+
+class HybridProvider(_OllamaCaller):
     def complete(self, prompt: str, *, model: str, max_turns: int = 40,
                 timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
         if model == MODEL_CHEAP:
@@ -112,3 +127,13 @@ class HybridProvider:
         return self._deepseek.complete(prompt, model=model, max_turns=max_turns,
                                        timeout=timeout, tools_on=tools_on,
                                        thinking=thinking)
+
+
+class OllamaProvider(_OllamaCaller):
+    def complete(self, prompt: str, *, model: str, max_turns: int = 40,
+                timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
+        # No tier check, no try/except: every call goes to Ollama, and any
+        # failure (connection error, timeout, empty/whitespace result) is a
+        # real exception raised to the caller — this provider exists to
+        # expose the local model's true behavior, not paper over it.
+        return self._complete_ollama(prompt, max_turns=max_turns, timeout=timeout)
