@@ -206,13 +206,15 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                                   "confirmed": vdata.get("confirmed", False)})
     touched_out = scope_audit(str(cand.get("poc", "")) + " " + str(vdata.get("poc", "")), gate)
     if vdata.get("confirmed") and not touched_out:
-        sd.confirm({"vuln_class": cand.get("vuln_class"),
-                    "severity": vdata.get("severity", "unknown"),
-                    "poc": vdata.get("poc") or cand.get("poc"),
-                    "evidence": ""})
-        elog.emit("finding", host=sub["host"], phase="validate", parent=vdecision,
-                  detail={"vuln_class": cand.get("vuln_class"), "confirmed": True,
-                          "severity": vdata.get("severity", "unknown")})
+        added = sd.confirm({"vuln_class": cand.get("vuln_class"),
+                            "severity": vdata.get("severity", "unknown"),
+                            "poc": vdata.get("poc") or cand.get("poc"),
+                            "evidence": ""})
+        elog.emit("finding" if added else "finding_deduped",
+                  host=sub["host"], phase="validate", parent=vdecision,
+                  detail={"vuln_class": cand.get("vuln_class"), "confirmed": added,
+                          "severity": vdata.get("severity", "unknown"),
+                          "reason": "" if added else "duplicate_of_confirmed"})
         return True
     return False
 
@@ -357,13 +359,21 @@ def _next_no_progress(prev: int, *, raw: bool, cand_gain: bool, pivots: int, pro
     return prev + 1
 
 
-def _verdict_reasoning(verdict: dict, hres: dict, *, why_stopped: str) -> dict:
+def _verdict_reasoning(verdict: dict, hres: dict, *, why_stopped: str,
+                       probed: bool = False, responses: list | None = None) -> dict:
     """Structured reasoning for a hunt_verdict event, pulled from the hunter reply
-    (NO new LLM call). Fields default safely when the reply omitted them."""
+    (NO new LLM call). The hunter almost never self-reports surface_reached /
+    payloads_tried, which left every verdict's evidence blind, so we ALSO derive them
+    deterministically from real activity the orchestrator observed this lead:
+    `probed` (a fresh probe was recorded) proves the surface was reached, and the
+    non-empty observed `responses` are the concrete payload/probe evidence. The LLM's
+    own report wins when present; the deterministic signal is the fallback."""
     v = verdict or {}
+    obs = [str(r)[:120] for r in (responses or []) if str(r or "").strip()]
+    llm_payloads = list(v.get("payloads_tried") or [])
     return {
-        "payloads_tried": list(v.get("payloads_tried") or []),
-        "surface_reached": bool(v.get("surface_reached", False)),
+        "payloads_tried": llm_payloads or obs,
+        "surface_reached": bool(v.get("surface_reached", False)) or bool(probed) or bool(obs),
         "why_no_candidate": str(v.get("kill_reason") or v.get("reason") or ""),
         "why_stopped": why_stopped,
     }
@@ -1180,7 +1190,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                       detail={"outcome": outcome, "reason": cut,
                               "cut_reason": cut, "turns_used": hres.get("turns_used"),
                               "lead_key": lk, "vuln_class": normalize_vuln_class(item.get("vuln_class") or ""),
-                              **_verdict_reasoning(verdict or {}, hres or {}, why_stopped=cut)})
+                              **_verdict_reasoning(verdict or {}, hres or {}, why_stopped=cut,
+                                                   probed=probed, responses=responses)})
             _persist_inflight(sd, lead_key=None, carry=None, lap=None)  # lead closed
             mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
             _reflect("impact_promoted" if len(sd.state.get("candidates", [])) > cands_before

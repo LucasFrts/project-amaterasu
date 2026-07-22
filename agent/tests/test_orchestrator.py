@@ -1163,3 +1163,14 @@ def test_loop_detected_reports_tripping_consecutive(monkeypatch, tmp_path):
         "consecutive must be the value AT THE TRIP (NO_PROGRESS_CAP=1), not the "
         f"end-of-loop value left by the later, progress-making lead; got "
         f"{loops[0]['detail']['consecutive']!r}")
+
+
+def test_make_provider_ollama_returns_hybrid_wrapping_deepseek():
+    from amaterasu.agent import orchestrator
+    from amaterasu.agent.ollama_provider import HybridProvider
+    from amaterasu.agent.deepseek.provider import DeepSeekProvider
+
+    provider = orchestrator._make_provider(
+        "ollama", in_scope=["api.t.com"], mcp_config=None, allowed_tools=None)
+    assert isinstance(provider, HybridProvider)
+    assert isinstance(provider._deepseek, DeepSeekProvider)
