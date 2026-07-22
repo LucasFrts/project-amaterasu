@@ -238,6 +238,14 @@ def llm_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float | N
     in_rate, out_rate = price
     return (input_tokens or 0) / 1e6 * in_rate + (output_tokens or 0) / 1e6 * out_rate
 
+# ── Ollama hybrid provider (CHEAP tier only) ─────────────────────────────────
+# OpenAI-compatible endpoint: https://github.com/ollama/ollama/blob/main/docs/api.md
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.5:9b")
+OLLAMA_API_TIMEOUT = 45   # seconds; one attempt, no retry — a stuck/absent local
+                          # model must fail fast so HybridProvider falls back to
+                          # DeepSeek within the phase's own timeout budget.
+
 # Back-compat aliases (existing imports of MODEL_* keep working; values now DeepSeek).
 MODEL_CHEAP = DS_FLASH
 MODEL_MID   = DS_PRO
