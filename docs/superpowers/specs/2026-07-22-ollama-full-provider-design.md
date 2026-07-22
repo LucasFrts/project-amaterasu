@@ -14,8 +14,8 @@ failure (connection error, timeout, empty result) propagates as a real
 exception.
 
 Purpose: measure the local model's real hunt-quality end to end, on a
-target we already validated the hybrid path against (`--provider ollama`
-against local Juice Shop — see
+target we already validated the hybrid path against (`--provider ollama`,
+pre-rename — see
 `docs/superpowers/specs/2026-07-22-ollama-hybrid-provider-design.md`, now
 merged to main). This is a local research/validation tool, not a production
 default. `HybridProvider` stays the production choice unless `OllamaProvider`
@@ -25,7 +25,8 @@ promotion decision is out of scope for this design.
 ## Non-goals
 
 - No change to `HybridProvider`'s existing behavior (partial-tier +
-  DeepSeek fallback) — it keeps shipping as `--provider ollama`, unchanged.
+  DeepSeek fallback) — it keeps shipping unchanged, just under the renamed
+  `--provider hybrid` (see Refactor section below).
 - No change to `PHASE_MODELS`, `model_for()`, `pick()`, or any model-id
   string in `config.py` — this provider ignores the tier distinction
   entirely at the routing layer, same principle as the hybrid design (no
@@ -42,7 +43,7 @@ promotion decision is out of scope for this design.
   vs. "did the call fail," which is exactly what this tool needs to expose
   cleanly.
 - Not wired into the eval harness's scoring/CI path — invoked manually via
-  `--provider ollama-full`, same manual pattern used to validate the hybrid
+  `--provider ollama`, same manual pattern used to validate the hybrid
   path.
 
 ## Architecture
@@ -122,19 +123,48 @@ No new config. Reuses `OLLAMA_BASE_URL` / `OLLAMA_MODEL` / `OLLAMA_API_TIMEOUT`
 from `agent/config.py` (added for the hybrid provider) — swapping the local
 model later is already just `OLLAMA_MODEL=qwen4:9b` in `.env`, no code change.
 
+## Refactor: `--provider ollama` renames to mean 100%-local
+
+The name `ollama` should mean "actually Ollama" — a partial/fallback-to-DeepSeek
+provider calling itself `ollama` is a semantic bug now that a genuine full-local
+provider exists. So this design also renames the CLI's provider strings:
+
+| CLI value | Before this design | After this design |
+|---|---|---|
+| `ollama` | `HybridProvider` (CHEAP→Ollama, MID/HEAVY→DeepSeek, fallback) | `OllamaProvider` (**new**, 100% local, no fallback) |
+| `hybrid` | *(did not exist)* | `HybridProvider` (unchanged behavior, renamed slot) |
+
+`HybridProvider`'s class name, file (`agent/ollama_provider.py`), and internal
+behavior are unchanged — only the CLI-facing string it's bound to moves from
+`"ollama"` to `"hybrid"`. This is a breaking rename for anyone already invoking
+`--provider ollama` expecting hybrid behavior (this repo, pre-1.0, no external
+scripts depend on it — acceptable to break outright, not deprecate).
+
 ## CLI wiring (`agent/orchestrator.py`)
 
-`--provider` choices gain `"ollama-full"`. `_make_provider`:
+`--provider` choices become `["deepseek", "claude-code", "hybrid", "ollama"]`
+(drops the old bare `"ollama"`-means-hybrid mapping). `_make_provider`:
 
 ```python
-if name == "ollama-full":
+if name == "hybrid":
+    from amaterasu.agent.config import OLLAMA_BASE_URL, OLLAMA_MODEL
+    from amaterasu.agent.deepseek.provider import DeepSeekProvider
+    from amaterasu.agent.ollama_provider import HybridProvider
+    ds = DeepSeekProvider(in_scope, mcp_config=mcp_config, allowed_tools=allowed_tools)
+    return HybridProvider(ds, base_url=OLLAMA_BASE_URL, model=OLLAMA_MODEL)
+if name == "ollama":
     from amaterasu.agent.config import OLLAMA_BASE_URL, OLLAMA_MODEL
     from amaterasu.agent.deepseek.provider import DeepSeekProvider
     from amaterasu.agent.ollama_provider import OllamaProvider
     ds = DeepSeekProvider(in_scope, mcp_config=mcp_config, allowed_tools=allowed_tools)
     return OllamaProvider(ds, base_url=OLLAMA_BASE_URL, model=OLLAMA_MODEL)
-raise ValueError(f"unknown provider '{name}' (have: deepseek, claude-code, ollama, ollama-full)")
+raise ValueError(f"unknown provider '{name}' (have: deepseek, claude-code, hybrid, ollama)")
 ```
+
+Existing tests that assert `_make_provider("ollama", ...)` returns a
+`HybridProvider` (from the prior design, already merged to main) must be
+updated to assert `_make_provider("hybrid", ...)` instead — this is a required
+part of this design's implementation, not an incidental test fix.
 
 ## Testing
 
@@ -162,7 +192,7 @@ Existing `HybridProvider` tests must still pass unchanged after the
 `_OllamaCaller` extraction (they exercise the shared base indirectly) —
 the refactor is a pure move, not a behavior change for `HybridProvider`.
 
-`agent/tests/test_orchestrator.py` gets one new case: `_make_provider("ollama-full", ...)`
+`agent/tests/test_orchestrator.py` gets one new case: `_make_provider("ollama", ...)`
 returns an `OllamaProvider` wrapping a `DeepSeekProvider`.
 
 ## Open risk (tracked, not blocking)
@@ -171,6 +201,6 @@ No fallback means a flaky/overloaded local Ollama can fail an entire run
 outright (a phase-level exception, not a degraded call) — that's the
 intended tradeoff for a validation tool: a swallowed failure would corrupt
 the very measurement this provider exists to produce. Anyone running
-`--provider ollama-full` against a real hunt should expect harder failures
-than `--provider ollama` and treat a crashed run as a real data point (model
-not ready), not a bug to route around.
+`--provider ollama` against a real hunt should expect harder failures than
+`--provider hybrid`, and treat a crashed run as a real data point (model not
+ready), not a bug to route around.
