@@ -1,7 +1,8 @@
+import pytest
 from types import SimpleNamespace
 
 from amaterasu.agent.deepseek.provider import DeepSeekProvider
-from amaterasu.agent.ollama_provider import HybridProvider
+from amaterasu.agent.ollama_provider import HybridProvider, OllamaProvider
 
 
 class _Fn:
@@ -165,3 +166,82 @@ def test_emit_llm_call_includes_thoughts_detail():
     p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert events, "expected an llm_call event to be emitted"
     assert "thoughts" in events[0]["detail"]
+
+
+def test_ollama_provider_cheap_model_routes_to_ollama():
+    ollama_client = _FakeOllamaClient([_Msg(content='```json\n{"ok": true}\n```')])
+    ds = _deepseek()
+    p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       client=ollama_client)
+    out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    assert '"ok": true' in out
+    assert ollama_client.captured[0]["model"] == "qwen3.5:9b"
+
+
+def test_ollama_provider_mid_model_still_routes_to_ollama():
+    # The key behavioral delta vs HybridProvider: no tier check, so even a
+    # MID-tier model id (deepseek-v4-pro) still goes to Ollama, never DeepSeek.
+    ollama_client = _FakeOllamaClient([_Msg(content='```json\n{"pro-on-ollama": true}\n```')])
+    ds_client = _FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")])
+    ds = _deepseek(client=ds_client)
+    p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       client=ollama_client)
+    out = p.complete("cve analyst pass", model="deepseek-v4-pro", max_turns=5,
+                     timeout=30)
+    assert '"pro-on-ollama": true' in out
+    assert ds_client.captured == []
+
+
+def test_ollama_provider_exception_propagates():
+    ollama_client = _FakeOllamaClient(raise_exc=ConnectionError("refused"))
+    ds_client = _FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")])
+    ds = _deepseek(client=ds_client)
+    p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       client=ollama_client)
+    with pytest.raises(ConnectionError, match="refused"):
+        p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    assert ds_client.captured == []
+
+
+def test_ollama_provider_empty_result_returned_as_is():
+    ollama_client = _FakeOllamaClient([_Msg(content="")])
+    ds_client = _FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")])
+    ds = _deepseek(client=ds_client)
+    p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       client=ollama_client)
+    out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    assert out == ""
+    assert ds_client.captured == []
+
+
+def test_ollama_provider_tool_call_round_trips_through_shared_executor():
+    ran = []
+    ds = DeepSeekProvider(["api.t.com"],
+                          client=_FakeOllamaClient([_Msg(content="unused")]),
+                          shell_exec=lambda c: ran.append(c) or "INJECTED")
+    ollama_client = _FakeOllamaClient([
+        _Msg(tool_calls=[_TC("c1", "shell", '{"command": "curl https://api.t.com/x"}')]),
+        _Msg(content='```json\n{"ok": true}\n```'),
+    ])
+    p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       client=ollama_client)
+    out = p.complete("hunt", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    assert ran == ["curl https://api.t.com/x"]
+    assert '"ok": true' in out
+
+
+def test_ollama_provider_close_and_last_cost_usd_delegate_to_wrapped_deepseek():
+    calls = []
+    ds = _deepseek()
+    ds.close = lambda: calls.append("closed")
+    p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b")
+    p.close()
+    assert calls == ["closed"]
+
+    ollama_client = _FakeOllamaClient([_Msg(content='```json\n{"ok": true}\n```')])
+    ds2 = _deepseek()
+    p2 = OllamaProvider(ds2, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                        client=ollama_client)
+    p2.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    assert p2.last_cost_usd == ds2.last_cost_usd
+    assert p2.last_thoughts == ds2.last_thoughts
