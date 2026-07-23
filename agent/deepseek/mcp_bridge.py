@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Callable
 
-from amaterasu.agent.config import MCP_CALL_TIMEOUT
+from amaterasu.agent.config import ARSENAL_MCP_CALL_TIMEOUT, MCP_CALL_TIMEOUT
 
 _log = logging.getLogger(__name__)
 
@@ -173,8 +173,9 @@ class McpBridge:
             if any(r is None for r in resolved) or not resolved[0]:
                 _log.warning(f"mcp_bridge: skipping '{name}' (unresolved env/command)")
                 continue
+            timeout = ARSENAL_MCP_CALL_TIMEOUT if name == "arsenal" else MCP_CALL_TIMEOUT
             try:
-                session = self._spawn(resolved)
+                session = self._spawn(resolved, timeout=timeout)
                 tools = session.list_tools()
             except Exception as exc:                  # spawn/list failed -> skip
                 _log.warning(f"mcp_bridge: skipping '{name}' ({exc})")

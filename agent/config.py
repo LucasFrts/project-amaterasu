@@ -111,6 +111,13 @@ DS_API_TIMEOUT = 120           # per DeepSeek API request (s); < HUNT_TIMEOUT so
 MCP_CALL_TIMEOUT = 90          # per MCP tool JSON-RPC read (s); loop deadline stays reachable
 MCP_CALL_RETRIES = 2           # bounded retries for a slow/transient MCP tool call
 MCP_RETRY_BACKOFF = 1.0        # seconds; attempt N sleeps MCP_RETRY_BACKOFF * 2**(N-1)
+ARSENAL_MCP_CALL_TIMEOUT = 420  # arsenal's own per-tool exec cap already reaches 360s
+                                # (nuclei, arsenal/tools.yaml); MCP_CALL_TIMEOUT's 90s
+                                # was severing the JSON-RPC pipe long before that inner
+                                # budget was ever reachable, then retrying 2x for a
+                                # guaranteed-identical timeout (observed live: 273s
+                                # wasted per call, exactly 90*3 + backoff). 420s clears
+                                # the largest configured per-tool timeout with margin.
 
 # SP2 deep-crawl budgets (deterministic; never LLM). See the SP2 design spec §4.
 # Per-run page cap = min(CAP, max(FLOOR, PER_HOST * hosts_in_scope)) — caller computes.
