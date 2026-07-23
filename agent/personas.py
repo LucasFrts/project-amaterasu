@@ -37,6 +37,8 @@ _SKILL_ALIASES = {
     "deserialization": "deserialization",
     "file-upload": "file-upload",
     "jwt": "jwt-attack",
+    "laravel": "hunt-laravel", "nodejs": "hunt-nodejs",
+    "nextjs": "hunt-nextjs", "springboot": "hunt-springboot",
 }
 # Roles whose skill is fixed (always inlined).
 _ROLE_SKILL = {"validate": "finding-validation", "report": "report-writing",
@@ -265,6 +267,12 @@ TRIAGE_TECH_RULES = [
     ("grpc-web", ["grpc", "auth-bypass"], 0.6),
     ("next.js", ["ssrf", "prototype-pollution", "rce", "supply-chain"], 0.4),
     ("nextjs", ["ssrf", "prototype-pollution", "rce", "supply-chain"], 0.4),
+    ("laravel", ["laravel", "sqli", "deserialization", "info-disclosure"], 0.6),
+    ("express", ["nodejs", "prototype-pollution", "rce"], 0.5),
+    ("spring", ["springboot", "deserialization", "ssrf", "rce"], 0.6),
+    ("actuator", ["springboot", "info-disclosure"], 0.7),
+    ("next.js", ["nextjs"], 0.5),
+    ("nextjs", ["nextjs"], 0.5),
     ("oauth", ["oauth-saml-sso", "auth-bypass", "mfa-bypass"], 0.6),
     ("openid", ["oauth-saml-sso", "auth-bypass"], 0.6),
     ("saml", ["oauth-saml-sso", "auth-bypass"], 0.6),

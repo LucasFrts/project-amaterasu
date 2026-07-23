@@ -33,6 +33,21 @@ def _has_jwt_token(headers: dict) -> bool:
     return False
 
 
+_SERVER_FRAMEWORKS = {
+    "laravel": ("laravel", "laravel_session", "x-powered-by: laravel"),
+    "express": ("express", "x-powered-by: express"),
+    "spring": ("spring", "whitelabel error page"),
+    "actuator": ("/actuator",),
+}
+
+
+def _server_framework_tokens(headers: dict, tech: list) -> list[str]:
+    blob = " ".join([str(v).lower() for v in (headers or {}).values()]
+                    + [str(t).lower() for t in (tech or [])])
+    return [name for name, needles in _SERVER_FRAMEWORKS.items()
+            if any(n in blob for n in needles)]
+
+
 def _httpx_json(text: str) -> dict:
     """Parse the last JSON record from httpx-fp output. Empty dict if none."""
     for ln in reversed((text or "").splitlines()):
@@ -161,6 +176,9 @@ def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict
 
     if _has_jwt_token(headers_all if isinstance(headers_all, dict) else {}):
         tech = list(tech) + ["jwt"]
+
+    tech = list(tech) + _server_framework_tokens(
+        headers_all if isinstance(headers_all, dict) else {}, tech)
 
     server = {"tech": tech, "versions": _versions(tech, webserver), "cve": cve,
               "waf": _waf(tech + [webserver, cdn] + [str(v) for v in headers.values()]),

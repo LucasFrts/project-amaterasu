@@ -26,6 +26,10 @@ CATALOG: dict[str, dict] = {
     "ssti":               {"skill": "ssti-hunting",        "tier": "endpoint-conditional", "base_conf": 0.4},
     "prompt-injection":   {"skill": "ai-llm-hunting",      "tier": "endpoint-conditional", "base_conf": 0.4},
     "jwt":                {"skill": "jwt-attack",         "tier": "tech-conditional", "base_conf": 0.5},
+    "laravel":            {"skill": "hunt-laravel",       "tier": "tech-conditional", "base_conf": 0.5},
+    "nodejs":             {"skill": "hunt-nodejs",        "tier": "tech-conditional", "base_conf": 0.4},
+    "nextjs":             {"skill": "hunt-nextjs",        "tier": "tech-conditional", "base_conf": 0.4},
+    "springboot":         {"skill": "hunt-springboot",    "tier": "tech-conditional", "base_conf": 0.5},
     "supply-chain":       {"skill": "supply-chain-recon",  "tier": "kb-proposed", "base_conf": 0.3},
 }
 
