@@ -10,7 +10,6 @@ from amaterasu.agent import graph as graph_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.orchestrator import compute_status
 from amaterasu.agent.telemetry import compute_health, parse_events, host_health, host_phase
-from amaterasu.agent.consult_shadow import parse_consults_records
 
 
 # A host is "hunted" once its latest phase reaches the hunt loop (the analyst
@@ -93,24 +92,6 @@ def get_graph(targets_dir: Path, apex: str) -> dict | None:
         return None
     records = parse_events(apex_dir / "events.jsonl")
     return graph_mod.build_graph(records, apex=apex)
-
-
-def parse_consults(targets_dir: Path, apex: str) -> list[dict]:
-    """Merged consult pairs (DeepSeek vs Fable) for the Consults panel. Empty
-    when the run had no shadow enabled (no consults.jsonl)."""
-    path = targets_dir / apex / "consults.jsonl"
-    if not path.exists():
-        return []
-    records = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            records.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return parse_consults_records(records)
 
 
 def parse_copilot(targets_dir: Path, apex: str) -> dict:
