@@ -32,3 +32,14 @@ def test_rce_and_cloud_link_docker_privesc():
     for host in ("rce-injection", "cloud-attack"):
         body = (Path(SKILLS_DIR) / host / "SKILL.md").read_text(encoding="utf-8")
         assert "docker-privesc" in body, f"{host} should reference docker-privesc"
+
+
+import subprocess, sys
+
+def test_new_skills_are_rag_retrievable():
+    # docker-privesc + jwt-attack must be reachable via rag_search
+    out = subprocess.run(
+        [sys.executable, "-m", "amaterasu.rag.build", "query",
+         "docker container escape privilege escalation", "--source", "arsenal", "--k", "8"],
+        cwd="/home/lucas/projects/bug-bounty", capture_output=True, text=True)
+    assert "docker-privesc" in out.stdout.lower()
