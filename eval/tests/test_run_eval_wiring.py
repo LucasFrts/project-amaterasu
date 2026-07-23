@@ -202,3 +202,24 @@ def test_miss_report_written(tmp_path, monkeypatch):
         events=[], state={"surface": []},
         challenges=[{"name": "reflected-xss", "solved": False, "vuln_class": "xss"}])
     assert misses and misses[0]["category"] == "not-seen"
+
+
+def test_default_pipeline_threads_provider_flag_to_orchestrator(tmp_path, monkeypatch):
+    """--provider ollama (or any override) must reach the orchestrator subprocess
+    so a full-local-Ollama eval run is possible; omitting it must leave today's
+    argv (no --provider flag, DeepSeek default) unchanged."""
+    captured = {}
+
+    def fake_run(argv, **k):
+        captured["argv"] = argv
+
+    monkeypatch.setattr(run_eval.subprocess, "run", fake_run)
+    monkeypatch.setattr(run_eval, "_kill_orphan_agents", lambda: None)
+    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir: None)
+
+    run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path, provider="ollama")()
+    assert "--provider" in captured["argv"]
+    assert captured["argv"][captured["argv"].index("--provider") + 1] == "ollama"
+
+    run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path)()
+    assert "--provider" not in captured["argv"]

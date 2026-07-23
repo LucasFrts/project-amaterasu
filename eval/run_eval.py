@@ -134,7 +134,7 @@ def _reset_until_zero(*, reap, soft, hard, wait, fetch_solved):
         f"solved: {solved}. Kill any orphaned chrome-devtools-mcp and retry.")
 
 
-def _default_pipeline_fn(scope_file: Path, workdir: Path):
+def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None = None):
     def _run():
         # Start each run from a clean agent workdir. The orchestrator resumes
         # state.json and appends events.jsonl; without this, re-runs stack into one
@@ -145,16 +145,16 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path):
         # Provision live AuthContexts AFTER the wipe, BEFORE the run, so auth_hunt has
         # cross-account sessions to test authenticated surface.
         _seed_auth_contexts(workdir)
-        subprocess.run(
-            [sys.executable, "-m", "amaterasu.agent.orchestrator", "localhost",
-             "--scope", str(scope_file), "--egress", "off",
-             "--phases", "recon,fingerprint,triage,hunt,auth_hunt,validate,report",
-             "--auth-transport", "raw",
-             "--burp", "off",
-             "--target-base", "http://localhost:3000",
-             "--out-dir", str(workdir)],
-            cwd=str(Path(__file__).resolve().parents[2]), check=True,
-        )
+        argv = [sys.executable, "-m", "amaterasu.agent.orchestrator", "localhost",
+                "--scope", str(scope_file), "--egress", "off",
+                "--phases", "recon,fingerprint,triage,hunt,auth_hunt,validate,report",
+                "--auth-transport", "raw",
+                "--burp", "off",
+                "--target-base", "http://localhost:3000",
+                "--out-dir", str(workdir)]
+        if provider:
+            argv += ["--provider", provider]
+        subprocess.run(argv, cwd=str(Path(__file__).resolve().parents[2]), check=True)
     return _run
 
 
@@ -167,6 +167,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("target", choices=["juice-shop"])
     ap.add_argument("--sha", default="unknown")
+    ap.add_argument("--provider", default=None)
     args = ap.parse_args(argv)
 
     scope_file = _HERE / "scope" / "juice-shop"
@@ -224,7 +225,8 @@ def main(argv=None) -> int:
         spec_path=_HERE / "specs" / "juice-shop", scope_dir=scope_file.parent,
         source_clone=source_clone, agent_workdir=workdir, out_dir=_HERE / "results",
         date=time.strftime("%Y-%m-%d"), up_fn=up_fn, wait_healthy_fn=wait_healthy_fn,
-        reset_fn=reset_fn, run_pipeline_fn=_default_pipeline_fn(scope_file, workdir),
+        reset_fn=reset_fn,
+        run_pipeline_fn=_default_pipeline_fn(scope_file, workdir, provider=args.provider),
         fetch_challenges_fn=fetch_challenges_fn, read_state_fn=read_state_fn,
         read_events_fn=read_events_fn, read_report_fn=read_report_fn, pipeline_sha=args.sha,
     )
