@@ -23,32 +23,32 @@ def _registry():
 
 
 def test_namespaced_schema_from_stdio_server():
-    b = McpBridge(_registry(), env={}, spawn=lambda argv: _FakeSession(argv))
+    b = McpBridge(_registry(), env={}, spawn=lambda argv, **kw: _FakeSession(argv))
     names = [s["function"]["name"] for s in b.schemas()]
     assert "mcp__rag__rag_search" in names
 
 
 def test_missing_env_server_is_skipped_not_fatal():
     # BURP_MCP_JAR unset -> burp argv has an unresolved ${...} -> skipped.
-    b = McpBridge(_registry(), env={}, spawn=lambda argv: _FakeSession(argv))
+    b = McpBridge(_registry(), env={}, spawn=lambda argv, **kw: _FakeSession(argv))
     assert all("burp" not in s["function"]["name"] for s in b.schemas())
     assert b.has("mcp__rag__rag_search")
     assert not b.has("mcp__burp__anything")
 
 
 def test_call_dispatches_to_session():
-    b = McpBridge(_registry(), env={}, spawn=lambda argv: _FakeSession(argv))
+    b = McpBridge(_registry(), env={}, spawn=lambda argv, **kw: _FakeSession(argv))
     assert b.call("mcp__rag__rag_search", {"q": "ssrf"}) == "CALLED rag_search ssrf"
 
 
 def test_call_unknown_returns_error_string():
-    b = McpBridge(_registry(), env={}, spawn=lambda argv: _FakeSession(argv))
+    b = McpBridge(_registry(), env={}, spawn=lambda argv, **kw: _FakeSession(argv))
     assert b.call("mcp__nope__x", {}).startswith("ERROR")
 
 
 def test_spawn_failure_skips_server_not_fatal():
     """A spawn failure on one server must not be fatal; healthy servers still bridged."""
-    def spawn(argv):
+    def spawn(argv, **kw):
         # Fail if argv contains "hackerone" (via server.py pattern)
         if any("hackerone" in str(arg) or "server.py" in str(arg) for arg in argv):
             raise ConnectionRefusedError("boom")
@@ -117,3 +117,26 @@ def test_rpc_returns_result_when_response_ready():
     sess._timeout = 2.0
     result = sess._rpc("tools/call", {"name": "x", "arguments": {}})
     assert result == {"ok": True}
+
+
+def test_arsenal_server_gets_longer_call_timeout():
+    """arsenal's own tools.yaml already sets nuclei's per-tool exec cap to 360s, but
+    McpBridge used to spawn every server's session with the flat MCP_CALL_TIMEOUT
+    (90s) — the outer JSON-RPC read severed the pipe long before that inner budget
+    was reachable, then retried the guaranteed-identical timeout 2 more times
+    (observed live: 273s wasted per nuclei/katana/arjun call). Each server's session
+    must be spawned with a timeout matching its own tool's real needs."""
+    from amaterasu.agent.config import MCP_CALL_TIMEOUT, ARSENAL_MCP_CALL_TIMEOUT
+    captured = {}
+
+    def spawn(argv, **kw):
+        captured[argv[-1]] = kw.get("timeout")
+        return _FakeSession(argv)
+
+    reg = {"mcpServers": {
+        "rag": {"command": "python3", "args": ["-m", "amaterasu.rag.mcp_server"]},
+        "arsenal": {"command": "python3", "args": ["-m", "amaterasu.agent.mcp.arsenal_mcp_server"]},
+    }}
+    McpBridge(reg, env={}, spawn=spawn)
+    assert captured["amaterasu.rag.mcp_server"] == MCP_CALL_TIMEOUT
+    assert captured["amaterasu.agent.mcp.arsenal_mcp_server"] == ARSENAL_MCP_CALL_TIMEOUT
