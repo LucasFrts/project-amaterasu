@@ -11,27 +11,86 @@ delegation to the wrapped DeepSeekProvider) used by both:
   propagates as a real exception. A validation-only tool for measuring the
   local model's true hunt-quality; not the production default.
 
-See docs/superpowers/specs/2026-07-22-ollama-hybrid-provider-design.md and
-docs/superpowers/specs/2026-07-22-ollama-full-provider-design.md.
-Ollama's OpenAI-compatible endpoint: https://github.com/ollama/ollama/blob/main/docs/api.md
+See docs/superpowers/specs/2026-07-22-ollama-hybrid-provider-design.md,
+docs/superpowers/specs/2026-07-22-ollama-full-provider-design.md, and
+docs/superpowers/specs/2026-07-22-ollama-empty-response-fix-design.md.
+Talks to Ollama's NATIVE /api/chat endpoint (not the OpenAI-compat /v1 shim,
+which silently drops think/num_ctx/num_predict and starves thinking models of
+output budget): https://github.com/ollama/ollama/blob/main/docs/api.md
 """
 from __future__ import annotations
 
-from amaterasu.agent.config import MODEL_CHEAP, OLLAMA_API_TIMEOUT, llm_cost_usd
+import json
+import urllib.request
+from types import SimpleNamespace
+
+from amaterasu.agent.config import (MODEL_CHEAP, OLLAMA_API_TIMEOUT,
+                                    OLLAMA_NUM_CTX, OLLAMA_NUM_PREDICT,
+                                    llm_cost_usd)
 from amaterasu.agent.deepseek.agent_loop import run_loop
+
+
+def _default_post(url: str, body: dict) -> dict:
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=OLLAMA_API_TIMEOUT) as resp:
+        return json.loads(resp.read())
+
+
+def _serialize_messages(messages: list) -> list[dict]:
+    """run_loop appends the raw object create_fn returned (a SimpleNamespace
+    from _adapt_message on turn 2+) straight into `messages`, then replays the
+    whole list on the next turn. json.dumps can't serialize a SimpleNamespace,
+    so every non-dict entry is converted back to Ollama's native assistant-
+    message dict shape before the request body is built."""
+    out = []
+    for m in messages:
+        if isinstance(m, dict):
+            out.append(m)
+            continue
+        entry = {"role": "assistant", "content": m.content or ""}
+        if m.tool_calls:
+            entry["tool_calls"] = [
+                {"function": {"name": tc.function.name,
+                             "arguments": json.loads(tc.function.arguments or "{}")}}
+                for tc in m.tool_calls
+            ]
+        out.append(entry)
+    return out
+
+
+def _adapt_message(resp: dict):
+    msg = resp.get("message") or {}
+    raw_calls = msg.get("tool_calls") or []
+    tool_calls = [
+        SimpleNamespace(
+            id=f"call_{i}",
+            function=SimpleNamespace(
+                name=tc.get("function", {}).get("name", ""),
+                arguments=json.dumps(tc.get("function", {}).get("arguments") or {})))
+        for i, tc in enumerate(raw_calls)
+    ] or None
+    return SimpleNamespace(
+        content=msg.get("content", "") or "",
+        tool_calls=tool_calls,
+        reasoning_content=msg.get("thinking", "") or "",
+        usage=SimpleNamespace(
+            prompt_tokens=resp.get("prompt_eval_count", 0) or 0,
+            completion_tokens=resp.get("eval_count", 0) or 0))
 
 
 class _OllamaCaller:
     """Shared Ollama-call plumbing. Not itself an LLMProvider — HybridProvider
     and OllamaProvider each define complete() on top of this."""
 
-    def __init__(self, deepseek, *, base_url: str, model: str, client=None,
+    def __init__(self, deepseek, *, base_url: str, model: str, post_fn=None,
                  event_log=None):
         self._deepseek = deepseek
         self._executor = deepseek._executor
         self._base_url = base_url
         self._ollama_model = model
-        self._client = client
+        self._post_fn = post_fn
         self._event_log = event_log
 
     @property
@@ -57,24 +116,30 @@ class _OllamaCaller:
         even on a --provider hybrid/ollama run."""
         return self._deepseek.close()
 
-    def _client_or_build(self):
-        if self._client is None:
-            from openai import OpenAI
-            self._client = OpenAI(api_key="ollama", base_url=self._base_url,
-                                  timeout=OLLAMA_API_TIMEOUT, max_retries=0)
-        return self._client
+    def _chat_url(self) -> str:
+        base = self._base_url.rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-len("/v1")]
+        return base + "/api/chat"
+
+    def _post_or_build(self):
+        if self._post_fn is None:
+            self._post_fn = _default_post
+        return self._post_fn
 
     def _make_create_fn(self, tools: list[dict]):
-        client = self._client_or_build()
+        post_fn = self._post_or_build()
+        url = self._chat_url()
 
         def create_fn(messages):
-            kwargs = dict(model=self._ollama_model, messages=messages)
+            body = {"model": self._ollama_model,
+                    "messages": _serialize_messages(messages),
+                    "stream": False, "think": False,
+                    "options": {"num_ctx": OLLAMA_NUM_CTX,
+                                "num_predict": OLLAMA_NUM_PREDICT}}
             if tools:
-                kwargs["tools"] = tools
-            resp = client.chat.completions.create(**kwargs)
-            m = resp.choices[0].message
-            object.__setattr__(m, "usage", getattr(resp, "usage", None))
-            return m
+                body["tools"] = tools
+            return _adapt_message(post_fn(url, body))
         return create_fn
 
     def _emit_llm_call(self, usage_sink: list, thoughts_sink: list) -> None:

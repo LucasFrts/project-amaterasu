@@ -1,5 +1,6 @@
 import pytest
 from types import SimpleNamespace
+import json
 
 from amaterasu.agent.deepseek.provider import DeepSeekProvider
 from amaterasu.agent.ollama_provider import HybridProvider, OllamaProvider
@@ -28,9 +29,35 @@ class _Resp:
         self.usage = usage
 
 
+class _FakeOllamaNativePost:
+    """Mimics Ollama's native /api/chat endpoint: takes (url, body) -> dict.
+    Scripts a sequence of _Msg objects and converts them to native format on demand."""
+    def __init__(self, msgs=None, raise_exc=None):
+        self._msgs = iter(msgs or [])
+        self._raise_exc = raise_exc
+        self.captured = []
+
+    def __call__(self, url: str, body: dict) -> dict:
+        self.captured.append(body)
+        if self._raise_exc:
+            raise self._raise_exc
+        msg = next(self._msgs)
+        # Convert _Msg object to Ollama's native response format
+        resp = {"message": {"content": msg.content or ""}}
+        if msg.tool_calls:
+            resp["message"]["tool_calls"] = [
+                {"function": {"name": tc.function.name,
+                             "arguments": json.loads(tc.function.arguments)}}
+                for tc in msg.tool_calls
+            ]
+        resp["prompt_eval_count"] = 10
+        resp["eval_count"] = 5
+        return resp
+
+
 class _FakeOllamaClient:
     """Mimics client.chat.completions.create; scripts a sequence of messages,
-    or raises if constructed with raise_exc."""
+    or raises if constructed with raise_exc. Used only for DeepSeekProvider tests."""
     def __init__(self, msgs=None, raise_exc=None, captured=None):
         self._msgs = iter(msgs or [])
         self._raise_exc = raise_exc
@@ -53,46 +80,46 @@ def _deepseek(client=None):
 
 
 def test_cheap_model_success_never_calls_deepseek():
-    ollama_client = _FakeOllamaClient([_Msg(content='```json\n{"ok": true}\n```')])
+    ollama_post = _FakeOllamaNativePost([_Msg(content='```json\n{"ok": true}\n```')])
     ds = _deepseek(client=_FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")]))
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                       client=ollama_client)
+                       post_fn=ollama_post)
     out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert '"ok": true' in out
-    assert ollama_client.captured[0]["model"] == "qwen3.5:9b"
+    assert ollama_post.captured[0]["model"] == "qwen3.5:9b"
 
 
 def test_cheap_model_exception_falls_back_to_deepseek_same_model():
-    ollama_client = _FakeOllamaClient(raise_exc=ConnectionError("refused"))
+    ollama_post = _FakeOllamaNativePost(raise_exc=ConnectionError("refused"))
     ds_client = _FakeOllamaClient([_Msg(content='```json\n{"fallback": true}\n```')])
     ds = _deepseek(client=ds_client)
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                       client=ollama_client)
+                       post_fn=ollama_post)
     out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert '"fallback": true' in out
     assert ds_client.captured[0]["model"] == "deepseek-v4-flash"
 
 
 def test_cheap_model_empty_result_falls_back_to_deepseek():
-    ollama_client = _FakeOllamaClient([_Msg(content="")])
+    ollama_post = _FakeOllamaNativePost([_Msg(content="")])
     ds_client = _FakeOllamaClient([_Msg(content='```json\n{"fallback": true}\n```')])
     ds = _deepseek(client=ds_client)
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                       client=ollama_client)
+                       post_fn=ollama_post)
     out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert '"fallback": true' in out
 
 
 def test_non_cheap_model_never_touches_ollama():
-    ollama_client = _FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")])
+    ollama_post = _FakeOllamaNativePost([_Msg(content="SHOULD NOT BE CALLED")])
     ds_client = _FakeOllamaClient([_Msg(content='```json\n{"pro": true}\n```')])
     ds = _deepseek(client=ds_client)
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                       client=ollama_client)
+                       post_fn=ollama_post)
     out = p.complete("cve analyst pass", model="deepseek-v4-pro", max_turns=5,
                      timeout=30)
     assert '"pro": true' in out
-    assert ollama_client.captured == []
+    assert ollama_post.captured == []
 
 
 def test_tool_call_round_trips_through_shared_executor():
@@ -100,12 +127,12 @@ def test_tool_call_round_trips_through_shared_executor():
     ds = DeepSeekProvider(["api.t.com"],
                           client=_FakeOllamaClient([_Msg(content="unused")]),
                           shell_exec=lambda c: ran.append(c) or "INJECTED")
-    ollama_client = _FakeOllamaClient([
+    ollama_post = _FakeOllamaNativePost([
         _Msg(tool_calls=[_TC("c1", "shell", '{"command": "curl https://api.t.com/x"}')]),
         _Msg(content='```json\n{"ok": true}\n```'),
     ])
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                       client=ollama_client)
+                       post_fn=ollama_post)
     out = p.complete("hunt", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert ran == ["curl https://api.t.com/x"]
     assert '"ok": true' in out
@@ -130,10 +157,10 @@ def test_close_forwards_to_wrapped_deepseek():
 
 
 def test_last_cost_usd_and_thoughts_reflect_ollama_served_call():
-    ollama_client = _FakeOllamaClient([_Msg(content='```json\n{"ok": true}\n```')])
+    ollama_post = _FakeOllamaNativePost([_Msg(content='```json\n{"ok": true}\n```')])
     ds = _deepseek()
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                       client=ollama_client)
+                       post_fn=ollama_post)
     p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     # qwen3.5:9b (local Ollama model) has no entry in LLM_PRICING_PER_1M, so
     # llm_cost_usd correctly returns None (local inference is free) — same
@@ -145,11 +172,11 @@ def test_last_cost_usd_and_thoughts_reflect_ollama_served_call():
 
 
 def test_last_cost_usd_and_thoughts_reflect_deepseek_fallback_call():
-    ollama_client = _FakeOllamaClient(raise_exc=ConnectionError("refused"))
+    ollama_post = _FakeOllamaNativePost(raise_exc=ConnectionError("refused"))
     ds_client = _FakeOllamaClient([_Msg(content='```json\n{"fallback": true}\n```')])
     ds = _deepseek(client=ds_client)
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                       client=ollama_client)
+                       post_fn=ollama_post)
     p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert p.last_cost_usd == ds.last_cost_usd
     assert p.last_thoughts == ds.last_thoughts
@@ -157,10 +184,10 @@ def test_last_cost_usd_and_thoughts_reflect_deepseek_fallback_call():
 
 def test_emit_llm_call_includes_thoughts_detail():
     events = []
-    ollama_client = _FakeOllamaClient([_Msg(content='```json\n{"ok": true}\n```')])
+    ollama_post = _FakeOllamaNativePost([_Msg(content='```json\n{"ok": true}\n```')])
     ds = _deepseek()
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                       client=ollama_client,
+                       post_fn=ollama_post,
                        event_log=SimpleNamespace(emit=lambda *a, **k: events.append(k),
                                                   _current_host=None, _current_phase=None))
     p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
@@ -169,23 +196,23 @@ def test_emit_llm_call_includes_thoughts_detail():
 
 
 def test_ollama_provider_cheap_model_routes_to_ollama():
-    ollama_client = _FakeOllamaClient([_Msg(content='```json\n{"ok": true}\n```')])
+    ollama_post = _FakeOllamaNativePost([_Msg(content='```json\n{"ok": true}\n```')])
     ds = _deepseek()
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                       client=ollama_client)
+                       post_fn=ollama_post)
     out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert '"ok": true' in out
-    assert ollama_client.captured[0]["model"] == "qwen3.5:9b"
+    assert ollama_post.captured[0]["model"] == "qwen3.5:9b"
 
 
 def test_ollama_provider_mid_model_still_routes_to_ollama():
     # The key behavioral delta vs HybridProvider: no tier check, so even a
     # MID-tier model id (deepseek-v4-pro) still goes to Ollama, never DeepSeek.
-    ollama_client = _FakeOllamaClient([_Msg(content='```json\n{"pro-on-ollama": true}\n```')])
+    ollama_post = _FakeOllamaNativePost([_Msg(content='```json\n{"pro-on-ollama": true}\n```')])
     ds_client = _FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")])
     ds = _deepseek(client=ds_client)
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                       client=ollama_client)
+                       post_fn=ollama_post)
     out = p.complete("cve analyst pass", model="deepseek-v4-pro", max_turns=5,
                      timeout=30)
     assert '"pro-on-ollama": true' in out
@@ -193,22 +220,22 @@ def test_ollama_provider_mid_model_still_routes_to_ollama():
 
 
 def test_ollama_provider_exception_propagates():
-    ollama_client = _FakeOllamaClient(raise_exc=ConnectionError("refused"))
+    ollama_post = _FakeOllamaNativePost(raise_exc=ConnectionError("refused"))
     ds_client = _FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")])
     ds = _deepseek(client=ds_client)
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                       client=ollama_client)
+                       post_fn=ollama_post)
     with pytest.raises(ConnectionError, match="refused"):
         p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert ds_client.captured == []
 
 
 def test_ollama_provider_empty_result_returned_as_is():
-    ollama_client = _FakeOllamaClient([_Msg(content="")])
+    ollama_post = _FakeOllamaNativePost([_Msg(content="")])
     ds_client = _FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")])
     ds = _deepseek(client=ds_client)
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                       client=ollama_client)
+                       post_fn=ollama_post)
     out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert out == ""
     assert ds_client.captured == []
@@ -219,12 +246,12 @@ def test_ollama_provider_tool_call_round_trips_through_shared_executor():
     ds = DeepSeekProvider(["api.t.com"],
                           client=_FakeOllamaClient([_Msg(content="unused")]),
                           shell_exec=lambda c: ran.append(c) or "INJECTED")
-    ollama_client = _FakeOllamaClient([
+    ollama_post = _FakeOllamaNativePost([
         _Msg(tool_calls=[_TC("c1", "shell", '{"command": "curl https://api.t.com/x"}')]),
         _Msg(content='```json\n{"ok": true}\n```'),
     ])
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                       client=ollama_client)
+                       post_fn=ollama_post)
     out = p.complete("hunt", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert ran == ["curl https://api.t.com/x"]
     assert '"ok": true' in out
@@ -238,10 +265,74 @@ def test_ollama_provider_close_and_last_cost_usd_delegate_to_wrapped_deepseek():
     p.close()
     assert calls == ["closed"]
 
-    ollama_client = _FakeOllamaClient([_Msg(content='```json\n{"ok": true}\n```')])
+    ollama_post = _FakeOllamaNativePost([_Msg(content='```json\n{"ok": true}\n```')])
     ds2 = _deepseek()
     p2 = OllamaProvider(ds2, base_url="http://x:11434/v1", model="qwen3.5:9b",
-                        client=ollama_client)
+                        post_fn=ollama_post)
     p2.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert p2.last_cost_usd == ds2.last_cost_usd
     assert p2.last_thoughts == ds2.last_thoughts
+
+
+from amaterasu.agent.ollama_provider import _adapt_message, _serialize_messages
+from amaterasu.agent.config import OLLAMA_NUM_CTX, OLLAMA_NUM_PREDICT
+
+
+def test_adapt_message_native_tool_call_shape():
+    resp = {
+        "message": {
+            "content": "",
+            "tool_calls": [
+                {"function": {"name": "shell", "arguments": {"command": "id"}}},
+            ],
+        },
+        "prompt_eval_count": 120,
+        "eval_count": 40,
+    }
+    msg = _adapt_message(resp)
+    assert msg.content == ""
+    assert msg.tool_calls[0].id == "call_0"
+    assert msg.tool_calls[0].function.name == "shell"
+    import json
+    assert json.loads(msg.tool_calls[0].function.arguments) == {"command": "id"}
+    assert msg.usage.prompt_tokens == 120
+    assert msg.usage.completion_tokens == 40
+
+
+def test_adapt_message_empty_tool_calls_list_becomes_none():
+    resp = {"message": {"content": "done", "tool_calls": []}}
+    msg = _adapt_message(resp)
+    assert msg.tool_calls is None
+    assert msg.content == "done"
+
+
+def test_adapt_message_missing_fields_default_safely():
+    msg = _adapt_message({})
+    assert msg.content == ""
+    assert msg.tool_calls is None
+    assert msg.usage.prompt_tokens == 0
+    assert msg.usage.completion_tokens == 0
+
+
+def test_serialize_messages_converts_prior_assistant_namespace_back_to_dict():
+    from types import SimpleNamespace
+    import json
+    prior_assistant = _adapt_message({
+        "message": {"content": "", "tool_calls": [
+            {"function": {"name": "shell", "arguments": {"command": "id"}}},
+        ]},
+    })
+    messages = [
+        {"role": "user", "content": "hunt it"},
+        prior_assistant,
+        {"role": "tool", "tool_call_id": "call_0", "content": "uid=0"},
+    ]
+    out = _serialize_messages(messages)
+    # every entry must be a plain dict (json.dumps-able) ...
+    json.dumps(out)
+    assert out[0] == {"role": "user", "content": "hunt it"}
+    assert out[1]["role"] == "assistant"
+    assert out[1]["content"] == ""
+    assert out[1]["tool_calls"][0]["function"]["name"] == "shell"
+    assert out[1]["tool_calls"][0]["function"]["arguments"] == {"command": "id"}
+    assert out[2] == {"role": "tool", "tool_call_id": "call_0", "content": "uid=0"}
