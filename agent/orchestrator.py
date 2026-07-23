@@ -34,13 +34,15 @@ from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budget,
-                                     CRAWL_UNAUTH_MAX_PAGES, IMPACT_CLASSES, MAX_HUNTS,
+                                     CRAWL_UNAUTH_MAX_PAGES, IMPACT_CLASSES, LEAD_ATTEMPT_CAP,
+                                     MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, PHASES, PROOF_REQUIRED,
                                      SKILL_BUDGET_CHARS_DEDICATED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
                                      HUNT_LAP_MAX_TURNS, HUNT_WAVE_WIDTH, HUNT_WAVE_CAP,
+                                     HUNT_WAVE_WALL_S,
                                      director_budget, hunt_max_turns,
                                      model_for, thinking_for, triage_model_for)
 from amaterasu.agent.dispatch import run_agent
@@ -205,13 +207,15 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                                   "confirmed": vdata.get("confirmed", False)})
     touched_out = scope_audit(str(cand.get("poc", "")) + " " + str(vdata.get("poc", "")), gate)
     if vdata.get("confirmed") and not touched_out:
-        sd.confirm({"vuln_class": cand.get("vuln_class"),
-                    "severity": vdata.get("severity", "unknown"),
-                    "poc": vdata.get("poc") or cand.get("poc"),
-                    "evidence": ""})
-        elog.emit("finding", host=sub["host"], phase="validate", parent=vdecision,
-                  detail={"vuln_class": cand.get("vuln_class"), "confirmed": True,
-                          "severity": vdata.get("severity", "unknown")})
+        added = sd.confirm({"vuln_class": cand.get("vuln_class"),
+                            "severity": vdata.get("severity", "unknown"),
+                            "poc": vdata.get("poc") or cand.get("poc"),
+                            "evidence": ""})
+        elog.emit("finding" if added else "finding_deduped",
+                  host=sub["host"], phase="validate", parent=vdecision,
+                  detail={"vuln_class": cand.get("vuln_class"), "confirmed": added,
+                          "severity": vdata.get("severity", "unknown"),
+                          "reason": "" if added else "duplicate_of_confirmed"})
         return True
     return False
 
@@ -340,6 +344,26 @@ def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress
     return ("capped", "no_candidate")  # hunted, produced nothing — NOT a budget event
 
 
+def _track_lateral_attempt(attempts: dict, lateraled: dict, surface_key: str,
+                            cap: int) -> bool:
+    """Pentest-playbook '3-attempt rule': count a no-progress/no-candidate close
+    against `surface_key` (host + vuln_class — see the merge-loop call site) and
+    report True the FIRST time the count reaches `cap`, so the caller spawns
+    lateral-discovery pivots exactly once per surface. Every call after that for
+    the same `surface_key` returns False (the `lateraled` guard), even though the
+    count keeps climbing — a surface is only ever pivoted-away-from once.
+
+    Counting per surface (not per exact Worklist lead key) is required because
+    Worklist.push() rejects any key already tested, so a given lead key can only
+    ever close through the merge loop once — per-key counting could never reach
+    `cap`."""
+    attempts[surface_key] = attempts.get(surface_key, 0) + 1
+    if attempts[surface_key] >= cap and not lateraled.get(surface_key):
+        lateraled[surface_key] = True
+        return True
+    return False
+
+
 def _next_no_progress(prev: int, *, raw: bool, cand_gain: bool, pivots: int, probed: bool) -> int:
     """Update the consecutive no-progress counter for the hunt loop's spin-abort.
 
@@ -356,13 +380,21 @@ def _next_no_progress(prev: int, *, raw: bool, cand_gain: bool, pivots: int, pro
     return prev + 1
 
 
-def _verdict_reasoning(verdict: dict, hres: dict, *, why_stopped: str) -> dict:
+def _verdict_reasoning(verdict: dict, hres: dict, *, why_stopped: str,
+                       probed: bool = False, responses: list | None = None) -> dict:
     """Structured reasoning for a hunt_verdict event, pulled from the hunter reply
-    (NO new LLM call). Fields default safely when the reply omitted them."""
+    (NO new LLM call). The hunter almost never self-reports surface_reached /
+    payloads_tried, which left every verdict's evidence blind, so we ALSO derive them
+    deterministically from real activity the orchestrator observed this lead:
+    `probed` (a fresh probe was recorded) proves the surface was reached, and the
+    non-empty observed `responses` are the concrete payload/probe evidence. The LLM's
+    own report wins when present; the deterministic signal is the fallback."""
     v = verdict or {}
+    obs = [str(r)[:120] for r in (responses or []) if str(r or "").strip()]
+    llm_payloads = list(v.get("payloads_tried") or [])
     return {
-        "payloads_tried": list(v.get("payloads_tried") or []),
-        "surface_reached": bool(v.get("surface_reached", False)),
+        "payloads_tried": llm_payloads or obs,
+        "surface_reached": bool(v.get("surface_reached", False)) or bool(probed) or bool(obs),
         "why_no_candidate": str(v.get("kill_reason") or v.get("reason") or ""),
         "why_stopped": why_stopped,
     }
@@ -1015,6 +1047,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         _iv_send_fn = replay_mod.build_send_fn() if _iv_ids else None
 
         no_progress = 0   # consecutive no-progress hunt counter (reset per host)
+        # pentest-playbook "3-attempt rule": per-surface (host + vuln_class)
+        # no-progress/no-candidate attempt count + whether lateral-discovery
+        # pivots have already been spawned for that surface.
+        _attempts: dict[str, int] = {}
+        _lateraled: dict[str, bool] = {}
 
         def _reflect(trigger, lead_key, _sd=sd, _host=sub["host"], _wl=worklist):
             if strategist is None or not trigger:
@@ -1179,7 +1216,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                       detail={"outcome": outcome, "reason": cut,
                               "cut_reason": cut, "turns_used": hres.get("turns_used"),
                               "lead_key": lk, "vuln_class": normalize_vuln_class(item.get("vuln_class") or ""),
-                              **_verdict_reasoning(verdict or {}, hres or {}, why_stopped=cut)})
+                              **_verdict_reasoning(verdict or {}, hres or {}, why_stopped=cut,
+                                                   probed=probed, responses=responses)})
             _persist_inflight(sd, lead_key=None, carry=None, lap=None)  # lead closed
             mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
             _reflect("impact_promoted" if len(sd.state.get("candidates", [])) > cands_before
@@ -1266,7 +1304,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     host_mem=p["host_mem"], session=session, briefing=_b,
                     in_scope=in_scope, provider=provider, model=p["model"],
                     max_turns=p["max_turns"], thinking=p["thinking"], compaction=compaction)
-            results = wave_mod.run_wave(prepared, _run_one, width=HUNT_WAVE_WIDTH)
+            results = wave_mod.run_wave(prepared, _run_one, width=HUNT_WAVE_WIDTH,
+                                        wall=HUNT_WAVE_WALL_S)
             # MAIN THREAD: merge each result in wave order.
             broke = False
             trip_consecutive = 0
@@ -1279,6 +1318,18 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 no_progress, _outcome = _process_hunt_result(
                     hres, p["item"], p["key"], p["key"], p["cands_before"],
                     p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
+                # pentest-playbook "3-attempt rule": counted per SURFACE (host +
+                # vuln_class), not per exact lead key — Worklist's one-shot-per-key
+                # dedup means a given key can only ever pass through this merge
+                # loop once, so per-key counting can never reach LEAD_ATTEMPT_CAP.
+                # Only count genuinely unproductive closes ("no_progress"/
+                # "no_candidate"); a promoted candidate or an agent-continue is
+                # progress (or already terminal), not exhaustion of the vector.
+                if _outcome in ("no_progress", "no_candidate"):
+                    sk = f"{sub['host']}|{normalize_vuln_class(p['item'].get('vuln_class') or '')}"
+                    if _track_lateral_attempt(_attempts, _lateraled, sk, LEAD_ATTEMPT_CAP):
+                        for _lat in pivots_mod.lateral_discovery(p["lead"]):
+                            worklist.push(_lat)
                 wave_outcomes.append({"vuln_class": p["item"].get("vuln_class", ""),
                                        "outcome": _outcome})
                 if no_progress >= NO_PROGRESS_CAP and not broke:
@@ -1640,6 +1691,13 @@ def main(argv: list[str] | None = None) -> int:
             return 3
 
         bundle = Path(__file__).parent / "mcp" / "amaterasu-mcp.json"
+        # For a loopback target with egress off (the eval), the egress proxy fronts a
+        # VPN exit node that cannot see the host's localhost:PORT, so a proxied chrome
+        # nav hangs. Swap in a de-proxied bundle there; real targets keep the proxy
+        # (IP-leak guard). See targeturl.materialize_chrome_bundle.
+        from amaterasu.agent.targeturl import materialize_chrome_bundle
+        apex_dir_resolved.mkdir(parents=True, exist_ok=True)
+        bundle = materialize_chrome_bundle(bundle, apex_dir_resolved)
         burp_url = os.environ.get("BURP_MCP_URL", "http://localhost:9876")
         try:
             pf = preflight(burp_mode=args.burp, burp_url=burp_url,

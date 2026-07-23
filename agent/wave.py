@@ -8,12 +8,19 @@ width<=1 runs inline (identical to the sequential path — the byte-equivalence 
 """
 from __future__ import annotations
 
+import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import Any, Callable
 
 
 def run_wave(leads: list, hunt_one: Callable[[Any], Any], *,
-             width: int) -> list[tuple[Any, Any]]:
+             width: int, wall: float | None = None) -> list[tuple[Any, Any]]:
+    """Run `hunt_one` over `leads`, results aligned to input order. `wall` (seconds)
+    caps the TOTAL wave wait: a lead still running at the deadline yields None
+    (skipped, like any failed lead) and its worker is abandoned, so one stuck/slow
+    hunt never freezes the loop. Every hunt primitive is independently bounded
+    (API/MCP/subprocess), so an abandoned worker terminates on its own shortly after."""
     if not leads:
         return []
     if width <= 1 or len(leads) == 1:
@@ -25,7 +32,7 @@ def run_wave(leads: list, hunt_one: Callable[[Any], Any], *,
                 out.append((lead, None))
         return out
 
-    results: list[tuple[Any, Any] | None] = [None] * len(leads)
+    results: list[tuple[Any, Any] | None] = [(lead, None) for lead in leads]
 
     def _call(i: int, lead: Any):
         try:
@@ -33,9 +40,17 @@ def run_wave(leads: list, hunt_one: Callable[[Any], Any], *,
         except Exception:
             return i, lead, None
 
-    with ThreadPoolExecutor(max_workers=width) as ex:
+    deadline = (time.monotonic() + wall) if wall else None
+    ex = ThreadPoolExecutor(max_workers=width)
+    try:
         futs = [ex.submit(_call, i, lead) for i, lead in enumerate(leads)]
         for f in futs:
-            i, lead, res = f.result()
-            results[i] = (lead, res)
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            try:
+                i, lead, res = f.result(timeout=remaining)
+                results[i] = (lead, res)
+            except FuturesTimeout:
+                pass                       # lead overran the wall — stays (lead, None)
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     return results  # type: ignore[return-value]

@@ -83,9 +83,20 @@ class Subdomain:
             del mem[:len(mem) - PROBE_MEMORY_CAP]
         self.save()
 
-    def confirm(self, finding: dict) -> None:
+    def confirm(self, finding: dict) -> bool:
+        """Append a confirmed finding, canonicalizing its vuln_class and SKIPPING a
+        duplicate of one already confirmed (same class-family + endpoint) — one vuln
+        promoted under sibling labels for the same endpoint is a false positive.
+        Returns True if it was added, False if deduped."""
+        from amaterasu.agent.finding_gate import (canonical_finding_class,
+                                                  is_duplicate_finding)
+        finding = {**finding,
+                   "vuln_class": canonical_finding_class(finding.get("vuln_class", ""))}
+        if is_duplicate_finding(finding, self.state["confirmed"]):
+            return False
         self.state["confirmed"].append(finding)
         self.save()
+        return True
 
 
 class Apex:

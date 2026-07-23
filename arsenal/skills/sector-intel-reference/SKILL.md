@@ -8,6 +8,7 @@ impact_tier: 3
 description: "Per-industry attack-surface baselines — protocols, ports, vendor/product tells, sector google-dorks, and severity-escalation rules for healthcare, finance, ICS/SCADA, IoT/SOHO, government, and maritime/aviation/automotive targets. Consulted on demand when triage detects a sector. Conditional enrichment, not a sweep."
 sources:
   - "recon-skills (MIT) — redteam/offensive-osint/references/sector-notes.md"
+  - recon-skills/meta/sector-recon-methodology
 tags: [idor]
 ---
 
@@ -180,3 +181,17 @@ Most external recon techniques apply to any sector. Sector-specific protocols ad
 **Confirm each sector tell before acting on it.** A port match is a hypothesis, not a confirmed exposure.
 
 **Non-regulated SMB sectors** (landscaping, HVAC, roofing, auto repair, etc.) are covered in a companion reference (`sector-discovery-mass-recon`). They are NOT a mass-recon target list here and are explicitly low-priority in scope-constrained engagements.
+
+---
+
+## Non-Regulated SMB Sector Yield Reference (empirical, 600+ targets / 28 sectors)
+
+Distinct from the regulated verticals above — this is the inverse signal: **non-regulated SMB sectors ranked by empirical WordPress/CORS/XMLRPC vulnerability rate.** Useful for triage when a target turns out to be an SMB site rather than an enterprise/regulated one. Full sector-selection methodology and batch-recon procedure lives in the dedicated sector-recon skill; this is the condensed baseline.
+
+| Tier | Sectors | Vulnerability rate | Dominant pattern |
+|------|---------|---------------------|-------------------|
+| 1 — high yield | Law firms, landscaping, pool services, pest control, roofing, dental, gyms, real estate, HVAC/plumbing, property management, auto repair, photography | 15–25% | WordPress user enum (WP-01) + CORS credential reflection (P-02) |
+| 2 — medium yield | Cleaning, moving, accounting/CPA, septic, window cleaning, car washes, bakeries, locksmiths, chimney sweeps, fire restoration, pet grooming | 5–14% | Source leaks, CORS wildcard |
+| 3 — zero/low yield | Car dealerships, furniture retail, insurance, travel agencies, banks/credit unions, major healthcare, home-services SaaS platforms | 0–3% | N/A — enterprise WAF, regulated, or non-WordPress SaaS |
+
+**Key pattern:** shared hosting + no WAF + self-managed WordPress is the epidemic; regulated sectors (GLBA banks, HIPAA healthcare) sit at Tier 3 regardless of size because compliance forces baseline hardening. Match a target's tier before deciding recon depth — Tier 3 targets rarely reward mass-recon time.

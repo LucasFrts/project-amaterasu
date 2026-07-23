@@ -262,6 +262,23 @@ def extract_pivots(responses: list[str], parent: Lead) -> list[Lead]:
     return leads
 
 
+def lateral_discovery(parent: Lead) -> list[Lead]:
+    """Deterministic 'lateral discovery checklist' (pentest-playbook): when a lead is
+    exhausted, spawn sibling-surface leads on the same host — parent-dir siblings and
+    the standard admin/api/debug variants — so the hunt pivots vector instead of
+    brute-forcing one dead lead. Scope + dedup are enforced at Worklist.push."""
+    out: list[Lead] = []
+    try:
+        pr = _urlparse(parent.url)
+        base = f"{pr.scheme}://{pr.netloc}"
+        for sib in config.LATERAL_SIBLING_PATHS:
+            out.append(make_lead(url=base + sib, host=parent.host, vuln_class="",
+                                 case="pivot", depth=parent.depth + 1))
+    except Exception:
+        return []
+    return out
+
+
 def merge(agent_leads: list[Lead], extracted: list[Lead]) -> list[Lead]:
     """Combine agent + extracted leads, dedup by (url, param, vuln_class).
     Agent-proposed leads win ties (richer intent)."""

@@ -21,6 +21,31 @@ _WAF_NAMES = {"cloudflare", "akamai", "imperva", "incapsula", "f5", "big-ip",
               "arkose", "datadome", "wallarm", "edgecast"}
 _WANT_HEADERS = ("server", "x-powered-by", "via", "set-cookie", "x-aspnet-version")
 DEEP_JS_OK = ("200", "301", "302", "303", "307", "308")
+_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}")
+
+
+def _has_jwt_token(headers: dict) -> bool:
+    """True if any header value carries a JWT-shaped token (3 base64url segments)."""
+    for v in (headers or {}).values():
+        for item in (v if isinstance(v, list) else [v]):
+            if _JWT_RE.search(str(item or "")):
+                return True
+    return False
+
+
+_SERVER_FRAMEWORKS = {
+    "laravel": ("laravel", "laravel_session", "x-powered-by: laravel"),
+    "express": ("express", "x-powered-by: express"),
+    "spring": ("spring", "whitelabel error page"),
+    "actuator": ("/actuator",),
+}
+
+
+def _server_framework_tokens(headers: dict, tech: list) -> list[str]:
+    blob = " ".join([str(v).lower() for v in (headers or {}).values()]
+                    + [str(t).lower() for t in (tech or [])])
+    return [name for name, needles in _SERVER_FRAMEWORKS.items()
+            if any(n in blob for n in needles)]
 
 
 def _httpx_json(text: str) -> dict:
@@ -148,6 +173,12 @@ def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict
             frameworks.append({"name": base, "version": m.group(1) if m else ""})
         elif base and base != ws_base:        # don't duplicate the server tech as a client lib
             libs.append(base)
+
+    if _has_jwt_token(headers_all if isinstance(headers_all, dict) else {}):
+        tech = list(tech) + ["jwt"]
+
+    tech = list(tech) + [t for t in _server_framework_tokens(
+        headers_all if isinstance(headers_all, dict) else {}, tech) if t not in tech]
 
     server = {"tech": tech, "versions": _versions(tech, webserver), "cve": cve,
               "waf": _waf(tech + [webserver, cdn] + [str(v) for v in headers.values()]),

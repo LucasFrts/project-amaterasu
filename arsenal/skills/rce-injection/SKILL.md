@@ -486,3 +486,6 @@ Cross-references:
 Anomaly fuzzer (last resort): `python3 -m amaterasu.arsenal.runner run zero-day-fuzzer --target <url> --egress direct`
 → when known-pattern scanners come up empty, fuzzes for novel/anomalous behaviour
 and crashes. Active; noisy — in-scope only, after the targeted skills.
+
+## See also
+- **docker-privesc** — after landing RCE / container exec, escalate to host or sibling containers (`rag_search "docker-privesc"`).

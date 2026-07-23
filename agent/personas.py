@@ -36,6 +36,9 @@ _SKILL_ALIASES = {
     "security-misconfig": "web-vuln-reference",
     "deserialization": "deserialization",
     "file-upload": "file-upload",
+    "jwt": "jwt-attack",
+    "laravel": "hunt-laravel", "nodejs": "hunt-nodejs",
+    "nextjs": "hunt-nextjs", "springboot": "hunt-springboot",
 }
 # Roles whose skill is fixed (always inlined).
 _ROLE_SKILL = {"validate": "finding-validation", "report": "report-writing",
@@ -60,6 +63,7 @@ _REFERENCE_ONLY = frozenset({
     # methodology/technique docs with no endpoint or fingerprint signal of their own
     # (pulled via rag_search on demand, not class-driven):
     "browser-automation", "cross-wave-delta-analysis", "framework-specific-hunting",
+    "docker-privesc", "sector-recon-methodology",
     # vuln domains outside the web endpoint matrix (mobile app / on-chain surface,
     # not reachable from an HTTP endpoint or tech fingerprint rule):
     "mobile-pentest", "web3-audit",
@@ -263,6 +267,11 @@ TRIAGE_TECH_RULES = [
     ("grpc-web", ["grpc", "auth-bypass"], 0.6),
     ("next.js", ["ssrf", "prototype-pollution", "rce", "supply-chain"], 0.4),
     ("nextjs", ["ssrf", "prototype-pollution", "rce", "supply-chain"], 0.4),
+    ("laravel", ["laravel", "sqli", "deserialization", "info-disclosure"], 0.6),
+    ("express", ["nodejs", "prototype-pollution", "rce"], 0.5),
+    ("spring", ["springboot", "deserialization", "ssrf", "rce"], 0.6),
+    ("actuator", ["springboot", "info-disclosure"], 0.7),
+    ("next.js", ["nextjs"], 0.5),
     ("oauth", ["oauth-saml-sso", "auth-bypass", "mfa-bypass"], 0.6),
     ("openid", ["oauth-saml-sso", "auth-bypass"], 0.6),
     ("saml", ["oauth-saml-sso", "auth-bypass"], 0.6),
@@ -276,6 +285,7 @@ TRIAGE_TECH_RULES = [
     ("websocket", ["websocket"], 0.5),
     ("ldap", ["ldap"], 0.5),
     ("openldap", ["ldap"], 0.6),
+    ("jwt", ["jwt", "auth-bypass"], 0.6),
 ]
 
 
