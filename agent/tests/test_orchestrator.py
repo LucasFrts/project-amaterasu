@@ -1165,6 +1165,103 @@ def test_loop_detected_reports_tripping_consecutive(monkeypatch, tmp_path):
         f"{loops[0]['detail']['consecutive']!r}")
 
 
+# ---------------------------------------------------------------------------
+# Fix to Task 5 (8d9d804): lateral-discovery attempt cap must be keyed by
+# SURFACE (host + vuln_class), not by the exact Worklist lead key — a lead key
+# can only ever close through the merge loop once (Worklist's push() rejects
+# any key already tested), so per-key counting could never reach
+# LEAD_ATTEMPT_CAP. `_track_lateral_attempt` is the small pure helper the merge
+# loop now delegates to; unit-test it directly (fires once at cap, never again
+# for the same surface, independent per surface), then a focused
+# orchestrator-level test drives the real merge loop end to end.
+# ---------------------------------------------------------------------------
+
+def test_track_lateral_attempt_fires_once_at_cap_then_guards():
+    from amaterasu.agent.orchestrator import _track_lateral_attempt
+
+    attempts: dict = {}
+    lateraled: dict = {}
+    cap = 3
+
+    # sub-cap closes: never fires
+    assert _track_lateral_attempt(attempts, lateraled, "h|lfi", cap) is False
+    assert _track_lateral_attempt(attempts, lateraled, "h|lfi", cap) is False
+    # 3rd close on this surface reaches the cap -> fires exactly this once
+    assert _track_lateral_attempt(attempts, lateraled, "h|lfi", cap) is True
+    # a 4th (and 5th) close on the SAME surface must never fire again
+    assert _track_lateral_attempt(attempts, lateraled, "h|lfi", cap) is False
+    assert _track_lateral_attempt(attempts, lateraled, "h|lfi", cap) is False
+
+
+def test_track_lateral_attempt_counts_independently_per_surface():
+    from amaterasu.agent.orchestrator import _track_lateral_attempt
+
+    attempts: dict = {}
+    lateraled: dict = {}
+    cap = 3
+
+    # 2 closes on lfi, 2 on xss — neither has reached cap yet
+    assert _track_lateral_attempt(attempts, lateraled, "h|lfi", cap) is False
+    assert _track_lateral_attempt(attempts, lateraled, "h|xss", cap) is False
+    assert _track_lateral_attempt(attempts, lateraled, "h|lfi", cap) is False
+    assert _track_lateral_attempt(attempts, lateraled, "h|xss", cap) is False
+    # 3rd close on lfi fires; xss is untouched by lfi's trip
+    assert _track_lateral_attempt(attempts, lateraled, "h|lfi", cap) is True
+    assert lateraled.get("h|xss") is None
+    # xss reaches its own cap independently and fires too
+    assert _track_lateral_attempt(attempts, lateraled, "h|xss", cap) is True
+
+
+def test_lateral_discovery_fires_once_per_surface_after_attempt_cap(monkeypatch, tmp_path):
+    from amaterasu.agent import orchestrator
+    from amaterasu.agent import pivots as pivots_mod
+
+    monkeypatch.setattr(orchestrator, "HUNT_WAVE_WIDTH", 1)   # deterministic, one lead per wave
+
+    calls = []
+    _orig_lateral_discovery = pivots_mod.lateral_discovery
+
+    def _tracking_lateral_discovery(parent):
+        calls.append(parent)
+        return _orig_lateral_discovery(parent)
+
+    monkeypatch.setattr(orchestrator.pivots_mod, "lateral_discovery", _tracking_lateral_discovery)
+
+    class _EmptyReplyProvider:
+        """Every hunt call returns an empty-candidate reply -> every lead closes
+        as ("capped", "no_candidate") — the exact outcome this fix must count."""
+        def complete(self, prompt, *, model="", max_turns=0, timeout=0,
+                     tools_on=False, thinking=None) -> str:
+            return '```json\n[]\n```'
+
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+
+    # Four DISTINCT leads (unique url/param) sharing one (host, vuln_class)
+    # surface — each gets its own Worklist key so all four are dispatchable,
+    # but they all count toward the SAME surface bucket under the fix. The
+    # host also seeds its always-on baseline leads (cors/security-misconfig/
+    # host-header/info-disclosure), which interleave before the lfi leads;
+    # max_hunts=7 is tuned to stop the run right at the 3rd lfi close (the
+    # trip point) and before any lateral-pivot children get a chance to run
+    # (those pivot leads carry vuln_class="" and would otherwise legitimately
+    # trip their OWN surface's cap too, muddying this assertion).
+    seed_surface = [
+        {"url": f"https://api.t.com/p{i}", "param": f"p{i}", "vuln_class": "lfi",
+         "impact_tier": 0}
+        for i in range(4)
+    ]
+
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=_EmptyReplyProvider(), runner_fn=runner_fn, query_fn=lambda t: [],
+        seed_surface=seed_surface, max_hunts=7, phases=["recon", "hunt"])
+
+    assert len(calls) == 1, (
+        f"expected lateral_discovery to fire exactly once (at LEAD_ATTEMPT_CAP "
+        f"no-progress/no-candidate closes on the same surface) and never again "
+        f"once _lateraled is set; fired {len(calls)} times")
+
+
 def test_make_provider_ollama_returns_hybrid_wrapping_deepseek():
     from amaterasu.agent import orchestrator
     from amaterasu.agent.ollama_provider import HybridProvider

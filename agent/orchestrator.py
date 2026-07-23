@@ -344,6 +344,26 @@ def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress
     return ("capped", "no_candidate")  # hunted, produced nothing — NOT a budget event
 
 
+def _track_lateral_attempt(attempts: dict, lateraled: dict, surface_key: str,
+                            cap: int) -> bool:
+    """Pentest-playbook '3-attempt rule': count a no-progress/no-candidate close
+    against `surface_key` (host + vuln_class — see the merge-loop call site) and
+    report True the FIRST time the count reaches `cap`, so the caller spawns
+    lateral-discovery pivots exactly once per surface. Every call after that for
+    the same `surface_key` returns False (the `lateraled` guard), even though the
+    count keeps climbing — a surface is only ever pivoted-away-from once.
+
+    Counting per surface (not per exact Worklist lead key) is required because
+    Worklist.push() rejects any key already tested, so a given lead key can only
+    ever close through the merge loop once — per-key counting could never reach
+    `cap`."""
+    attempts[surface_key] = attempts.get(surface_key, 0) + 1
+    if attempts[surface_key] >= cap and not lateraled.get(surface_key):
+        lateraled[surface_key] = True
+        return True
+    return False
+
+
 def _next_no_progress(prev: int, *, raw: bool, cand_gain: bool, pivots: int, probed: bool) -> int:
     """Update the consecutive no-progress counter for the hunt loop's spin-abort.
 
@@ -1027,8 +1047,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         _iv_send_fn = replay_mod.build_send_fn() if _iv_ids else None
 
         no_progress = 0   # consecutive no-progress hunt counter (reset per host)
-        # pentest-playbook "3-attempt rule": per-lead-key attempt count + whether
-        # lateral-discovery pivots have already been spawned for that lead.
+        # pentest-playbook "3-attempt rule": per-surface (host + vuln_class)
+        # no-progress/no-candidate attempt count + whether lateral-discovery
+        # pivots have already been spawned for that surface.
         _attempts: dict[str, int] = {}
         _lateraled: dict[str, bool] = {}
 
@@ -1298,11 +1319,18 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     hres, p["item"], p["key"], p["key"], p["cands_before"],
                     p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
                 lk = p["key"]
-                _attempts[lk] = _attempts.get(lk, 0) + 1
-                if _attempts[lk] >= LEAD_ATTEMPT_CAP and not _lateraled.get(lk):
-                    _lateraled[lk] = True
-                    for _lat in pivots_mod.lateral_discovery(p["lead"]):
-                        worklist.push(_lat)
+                # pentest-playbook "3-attempt rule": counted per SURFACE (host +
+                # vuln_class), not per exact lead key — Worklist's one-shot-per-key
+                # dedup means a given key can only ever pass through this merge
+                # loop once, so per-key counting can never reach LEAD_ATTEMPT_CAP.
+                # Only count genuinely unproductive closes ("no_progress"/
+                # "no_candidate"); a promoted candidate or an agent-continue is
+                # progress (or already terminal), not exhaustion of the vector.
+                if _outcome in ("no_progress", "no_candidate"):
+                    sk = f"{sub['host']}|{normalize_vuln_class(p['item'].get('vuln_class') or '')}"
+                    if _track_lateral_attempt(_attempts, _lateraled, sk, LEAD_ATTEMPT_CAP):
+                        for _lat in pivots_mod.lateral_discovery(p["lead"]):
+                            worklist.push(_lat)
                 wave_outcomes.append({"vuln_class": p["item"].get("vuln_class", ""),
                                        "outcome": _outcome})
                 if no_progress >= NO_PROGRESS_CAP and not broke:
