@@ -4,55 +4,51 @@ import json
 
 from amaterasu.agent.deepseek.provider import DeepSeekProvider
 from amaterasu.agent.ollama_provider import HybridProvider, OllamaProvider
+from amaterasu.agent.config import OLLAMA_NUM_CTX, OLLAMA_NUM_PREDICT
 
 
-class _Fn:
-    def __init__(self, name, arguments): self.name, self.arguments = name, arguments
+class _FakePost:
+    """Fake post_fn(url, body) -> dict. Scripts a sequence of native-Ollama
+    response dicts, or raises if constructed with raise_exc. Captures every
+    (url, body) pair sent to it for assertions."""
+    def __init__(self, resps=None, raise_exc=None, captured=None):
+        self._resps = iter(resps or [])
+        self._raise_exc = raise_exc
+        self.captured = captured if captured is not None else []
+
+    def __call__(self, url, body):
+        self.captured.append((url, body))
+        if self._raise_exc:
+            raise self._raise_exc
+        return next(self._resps)
 
 
-class _TC:
-    def __init__(self, id, name, arguments): self.id, self.function = id, _Fn(name, arguments)
+def _msg(content=None, tool_calls=None):
+    """Build a native-Ollama-shaped response dict for _FakePost to return.
+    tool_calls, if given, is a list of (name, arguments_dict) pairs."""
+    m = {"content": content}
+    if tool_calls:
+        m["tool_calls"] = [{"function": {"name": n, "arguments": a}}
+                           for n, a in tool_calls]
+    return {"message": m, "prompt_eval_count": 10, "eval_count": 5}
 
 
 class _Msg:
+    """Used only for DeepSeekProvider client mocking (OpenAI SDK shape)."""
     def __init__(self, content=None, tool_calls=None):
         self.content, self.tool_calls = content, tool_calls
 
 
 class _Choice:
+    """Used only for DeepSeekProvider client mocking (OpenAI SDK shape)."""
     def __init__(self, msg): self.message = msg
 
 
 class _Resp:
+    """Used only for DeepSeekProvider client mocking (OpenAI SDK shape)."""
     def __init__(self, msg, usage=None):
         self.choices = [_Choice(msg)]
         self.usage = usage
-
-
-class _FakeOllamaNativePost:
-    """Mimics Ollama's native /api/chat endpoint: takes (url, body) -> dict.
-    Scripts a sequence of _Msg objects and converts them to native format on demand."""
-    def __init__(self, msgs=None, raise_exc=None):
-        self._msgs = iter(msgs or [])
-        self._raise_exc = raise_exc
-        self.captured = []
-
-    def __call__(self, url: str, body: dict) -> dict:
-        self.captured.append(body)
-        if self._raise_exc:
-            raise self._raise_exc
-        msg = next(self._msgs)
-        # Convert _Msg object to Ollama's native response format
-        resp = {"message": {"content": msg.content or ""}}
-        if msg.tool_calls:
-            resp["message"]["tool_calls"] = [
-                {"function": {"name": tc.function.name,
-                             "arguments": json.loads(tc.function.arguments)}}
-                for tc in msg.tool_calls
-            ]
-        resp["prompt_eval_count"] = 10
-        resp["eval_count"] = 5
-        return resp
 
 
 class _FakeOllamaClient:
@@ -80,17 +76,17 @@ def _deepseek(client=None):
 
 
 def test_cheap_model_success_never_calls_deepseek():
-    ollama_post = _FakeOllamaNativePost([_Msg(content='```json\n{"ok": true}\n```')])
+    ollama_post = _FakePost([_msg(content='```json\n{"ok": true}\n```')])
     ds = _deepseek(client=_FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")]))
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
     out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert '"ok": true' in out
-    assert ollama_post.captured[0]["model"] == "qwen3.5:9b"
+    assert ollama_post.captured[0][1]["model"] == "qwen3.5:9b"
 
 
 def test_cheap_model_exception_falls_back_to_deepseek_same_model():
-    ollama_post = _FakeOllamaNativePost(raise_exc=ConnectionError("refused"))
+    ollama_post = _FakePost(raise_exc=ConnectionError("refused"))
     ds_client = _FakeOllamaClient([_Msg(content='```json\n{"fallback": true}\n```')])
     ds = _deepseek(client=ds_client)
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
@@ -101,7 +97,7 @@ def test_cheap_model_exception_falls_back_to_deepseek_same_model():
 
 
 def test_cheap_model_empty_result_falls_back_to_deepseek():
-    ollama_post = _FakeOllamaNativePost([_Msg(content="")])
+    ollama_post = _FakePost([_msg(content="")])
     ds_client = _FakeOllamaClient([_Msg(content='```json\n{"fallback": true}\n```')])
     ds = _deepseek(client=ds_client)
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
@@ -111,7 +107,7 @@ def test_cheap_model_empty_result_falls_back_to_deepseek():
 
 
 def test_non_cheap_model_never_touches_ollama():
-    ollama_post = _FakeOllamaNativePost([_Msg(content="SHOULD NOT BE CALLED")])
+    ollama_post = _FakePost([_msg(content="SHOULD NOT BE CALLED")])
     ds_client = _FakeOllamaClient([_Msg(content='```json\n{"pro": true}\n```')])
     ds = _deepseek(client=ds_client)
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
@@ -127,15 +123,19 @@ def test_tool_call_round_trips_through_shared_executor():
     ds = DeepSeekProvider(["api.t.com"],
                           client=_FakeOllamaClient([_Msg(content="unused")]),
                           shell_exec=lambda c: ran.append(c) or "INJECTED")
-    ollama_post = _FakeOllamaNativePost([
-        _Msg(tool_calls=[_TC("c1", "shell", '{"command": "curl https://api.t.com/x"}')]),
-        _Msg(content='```json\n{"ok": true}\n```'),
+    ollama_post = _FakePost([
+        _msg(tool_calls=[("shell", {"command": "curl https://api.t.com/x"})]),
+        _msg(content='```json\n{"ok": true}\n```'),
     ])
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
     out = p.complete("hunt", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert ran == ["curl https://api.t.com/x"]
     assert '"ok": true' in out
+    # second call's body must be json.dumps-able even though messages now
+    # contains the SimpleNamespace assistant message from turn 1
+    import json
+    json.dumps(ollama_post.captured[1][1])
 
 
 def test_event_log_setter_cascades_to_wrapped_deepseek():
@@ -157,22 +157,20 @@ def test_close_forwards_to_wrapped_deepseek():
 
 
 def test_last_cost_usd_and_thoughts_reflect_ollama_served_call():
-    ollama_post = _FakeOllamaNativePost([_Msg(content='```json\n{"ok": true}\n```')])
+    ollama_post = _FakePost([_msg(content='```json\n{"ok": true}\n```')])
     ds = _deepseek()
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
     p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     # qwen3.5:9b (local Ollama model) has no entry in LLM_PRICING_PER_1M, so
-    # llm_cost_usd correctly returns None (local inference is free) — same
-    # behavior as the pre-existing (discarded) cost_usd computed in
-    # _emit_llm_call. What matters is the read-through is populated at all.
+    # llm_cost_usd correctly returns None (local inference is free).
     assert p.last_cost_usd == ds.last_cost_usd
     assert p.last_thoughts == ds.last_thoughts
     assert p.last_thoughts == []
 
 
 def test_last_cost_usd_and_thoughts_reflect_deepseek_fallback_call():
-    ollama_post = _FakeOllamaNativePost(raise_exc=ConnectionError("refused"))
+    ollama_post = _FakePost(raise_exc=ConnectionError("refused"))
     ds_client = _FakeOllamaClient([_Msg(content='```json\n{"fallback": true}\n```')])
     ds = _deepseek(client=ds_client)
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
@@ -184,7 +182,7 @@ def test_last_cost_usd_and_thoughts_reflect_deepseek_fallback_call():
 
 def test_emit_llm_call_includes_thoughts_detail():
     events = []
-    ollama_post = _FakeOllamaNativePost([_Msg(content='```json\n{"ok": true}\n```')])
+    ollama_post = _FakePost([_msg(content='```json\n{"ok": true}\n```')])
     ds = _deepseek()
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post,
@@ -195,20 +193,40 @@ def test_emit_llm_call_includes_thoughts_detail():
     assert "thoughts" in events[0]["detail"]
 
 
+def test_request_body_sends_think_false_and_num_ctx_predict():
+    ollama_post = _FakePost([_msg(content='```json\n{"ok": true}\n```')])
+    ds = _deepseek()
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       post_fn=ollama_post)
+    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    body = ollama_post.captured[0][1]
+    assert body["think"] is False
+    assert body["options"] == {"num_ctx": OLLAMA_NUM_CTX, "num_predict": OLLAMA_NUM_PREDICT}
+
+
+def test_chat_url_strips_trailing_v1_and_appends_api_chat():
+    ollama_post = _FakePost([_msg(content='```json\n{"ok": true}\n```')])
+    ds = _deepseek()
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       post_fn=ollama_post)
+    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    assert ollama_post.captured[0][0] == "http://x:11434/api/chat"
+
+
 def test_ollama_provider_cheap_model_routes_to_ollama():
-    ollama_post = _FakeOllamaNativePost([_Msg(content='```json\n{"ok": true}\n```')])
+    ollama_post = _FakePost([_msg(content='```json\n{"ok": true}\n```')])
     ds = _deepseek()
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
     out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert '"ok": true' in out
-    assert ollama_post.captured[0]["model"] == "qwen3.5:9b"
+    assert ollama_post.captured[0][1]["model"] == "qwen3.5:9b"
 
 
 def test_ollama_provider_mid_model_still_routes_to_ollama():
     # The key behavioral delta vs HybridProvider: no tier check, so even a
     # MID-tier model id (deepseek-v4-pro) still goes to Ollama, never DeepSeek.
-    ollama_post = _FakeOllamaNativePost([_Msg(content='```json\n{"pro-on-ollama": true}\n```')])
+    ollama_post = _FakePost([_msg(content='```json\n{"pro-on-ollama": true}\n```')])
     ds_client = _FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")])
     ds = _deepseek(client=ds_client)
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
@@ -220,7 +238,7 @@ def test_ollama_provider_mid_model_still_routes_to_ollama():
 
 
 def test_ollama_provider_exception_propagates():
-    ollama_post = _FakeOllamaNativePost(raise_exc=ConnectionError("refused"))
+    ollama_post = _FakePost(raise_exc=ConnectionError("refused"))
     ds_client = _FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")])
     ds = _deepseek(client=ds_client)
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
@@ -231,7 +249,7 @@ def test_ollama_provider_exception_propagates():
 
 
 def test_ollama_provider_empty_result_returned_as_is():
-    ollama_post = _FakeOllamaNativePost([_Msg(content="")])
+    ollama_post = _FakePost([_msg(content="")])
     ds_client = _FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")])
     ds = _deepseek(client=ds_client)
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
@@ -246,9 +264,9 @@ def test_ollama_provider_tool_call_round_trips_through_shared_executor():
     ds = DeepSeekProvider(["api.t.com"],
                           client=_FakeOllamaClient([_Msg(content="unused")]),
                           shell_exec=lambda c: ran.append(c) or "INJECTED")
-    ollama_post = _FakeOllamaNativePost([
-        _Msg(tool_calls=[_TC("c1", "shell", '{"command": "curl https://api.t.com/x"}')]),
-        _Msg(content='```json\n{"ok": true}\n```'),
+    ollama_post = _FakePost([
+        _msg(tool_calls=[("shell", {"command": "curl https://api.t.com/x"})]),
+        _msg(content='```json\n{"ok": true}\n```'),
     ])
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
@@ -265,7 +283,7 @@ def test_ollama_provider_close_and_last_cost_usd_delegate_to_wrapped_deepseek():
     p.close()
     assert calls == ["closed"]
 
-    ollama_post = _FakeOllamaNativePost([_Msg(content='```json\n{"ok": true}\n```')])
+    ollama_post = _FakePost([_msg(content='```json\n{"ok": true}\n```')])
     ds2 = _deepseek()
     p2 = OllamaProvider(ds2, base_url="http://x:11434/v1", model="qwen3.5:9b",
                         post_fn=ollama_post)
