@@ -60,6 +60,7 @@ _REFERENCE_ONLY = frozenset({
     # methodology/technique docs with no endpoint or fingerprint signal of their own
     # (pulled via rag_search on demand, not class-driven):
     "browser-automation", "cross-wave-delta-analysis", "framework-specific-hunting",
+    "docker-privesc", "sector-recon-methodology",
     # vuln domains outside the web endpoint matrix (mobile app / on-chain surface,
     # not reachable from an HTTP endpoint or tech fingerprint rule):
     "mobile-pentest", "web3-audit",

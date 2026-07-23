@@ -846,3 +846,6 @@ curl -s "https://${ACCOUNT}.blob.core.windows.net/${CONTAINER}?restype=container
 # 200 with XML blob list = anonymous read confirmed.
 # Check for sensitive file patterns (.env, *.key, *.pem, backup.sql) in the listing.
 ```
+
+## See also
+- **docker-privesc** — after landing RCE / container exec, escalate to host or sibling containers (`rag_search "docker-privesc"`).
