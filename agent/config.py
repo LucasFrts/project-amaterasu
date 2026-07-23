@@ -245,6 +245,8 @@ OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.5:9b")
 OLLAMA_API_TIMEOUT = 45   # seconds; one attempt, no retry — a stuck/absent local
                           # model must fail fast so HybridProvider falls back to
                           # DeepSeek within the phase's own timeout budget.
+OLLAMA_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "32768"))
+OLLAMA_NUM_PREDICT = int(os.environ.get("OLLAMA_NUM_PREDICT", "4096"))
 
 # Back-compat aliases (existing imports of MODEL_* keep working; values now DeepSeek).
 MODEL_CHEAP = DS_FLASH

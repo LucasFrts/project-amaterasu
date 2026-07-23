@@ -1,3 +1,4 @@
+import importlib
 import os
 
 from amaterasu.agent import config
@@ -187,3 +188,19 @@ def test_rank_is_not_a_selectable_phase():
 def test_phases_are_the_real_phase_machine_steps():
     assert config.PHASES == ["recon", "fingerprint", "triage", "cve_analyst",
                             "hunt", "auth_hunt", "validate", "report"]
+
+
+def test_ollama_num_ctx_and_predict_defaults_and_env_override(monkeypatch):
+    assert config.OLLAMA_NUM_CTX == 32768
+    assert config.OLLAMA_NUM_PREDICT == 4096
+
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "8192")
+    monkeypatch.setenv("OLLAMA_NUM_PREDICT", "512")
+    reloaded = importlib.reload(config)
+    try:
+        assert reloaded.OLLAMA_NUM_CTX == 8192
+        assert reloaded.OLLAMA_NUM_PREDICT == 512
+    finally:
+        monkeypatch.delenv("OLLAMA_NUM_CTX", raising=False)
+        monkeypatch.delenv("OLLAMA_NUM_PREDICT", raising=False)
+        importlib.reload(config)   # restore module-level state for later tests
