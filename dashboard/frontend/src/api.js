@@ -32,12 +32,6 @@ export async function fetchGraph(apex) {
   return res.json()
 }
 
-export async function fetchConsults(apex) {
-  const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/consults`)
-  if (!res.ok) throw new Error(`fetchConsults failed: ${res.status}`)
-  return res.json()
-}
-
 export async function fetchCopilot(apex) {
   const res = await fetch(`${BASE}/api/targets/${encodeURIComponent(apex)}/copilot`)
   if (!res.ok) throw new Error(`fetchCopilot failed: ${res.status}`)

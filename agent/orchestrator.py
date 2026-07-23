@@ -15,7 +15,6 @@ from amaterasu.agent import analyst as analyst_mod
 from amaterasu.agent import auth_hunt as auth_hunt_mod
 from amaterasu.agent import browser_transport as browser_transport_mod
 from amaterasu.agent import consult as consult_mod
-from amaterasu.agent.consult_shadow import thoughts_to_text as _thoughts_to_text
 from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent import cve_analyst as cve_analyst_mod
 from amaterasu.agent import cve_match as cve_match_mod
@@ -255,7 +254,7 @@ def think(phase, *, case=None, seed=None):
 
 
 def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provider, pick,
-                 intel, set_phase, elog, *, session=None, shadow=None):
+                 intel, set_phase, elog, *, session=None):
     """One senior engagement: gate -> (cached or opus dispatch) -> continued hunt.
     Returns the continued hunt's parsed reply (list of candidates) or [] if blocked.
     `intel` is the calling hunt's fresh RAG hits, not the run's full history."""
@@ -275,27 +274,6 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
         advice = sres["data"] if isinstance(sres["data"], dict) else {}
         ledger.record(key)
         ledger.cache_put(req, advice)
-        if shadow is not None:
-            # A/B side-car: run the Fable senior on the SAME input in a bg thread
-            # and record both replies for comparison. Never feeds back into the
-            # hunt; only fires on a real (cache-miss) dispatch, where sres exists.
-            # The whole submit is wrapped: not even a thread-start failure or an
-            # unserializable payload may break the live hunt (the hard invariant).
-            try:
-                ds_cost = getattr(provider, "last_cost_usd", None)
-                ds_reasoning = _thoughts_to_text(getattr(provider, "last_thoughts", None))
-                shadow.submit(
-                    host=sub["host"], url=item.get("url"),
-                    vuln_class=item.get("vuln_class"),
-                    body=senior_body,
-                    request=req,
-                    context={"fingerprint": fp, "triage_seed": item.get("seed"),
-                             "rag_intel": intel},
-                    deepseek={"advice": advice, "reasoning": ds_reasoning,
-                              "raw": sres.get("raw", ""), "model": heavy,
-                              "latency_ms": None, "cost_usd": ds_cost})
-            except Exception as exc:   # never let the side-car break the hunt
-                print(f"consult_shadow: submit failed ({exc}) — hunt unaffected")
     elog.emit("decision", host=sub["host"], phase="senior",
               detail={"action": "consult_opus", "reason": req.get("reason"),
                       "vuln_class": item.get("vuln_class")})
@@ -624,7 +602,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         context_text: str = "",
         compaction: bool = HUNT_COMPACTION,
         session: dict | None = None,
-        vpn_check_fn=None, consult_shadow=None,
+        vpn_check_fn=None,
         crawl_anon: bool = False, browser_driver: str = "agent-browser",
         memory_writer=None, strategist=None,
         auth_transport: str = "browser", always_on: bool = True) -> Apex:
@@ -1070,11 +1048,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             if consult_mod.is_consult(data):
                 # Hunter hit a key moment and asked the senior for help. The
                 # Strategist owns the invocation (spec §3.6) but does not change
-                # consult gating / shadow / ledger.
+                # consult gating / ledger.
                 _consult_call = lambda: _run_consult(
                     item, data, key, apex, sub, sd, ledger, heavy, in_scope,
                     provider, pick, fresh_intel, _set_phase, elog,
-                    session=session, shadow=consult_shadow)
+                    session=session)
                 data = strategist.consult(_consult_call) if strategist else _consult_call()
             verdict = parse_verdict(data)
             if verdict is not None and verdict["status"] == "killed":
@@ -1151,7 +1129,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         _forced_call = lambda: _run_consult(
                             item, synth, key, apex, sub, sd, ledger, heavy,
                             in_scope, provider, pick, fresh_intel, _set_phase, elog,
-                            session=session, shadow=consult_shadow)
+                            session=session)
                         redata = strategist.consult(_forced_call) if strategist else _forced_call()
                         for rc in (redata if isinstance(redata, list) else []):
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
@@ -1458,8 +1436,6 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 rres["raw"] or _fallback_report(apex.state), encoding="utf-8")
     apex.save()
     elog.stop_heartbeat()
-    if consult_shadow is not None:
-        consult_shadow.join(timeout=120.0)
     reason = "budget_exhausted" if hunts >= max_hunts and unhunted else "done"
     elog.emit("session_end", detail={"reason": reason, "unhunted": unhunted})
     return apex
@@ -1577,14 +1553,6 @@ def _build_parser() -> argparse.ArgumentParser:
                         "site's JS bundles for the endpoint templates the SPA compiles in "
                         "(money/PII-first) and seeds them into the hunt worklist "
                         "(recon/api_catalog.json). Needs the egress proxy up.")
-    p.add_argument("--consult-shadow", action="store_true",
-                   help="A/B side-car: on every real consult, also run a Claude Fable "
-                        "senior on the SAME input in a background thread and record both "
-                        "replies to targets/<apex>/consults.jsonl for side-by-side "
-                        "comparison (dashboard Consults tab). Never feeds back into the "
-                        "hunt. Off by default.")
-    p.add_argument("--consult-shadow-model", default="claude-fable-5",
-                   help="model id for the consult shadow senior (default claude-fable-5).")
     p.add_argument("--browser-driver", choices=["agent-browser", "chrome-devtools"],
                    default="agent-browser",
                    help="browser driver (default agent-browser; chrome-devtools = fallback)")
@@ -1655,7 +1623,6 @@ def main(argv: list[str] | None = None) -> int:
                   f"then widen — or pass --allow-wide-first-run to override.")
             return 2
 
-    consult_shadow = None
     if args.mock:
         from amaterasu.agent.provider import FakeProvider
         provider, runner_fn, query_fn = FakeProvider([]), (lambda t, x: _Empty()), (lambda t: [])
@@ -1694,13 +1661,6 @@ def main(argv: list[str] | None = None) -> int:
                    if pf["burp"] == "on" or not t.startswith("mcp__burp")]
         provider = _make_provider(args.provider, in_scope=in_scope,
                                   mcp_config=bundle, allowed_tools=allowed)
-        if args.consult_shadow:
-            from amaterasu.agent.consult_shadow import ShadowRunner
-            apex_dir_shadow = out_base / resolve_apex_dir(args.apex, out_base)
-            consult_shadow = ShadowRunner(
-                apex_dir_shadow / "consults.jsonl",
-                model=args.consult_shadow_model, mcp_config=bundle,
-                allowed_tools=None, in_scope=in_scope)
         emb, store = Embedder(), Store()
         # Bug #3: recon must be able to enumerate a wildcard zone ("*.x.net") by
         # querying its apex ("x.net"). The strict hunt gate (scope_file) denies the
@@ -1740,7 +1700,6 @@ def main(argv: list[str] | None = None) -> int:
                    context_text=context_text,
                    compaction=args.compact_hunt or HUNT_COMPACTION,
                    seed_surface=crawl_seed, session=sess,
-                   consult_shadow=consult_shadow,
                    crawl_anon=bool(getattr(args, "crawl", False)) and not args.mock,
                    browser_driver=args.browser_driver,
                    memory_writer=NullMemoryWriter() if args.mock else None)

@@ -213,27 +213,3 @@ def test_get_graph_missing_apex_returns_none(tmp_path):
     assert reader.get_graph(tmp_path, "nope") is None
 
 
-def test_parse_consults_merges_and_orders(tmp_path):
-    from amaterasu.dashboard.backend import reader
-    apex_dir = tmp_path / "t.com"
-    apex_dir.mkdir()
-    (apex_dir / "state.json").write_text(json.dumps({"name": "t.com", "subdomains": []}))
-    lines = [
-        {"consult_id": "t.com-0", "ts": "2026-07-07T00:00:00Z", "host": "t.com",
-         "url": "https://t.com/x", "vuln_class": "ssrf",
-         "deepseek": {"advice": {"assessment": "ds"}}, "fable": {"status": "pending"}},
-        {"consult_id": "t.com-0", "kind": "fable_update",
-         "fable": {"advice": {"assessment": "fb"}, "status": "ok"}},
-    ]
-    (apex_dir / "consults.jsonl").write_text("\n".join(json.dumps(l) for l in lines) + "\n")
-    pairs = reader.parse_consults(tmp_path, "t.com")
-    assert len(pairs) == 1
-    assert pairs[0]["deepseek"]["advice"]["assessment"] == "ds"
-    assert pairs[0]["fable"]["advice"]["assessment"] == "fb"
-    assert pairs[0]["fable"]["status"] == "ok"
-
-
-def test_parse_consults_missing_file_is_empty(tmp_path):
-    from amaterasu.dashboard.backend import reader
-    (tmp_path / "t.com").mkdir()
-    assert reader.parse_consults(tmp_path, "t.com") == []
