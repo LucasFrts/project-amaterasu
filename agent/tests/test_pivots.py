@@ -49,3 +49,23 @@ def test_key_format_matches_orchestrator():
     lead = pivots.make_lead(url="https://t.example.com/x", host="t.example.com",
                             param="q", vuln_class="xss")
     assert _wl().key(lead) == "https://t.example.com/x|q|xss"
+
+
+from amaterasu.agent import config as _config
+
+
+def test_lateral_discovery_emits_sibling_leads():
+    parent = pivots.make_lead(
+        url="https://t.example/api/users/5/profile", host="t.example",
+        vuln_class="idor", case="ranked", depth=0)
+    leads = pivots.lateral_discovery(parent)
+    urls = {l.url for l in leads}
+    # sibling admin/api surface derived from the parent path
+    assert any("/admin" in u for u in urls)
+    assert all(l.depth == parent.depth + 1 for l in leads)
+    assert all(l.case == "pivot" for l in leads)
+    assert all(l.host == parent.host for l in leads)
+
+
+def test_lead_attempt_cap_is_configured():
+    assert isinstance(_config.LEAD_ATTEMPT_CAP, int) and _config.LEAD_ATTEMPT_CAP >= 1

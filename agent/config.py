@@ -393,6 +393,13 @@ def compute_hunt_budget(explicit, live_hosts: int, surface_leads: int = 0) -> in
     return min(HUNT_BUDGET_CAP, max(host_band, surface_band))
 
 
+# pentest-playbook "3-attempt rule": after this many no-progress hunts on ONE lead,
+# stop retrying it and emit deterministic lateral-discovery pivots instead.
+LEAD_ATTEMPT_CAP = 3
+# sibling surface the lateral-discovery checklist probes when a lead is exhausted.
+LATERAL_SIBLING_PATHS = ("/admin", "/api", "/internal", "/debug", "/.git/config")
+
+
 def compute_auth_hunt_budget(explicit, live_contexts: int) -> int:
     """Authenticated-hunt budget, INDEPENDENT of the unauth hunt budget (§4.8), so
     unauth churn can't starve high-impact authenticated testing. 0 live contexts ->

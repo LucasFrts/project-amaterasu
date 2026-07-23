@@ -34,7 +34,8 @@ from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budget,
-                                     CRAWL_UNAUTH_MAX_PAGES, IMPACT_CLASSES, MAX_HUNTS,
+                                     CRAWL_UNAUTH_MAX_PAGES, IMPACT_CLASSES, LEAD_ATTEMPT_CAP,
+                                     MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, PHASES, PROOF_REQUIRED,
                                      SKILL_BUDGET_CHARS_DEDICATED,
@@ -1026,6 +1027,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         _iv_send_fn = replay_mod.build_send_fn() if _iv_ids else None
 
         no_progress = 0   # consecutive no-progress hunt counter (reset per host)
+        # pentest-playbook "3-attempt rule": per-lead-key attempt count + whether
+        # lateral-discovery pivots have already been spawned for that lead.
+        _attempts: dict[str, int] = {}
+        _lateraled: dict[str, bool] = {}
 
         def _reflect(trigger, lead_key, _sd=sd, _host=sub["host"], _wl=worklist):
             if strategist is None or not trigger:
@@ -1292,6 +1297,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 no_progress, _outcome = _process_hunt_result(
                     hres, p["item"], p["key"], p["key"], p["cands_before"],
                     p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
+                lk = p["key"]
+                _attempts[lk] = _attempts.get(lk, 0) + 1
+                if _attempts[lk] >= LEAD_ATTEMPT_CAP and not _lateraled.get(lk):
+                    _lateraled[lk] = True
+                    for _lat in pivots_mod.lateral_discovery(p["lead"]):
+                        worklist.push(_lat)
                 wave_outcomes.append({"vuln_class": p["item"].get("vuln_class", ""),
                                        "outcome": _outcome})
                 if no_progress >= NO_PROGRESS_CAP and not broke:
