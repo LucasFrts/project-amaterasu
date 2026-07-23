@@ -119,8 +119,8 @@ def _hunt_body(item: dict, *, carry: str | None = None,
             f"{app_line}{seed_line}{carry_line}"
             + pull_line +
             "Send requests with whatever HTTP tool is available: mcp__burp if "
-            "present, otherwise mcp__replay (pass a raw-string body) or a shell "
-            "`curl -i` — and read the full response. "
+            "present, otherwise mcp__replay__replay (pass a raw-string body) or a "
+            "shell `curl -i` — and read the full response. "
             "RETURN THE MOMENT YOU HAVE ONE CONFIRMED PoC. As soon as a single "
             "request demonstrates the bug (SQLi returns extra rows or a schema, IDOR "
             "returns another user's data, XSS reflects your payload unescaped, an "
