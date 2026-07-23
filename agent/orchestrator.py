@@ -1318,7 +1318,6 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 no_progress, _outcome = _process_hunt_result(
                     hres, p["item"], p["key"], p["key"], p["cands_before"],
                     p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
-                lk = p["key"]
                 # pentest-playbook "3-attempt rule": counted per SURFACE (host +
                 # vuln_class), not per exact lead key — Worklist's one-shot-per-key
                 # dedup means a given key can only ever pass through this merge

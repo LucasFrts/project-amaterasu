@@ -177,8 +177,8 @@ def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict
     if _has_jwt_token(headers_all if isinstance(headers_all, dict) else {}):
         tech = list(tech) + ["jwt"]
 
-    tech = list(tech) + _server_framework_tokens(
-        headers_all if isinstance(headers_all, dict) else {}, tech)
+    tech = list(tech) + [t for t in _server_framework_tokens(
+        headers_all if isinstance(headers_all, dict) else {}, tech) if t not in tech]
 
     server = {"tech": tech, "versions": _versions(tech, webserver), "cve": cve,
               "waf": _waf(tech + [webserver, cdn] + [str(v) for v in headers.values()]),

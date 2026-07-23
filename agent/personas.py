@@ -272,7 +272,6 @@ TRIAGE_TECH_RULES = [
     ("spring", ["springboot", "deserialization", "ssrf", "rce"], 0.6),
     ("actuator", ["springboot", "info-disclosure"], 0.7),
     ("next.js", ["nextjs"], 0.5),
-    ("nextjs", ["nextjs"], 0.5),
     ("oauth", ["oauth-saml-sso", "auth-bypass", "mfa-bypass"], 0.6),
     ("openid", ["oauth-saml-sso", "auth-bypass"], 0.6),
     ("saml", ["oauth-saml-sso", "auth-bypass"], 0.6),
