@@ -36,6 +36,7 @@ _SKILL_ALIASES = {
     "security-misconfig": "web-vuln-reference",
     "deserialization": "deserialization",
     "file-upload": "file-upload",
+    "jwt": "jwt-attack",
 }
 # Roles whose skill is fixed (always inlined).
 _ROLE_SKILL = {"validate": "finding-validation", "report": "report-writing",
@@ -277,6 +278,7 @@ TRIAGE_TECH_RULES = [
     ("websocket", ["websocket"], 0.5),
     ("ldap", ["ldap"], 0.5),
     ("openldap", ["ldap"], 0.6),
+    ("jwt", ["jwt", "auth-bypass"], 0.6),
 ]
 
 

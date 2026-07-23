@@ -21,6 +21,16 @@ _WAF_NAMES = {"cloudflare", "akamai", "imperva", "incapsula", "f5", "big-ip",
               "arkose", "datadome", "wallarm", "edgecast"}
 _WANT_HEADERS = ("server", "x-powered-by", "via", "set-cookie", "x-aspnet-version")
 DEEP_JS_OK = ("200", "301", "302", "303", "307", "308")
+_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}")
+
+
+def _has_jwt_token(headers: dict) -> bool:
+    """True if any header value carries a JWT-shaped token (3 base64url segments)."""
+    for v in (headers or {}).values():
+        for item in (v if isinstance(v, list) else [v]):
+            if _JWT_RE.search(str(item or "")):
+                return True
+    return False
 
 
 def _httpx_json(text: str) -> dict:
@@ -148,6 +158,9 @@ def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict
             frameworks.append({"name": base, "version": m.group(1) if m else ""})
         elif base and base != ws_base:        # don't duplicate the server tech as a client lib
             libs.append(base)
+
+    if _has_jwt_token(headers_all if isinstance(headers_all, dict) else {}):
+        tech = list(tech) + ["jwt"]
 
     server = {"tech": tech, "versions": _versions(tech, webserver), "cve": cve,
               "waf": _waf(tech + [webserver, cdn] + [str(v) for v in headers.values()]),
