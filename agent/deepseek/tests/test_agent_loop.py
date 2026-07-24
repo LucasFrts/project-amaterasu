@@ -16,8 +16,9 @@ class _TC:
 
 
 class _Msg:
-    def __init__(self, content=None, tool_calls=None, reasoning_content=None):
+    def __init__(self, content=None, tool_calls=None, reasoning_content=None, usage=None):
         self.content, self.tool_calls, self.reasoning_content = content, tool_calls, reasoning_content
+        self.usage = usage
 
 
 def _executor():
@@ -58,6 +59,36 @@ def test_loop_stops_at_max_turns():
                    messages=[{"role": "user", "content": "go"}],
                    max_turns=3, timeout=30)
     assert out == ""        # never produced a final content block (no harvest_fn)
+
+
+def test_loop_stops_early_on_token_budget_and_harvests():
+    """A provider whose backend truncates silently past its context window (Ollama)
+    needs the loop to stop BEFORE issuing a turn that would overflow it, rather
+    than discover the truncation after the fact. Once a turn's own reported
+    prompt_tokens crosses token_budget, the next turn is skipped in favor of the
+    harvest path — well before max_turns is reached."""
+    from types import SimpleNamespace
+    forever = _Msg(tool_calls=[_TC("c", "shell", '{"command": "curl https://api.t.com/"}')],
+                   usage=SimpleNamespace(prompt_tokens=50_000, completion_tokens=5))
+    harvest = _Msg(content='```json\n[]\n```')
+    calls = []
+    out = run_loop(lambda m: (calls.append(1), forever)[1], _executor(),
+                   messages=[{"role": "user", "content": "go"}],
+                   max_turns=40, timeout=600, token_budget=10_000,
+                   harvest_fn=lambda m: harvest)
+    assert out == '```json\n[]\n```'
+    assert len(calls) == 1        # stopped after the FIRST over-budget turn, not 40
+
+
+def test_loop_stays_under_budget_keeps_running():
+    """A turn whose prompt_tokens stays under token_budget must not trigger an
+    early stop — the guard only fires once the ceiling is actually approached."""
+    small = _Msg(content='```json\n{"fine": true}\n```',
+                 usage=SimpleNamespace(prompt_tokens=100, completion_tokens=5))
+    out = run_loop(lambda m: small, _executor(),
+                   messages=[{"role": "user", "content": "go"}],
+                   max_turns=5, timeout=30, token_budget=10_000)
+    assert '"fine": true' in out
 
 
 def test_loop_harvests_on_exhaustion_when_harvest_fn_given():

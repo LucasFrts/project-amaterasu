@@ -809,6 +809,16 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             batch_score = max((_triage_score(sub) for sub in chunk), default=0)
             in_top = any(item["host"] in sonnet_hosts for item in batch_items)
             batch_model = triage_model_for(signal_score=batch_score, in_top=in_top, override=model)
+            # batch_model is the per-phase POLICY pick (a DeepSeek model id, always —
+            # triage_model_for/config.py has no ollama awareness). OllamaProvider
+            # ignores it outright and always calls its own fixed local model; ONLY
+            # under HybridProvider does it name the id actually requested (and even
+            # then DeepSeek is a silent fallback on any local failure). Resolve the
+            # label actual_model separately so telemetry/logs never claim a DeepSeek
+            # call ran when the traffic actually went to local Ollama.
+            actual_model = (provider._ollama_model
+                            if type(provider).__name__ == "OllamaProvider"
+                            else batch_model)
 
             elog.note_position(host=None)   # cross-host batch — no single "current host"
             results = triage_mod.run_triage_batch(
@@ -829,9 +839,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 sd.set_suspected(suspected)
                 elog.emit("triage_batch", host=sub["host"], phase="triage",
                           parent=llm_call_id,
-                          detail={"batch_hosts": batch_hosts, "model": batch_model,
+                          detail={"batch_hosts": batch_hosts, "model": actual_model,
+                                  "requested_model": batch_model,
                                   "suspected_count": len(suspected)})
-                print(f"triage {sub['host']}: model={batch_model} suspected="
+                print(f"triage {sub['host']}: model={actual_model} suspected="
                       f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
 
     # cve_analyst: tool-enabled confirmation of the deterministic CVE candidates +
@@ -1222,11 +1233,21 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 # analyst (deterministic RAG) is now a sub-step of hunt — it runs only
                 # when we actually hunt, and with real tech from the fingerprint so the
                 # query is specific instead of empty.
-                _set_phase("analyst")
                 tech = " ".join(sub.get("tech", []))
                 ac_key = (sub["host"], item.get("vuln_class", ""))
                 fresh_intel = analyst_cache.get(ac_key)
                 if fresh_intel is None:
+                    # Only flip into "analyst" for the phase_change/graph telemetry
+                    # when there is real work to label — a cache HIT (repeat
+                    # host+vuln_class lead within/across waves, routine at
+                    # HUNT_WAVE_WIDTH>1) does zero analyst work, so leave the phase
+                    # at "hunt" rather than emit a same-second analyst->hunt no-op
+                    # pair. This was root-causing the hunt<->analyst oscillation
+                    # seen in telemetry (phase_change was ~22% of all events on a
+                    # live run) — analyst itself is pure RAG (no LLM, see
+                    # agent/analyst.py), so the flips never cost tokens, only
+                    # telemetry/graph-log noise.
+                    _set_phase("analyst")
                     fresh_intel = analyst_mod.analyze(
                         f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
                     analyst_cache[ac_key] = fresh_intel
@@ -1241,8 +1262,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 cands_before = len(sd.state.get("candidates", []))
                 probes_before = len(sd.state.get("probe_memory", []))
                 # Emitted once per lead (not once per wave) so phase_change telemetry
-                # keeps its per-hunt granularity regardless of HUNT_WAVE_WIDTH.
-                _set_phase("hunt")
+                # keeps its per-hunt granularity regardless of HUNT_WAVE_WIDTH. Only
+                # needed on the cache-miss path above (where phase actually moved to
+                # "analyst") — a cache hit never left "hunt", so re-emitting here
+                # would just be the other half of the same no-op noise pair.
+                if apex.state.get("phase") != "hunt":
+                    _set_phase("hunt")
                 # Crash-durable carry: if a prior run died mid-chain on this exact lead,
                 # seed the first lap from the persisted carry-forward instead of scratch.
                 resumed = _resume_carry(sd, key)

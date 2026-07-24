@@ -28,6 +28,25 @@ def test_namespaced_schema_from_stdio_server():
     assert "mcp__rag__rag_search" in names
 
 
+def test_resolve_corrects_server_segment_dropped_from_redundant_pair():
+    """rag's own tool is named 'rag_search' (same prefix as its server 'rag'),
+    so the fq name is the redundant 'mcp__rag__rag_search'. A model that drops
+    the server segment says 'mcp__rag_search' instead — resolve() should map
+    that back to the real fq name."""
+    b = McpBridge(_registry(), env={}, spawn=lambda argv, **kw: _FakeSession(argv))
+    assert b.resolve("mcp__rag_search") == "mcp__rag__rag_search"
+
+
+def test_resolve_returns_none_for_already_valid_name():
+    b = McpBridge(_registry(), env={}, spawn=lambda argv, **kw: _FakeSession(argv))
+    assert b.resolve("mcp__rag__rag_search") is None
+
+
+def test_resolve_returns_none_for_unrecognizable_name():
+    b = McpBridge(_registry(), env={}, spawn=lambda argv, **kw: _FakeSession(argv))
+    assert b.resolve("mcp__totally_made_up") is None
+
+
 def test_missing_env_server_is_skipped_not_fatal():
     # BURP_MCP_JAR unset -> burp argv has an unresolved ${...} -> skipped.
     b = McpBridge(_registry(), env={}, spawn=lambda argv, **kw: _FakeSession(argv))

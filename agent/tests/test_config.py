@@ -191,7 +191,7 @@ def test_phases_are_the_real_phase_machine_steps():
 
 
 def test_ollama_num_ctx_and_predict_defaults_and_env_override(monkeypatch):
-    assert config.OLLAMA_NUM_CTX == 32768
+    assert config.OLLAMA_NUM_CTX == 65536
     assert config.OLLAMA_NUM_PREDICT == 4096
 
     monkeypatch.setenv("OLLAMA_NUM_CTX", "8192")

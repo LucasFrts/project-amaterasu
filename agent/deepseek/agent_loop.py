@@ -22,7 +22,8 @@ HARVEST_PROMPT = (
 
 def run_loop(create_fn: Callable[[list], object], executor, messages: list, *,
              max_turns: int, timeout: int, extract_json=_extract_json,
-             usage_sink=None, thoughts_sink=None, harvest_fn=None) -> str:
+             usage_sink=None, thoughts_sink=None, harvest_fn=None,
+             token_budget: int | None = None) -> str:
     start = time.monotonic()
     last_text = ""
     for _ in range(max_turns):
@@ -30,10 +31,9 @@ def run_loop(create_fn: Callable[[list], object], executor, messages: list, *,
             break
         msg = create_fn(messages)               # may raise (provider maps it)
         messages.append(msg)                    # whole object -> carries reasoning_content
-        if usage_sink is not None:
-            u = getattr(msg, "usage", None)
-            if u is not None:
-                usage_sink.append(u)
+        u = getattr(msg, "usage", None)
+        if usage_sink is not None and u is not None:
+            usage_sink.append(u)
         tool_calls = getattr(msg, "tool_calls", None)
         if tool_calls:
             if thoughts_sink is not None:
@@ -53,6 +53,16 @@ def run_loop(create_fn: Callable[[list], object], executor, messages: list, *,
                 result = executor.execute(tc.function.name, args)
                 messages.append({"role": "tool", "tool_call_id": tc.id,
                                  "content": result})
+            # Context-window guard (see OLLAMA_CTX_SAFETY_MARGIN): this turn's OWN
+            # prompt already sits within the margin of the model's real ceiling —
+            # transcript growth is monotonic, so the NEXT turn's (bigger) prompt
+            # would risk the provider silently truncating it instead of raising.
+            # Stop issuing turns now (tool results just appended above keep the
+            # transcript self-consistent) and fall through to the harvest path
+            # below, same as a normal max_turns exhaustion.
+            if (token_budget is not None and u is not None
+                    and getattr(u, "prompt_tokens", 0) >= token_budget):
+                break
             continue
         # Any no-tool-call turn ends the loop — whether it carries a final
         # ```json``` block or is plain prose. dispatch.extract_json (called by

@@ -25,8 +25,8 @@ import urllib.request
 from types import SimpleNamespace
 
 from amaterasu.agent.config import (MODEL_CHEAP, OLLAMA_API_TIMEOUT,
-                                    OLLAMA_NUM_CTX, OLLAMA_NUM_PREDICT,
-                                    llm_cost_usd)
+                                    OLLAMA_CTX_SAFETY_MARGIN, OLLAMA_NUM_CTX,
+                                    OLLAMA_NUM_PREDICT, llm_cost_usd)
 from amaterasu.agent.deepseek.agent_loop import run_loop
 
 
@@ -164,9 +164,17 @@ class _OllamaCaller:
         messages = [{"role": "user", "content": prompt}]
         usage_sink: list = []
         thoughts_sink: list = []
+        # num_ctx bounds prompt+generation TOGETHER, and Ollama's native /api/chat
+        # truncates silently (no error) from the front when a turn's prompt
+        # crosses it — the worst failure mode, since it can drop the system/skill
+        # prompt without the model or telemetry ever noticing. Stop issuing turns
+        # once a turn's own prompt_tokens gets within OLLAMA_CTX_SAFETY_MARGIN of
+        # the real ceiling and harvest what's been observed so far instead.
+        token_budget = OLLAMA_NUM_CTX - OLLAMA_NUM_PREDICT - OLLAMA_CTX_SAFETY_MARGIN
         text = run_loop(create_fn, self._executor, messages, max_turns=max_turns,
                         timeout=timeout, usage_sink=usage_sink,
-                        thoughts_sink=thoughts_sink, harvest_fn=harvest_fn)
+                        thoughts_sink=thoughts_sink, harvest_fn=harvest_fn,
+                        token_budget=token_budget)
         # Mirror DeepSeekProvider's own bookkeeping onto the wrapped instance so
         # last_cost_usd/last_thoughts read-through is meaningful for calls
         # actually served by Ollama, not just DeepSeek fallback/non-cheap calls.

@@ -209,6 +209,27 @@ class McpBridge:
     def has(self, name: str) -> bool:
         return name in self._index
 
+    def resolve(self, name: str) -> str | None:
+        """Best-effort correction for a near-miss tool name. The fq form is
+        'mcp__{server}__{tool}'; when a tool's own name already starts with
+        (or equals) its server's name — 'rag'/'rag_search', 'replay'/'replay'
+        — a weaker model tends to collapse the pair and drop the server
+        segment entirely, e.g. 'mcp__rag__rag_search' -> 'mcp__rag_search',
+        'mcp__replay__replay' -> 'mcp__replay'. Builds the two collapsed forms
+        each registered tool could plausibly be mistyped as (server segment
+        dropped; single underscore instead of double) and returns the real fq
+        name ONLY on an exact, unambiguous match against one of those forms —
+        never a fuzzy/partial one, since misrouting to the wrong tool can
+        trigger a mutating call. Returns None if the name is already valid,
+        unrecognized, or ambiguous (2+ registered tools collapse the same way)."""
+        if name in self._index:
+            return None
+        hits: set[str] = set()
+        for fq, (server, tool) in self._index.items():
+            if name in (f"mcp__{tool}", f"mcp__{server}_{tool}"):
+                hits.add(fq)
+        return next(iter(hits)) if len(hits) == 1 else None
+
     def call(self, name: str, args: dict) -> str:
         if name not in self._index:
             return f"ERROR: unknown MCP tool '{name}'"

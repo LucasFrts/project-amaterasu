@@ -275,6 +275,36 @@ def test_ollama_provider_tool_call_round_trips_through_shared_executor():
     assert '"ok": true' in out
 
 
+def test_ollama_provider_stops_early_on_ctx_budget_and_harvests():
+    """Ollama's real ceiling truncates a turn's prompt SILENTLY (no error) once
+    it crosses num_ctx - num_predict. Once one turn's own prompt_eval_count is
+    already within OLLAMA_CTX_SAFETY_MARGIN of that ceiling, the loop must stop
+    issuing further turns and harvest instead of risking a truncated request
+    on the next (bigger) turn — even with a full 40-turn hunt budget."""
+    at_ceiling = OLLAMA_NUM_CTX - OLLAMA_NUM_PREDICT
+
+    def _tool_msg(prompt_eval_count):
+        return {"message": {"content": "", "tool_calls": [
+                    {"function": {"name": "shell",
+                                 "arguments": {"command": "curl https://api.t.com/x"}}}]},
+                "prompt_eval_count": prompt_eval_count, "eval_count": 5}
+
+    ollama_post = _FakePost([
+        _tool_msg(1000),                                 # turn 1: nowhere near the ceiling
+        _tool_msg(at_ceiling),                            # turn 2: crosses the safety margin
+        {"message": {"content": '```json\n{"harvested": true}\n```'},
+         "prompt_eval_count": 5, "eval_count": 5},         # forced harvest call (tools=[])
+    ])
+    ds = DeepSeekProvider(["api.t.com"],
+                          client=_FakeOllamaClient([_Msg(content="unused")]),
+                          shell_exec=lambda c: "INJECTED")
+    p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       post_fn=ollama_post)
+    out = p.complete("hunt", model="deepseek-v4-flash", max_turns=40, timeout=600)
+    assert '"harvested": true' in out
+    assert len(ollama_post.captured) == 3   # 2 tool turns + 1 harvest, NOT 40
+
+
 def test_ollama_provider_close_and_last_cost_usd_delegate_to_wrapped_deepseek():
     calls = []
     ds = _deepseek()

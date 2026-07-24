@@ -14,6 +14,9 @@ class _FakeBridge:
     def has(self, name):
         return name == "mcp__rag__rag_search"
 
+    def resolve(self, name):
+        return None
+
     def call(self, name, args):
         self.calls.append((name, args))
         return "RAG-RESULT"
@@ -89,6 +92,41 @@ def test_mcp_unknown_tool_with_bridge_returns_error():
     b = _FakeBridge()
     ex = ToolExecutor(_gate(), mcp_bridge=b, shell_exec=lambda c: "x")
     assert ex.execute("mcp__nope__x", {}).startswith("ERROR")
+
+
+def test_mcp_near_miss_name_is_auto_corrected_and_dispatched():
+    """A collapsed/mistyped fq name that the bridge can unambiguously resolve
+    (McpBridge.resolve) still gets dispatched — no wasted turn on 'unavailable'."""
+    class _CorrectingBridge(_FakeBridge):
+        def has(self, name):
+            return name == "mcp__rag__rag_search"
+
+        def resolve(self, name):
+            return "mcp__rag__rag_search" if name == "mcp__rag_search" else None
+
+    b = _CorrectingBridge()
+    ex = ToolExecutor(_gate(), mcp_bridge=b, shell_exec=lambda c: "x")
+    out = ex.execute("mcp__rag_search", {"query": "ssrf"})
+    assert out == "RAG-RESULT"
+    assert b.calls == [("mcp__rag__rag_search", {"query": "ssrf"})]
+
+
+def test_mcp_near_miss_correction_recorded_in_telemetry():
+    class _CorrectingBridge(_FakeBridge):
+        def has(self, name):
+            return name == "mcp__rag__rag_search"
+
+        def resolve(self, name):
+            return "mcp__rag__rag_search" if name == "mcp__rag_search" else None
+
+    log = _RecLog()
+    ex = ToolExecutor(_gate(), mcp_bridge=_CorrectingBridge(),
+                      shell_exec=lambda c: "x", event_log=log)
+    ex.execute("mcp__rag_search", {"query": "ssrf"})
+    call_event = next(e for e in log.events if e["type"] == "tool_call")
+    assert call_event["detail"]["tool"] == "mcp__rag_search"          # what the model said
+    assert call_event["detail"]["corrected_to"] == "mcp__rag__rag_search"
+    assert call_event["detail"]["ok"] is True
 
 
 def test_shell_denies_bare_out_of_scope_host():

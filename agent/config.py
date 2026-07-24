@@ -258,8 +258,21 @@ OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.5:9b")
 OLLAMA_API_TIMEOUT = 45   # seconds; one attempt, no retry — a stuck/absent local
                           # model must fail fast so HybridProvider falls back to
                           # DeepSeek within the phase's own timeout budget.
-OLLAMA_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "32768"))
+OLLAMA_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "65536"))
 OLLAMA_NUM_PREDICT = int(os.environ.get("OLLAMA_NUM_PREDICT", "4096"))
+# Live Juice Shop run (2026-07-23, --provider ollama) showed a single hunt lap's
+# CUMULATIVE prompt_tokens (summed across its ~10-11 turns, each resending the
+# whole growing transcript) reach 140k-172k — the last/largest turn alone was
+# plausibly approaching the old 32768 ceiling, which Ollama's native /api/chat
+# truncates from the FRONT on overflow with no error (silently drops the
+# earliest messages — including the system/skill prompt). 65536 buys real
+# margin without exceeding qwen3.5:9b's declared 262144 context_length.
+# OLLAMA_CTX_SAFETY_MARGIN is the token budget _complete_ollama refuses to
+# cross mid-lap: once one turn's own prompt_tokens gets within this of
+# (OLLAMA_NUM_CTX - OLLAMA_NUM_PREDICT) — the real ceiling, since num_ctx bounds
+# prompt + generation together — run_loop force-harvests instead of sending
+# another turn that risks silent truncation.
+OLLAMA_CTX_SAFETY_MARGIN = 4096
 
 # Back-compat aliases (existing imports of MODEL_* keep working; values now DeepSeek).
 MODEL_CHEAP = DS_FLASH
