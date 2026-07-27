@@ -40,3 +40,62 @@ def test_recon_strategist_body_renders_recall_hits():
 def test_recon_strategist_body_handles_empty_recall():
     body = recon_strategist_body("a.x", "digest", [])
     assert "(memory empty this run)" in body or "no prior" in body.lower()
+
+
+from amaterasu.agent.strategist import StrategistLedger
+from amaterasu.agent.recon_strategist import ReconStrategist
+
+
+class _FakeProvider:
+    pass
+
+
+def _fake_run_agent_factory(reply_data):
+    calls = []
+
+    def _run_agent(role, body, in_scope, *, provider, model, thinking=None, tools_on=False):
+        calls.append({"role": role, "body": body, "model": model, "tools_on": tools_on})
+        return {"role": role, "raw": "...", "data": reply_data}
+    _run_agent.calls = calls
+    return _run_agent
+
+
+def test_suggest_returns_theory_and_calls_recon_strategist_role():
+    fake_run_agent = _fake_run_agent_factory({"stages": [{"tool": "naabu", "host": "a.x", "reason": "no WAF"}]})
+    ledger = StrategistLedger(live_hosts=1)
+    rs = ReconStrategist(provider=_FakeProvider(), in_scope=["a.x"], ledger=ledger,
+                         run_agent_fn=fake_run_agent, recall_fn=lambda *a, **kw: [])
+    theory = rs.suggest("a.x", {"surface": []}, trigger="post-triage", lead_key="a.x:recon")
+    assert theory is not None
+    assert theory.stages == [{"tool": "naabu", "host": "a.x", "reason": "no WAF"}]
+    assert fake_run_agent.calls[0]["role"] == "recon_strategist"
+    assert fake_run_agent.calls[0]["tools_on"] is False
+
+
+def test_suggest_respects_ledger_budget():
+    fake_run_agent = _fake_run_agent_factory({"stages": []})
+    ledger = StrategistLedger(live_hosts=1)   # budget = max(1, ceil(1/3)) = 1
+    rs = ReconStrategist(provider=_FakeProvider(), in_scope=["a.x"], ledger=ledger,
+                         run_agent_fn=fake_run_agent, recall_fn=lambda *a, **kw: [])
+    first = rs.suggest("a.x", {"surface": []}, trigger="post-triage", lead_key="a.x:recon-1")
+    second = rs.suggest("a.x", {"surface": [1]}, trigger="post-triage", lead_key="a.x:recon-2")
+    assert first is not None
+    assert second is None   # budget exhausted after the first call
+    assert len(fake_run_agent.calls) == 1
+
+
+def test_suggest_returns_none_on_malformed_reply():
+    fake_run_agent = _fake_run_agent_factory({"not_stages": "garbage"})
+    ledger = StrategistLedger(live_hosts=5)
+    rs = ReconStrategist(provider=_FakeProvider(), in_scope=["a.x"], ledger=ledger,
+                         run_agent_fn=fake_run_agent, recall_fn=lambda *a, **kw: [])
+    assert rs.suggest("a.x", {"surface": []}, trigger="post-triage", lead_key="a.x:recon") is None
+
+
+def test_suggest_never_raises_on_run_agent_exception():
+    def _boom(*a, **kw):
+        raise RuntimeError("provider exploded")
+    ledger = StrategistLedger(live_hosts=5)
+    rs = ReconStrategist(provider=_FakeProvider(), in_scope=["a.x"], ledger=ledger,
+                         run_agent_fn=_boom, recall_fn=lambda *a, **kw: [])
+    assert rs.suggest("a.x", {"surface": []}, trigger="post-triage", lead_key="a.x:recon") is None
