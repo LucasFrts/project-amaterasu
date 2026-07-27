@@ -165,12 +165,19 @@ concept, an extension of the no-progress abort already used elsewhere.
   generically to `arsenal.runner.run_tool` against `arsenal/tools.yaml`. Work
   is (a) new registry entries for unregistered tools, (b) new caller code.
 - Resolved: Part 3's recon-strategist folds into the existing `triage` phase
-  (`agent/triage.py`) rather than adding a new phase token. `run_triage`/
-  `run_triage_batch` already dispatch one `MODEL_CHEAP`-tier agent call per
-  host after computing deterministic signals + sector detection; the
-  recon-strategist's "which stages to deepen" decision is added to that same
-  call's output rather than a second LLM round-trip. No `config.py:PHASES`
-  change, no new CLI `--phases` token.
+  by TIMING (invoked from the orchestrator's `triage` phase block, no new
+  `config.py:PHASES` token, no new CLI `--phases` value) but NOT by
+  mechanism — it is a genuinely separate `MODEL_HEAVY`-tier call, reusing the
+  real `StrategistLedger` gating pattern (proportional budget, floor between
+  calls, one-per-lead ceiling, state-hash dedup — mirrors `strategist.py`),
+  not folded into `triage.py`'s existing `MODEL_CHEAP` call. New module:
+  `agent/recon_strategist.py`, structurally parallel to `strategist.py`
+  (a `RECON_THEORY`-shaped reply: which checklist stages to deepen + why,
+  gated the same way `StrategistLedger` gates hunt reflections). This costs
+  one extra bounded LLM call class per triage phase (budget-capped, not
+  per-host unconditionally) — accepted explicitly over the cheaper
+  "extend triage.py's existing call" alternative, to keep the real
+  Strategist/pivots reasoning quality for this decision.
 - Resolved: the checklist merges into the `recon-playbook` skill
   (`arsenal/skills/recon-playbook/SKILL.md`) — name matches the content
   directly and existing overlap (it already has a 4-phase pipeline with a
