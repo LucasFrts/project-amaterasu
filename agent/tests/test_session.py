@@ -36,9 +36,27 @@ def test_auth_applies_scope():
 
 
 def test_scrub_redacts_values():
-    c = _ctx()
-    dirty = "cookie sid=abc leaked, token Bearer XYZ here"
+    c = {"cookies": {"sid": "abc12345sess", "csrf": "t0k3n9value"},
+         "headers": {"Authorization": "Bearer XYZlongsecret"}}
+    dirty = "cookie sid=abc12345sess leaked, token Bearer XYZlongsecret here"
     clean = S.scrub(dirty, c)
-    assert "abc" not in clean and "XYZ" not in clean
+    assert "abc12345sess" not in clean and "XYZlongsecret" not in clean
     assert "<redacted>" in clean
     assert S.scrub("nothing", None) == "nothing"
+
+
+def test_scrub_ignores_short_values_and_never_corrupts_json():
+    """A session cookie can carry a tiny non-secret value (localeDomain=en,
+    flags=1). Naive substring redaction of 'en'/'1' rewrites structural JSON
+    tokens ('parent', 'Agent', every digit) and corrupts the event line. Scrub
+    must leave a serialized event parseable."""
+    import json
+    ctx = {"cookies": {"localeDomain": "en", "sessionRemember": "1",
+                       "abtest": "A_21"}, "headers": {}}
+    line = json.dumps({"id": "e1", "parent": None, "type": "tool_call",
+                       "detail": {"cost_usd": 0.19, "cmd": "curl -H User-Agent: x",
+                                  "n": 1}})
+    clean = S.scrub(line, ctx)
+    json.loads(clean)  # must still parse — no structural corruption
+    # the tiny non-secret values are not treated as secrets
+    assert "<redacted>" not in clean
