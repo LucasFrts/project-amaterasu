@@ -15,6 +15,7 @@
 - `ReconStrategist`/`StrategistLedger` construction in the orchestrator must use `recon_strategist_budget(len(apex.state["subdomains"]))` (from `agent/config.py`, added in Part 3A) as the ledger's `budget=` kwarg (added in Part 3B-i) — this is the first real caller of both, closing the "orphaned budget" gap the Part 3A final review tracked.
 - Never let a `ReconStrategist` failure abort triage — `suggest()` already returns `None` on any internal error (Part 3A's fail-safe contract); the orchestrator must treat `None` as "no theory this call" and continue exactly as triage does today.
 - This plan does NOT modify `agent/recon.py` (the deterministic apex-enumeration module) — `agent/recon_dispatch.py` is a new, separate file for the LLM-suggested follow-up pass, even though it reuses `agent.recon._valid_host`.
+- `ReconStrategist` construction AND invocation must be gated behind a new, dedicated `run()` parameter `recon_strategist_enabled: bool = False`. Discovered necessary during Task 1's own implementation, in two stages: (1) constructing it unconditionally breaks 8 pre-existing tests in `agent/tests/test_orchestrator.py` that assert on a `FakeProvider`'s exact response-queue consumption/`provider.models` sequence, with no slot budgeted for this new call; (2) the first fix attempt gated on `isinstance(memory_writer, MemoryWriter)` (mirroring the hunt Strategist's own gate) but this does NOT work — `run()` unconditionally auto-builds a real `MemoryWriter` via `build_run_memory()` whenever the caller passes none (see `agent/orchestrator.py` around `if memory_writer is None: _, memory_writer = build_run_memory(...)`), so it is a real `MemoryWriter` in virtually every run/test regardless of caller intent; gating on it still broke 5 of the 8 tests. The dedicated flag, defaulting to `False`, is the only signal that's genuinely off unless a caller explicitly opts in.
 
 ---
 
@@ -79,9 +80,12 @@ def test_triage_phase_stores_recon_theory_stages_on_subdomain(tmp_path):
                           '"reason": "wildcard zone, few passive hits"}]}\n```')
     provider = FakeProvider([triage_batch_reply, recon_theory_reply])
 
+    # ReconStrategist only activates via the dedicated recon_strategist_enabled
+    # flag -- see Step 3's correction. Off by default so the many pre-existing
+    # triage/hunt tests are unaffected; this test opts in explicitly.
     run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
         provider=provider, runner_fn=lambda *_: None, query_fn=lambda t: [],
-        phases=["triage"], max_hunts=0)
+        phases=["triage"], max_hunts=0, recon_strategist_enabled=True)
 
     stored = apex.subdomain("h0").state.get("recon_theory_stages")
     assert stored == [{"tool": "amass", "host": "h0",
@@ -100,36 +104,85 @@ don't guess, the actual parser (`agent_by_host` construction in
 Run: `python3 -m pytest agent/tests/test_orchestrator.py -k recon_theory_stages -v`
 Expected: FAIL — `recon_theory_stages` key doesn't exist in state yet (`assert None == [...]` or similar), since nothing calls `ReconStrategist` yet.
 
-- [ ] **Step 3: Wire `ReconStrategist` into the triage phase block**
+- [ ] **Step 3: Wire `ReconStrategist` into the triage phase block, gated the same way the hunt Strategist is**
 
-In `agent/orchestrator.py`, right after line 777 (`_set_phase("triage")`), before the `mock = isinstance(...)` line, add the `ReconStrategist` construction:
+**Correction found during Task 1's own implementation, in two stages** (kept
+here so the plan matches what was actually built): constructing
+`ReconStrategist` unconditionally, on every `triage`-phase run, breaks 8
+pre-existing tests in `agent/tests/test_orchestrator.py` — several construct
+a `FakeProvider` with an exactly-sized response queue and assert on
+`provider.models`'s exact sequence; an unconditional extra per-host
+`.complete()` call shifts or exhausts that queue (`IndexError`s and
+wrong-model assertions). A first fix attempt mirrored the hunt `Strategist`'s
+own gate (`if strategist is None and isinstance(memory_writer,
+MemoryWriter):`) — this does NOT work here: `run()` unconditionally
+auto-builds a real `MemoryWriter` via `build_run_memory()` whenever the
+caller passes none (`if memory_writer is None: _, memory_writer =
+build_run_memory(...)`, earlier in `run()`), so `memory_writer` is a real
+`MemoryWriter` in virtually every run/test regardless of caller intent — that
+gate still broke 5 of the 8 tests. The actual fix: a new, dedicated `run()`
+parameter, `recon_strategist_enabled: bool = False`, added to the function
+signature (alongside the existing `memory_writer=None, strategist=None,`
+parameters) — the only signal that's genuinely off unless a caller
+explicitly opts in.
+
+In `agent/orchestrator.py`'s `run()` signature, add the new parameter (near
+the existing `memory_writer=None, strategist=None,` line):
+
+```python
+        memory_writer=None, strategist=None,
+        auth_transport: str = "browser", always_on: bool = True,
+        recon_strategist_enabled: bool = False) -> Apex:
+```
+
+Then, right after line 777 (`_set_phase("triage")`), add:
 
 ```python
     if "triage" in phases:
         _set_phase("triage")
-        from amaterasu.agent.recon_strategist import ReconStrategist
-        from amaterasu.agent.strategist import StrategistLedger
-        from amaterasu.agent.config import recon_strategist_budget
-        recon_strategist = ReconStrategist(
-            provider=provider, in_scope=in_scope,
-            ledger=StrategistLedger(len(apex.state["subdomains"]),
-                                    budget=recon_strategist_budget(len(apex.state["subdomains"]))),
-            elog=elog)
         from amaterasu.agent.provider import FakeProvider
+        mock = isinstance(provider, FakeProvider)
+        # Dedicated opt-in flag, off by default. memory_writer is NOT a usable
+        # gate here (unlike the hunt Strategist's own isinstance(memory_writer,
+        # MemoryWriter) check): run() auto-builds a real MemoryWriter via
+        # build_run_memory() whenever the caller doesn't pass one (above), so
+        # it is a real MemoryWriter in virtually every run/test regardless of
+        # caller intent -- gating on it would activate ReconStrategist
+        # everywhere, breaking every existing triage test with a tightly-sized
+        # FakeProvider response queue (no slot budgeted for this extra call).
+        recon_strategist = None
+        if recon_strategist_enabled:
+            from amaterasu.agent.recon_strategist import ReconStrategist
+            from amaterasu.agent.strategist import StrategistLedger
+            from amaterasu.agent.config import recon_strategist_budget
+            recon_strategist = ReconStrategist(
+                provider=provider, in_scope=in_scope,
+                ledger=StrategistLedger(len(apex.state["subdomains"]),
+                                        budget=recon_strategist_budget(len(apex.state["subdomains"]))),
+                elog=elog)
 ```
 
-(The `from amaterasu.agent.provider import FakeProvider` line already exists at what is currently line 778 — just move/keep it right after your new block; don't duplicate the import.)
+(The pre-existing `from amaterasu.agent.provider import FakeProvider` /
+`mock = isinstance(...)` lines move up to right after `_set_phase("triage")`
+as shown; don't duplicate them.)
 
 Then, inside the per-chunk `for sub in chunk:` loop, immediately after the existing line
 `sd.set_suspected(suspected)` (currently line 839), add:
 
 ```python
-                theory = recon_strategist.suggest(
-                    sub["host"], sd.state, trigger="post_triage",
-                    lead_key=f"{sub['host']}:recon")
-                sd.state["recon_theory_stages"] = theory.stages if theory else []
-                sd.save()
+                if recon_strategist is not None:
+                    theory = recon_strategist.suggest(
+                        sub["host"], sd.state, trigger="post_triage",
+                        lead_key=f"{sub['host']}:recon")
+                    sd.state["recon_theory_stages"] = theory.stages if theory else []
+                    sd.save()
 ```
+
+Note for Task 3 (dispatching the theory's stages): `theory` is scoped
+INSIDE this `if recon_strategist is not None:` block — Task 3's dispatch
+call must nest inside the same block (checking `theory` directly, or
+re-reading `sd.state.get("recon_theory_stages")`), not reference a `theory`
+name that may not exist when `recon_strategist` is `None`.
 
 - [ ] **Step 4: Run the test to verify it passes**
 
@@ -149,10 +202,13 @@ git commit -m "feat(recon): invoke ReconStrategist during the triage phase, stor
 
 First real caller of ReconStrategist + recon_strategist_budget (closing the
 Part 3A-tracked 'orphaned budget' gap) -- one bounded MODEL_HEAVY call per
-triaged host, gated the same way the hunt Strategist's reflections are.
-Stores ReconTheory.stages on the subdomain's own state; a None theory
-(budget/floor/malformed-reply/any error) degrades to an empty list, never
-aborting triage. No stage dispatch yet -- that is the next task."
+triaged host, gated behind a new recon_strategist_enabled=False run()
+parameter (memory_writer is not a usable gate here -- run() auto-builds a
+real MemoryWriter whenever the caller doesn't pass one, so it's real in
+virtually every test regardless of intent). Stores ReconTheory.stages on the
+subdomain's own state; a None theory (budget/floor/malformed-reply/any
+error) degrades to an empty list, never aborting triage. No stage dispatch
+yet -- that is the next task."
 ```
 
 ---
@@ -355,9 +411,11 @@ def test_triage_phase_dispatches_host_enum_stages_and_adds_new_subdomain(tmp_pat
             return _Res("new.t.com\n")
         return _Res("")
 
+    # ReconStrategist only activates via the dedicated recon_strategist_enabled
+    # flag -- see Task 1 Step 3's correction.
     run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
         provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-        phases=["triage"], max_hunts=0)
+        phases=["triage"], max_hunts=0, recon_strategist_enabled=True)
 
     hosts = {s["host"] for s in apex.state["subdomains"]}
     assert "new.t.com" in hosts
@@ -376,28 +434,32 @@ Expected: FAIL — `"new.t.com" in hosts` is `False` (nothing dispatches theory 
 
 - [ ] **Step 3: Wire the dispatch call**
 
-In `agent/orchestrator.py`, right after Task 1's:
+Note: Task 1's correction nested `theory` INSIDE `if recon_strategist is not
+None:` — `theory` does not exist outside that block. Nest this new code the
+same way, inside that same `if` block, right after Task 1's
+`sd.save()` line:
 
 ```python
-                theory = recon_strategist.suggest(
-                    sub["host"], sd.state, trigger="post_triage",
-                    lead_key=f"{sub['host']}:recon")
-                sd.state["recon_theory_stages"] = theory.stages if theory else []
-                sd.save()
+                if recon_strategist is not None:
+                    theory = recon_strategist.suggest(
+                        sub["host"], sd.state, trigger="post_triage",
+                        lead_key=f"{sub['host']}:recon")
+                    sd.state["recon_theory_stages"] = theory.stages if theory else []
+                    sd.save()
 ```
 
-add:
+add (still inside the same `if recon_strategist is not None:` block, after `sd.save()`):
 
 ```python
-                if theory and theory.stages:
-                    from amaterasu.agent.recon_dispatch import dispatch_host_enum_stages
-                    new_hosts = dispatch_host_enum_stages(
-                        theory.stages, gate=gate, runner_fn=runner_fn)
-                    for new_host, tier in new_hosts:
-                        apex.add_subdomain(new_host, live=False, tech=[], tier=tier)
-                    if new_hosts:
-                        elog.emit("recon_dispatch", host=sub["host"], phase="triage",
-                                  detail={"new_hosts": [h for h, _ in new_hosts]})
+                    if theory and theory.stages:
+                        from amaterasu.agent.recon_dispatch import dispatch_host_enum_stages
+                        new_hosts = dispatch_host_enum_stages(
+                            theory.stages, gate=gate, runner_fn=runner_fn)
+                        for new_host, tier in new_hosts:
+                            apex.add_subdomain(new_host, live=False, tech=[], tier=tier)
+                        if new_hosts:
+                            elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                      detail={"new_hosts": [h for h, _ in new_hosts]})
 ```
 
 - [ ] **Step 4: Run the test to verify it passes**

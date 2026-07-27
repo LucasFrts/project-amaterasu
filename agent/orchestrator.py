@@ -605,7 +605,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         vpn_check_fn=None,
         crawl_anon: bool = False, browser_driver: str = "agent-browser",
         memory_writer=None, strategist=None,
-        auth_transport: str = "browser", always_on: bool = True) -> Apex:
+        auth_transport: str = "browser", always_on: bool = True,
+        recon_strategist_enabled: bool = False) -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES]
     if unknown:
@@ -777,6 +778,24 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         _set_phase("triage")
         from amaterasu.agent.provider import FakeProvider
         mock = isinstance(provider, FakeProvider)
+        # Dedicated opt-in flag, off by default. memory_writer is NOT a usable
+        # gate here (unlike the hunt Strategist's own isinstance(memory_writer,
+        # MemoryWriter) check): run() auto-builds a real MemoryWriter via
+        # build_run_memory() whenever the caller doesn't pass one (above), so
+        # it is a real MemoryWriter in virtually every run/test regardless of
+        # caller intent -- gating on it would activate ReconStrategist
+        # everywhere, breaking every existing triage test with a tightly-sized
+        # FakeProvider response queue (no slot budgeted for this extra call).
+        recon_strategist = None
+        if recon_strategist_enabled:
+            from amaterasu.agent.recon_strategist import ReconStrategist
+            from amaterasu.agent.strategist import StrategistLedger
+            from amaterasu.agent.config import recon_strategist_budget
+            recon_strategist = ReconStrategist(
+                provider=provider, in_scope=in_scope,
+                ledger=StrategistLedger(len(apex.state["subdomains"]),
+                                        budget=recon_strategist_budget(len(apex.state["subdomains"]))),
+                elog=elog)
         _feeder_cache: dict = {}
         if mock:
             _rag_query_fn = None
@@ -837,6 +856,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     provider=(None if mock else provider),
                     rag_query_fn=_rag_query_fn, cache=_feeder_cache)
                 sd.set_suspected(suspected)
+                if recon_strategist is not None:
+                    theory = recon_strategist.suggest(
+                        sub["host"], sd.state, trigger="post_triage",
+                        lead_key=f"{sub['host']}:recon")
+                    sd.state["recon_theory_stages"] = theory.stages if theory else []
+                    sd.save()
                 elog.emit("triage_batch", host=sub["host"], phase="triage",
                           parent=llm_call_id,
                           detail={"batch_hosts": batch_hosts, "model": actual_model,

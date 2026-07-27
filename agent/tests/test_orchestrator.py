@@ -481,6 +481,34 @@ def test_triage_global_model_override_skips_the_cap(tmp_path):
     assert provider.models == ["claude-opus-4-8"] * 2
 
 
+def test_triage_phase_stores_recon_theory_stages_on_subdomain(tmp_path):
+    """After the triage phase runs, a subdomain that got a recon-theory reply
+    has its suggested stages stored on its own state -- not lost, not merged
+    into `suspected` (which is a distinct, vuln-class-shaped list)."""
+    from amaterasu.agent.blackboard import Apex
+
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("h0", live=True, tech=[], tier="core")
+    apex.subdomain("h0").set_fingerprint(
+        {"server": {"tech": ["none"], "cve": []}, "client": {}, "js": {}})
+
+    triage_batch_reply = '```json\n[{"host": "h0", "suspected": []}]\n```'
+    recon_theory_reply = ('```json\n{"stages": [{"tool": "amass", "host": "h0", '
+                          '"reason": "wildcard zone, few passive hits"}]}\n```')
+    provider = FakeProvider([triage_batch_reply, recon_theory_reply])
+
+    # ReconStrategist only activates via the dedicated recon_strategist_enabled
+    # flag -- off by default so the many pre-existing triage/hunt tests with a
+    # tightly-sized FakeProvider queue are unaffected.
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=lambda *_: None, query_fn=lambda t: [],
+        phases=["triage"], max_hunts=0, recon_strategist_enabled=True)
+
+    stored = apex.subdomain("h0").state.get("recon_theory_stages")
+    assert stored == [{"tool": "amass", "host": "h0",
+                       "reason": "wildcard zone, few passive hits"}]
+
+
 def test_hunt_not_marked_tested_when_agent_raises(tmp_path):
     # run_agent raising mid-hunt must NOT leave the item in tested[] —
     # otherwise a crash/VPN-drop resume silently skips it forever.
