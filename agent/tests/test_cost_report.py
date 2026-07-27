@@ -5,6 +5,8 @@ EVENTS = [
     {"type": "llm_call", "phase": "triage", "host": "b.x", "detail": {"cost_usd": 0.01, "input_tokens": 40, "output_tokens": 10, "num_turns": 2}},
     {"type": "tool_call", "phase": "hunt", "host": "a.x", "detail": {"tool": "shell", "ok": True, "duration_ms": 120}},
     {"type": "tool_call", "phase": "hunt", "host": "a.x", "detail": {"tool": "shell", "ok": True, "duration_ms": 80}},
+    {"type": "tool_run", "phase": "recon", "host": "a.x", "detail": {"tool": "subfinder", "duration_ms": 300}},
+    {"type": "tool_run", "phase": "recon", "host": "a.x", "detail": {"tool": "subfinder", "duration_ms": 250}},
     {"type": "loop_detected", "phase": "hunt", "host": "a.x", "detail": {"reason": "consecutive_no_progress", "consecutive": 5}},
     {"type": "phase_change", "detail": {"new": "hunt"}},
     {"type": "phase_change", "detail": {"new": "hunt"}},
@@ -17,6 +19,8 @@ def test_analyze_run_aggregates():
     assert r["cost_by_phase"]["hunt"]["input_tokens"] == 100
     assert r["tool_frequency"]["shell"]["count"] == 2
     assert r["tool_frequency"]["shell"]["duration_ms"] == 200
+    assert r["tool_frequency"]["subfinder"]["count"] == 2
+    assert r["tool_frequency"]["subfinder"]["duration_ms"] == 550
     assert len(r["loop_incidents"]) == 1
     assert r["phase_fanout"]["hunt"] == 2
     assert r["top_calls"][0]["detail"]["cost_usd"] == 0.02

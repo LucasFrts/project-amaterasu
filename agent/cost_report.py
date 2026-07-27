@@ -27,7 +27,7 @@ def analyze_run(events: list[dict]) -> dict:
                 b["input_tokens"] += d.get("input_tokens") or 0
                 b["output_tokens"] += d.get("output_tokens") or 0
                 b["calls"] += 1
-        elif t == "tool_call":
+        elif t in ("tool_call", "tool_run"):
             f = tool_freq[d.get("tool", "?")]
             f["count"] += 1
             f["duration_ms"] += d.get("duration_ms") or 0
