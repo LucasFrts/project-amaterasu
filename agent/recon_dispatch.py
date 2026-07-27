@@ -5,9 +5,13 @@ triage phase. Reuses recon._valid_host so a bogus/policy-prose "host" can
 never slip through here either."""
 from __future__ import annotations
 
+from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, url_to_endpoint
+from amaterasu.agent.fingerprint import _ffuf_urls, _scope_lines
 from amaterasu.agent.recon import _valid_host
+from amaterasu.agent.targeturl import target_url
 
 HOST_ENUM_TOOLS = frozenset({"amass", "assetfinder", "findomain", "shuffledns", "dnsx"})
+CONTENT_DISCOVERY_TOOLS = frozenset({"waybackurls", "gobuster", "dirsearch"})
 
 
 def dispatch_host_enum_stages(stages: list[dict], *, gate, runner_fn) -> list[tuple[str, str]]:
@@ -40,4 +44,50 @@ def dispatch_host_enum_stages(stages: list[dict], *, gate, runner_fn) -> list[tu
                 continue
             seen.add(h)
             out.append((h, "core"))
+    return out
+
+
+def dispatch_content_discovery_stages(stages: list[dict], *, gate, runner_fn) -> list[dict]:
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for stage in stages or []:
+        tool = (stage or {}).get("tool")
+        if tool not in CONTENT_DISCOVERY_TOOLS:
+            continue
+        host = stage.get("host")
+        if not host:
+            continue
+        # Same fail-closed target gate dispatch_host_enum_stages uses -- the
+        # theory's host is LLM-chosen, not scope-derived.
+        h = host.strip().lower()
+        if not _valid_host(h) or not gate.allows("https://" + h):
+            continue
+        # waybackurls takes a bare host; gobuster/dirsearch need a full target URL
+        # (their registry invoke templates substitute {target} into a URL-shaped
+        # command, e.g. "gobuster dir -u {target} ...").
+        dispatch_target = h if tool == "waybackurls" else target_url(h)
+        try:
+            res = runner_fn(tool, dispatch_target)
+        except Exception:
+            continue
+        stdout = getattr(res, "stdout", "") or ""
+        if tool == "gobuster" or tool == "dirsearch":
+            urls = _ffuf_urls(dispatch_target, stdout, gate.allows)
+        else:
+            urls = _scope_lines(stdout, gate.allows)
+        for u in urls:
+            try:
+                ep = url_to_endpoint(u)
+                for cls, param, tier, rank in endpoint_vuln_classes(ep):
+                    key = (u, param, cls)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    out.append({"url": u, "host": h, "param": param,
+                                "vuln_class": cls, "impact_tier": tier,
+                                "rank_boost": rank, "method": "GET",
+                                "resource": ep.get("path", ""),
+                                "case": "recon-endpoint", "source": "recon-dispatch"})
+            except Exception:
+                continue
     return out

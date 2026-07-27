@@ -1,4 +1,7 @@
-from amaterasu.agent.recon_dispatch import HOST_ENUM_TOOLS, dispatch_host_enum_stages
+from amaterasu.agent.recon_dispatch import (
+    HOST_ENUM_TOOLS, CONTENT_DISCOVERY_TOOLS,
+    dispatch_host_enum_stages, dispatch_content_discovery_stages,
+)
 
 
 class _Res:
@@ -86,3 +89,96 @@ def test_dispatch_never_calls_runner_on_an_out_of_scope_target():
     result = dispatch_host_enum_stages(stages, gate=_DenyAll(), runner_fn=runner_fn)
     assert calls == []   # runner_fn must never be called for an out-of-scope target
     assert result == []
+
+
+def test_content_discovery_tools_set_is_exactly_the_three_registered_tools():
+    assert CONTENT_DISCOVERY_TOOLS == frozenset({"waybackurls", "gobuster", "dirsearch"})
+
+
+def test_content_discovery_dispatch_runs_only_content_discovery_stages():
+    stages = [{"tool": "waybackurls", "host": "a.example.com", "reason": "r"},
+              {"tool": "amass", "host": "a.example.com", "reason": "not this category"}]
+    calls = []
+
+    def runner_fn(tool, target):
+        calls.append(tool)
+        return _Res("")
+
+    dispatch_content_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert calls == ["waybackurls"]   # amass is NOT a content-discovery tool
+
+
+def test_waybackurls_output_becomes_ranked_surface():
+    stages = [{"tool": "waybackurls", "host": "a.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target):
+        assert target == "a.example.com"   # waybackurls takes a bare host, not a URL
+        return _Res("https://a.example.com/api/users?id=1\n")
+
+    result = dispatch_content_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert len(result) >= 1
+    urls = {r["url"] for r in result}
+    assert "https://a.example.com/api/users?id=1" in urls
+    for r in result:
+        assert r["source"] == "recon-dispatch"
+        assert r["case"] == "recon-endpoint"
+        assert r["host"] == "a.example.com"
+
+
+def test_gobuster_output_becomes_ranked_surface_via_target_url():
+    stages = [{"tool": "gobuster", "host": "a.example.com", "reason": "r"}]
+    seen_targets = []
+
+    def runner_fn(tool, target):
+        seen_targets.append(target)
+        return _Res("/admin\n")   # gobuster -q prints bare matched paths
+
+    result = dispatch_content_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert seen_targets == ["https://a.example.com"]   # gobuster needs target_url(), not a bare host
+    urls = {r["url"] for r in result}
+    assert any(u.endswith("/admin") for u in urls)
+
+
+def test_content_discovery_dispatch_never_calls_runner_on_out_of_scope_target():
+    stages = [{"tool": "waybackurls", "host": "out-of-scope.evil.com", "reason": "r"}]
+    calls = []
+
+    def runner_fn(tool, target):
+        calls.append(target)
+        return _Res("https://out-of-scope.evil.com/x\n")
+
+    class _DenyAll:
+        def allows(self, url):
+            return False
+
+    result = dispatch_content_discovery_stages(stages, gate=_DenyAll(), runner_fn=runner_fn)
+    assert calls == []
+    assert result == []
+
+
+def test_content_discovery_dispatch_drops_out_of_scope_result_urls():
+    stages = [{"tool": "waybackurls", "host": "a.example.com", "reason": "r"}]
+
+    class _OnlyTargetInScope:
+        def allows(self, url):
+            return "a.example.com" in url and "evil.com" not in url
+
+    def runner_fn(tool, target):
+        return _Res("https://a.example.com/ok\nhttps://evil.com/leaked\n")
+
+    result = dispatch_content_discovery_stages(
+        stages, gate=_OnlyTargetInScope(), runner_fn=runner_fn)
+    urls = {r["url"] for r in result}
+    assert "https://a.example.com/ok" in urls
+    assert not any("evil.com" in u for u in urls)
+
+
+def test_content_discovery_dispatch_ignores_tool_result_when_runner_raises():
+    def runner_fn(tool, target):
+        raise RuntimeError("tool crashed")
+    stages = [{"tool": "waybackurls", "host": "a.example.com", "reason": "r"}]
+    assert dispatch_content_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn) == []
+
+
+def test_content_discovery_dispatch_handles_empty_stages_list():
+    assert dispatch_content_discovery_stages([], gate=_AllowAll(), runner_fn=lambda t, x: _Res()) == []
