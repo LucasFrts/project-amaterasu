@@ -104,3 +104,16 @@ def test_waybackurls_registered():
     assert idx["waybackurls"]["category"] == "crawl"
     assert idx["waybackurls"]["safety"] == "passive"
     assert validate_registry(tools) == []
+
+
+def test_gobuster_and_dirsearch_registered():
+    from amaterasu.arsenal.registry import load_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "gobuster" in idx
+    assert "{target}" in idx["gobuster"]["invoke"]
+    assert idx["gobuster"]["safety"] == "active"
+    assert "dirsearch" in idx
+    assert "{target}" in idx["dirsearch"]["invoke"]
+    assert idx["dirsearch"]["safety"] == "active"
+    assert validate_registry(tools) == []

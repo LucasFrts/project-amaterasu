@@ -236,6 +236,32 @@ tools:
     # false positives; -s prints matched paths only for the fingerprint parser. For an
     # exhaustive brute use --egress direct (faster ProtonVPN tunnel).
 
+  - name: gobuster
+    category: fuzz
+    engine: kali
+    invoke: "gobuster dir -u {target} -w /root/wordlists/SecLists/Discovery/Web-Content/common.txt -q"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "When ffuf's quick wordlist found little but the app still looks server-rendered — a broader common-wordlist directory brute-force."
+    what_for: "Hidden directories/files a shorter fuzz pass missed — admin paths, backup files, forgotten endpoints."
+    avoid_when: "Same risk class as ffuf: noisy, rate-limit aware on WAF'd targets, confirm scope first."
+
+  - name: dirsearch
+    category: fuzz
+    engine: kali
+    invoke: "dirsearch -u {target} -e php,html,js,json,bak,zip -q"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "As a second content-discovery pass alongside gobuster/ffuf — its extension-aware brute force catches backup/config files (.bak, .zip, .json) the others' wordlists don't target."
+    what_for: "Extension-specific forgotten files — config backups, exported data, debug dumps."
+    avoid_when: "Overlaps with gobuster/ffuf; running all three on every host is redundant — pick one active brute-force pass unless the first found nothing."
+
   - name: arjun
     category: param
     engine: kali
