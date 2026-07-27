@@ -106,3 +106,10 @@ def test_suggest_never_raises_on_run_agent_exception():
     rs = ReconStrategist(provider=_FakeProvider(), in_scope=["a.x"], ledger=ledger,
                          run_agent_fn=_boom, recall_fn=lambda *a, **kw: [])
     assert rs.suggest("a.x", {"surface": []}, trigger="post-triage", lead_key="a.x:recon") is None
+
+
+def test_recon_strategist_role_gets_recon_playbook_skill_injected():
+    from amaterasu.agent import personas
+    context = personas.build_context("recon_strategist", None)
+    assert "# SKILL: recon-playbook" in context
+    assert "recon-playbook" not in personas._REFERENCE_ONLY

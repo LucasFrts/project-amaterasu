@@ -25,10 +25,12 @@ baseline) — are actually warranted here, and why.
   brute-force pass is warranted on a wildcard zone with few passive hits.
 - If memory recalls that a stage already ran on this same target with zero
   new surface, do NOT re-suggest it — that is a documented dead end.
-- Ground WHICH checklist stage applies to the signal you see in the recon
-  methodology reasoning already given to you above (WAF/CDN absence → port
-  scan, thin crawl/JS-mining surface → brute-force content discovery, sparse
-  wildcard zone → subdomain brute-force) — don't invent a new methodology.
+- Ground WHICH checklist stage applies to the signal you see in the
+  recon-playbook skill content injected into your context below, plus the
+  recon methodology reasoning already given to you above (WAF/CDN absence →
+  port scan, thin crawl/JS-mining surface → brute-force content discovery,
+  sparse wildcard zone → subdomain brute-force) — don't invent a new
+  methodology beyond what's grounded in the skill or this briefing.
 
 ## Output
 Return a single fenced ```json``` object:

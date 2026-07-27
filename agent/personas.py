@@ -42,7 +42,8 @@ _SKILL_ALIASES = {
 }
 # Roles whose skill is fixed (always inlined).
 _ROLE_SKILL = {"validate": "finding-validation", "report": "report-writing",
-               "recon": "web-recon-pipeline", "senior": "methodology-mindset"}
+               "recon": "web-recon-pipeline", "senior": "methodology-mindset",
+               "recon_strategist": "recon-playbook"}
 # Hunt with no known vuln_class (root surface): name these for the agent to pull
 # via rag_search after it recons and picks a class.
 _HUNT_DEFAULTS = ["methodology-mindset", "attack-surface-ranking"]
@@ -54,7 +55,7 @@ _HUNT_DEFAULTS = ["methodology-mindset", "attack-surface-ranking"]
 _REFERENCE_ONLY = frozenset({
     "methodology-mindset", "google-dorks-catalog", "sector-intel-reference",
     "platform-knowledge", "evidence-hygiene", "scope-management",
-    "attack-patterns-reference", "target-intel", "osint", "recon-playbook",
+    "attack-patterns-reference", "target-intel", "osint",
     "pentest-playbook", "web-recon-pipeline", "vuln-test-checklists",
     "report-writing", "finding-validation", "hunt-memory", "hunt-orchestration",
     "attack-surface-ranking", "external-tool-arsenal", "payloads-waf-bypass",
