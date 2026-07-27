@@ -83,3 +83,13 @@ def test_assetfinder_and_findomain_registered():
     assert "{target}" in idx["findomain"]["invoke"]
     assert idx["findomain"]["safety"] == "passive"
     assert validate_registry(tools) == []
+
+
+def test_shuffledns_registered_as_active():
+    from amaterasu.arsenal.registry import load_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "shuffledns" in idx
+    assert "{target}" in idx["shuffledns"]["invoke"]
+    assert idx["shuffledns"]["safety"] == "active"
+    assert validate_registry(tools) == []
