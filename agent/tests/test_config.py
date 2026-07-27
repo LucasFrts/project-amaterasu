@@ -220,3 +220,9 @@ def test_recon_strategist_floor_seconds_is_a_positive_int():
     from amaterasu.agent.config import RECON_STRATEGIST_FLOOR_SECONDS
     assert isinstance(RECON_STRATEGIST_FLOOR_SECONDS, int)
     assert RECON_STRATEGIST_FLOOR_SECONDS > 0
+
+
+def test_recon_dispatch_wave_width_and_wall_are_sane():
+    from amaterasu.agent import config
+    assert config.RECON_DISPATCH_WAVE_WIDTH >= 1
+    assert config.RECON_DISPATCH_WAVE_WALL_S > 0

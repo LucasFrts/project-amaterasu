@@ -195,6 +195,16 @@ HUNT_WAVE_CAP = 12     # max waves per host before the director stops steering t
 # loop. > HUNT_TIMEOUT + one API overhang so a legitimately busy hunt is never cut.
 HUNT_WAVE_WALL_S = HUNT_TIMEOUT + DS_API_TIMEOUT + 60   # 780s
 
+# --- Recon-dispatch wave (Part 4 Plan B) -------------------------------------
+RECON_DISPATCH_WAVE_WIDTH = 3   # concurrent tool calls per dispatch pass, run_wave-backed.
+                                # width<=1 is the byte-equivalent sequential anchor (same
+                                # guarantee HUNT_WAVE_WIDTH relies on) -- keep it exercised
+                                # by an explicit monkeypatch in tests, never delete the path.
+# Wall-clock cap on the TOTAL wait for one dispatch pass (run_wave). Recon tools are
+# subprocess-bound (not LLM-API-bound like hunt), so this is sized for a slow
+# brute-force pass (shuffledns/gobuster/dirsearch), not HUNT_TIMEOUT/DS_API_TIMEOUT.
+RECON_DISPATCH_WAVE_WALL_S = 300.0   # 5 minutes
+
 
 def director_budget(n_hosts: int) -> int:
     """Bounded director steering calls per run — proportional to host count."""
