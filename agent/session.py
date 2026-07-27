@@ -62,13 +62,21 @@ def auth_applies(ctx: dict, target: str) -> bool:
     return host == apex or host.endswith("." + apex)
 
 
+# A real session secret (session id, cf_clearance, Bearer JWT) is long; tiny
+# cookie values like localeDomain=en or a "1" flag are not secrets. Redacting
+# them is both pointless and destructive: a naive substring replace of "en"/"1"
+# rewrites structural JSON tokens ("parent", "Agent", every digit) and corrupts
+# the event line it is scrubbing. Only redact values long enough to be a credential.
+_SCRUB_MIN_LEN = 8
+
+
 def scrub(text: str, ctx: dict | None) -> str:
     if not text or not ctx:
         return text
     vals = list((ctx.get("cookies") or {}).values()) + list((ctx.get("headers") or {}).values())
     out = text
     for v in vals:
-        if v:
+        if v and len(str(v)) >= _SCRUB_MIN_LEN:
             out = out.replace(str(v), "<redacted>")
     return out
 

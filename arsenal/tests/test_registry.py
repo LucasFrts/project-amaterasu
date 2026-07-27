@@ -70,3 +70,60 @@ def test_leaklens_registered_and_egress_safe():
     assert "--no-update-check" in inv          # no outbound GitHub version ping
     # whole registry still valid after the addition
     assert validate_registry(tools) == []
+
+
+def test_assetfinder_and_findomain_registered():
+    from amaterasu.arsenal.registry import load_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "assetfinder" in idx
+    assert "{target}" in idx["assetfinder"]["invoke"]
+    assert idx["assetfinder"]["safety"] == "passive"
+    assert "findomain" in idx
+    assert "{target}" in idx["findomain"]["invoke"]
+    assert idx["findomain"]["safety"] == "passive"
+    assert validate_registry(tools) == []
+
+
+def test_shuffledns_registered_as_active():
+    from amaterasu.arsenal.registry import load_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "shuffledns" in idx
+    assert "{target}" in idx["shuffledns"]["invoke"]
+    assert idx["shuffledns"]["safety"] == "active"
+    assert validate_registry(tools) == []
+
+
+def test_waybackurls_registered():
+    from amaterasu.arsenal.registry import load_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "waybackurls" in idx
+    assert "{target}" in idx["waybackurls"]["invoke"]
+    assert idx["waybackurls"]["category"] == "crawl"
+    assert idx["waybackurls"]["safety"] == "passive"
+    assert validate_registry(tools) == []
+
+
+def test_gobuster_and_dirsearch_registered():
+    from amaterasu.arsenal.registry import load_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "gobuster" in idx
+    assert "{target}" in idx["gobuster"]["invoke"]
+    assert idx["gobuster"]["safety"] == "active"
+    assert "dirsearch" in idx
+    assert "{target}" in idx["dirsearch"]["invoke"]
+    assert idx["dirsearch"]["safety"] == "active"
+    assert validate_registry(tools) == []
+
+
+def test_gowitness_registered():
+    from amaterasu.arsenal.registry import load_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "gowitness" in idx
+    assert "{target}" in idx["gowitness"]["invoke"]
+    assert idx["gowitness"]["safety"] == "passive"
+    assert validate_registry(tools) == []

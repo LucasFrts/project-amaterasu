@@ -31,6 +31,45 @@ tools:
     what_for: "A deduplicated list of live subdomains that expands attack surface and seeds httpx/dnsx probing."
     avoid_when: "Don't run on a single host/URL or an IP — it expects an apex domain; for wide multi-apex scope, batch per apex."
 
+  - name: assetfinder
+    category: recon
+    engine: kali
+    invoke: "assetfinder --subs-only {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "Alongside subfinder on a new apex domain — a second passive source (certificate transparency + a different provider mix) that subfinder alone sometimes misses."
+    what_for: "Extra in-scope subdomains recon would otherwise never see, at zero active-scan risk."
+    avoid_when: "Provider coverage overlaps heavily with subfinder — don't rely on it as your only enum source."
+
+  - name: findomain
+    category: recon
+    engine: kali
+    invoke: "findomain --quiet -t {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "Third passive enum pass on a new apex domain, run alongside subfinder/assetfinder to widen source diversity (crt.sh, SecurityTrails-style scraping)."
+    what_for: "Cross-source subdomain agreement — a host every passive source agrees on is a stronger seed for the active/brute-force stages that follow."
+    avoid_when: "Same coverage class as subfinder/assetfinder — diminishing returns past 2-3 passive sources; don't run all of them on every host on a token/time budget."
+
+  - name: shuffledns
+    category: recon
+    engine: kali
+    invoke: "shuffledns -d {target} -w /root/wordlists/SecLists/Discovery/DNS/subdomains-top1million-5000.txt -r /root/wordlists/resolvers.txt -mode bruteforce -silent"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "After passive enum (subfinder/assetfinder/findomain) on a wildcard zone — brute-forces subdomains a passive source would never surface (internal/staging names)."
+    what_for: "Non-indexed subdomains — staging/internal/dev hosts that never got a public DNS record anyone crawled."
+    avoid_when: "Active DNS brute-force is noisy and slow; skip on a host that already has WAF/CDN blocking everything, or when passive sources already gave a wide surface."
+
   - name: amass
     category: recon
     engine: kali
@@ -163,6 +202,19 @@ tools:
     what_for: "Old/forgotten endpoints, params, and files (legacy APIs, debug pages) that current crawling won't reveal."
     avoid_when: "Output is historical and noisy — many URLs are dead; validate liveness with httpx before hunting them."
 
+  - name: waybackurls
+    category: crawl
+    engine: kali
+    invoke: "waybackurls {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "Alongside gau on a live host — a second historical-URL source (Wayback Machine CDX API directly) that gau's own wayback provider sometimes under-returns."
+    what_for: "Old/removed endpoints and parameters still reachable — frequent source of forgotten, unauthenticated functionality."
+    avoid_when: "Overlaps heavily with gau's wayback provider — treat as a supplement, not a replacement."
+
   # ── Fuzz: content & parameter discovery ─────────────────────────────────────
   - name: ffuf
     category: fuzz
@@ -183,6 +235,32 @@ tools:
     # -rate 60 push throughput without going full-blast on the WAF; -ac calibrates out
     # false positives; -s prints matched paths only for the fingerprint parser. For an
     # exhaustive brute use --egress direct (faster ProtonVPN tunnel).
+
+  - name: gobuster
+    category: fuzz
+    engine: kali
+    invoke: "gobuster dir -u {target} -w /root/wordlists/SecLists/Discovery/Web-Content/common.txt -q"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "When ffuf's quick wordlist found little but the app still looks server-rendered — a broader common-wordlist directory brute-force."
+    what_for: "Hidden directories/files a shorter fuzz pass missed — admin paths, backup files, forgotten endpoints."
+    avoid_when: "Same risk class as ffuf: noisy, rate-limit aware on WAF'd targets, confirm scope first."
+
+  - name: dirsearch
+    category: fuzz
+    engine: kali
+    invoke: "dirsearch -u {target} -e php,html,js,json,bak,zip -q"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: false
+    when_to_use: "As a second content-discovery pass alongside gobuster/ffuf — its extension-aware brute force catches backup/config files (.bak, .zip, .json) the others' wordlists don't target."
+    what_for: "Extension-specific forgotten files — config backups, exported data, debug dumps."
+    avoid_when: "Overlaps with gobuster/ffuf; running all three on every host is redundant — pick one active brute-force pass unless the first found nothing."
 
   - name: arjun
     category: param
@@ -530,3 +608,16 @@ tools:
     when_to_use: "To find a target's true origin IP behind a CDN/WAF by correlating crt.sh cert history, passive DNS, and favicon-hash matches."
     what_for: "Candidate origin IPs to test for direct access (WAF bypass, host-header tricks) — ranked by cross-source agreement."
     avoid_when: "Passive correlation only; verify each candidate with curl --resolve before claiming origin exposure, and confirm the IP is in scope."
+
+  - name: gowitness
+    category: recon
+    engine: kali
+    invoke: "gowitness scan single --url {target} --screenshot-path /workspace/evidence"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: file
+    requires_confirmation: false
+    when_to_use: "On a validated live host to capture a visual snapshot — fast triage of what an app actually looks like across dozens of hosts without opening each one."
+    what_for: "A screenshot evidencing the app's state at recon time (login pages, error pages, admin panels, default installs) — cheap visual triage and later PoC evidence."
+    avoid_when: "Headless browser navigation still resolves DNS/sends a real request to the target — respect the same scope/egress rules as any other live probe."

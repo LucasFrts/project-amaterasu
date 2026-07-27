@@ -19,6 +19,25 @@ def test_pop_order_impact_before_low_value():
     assert wl.pop() is None
 
 
+def test_concrete_catalog_lead_outranks_bare_misconfig_baseline():
+    """A concrete mined endpoint (real surface) must be hunted before a bare always-on
+    misconfig class baseline. The money endpoint below is business-logic (impact_weight
+    0.0) with matrix rank_boost, vs an info-disclosure baseline carrying base_conf 0.3 —
+    without folding rank_boost + concreteness in, the generic baseline wins and the real
+    surface gets ~1% of the budget (the observed failure)."""
+    catalog = pivots.make_lead(
+        url="https://t.example.com/api/front/users/1/payouts/settings",
+        host="t.example.com", vuln_class="business-logic",
+        seed={"source": "js_api_miner", "rank_boost": 3})
+    baseline = pivots.make_lead(
+        url="https://t.example.com/", host="t.example.com",
+        vuln_class="info-disclosure", seed={"confidence": 0.3})
+    # lower priority pops first (min-heap)
+    assert catalog.priority < baseline.priority
+    wl = _wl([baseline, catalog])
+    assert wl.pop().vuln_class == "business-logic"   # concrete money endpoint first
+
+
 def test_push_rejects_over_depth_cap():
     wl = _wl()
     deep = pivots.make_lead(url="https://t.example.com/x", host="t.example.com",
