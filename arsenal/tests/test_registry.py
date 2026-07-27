@@ -117,3 +117,13 @@ def test_gobuster_and_dirsearch_registered():
     assert "{target}" in idx["dirsearch"]["invoke"]
     assert idx["dirsearch"]["safety"] == "active"
     assert validate_registry(tools) == []
+
+
+def test_gowitness_registered():
+    from amaterasu.arsenal.registry import load_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "gowitness" in idx
+    assert "{target}" in idx["gowitness"]["invoke"]
+    assert idx["gowitness"]["safety"] == "passive"
+    assert validate_registry(tools) == []

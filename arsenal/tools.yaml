@@ -608,3 +608,16 @@ tools:
     when_to_use: "To find a target's true origin IP behind a CDN/WAF by correlating crt.sh cert history, passive DNS, and favicon-hash matches."
     what_for: "Candidate origin IPs to test for direct access (WAF bypass, host-header tricks) — ranked by cross-source agreement."
     avoid_when: "Passive correlation only; verify each candidate with curl --resolve before claiming origin exposure, and confirm the IP is in scope."
+
+  - name: gowitness
+    category: recon
+    engine: kali
+    invoke: "gowitness scan single --url {target} --screenshot-path /workspace/evidence"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: file
+    requires_confirmation: false
+    when_to_use: "On a validated live host to capture a visual snapshot — fast triage of what an app actually looks like across dozens of hosts without opening each one."
+    what_for: "A screenshot evidencing the app's state at recon time (login pages, error pages, admin panels, default installs) — cheap visual triage and later PoC evidence."
+    avoid_when: "Headless browser navigation still resolves DNS/sends a real request to the target — respect the same scope/egress rules as any other live probe."
