@@ -31,6 +31,32 @@ tools:
     what_for: "A deduplicated list of live subdomains that expands attack surface and seeds httpx/dnsx probing."
     avoid_when: "Don't run on a single host/URL or an IP — it expects an apex domain; for wide multi-apex scope, batch per apex."
 
+  - name: assetfinder
+    category: recon
+    engine: kali
+    invoke: "assetfinder --subs-only {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "Alongside subfinder on a new apex domain — a second passive source (certificate transparency + a different provider mix) that subfinder alone sometimes misses."
+    what_for: "Extra in-scope subdomains recon would otherwise never see, at zero active-scan risk."
+    avoid_when: "Provider coverage overlaps heavily with subfinder — don't rely on it as your only enum source."
+
+  - name: findomain
+    category: recon
+    engine: kali
+    invoke: "findomain --quiet -t {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "Third passive enum pass on a new apex domain, run alongside subfinder/assetfinder to widen source diversity (crt.sh, SecurityTrails-style scraping)."
+    what_for: "Cross-source subdomain agreement — a host every passive source agrees on is a stronger seed for the active/brute-force stages that follow."
+    avoid_when: "Same coverage class as subfinder/assetfinder — diminishing returns past 2-3 passive sources; don't run all of them on every host on a token/time budget."
+
   - name: amass
     category: recon
     engine: kali

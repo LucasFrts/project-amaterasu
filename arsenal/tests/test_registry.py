@@ -70,3 +70,16 @@ def test_leaklens_registered_and_egress_safe():
     assert "--no-update-check" in inv          # no outbound GitHub version ping
     # whole registry still valid after the addition
     assert validate_registry(tools) == []
+
+
+def test_assetfinder_and_findomain_registered():
+    from amaterasu.arsenal.registry import load_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "assetfinder" in idx
+    assert "{target}" in idx["assetfinder"]["invoke"]
+    assert idx["assetfinder"]["safety"] == "passive"
+    assert "findomain" in idx
+    assert "{target}" in idx["findomain"]["invoke"]
+    assert idx["findomain"]["safety"] == "passive"
+    assert validate_registry(tools) == []
