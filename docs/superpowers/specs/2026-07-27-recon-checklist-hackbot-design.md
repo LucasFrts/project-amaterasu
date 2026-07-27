@@ -104,23 +104,31 @@ for months or was added this week.
 
 ### Part 3 — Recon-Strategist (LLM-driven dynamic depth)
 
-Reuses the existing `Strategist` / `StrategistLedger` / `pivots.py` machinery
-instead of building a parallel reasoning path. After each cheap deterministic
-wave (`subfinder`, `httpx-fp`, `nuclei`, `katana`, `gau`, `ffuf` — today's
-baseline, unchanged), a recon-strategist call runs at `MODEL_CHEAP` tier (same
-cost class as `triage`) with:
+**Superseded by the "Resolved" notes under Open Questions below and by the
+Part 3A build notes** — kept here for the original rationale, but the
+MODEL_CHEAP/folded-into-triage-call description in this paragraph is NOT
+what was built. What actually shipped (Part 3A, `agent/recon_strategist.py`):
+a genuinely separate `ReconStrategist` class reusing `StrategistLedger` /
+`state_digest` from `agent/strategist.py` as-is (not `pivots.py`), called at
+`MODEL_HEAVY` tier (not `MODEL_CHEAP`), budget-gated separately from the hunt
+Strategist's own budget. It is invoked by TIMING during the orchestrator's
+`triage` phase block (no new `config.py:PHASES` token) but is NOT folded
+into `triage.py`'s existing cheap per-host call — seeing both a real quality
+tradeoff (heavier, better-reasoned decision) accepted explicitly over cost.
 
+Per host, it is given:
 - the partial per-host signal (tech stack, WAF/CDN presence, headers, surface
-  found so far)
-- RAG retrieval over the `recon-playbook`, `sector-recon-methodology`,
-  `web-recon-pipeline` skills and the KB (bugbountydaily/watchstack-cve) —
-  the checklist itself is merged into one of these skills so it becomes the
-  literal grounding document the Strategist retrieves
+  found so far) via `state_digest`
 - hunt-memory recall (past findings/dead-ends for this host/sector)
+- (grounding via the `recon-playbook` skill was intended but is NOT yet
+  wired — see "Part 3A build notes" below; the shipped persona reasons from
+  methodology written directly into its own prompt instead)
 
-Output is a structured, ordered list of next stages (tool + target + reason)
-written to the blackboard exactly like existing pivots — never free-form
-chat, never a direct dispatch decision made by prose alone.
+Output is a structured `{"stages": [{"tool", "host", "reason"}]}` object
+(`ReconTheory`), not a `pivots.py`-shaped lead list — the orchestrator
+dispatches each named stage through the same scope-gated `runner_fn` every
+deterministic recon stage already uses. This dispatch wiring itself is Part
+3B, not yet built.
 
 ### Part 4 — Parallel multi-agent dispatch for slow stages
 
