@@ -93,3 +93,14 @@ def test_shuffledns_registered_as_active():
     assert "{target}" in idx["shuffledns"]["invoke"]
     assert idx["shuffledns"]["safety"] == "active"
     assert validate_registry(tools) == []
+
+
+def test_waybackurls_registered():
+    from amaterasu.arsenal.registry import load_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "waybackurls" in idx
+    assert "{target}" in idx["waybackurls"]["invoke"]
+    assert idx["waybackurls"]["category"] == "crawl"
+    assert idx["waybackurls"]["safety"] == "passive"
+    assert validate_registry(tools) == []

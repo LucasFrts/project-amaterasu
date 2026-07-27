@@ -202,6 +202,19 @@ tools:
     what_for: "Old/forgotten endpoints, params, and files (legacy APIs, debug pages) that current crawling won't reveal."
     avoid_when: "Output is historical and noisy — many URLs are dead; validate liveness with httpx before hunting them."
 
+  - name: waybackurls
+    category: crawl
+    engine: kali
+    invoke: "waybackurls {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "Alongside gau on a live host — a second historical-URL source (Wayback Machine CDX API directly) that gau's own wayback provider sometimes under-returns."
+    what_for: "Old/removed endpoints and parameters still reachable — frequent source of forgotten, unauthenticated functionality."
+    avoid_when: "Overlaps heavily with gau's wayback provider — treat as a supplement, not a replacement."
+
   # ── Fuzz: content & parameter discovery ─────────────────────────────────────
   - name: ffuf
     category: fuzz
