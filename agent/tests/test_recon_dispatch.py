@@ -182,3 +182,58 @@ def test_content_discovery_dispatch_ignores_tool_result_when_runner_raises():
 
 def test_content_discovery_dispatch_handles_empty_stages_list():
     assert dispatch_content_discovery_stages([], gate=_AllowAll(), runner_fn=lambda t, x: _Res()) == []
+
+
+def test_host_enum_dispatch_runs_multiple_stages_concurrently(monkeypatch):
+    """With width>1, two stages' tool calls overlap in wall-clock time --
+    proves dispatch_host_enum_stages is actually using the wave path, not
+    silently staying serial."""
+    import time
+    from amaterasu.agent import recon_dispatch
+    monkeypatch.setattr(recon_dispatch, "RECON_DISPATCH_WAVE_WIDTH", 2)
+    monkeypatch.setattr(recon_dispatch, "RECON_DISPATCH_WAVE_WALL_S", 5.0)
+
+    stages = [{"tool": "amass", "host": "a.example.com", "reason": "r"},
+              {"tool": "assetfinder", "host": "b.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target):
+        time.sleep(0.2)
+        return _Res(f"{tool}.example.com\n")
+
+    start = time.monotonic()
+    result = dispatch_host_enum_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 0.35   # two 0.2s calls in parallel, not 0.4s serial
+    hosts = {h for h, _ in result}
+    assert hosts == {"amass.example.com", "assetfinder.example.com"}
+
+
+def test_host_enum_dispatch_width1_stays_sequential_and_correct(monkeypatch):
+    """width<=1 is the byte-equivalent anchor -- same results, just serial."""
+    from amaterasu.agent import recon_dispatch
+    monkeypatch.setattr(recon_dispatch, "RECON_DISPATCH_WAVE_WIDTH", 1)
+
+    stages = [{"tool": "amass", "host": "a.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target):
+        return _Res("new.example.com\n")
+
+    result = dispatch_host_enum_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert result == [("new.example.com", "core")]
+
+
+def test_host_enum_dispatch_one_stage_error_does_not_abort_others(monkeypatch):
+    from amaterasu.agent import recon_dispatch
+    monkeypatch.setattr(recon_dispatch, "RECON_DISPATCH_WAVE_WIDTH", 2)
+
+    stages = [{"tool": "amass", "host": "a.example.com", "reason": "r"},
+              {"tool": "assetfinder", "host": "b.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target):
+        if tool == "amass":
+            raise RuntimeError("tool crashed")
+        return _Res("ok.example.com\n")
+
+    result = dispatch_host_enum_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert result == [("ok.example.com", "core")]

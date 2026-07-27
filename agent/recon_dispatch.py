@@ -5,6 +5,8 @@ triage phase. Reuses recon._valid_host so a bogus/policy-prose "host" can
 never slip through here either."""
 from __future__ import annotations
 
+from amaterasu.agent import wave as wave_mod
+from amaterasu.agent.config import RECON_DISPATCH_WAVE_WALL_S, RECON_DISPATCH_WAVE_WIDTH
 from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, url_to_endpoint
 from amaterasu.agent.fingerprint import _ffuf_urls, _scope_lines
 from amaterasu.agent.recon import _valid_host
@@ -14,9 +16,21 @@ HOST_ENUM_TOOLS = frozenset({"amass", "assetfinder", "findomain", "shuffledns", 
 CONTENT_DISCOVERY_TOOLS = frozenset({"waybackurls", "gobuster", "dirsearch"})
 
 
+def _dispatch_targets(pairs: list[tuple[dict, str]], *, runner_fn):
+    """Run each (stage, dispatch_target) pair's tool call concurrently (Part 4
+    Plan B), results aligned back to input order via wave.run_wave. A stage
+    whose tool call raises or overruns the wall yields None for its slot --
+    one bad/slow stage never blocks the others. width<=1 runs inline
+    (wave.run_wave's own byte-equivalent sequential anchor)."""
+    def _call(pair):
+        stage, target = pair
+        return runner_fn(stage["tool"], target)
+    return wave_mod.run_wave(pairs, _call, width=RECON_DISPATCH_WAVE_WIDTH,
+                             wall=RECON_DISPATCH_WAVE_WALL_S)
+
+
 def dispatch_host_enum_stages(stages: list[dict], *, gate, runner_fn) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    seen: set[str] = set()
+    pairs: list[tuple[dict, str]] = []
     for stage in stages or []:
         tool = (stage or {}).get("tool")
         if tool not in HOST_ENUM_TOOLS:
@@ -28,12 +42,17 @@ def dispatch_host_enum_stages(stages: list[dict], *, gate, runner_fn) -> list[tu
         # recon.discover(), whose targets come deterministically from the
         # scope file. Must be fail-closed gated BEFORE dispatch, not just its
         # results after, or a theory naming an out-of-scope zone would run a
-        # real tool against it.
+        # real tool against it. This check stays serial, before any wave
+        # submission -- parallelizing dispatch must never parallelize (or
+        # skip) this gate.
         if not _valid_host(target.strip().lower()) or not gate.allows("https://" + target):
             continue
-        try:
-            res = runner_fn(tool, target)
-        except Exception:
+        pairs.append((stage, target))
+
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for _pair, res in _dispatch_targets(pairs, runner_fn=runner_fn):
+        if res is None:
             continue
         stdout = getattr(res, "stdout", "") or ""
         for line in stdout.splitlines():
