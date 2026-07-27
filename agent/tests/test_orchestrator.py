@@ -513,12 +513,12 @@ def test_triage_phase_dispatches_host_enum_stages_and_adds_new_subdomain(tmp_pat
     from amaterasu.agent.blackboard import Apex
 
     apex = Apex(tmp_path / "t.com")
-    apex.add_subdomain("h0", live=True, tech=[], tier="core")
-    apex.subdomain("h0").set_fingerprint(
+    apex.add_subdomain("h0.t.com", live=True, tech=[], tier="core")
+    apex.subdomain("h0.t.com").set_fingerprint(
         {"server": {"tech": ["none"], "cve": []}, "client": {}, "js": {}})
 
-    triage_batch_reply = '```json\n[{"host": "h0", "suspected": []}]\n```'
-    recon_theory_reply = ('```json\n{"stages": [{"tool": "amass", "host": "h0", '
+    triage_batch_reply = '```json\n[{"host": "h0.t.com", "suspected": []}]\n```'
+    recon_theory_reply = ('```json\n{"stages": [{"tool": "amass", "host": "h0.t.com", '
                           '"reason": "r"}]}\n```')
     provider = FakeProvider([triage_batch_reply, recon_theory_reply])
 

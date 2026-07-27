@@ -20,6 +20,13 @@ def dispatch_host_enum_stages(stages: list[dict], *, gate, runner_fn) -> list[tu
         target = stage.get("host")
         if not target:
             continue
+        # The theory's `host` is an LLM-chosen enumeration TARGET -- unlike
+        # recon.discover(), whose targets come deterministically from the
+        # scope file. Must be fail-closed gated BEFORE dispatch, not just its
+        # results after, or a theory naming an out-of-scope zone would run a
+        # real tool against it.
+        if not _valid_host(target.strip().lower()) or not gate.allows("https://" + target):
+            continue
         try:
             res = runner_fn(tool, target)
         except Exception:

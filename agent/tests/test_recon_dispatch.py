@@ -64,3 +64,25 @@ def test_dispatch_ignores_tool_result_when_runner_raises():
     # Must not raise -- a single stage's tool failure must not abort the others.
     stages = [{"tool": "amass", "host": "example.com", "reason": "r"}]
     assert dispatch_host_enum_stages(stages, gate=_AllowAll(), runner_fn=runner_fn) == []
+
+
+def test_dispatch_never_calls_runner_on_an_out_of_scope_target():
+    """The theory's `host` (the enumeration TARGET) is LLM-chosen -- unlike
+    recon.discover(), whose targets come deterministically from the scope
+    file. It must be gated BEFORE dispatch, not just its results after --
+    otherwise a theory naming an out-of-scope zone as the enum target would
+    run a real tool against it."""
+    stages = [{"tool": "amass", "host": "out-of-scope.evil.com", "reason": "r"}]
+    calls = []
+
+    def runner_fn(tool, target):
+        calls.append((tool, target))
+        return _Res(stdout="whatever.example.com\n")
+
+    class _DenyAll:
+        def allows(self, url):
+            return False
+
+    result = dispatch_host_enum_stages(stages, gate=_DenyAll(), runner_fn=runner_fn)
+    assert calls == []   # runner_fn must never be called for an out-of-scope target
+    assert result == []
