@@ -871,6 +871,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         if new_hosts:
                             elog.emit("recon_dispatch", host=sub["host"], phase="triage",
                                       detail={"new_hosts": [h for h, _ in new_hosts]})
+                        from amaterasu.agent.recon_dispatch import dispatch_content_discovery_stages
+                        new_surface = dispatch_content_discovery_stages(
+                            theory.stages, gate=gate, runner_fn=runner_fn)
+                        if new_surface:
+                            sd.add_surface(new_surface)
+                            elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                      detail={"new_surface_count": len(new_surface)})
                 elog.emit("triage_batch", host=sub["host"], phase="triage",
                           parent=llm_call_id,
                           detail={"batch_hosts": batch_hosts, "model": actual_model,
