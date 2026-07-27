@@ -109,25 +109,39 @@ class ToolExecutor:
         # check runs INSIDE the try, before exec, so a crash there is fail-closed
         # (the command never runs).
         start = time.monotonic()
+        # A weaker model sometimes mistypes a registered tool's fully-qualified
+        # name by a small, predictable amount (collapsing a redundant
+        # server/tool segment — see McpBridge.resolve docstring). Resolve
+        # BEFORE dispatch so the call still runs against the tool the model
+        # clearly meant, instead of burning a turn on "tool unavailable" —
+        # only on an exact, unambiguous normalized match; never a guess.
+        dispatch_name = name
+        if self._mcp is not None and name != "shell" and not self._mcp.has(name):
+            fix = self._mcp.resolve(name)
+            if fix:
+                dispatch_name = fix
         try:
-            result = self._execute(name, args)
+            result = self._execute(dispatch_name, args)
         except Exception as e:  # noqa: BLE001 — deliberate catch-all resilience layer
-            result = f"ERROR: tool '{name}' failed: {type(e).__name__}: {e}"
+            result = f"ERROR: tool '{dispatch_name}' failed: {type(e).__name__}: {e}"
         # Cap the observation handed back to the model so one big dump can't
         # balloon the transcript every turn. Telemetry keeps the ORIGINAL length
         # so truncation stays visible in cost_report.
         capped = cap_observation(result, cap_bytes=self._obs_cap_bytes,
                                  head=self._obs_head, tail=self._obs_tail)
         if self._event_log is not None:
+            detail = {"tool": name,
+                      "ok": not result.startswith("ERROR:"),
+                      "duration_ms": int((time.monotonic() - start) * 1000),
+                      "result_len": len(result),
+                      "truncated": len(capped) < len(result),
+                      "args_summary": str(args)[:120]}
+            if dispatch_name != name:
+                detail["corrected_to"] = dispatch_name
             self._event_log.emit("tool_call",
                                  host=getattr(self._event_log, "_current_host", None),
                                  phase=getattr(self._event_log, "_current_phase", None),
-                                 detail={"tool": name,
-                                         "ok": not result.startswith("ERROR:"),
-                                         "duration_ms": int((time.monotonic() - start) * 1000),
-                                         "result_len": len(result),
-                                         "truncated": len(capped) < len(result),
-                                         "args_summary": str(args)[:120]})
+                                 detail=detail)
         return capped
 
     def _execute(self, name: str, args: dict) -> str:
