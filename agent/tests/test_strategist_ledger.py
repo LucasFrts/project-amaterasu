@@ -55,3 +55,15 @@ def test_budget_exhaustion_stops_reflection():
     led.record(state_hash="b", lead_key="k2")
     assert led.remaining == 0
     assert led.should_reflect(trigger="probe_interval", state_hash="c", lead_key="k3") is False
+
+
+def test_ledger_budget_override_replaces_computed_value():
+    # live_hosts=20 would normally compute strategist_budget(20) = ceil(20/3) = 7,
+    # but an explicit budget override must win instead.
+    ledger = StrategistLedger(live_hosts=20, budget=2)
+    assert ledger.remaining == 2
+
+
+def test_ledger_without_budget_override_keeps_existing_behavior():
+    ledger = StrategistLedger(live_hosts=20)
+    assert ledger.remaining == strategist_budget(20)

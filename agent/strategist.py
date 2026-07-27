@@ -97,10 +97,10 @@ class StrategistLedger:
     reflections + ceiling of one per lead + a state-hash dedup so an unchanged
     blackboard never re-reflects. Mirrors ConsultLedger; zero LLM."""
 
-    def __init__(self, live_hosts: int, *,
+    def __init__(self, live_hosts: int, *, budget: int | None = None,
                  floor_seconds: int = STRATEGIST_FLOOR_SECONDS,
                  clock=time.monotonic):
-        self.remaining = strategist_budget(live_hosts)
+        self.remaining = budget if budget is not None else strategist_budget(live_hosts)
         self._floor = floor_seconds
         self._clock = clock
         self._last_ts: float | None = None
