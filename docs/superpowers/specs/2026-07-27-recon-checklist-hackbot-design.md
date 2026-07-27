@@ -10,12 +10,17 @@ discovery, subdomain enum, validation/filtering, port/service scan, content
 discovery, JS/secrets, param mapping, vuln baseline) was compared against the
 live pipeline. Findings:
 
-1. **Telemetry bug.** `agent/cost_report.py:30` reads event type `"tool_call"`.
-   `agent/orchestrator.py:492` emits `"tool_run"`. The name mismatch means
-   `tool_frequency` in every cost report is silently empty for every run — the
-   per-tool-call detail payload itself (`tool`, `target`, `exit`, `duration_ms`,
-   `stdout_bytes`, `summary`, `result_ref`) is written correctly to
-   `events.jsonl`; only this one reader misses it.
+1. **Telemetry gap (corrected diagnosis).** There are two independent
+   tool-invocation telemetry paths: `agent/deepseek/tools.py` emits
+   `"tool_call"` for LLM-driven MCP tool calls (rag_search, replay, memory —
+   this path is already on `main` and already counted correctly), and
+   `agent/orchestrator.py:492` emits `"tool_run"` for deterministic arsenal
+   CLI tool dispatch (subfinder, httpx-fp, nuclei, katana, gau, ffuf, fetch,
+   leaklens). `agent/cost_report.py:30` only matches `"tool_call"` — so
+   `tool_frequency` silently omits every arsenal CLI tool run in every cost
+   report, while MCP tool calls are counted fine. The fix is additive
+   (aggregate both event types), not a rename — renaming would break the
+   already-working MCP metric.
 
 2. **Coverage gap (the real "pilar faltando").** The deterministic recon/
    fingerprint pipeline only ever invokes 8 tools via `runner_fn`: `subfinder,
@@ -61,22 +66,41 @@ pipeline should already have.
 
 ### Part 1 — Telemetry fix (prerequisite, standalone)
 
-`agent/cost_report.py` reads `"tool_run"` (the real emitted type) instead of
-`"tool_call"`. No emitter change needed — the detail payload was always
-correct. Small, isolated, low risk; lands first so the rest of this work is
-measurable.
+`agent/cost_report.py` aggregates BOTH `"tool_call"` (MCP tool dispatch,
+already correct) and `"tool_run"` (arsenal CLI dispatch, currently missing)
+into `tool_frequency`. No emitter change needed on either side — both detail
+payloads are already correct; only the reader was incomplete. Small,
+isolated, low risk; lands first so the rest of this work is measurable.
 
-### Part 2 — Generic arsenal → `runner_fn` bridge
+### Part 2 — Register missing tools + wire callers
 
-Today `recon.py`/`fingerprint.py` only know 8 hardcoded tool names. Expose the
-full `dependencies/recon_engine.sh` / arsenal catalog (amass, assetfinder,
-findomain, shuffledns, dnsx, naabu, gowitness, waybackurls, gobuster,
-dirsearch, trufflehog, arjun, gf, plus apex-discovery helpers: ASN lookup,
-reverse whois, favicon hashing) behind the same `runner_fn(tool, target)`
-interface already used for `subfinder`/`httpx-fp`. Each new tool is a catalog
-entry, not a pipeline change. Scope-gate and egress enforcement are unchanged
-— every new tool call still goes through `gate.allows(...)` before dispatch,
-same as today.
+Correction from initial investigation: there is no bridge module to build.
+`agent/orchestrator.py`'s `runner_fn(tool, target)` is already fully generic
+— it forwards to `arsenal.runner.run_tool`, which looks up `tool` by name in
+`arsenal/tools.yaml` (the scope-safe 35-tool registry) and applies scope-gate
++ egress the same way regardless of which tool is named. `recon.py`/
+`fingerprint.py` are the only reason just 8 tools ever run: they simply never
+call the others by name.
+
+Two independent sub-steps:
+
+1. **Already-registered, never called.** `amass`, `dnsx`, `naabu`, `arjun`
+   are already valid entries in `arsenal/tools.yaml` — callable today via
+   `runner_fn("amass", target)` etc. with zero registry work. Wiring these in
+   is pure caller-side work (new stage functions in Part 3's catalog).
+2. **Not registered at all.** `assetfinder`, `findomain`, `shuffledns`,
+   `gowitness`, `waybackurls`, `gobuster`, `dirsearch`, `trufflehog`, `gf`,
+   plus the apex-discovery helpers (ASN lookup, reverse whois, favicon
+   hashing) have no `tools.yaml` entry. Each needs a new registry entry
+   following the existing schema (`name, category, engine, invoke, safety,
+   output, when_to_use, what_for, avoid_when` — enforced by
+   `arsenal/registry.py:validate_registry`), same shape as the existing
+   `subfinder`/`httpx-fp`/`naabu` entries.
+
+Scope-gate and egress enforcement are unchanged either way — every tool call
+still goes through the same `gate.allows(...)` + egress tier resolution
+already in `arsenal/runner.py`, whether the tool has existed in the registry
+for months or was added this week.
 
 ### Part 3 — Recon-Strategist (LLM-driven dynamic depth)
 
@@ -137,9 +161,19 @@ concept, an extension of the no-progress abort already used elsewhere.
 
 ## Open questions for the implementation plan
 
-- Exact module boundaries for Part 2 (new `agent/arsenal_bridge.py` vs
-  extending `arsenal/candidates.py` in place).
-- Whether Part 3's recon-strategist is a new phase token or folds into the
-  existing `triage` phase.
-- Whether the checklist doc gets merged into `recon-playbook` or
-  `web-recon-pipeline` skill (content overlap check needed before merge).
+- Resolved: Part 2 needs no new bridge module — `runner_fn` already forwards
+  generically to `arsenal.runner.run_tool` against `arsenal/tools.yaml`. Work
+  is (a) new registry entries for unregistered tools, (b) new caller code.
+- Resolved: Part 3's recon-strategist folds into the existing `triage` phase
+  (`agent/triage.py`) rather than adding a new phase token. `run_triage`/
+  `run_triage_batch` already dispatch one `MODEL_CHEAP`-tier agent call per
+  host after computing deterministic signals + sector detection; the
+  recon-strategist's "which stages to deepen" decision is added to that same
+  call's output rather than a second LLM round-trip. No `config.py:PHASES`
+  change, no new CLI `--phases` token.
+- Resolved: the checklist merges into the `recon-playbook` skill
+  (`arsenal/skills/recon-playbook/SKILL.md`) — name matches the content
+  directly and existing overlap (it already has a 4-phase pipeline with a
+  Phase 0 asset-generation + Phase 1 live-filter section) needs reconciling
+  with the checklist's 8-section structure during the merge, not a blind
+  append.
