@@ -862,6 +862,15 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         lead_key=f"{sub['host']}:recon")
                     sd.state["recon_theory_stages"] = theory.stages if theory else []
                     sd.save()
+                    if theory and theory.stages:
+                        from amaterasu.agent.recon_dispatch import dispatch_host_enum_stages
+                        new_hosts = dispatch_host_enum_stages(
+                            theory.stages, gate=gate, runner_fn=runner_fn)
+                        for new_host, tier in new_hosts:
+                            apex.add_subdomain(new_host, live=False, tech=[], tier=tier)
+                        if new_hosts:
+                            elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                      detail={"new_hosts": [h for h, _ in new_hosts]})
                 elog.emit("triage_batch", host=sub["host"], phase="triage",
                           parent=llm_call_id,
                           detail={"batch_hosts": batch_hosts, "model": actual_model,

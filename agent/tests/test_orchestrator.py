@@ -509,6 +509,42 @@ def test_triage_phase_stores_recon_theory_stages_on_subdomain(tmp_path):
                        "reason": "wildcard zone, few passive hits"}]
 
 
+def test_triage_phase_dispatches_host_enum_stages_and_adds_new_subdomain(tmp_path):
+    from amaterasu.agent.blackboard import Apex
+
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("h0", live=True, tech=[], tier="core")
+    apex.subdomain("h0").set_fingerprint(
+        {"server": {"tech": ["none"], "cve": []}, "client": {}, "js": {}})
+
+    triage_batch_reply = '```json\n[{"host": "h0", "suspected": []}]\n```'
+    recon_theory_reply = ('```json\n{"stages": [{"tool": "amass", "host": "h0", '
+                          '"reason": "r"}]}\n```')
+    provider = FakeProvider([triage_batch_reply, recon_theory_reply])
+
+    class _Res:
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+    def runner_fn(tool, target):
+        if tool == "amass":
+            return _Res("new.t.com\n")
+        return _Res("")
+
+    # ReconStrategist only activates via the dedicated recon_strategist_enabled
+    # flag -- see Task 1 Step 3's correction. run() constructs its own Apex from
+    # disk internally and returns it -- the pre-run `apex` object above is a
+    # separate in-memory instance that never sees later writes, so the
+    # assertion below must read the returned instance (established pattern
+    # elsewhere in this file, e.g. `apex = run(...)` at line ~138).
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["triage"], max_hunts=0, recon_strategist_enabled=True)
+
+    hosts = {s["host"] for s in apex.state["subdomains"]}
+    assert "new.t.com" in hosts
+
+
 def test_hunt_not_marked_tested_when_agent_raises(tmp_path):
     # run_agent raising mid-hunt must NOT leave the item in tested[] —
     # otherwise a crash/VPN-drop resume silently skips it forever.
