@@ -73,15 +73,22 @@ def test_suggest_returns_theory_and_calls_recon_strategist_role():
 
 
 def test_suggest_respects_ledger_budget():
+    # floor_seconds=0 so the 60s floor-between-calls gate can never be the
+    # blocker here — this isolates budget exhaustion specifically.
+    # strategist_budget(live_hosts=1) = max(2, ceil(1/3)) = 2, so the ledger
+    # allows exactly 2 reflections before StrategistLedger.remaining <= 0.
     fake_run_agent = _fake_run_agent_factory({"stages": []})
-    ledger = StrategistLedger(live_hosts=1)   # budget = max(1, ceil(1/3)) = 1
+    ledger = StrategistLedger(live_hosts=1, floor_seconds=0)
     rs = ReconStrategist(provider=_FakeProvider(), in_scope=["a.x"], ledger=ledger,
                          run_agent_fn=fake_run_agent, recall_fn=lambda *a, **kw: [])
-    first = rs.suggest("a.x", {"surface": []}, trigger="post-triage", lead_key="a.x:recon-1")
-    second = rs.suggest("a.x", {"surface": [1]}, trigger="post-triage", lead_key="a.x:recon-2")
+    first = rs.suggest("a.x", {"candidates": []}, trigger="post-triage", lead_key="a.x:recon-1")
+    second = rs.suggest("a.x", {"candidates": [1]}, trigger="post-triage", lead_key="a.x:recon-2")
+    third = rs.suggest("a.x", {"candidates": [1, 2]}, trigger="post-triage", lead_key="a.x:recon-3")
     assert first is not None
-    assert second is None   # budget exhausted after the first call
-    assert len(fake_run_agent.calls) == 1
+    assert second is not None
+    assert third is None   # budget exhausted (ledger.remaining <= 0), not the floor
+    assert ledger.remaining <= 0
+    assert len(fake_run_agent.calls) == 2
 
 
 def test_suggest_returns_none_on_malformed_reply():
