@@ -67,8 +67,7 @@ def dispatch_host_enum_stages(stages: list[dict], *, gate, runner_fn) -> list[tu
 
 
 def dispatch_content_discovery_stages(stages: list[dict], *, gate, runner_fn) -> list[dict]:
-    out: list[dict] = []
-    seen: set[tuple] = set()
+    pairs: list[tuple[dict, str]] = []
     for stage in stages or []:
         tool = (stage or {}).get("tool")
         if tool not in CONTENT_DISCOVERY_TOOLS:
@@ -76,21 +75,25 @@ def dispatch_content_discovery_stages(stages: list[dict], *, gate, runner_fn) ->
         host = stage.get("host")
         if not host:
             continue
-        # Same fail-closed target gate dispatch_host_enum_stages uses -- the
-        # theory's host is LLM-chosen, not scope-derived.
         h = host.strip().lower()
+        # Same fail-closed target gate dispatch_host_enum_stages uses -- stays
+        # serial, before any wave submission.
         if not _valid_host(h) or not gate.allows("https://" + h):
             continue
-        # waybackurls takes a bare host; gobuster/dirsearch need a full target URL
-        # (their registry invoke templates substitute {target} into a URL-shaped
-        # command, e.g. "gobuster dir -u {target} ...").
+        # waybackurls takes a bare host; gobuster/dirsearch need a full target URL.
         dispatch_target = h if tool == "waybackurls" else target_url(h)
-        try:
-            res = runner_fn(tool, dispatch_target)
-        except Exception:
+        pairs.append((stage, dispatch_target))
+
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for pair, res in _dispatch_targets(pairs, runner_fn=runner_fn):
+        if res is None:
             continue
+        stage, dispatch_target = pair
+        tool = stage["tool"]
+        h = stage["host"].strip().lower()
         stdout = getattr(res, "stdout", "") or ""
-        if tool == "gobuster" or tool == "dirsearch":
+        if tool in ("gobuster", "dirsearch"):
             urls = _ffuf_urls(dispatch_target, stdout, gate.allows)
         else:
             urls = _scope_lines(stdout, gate.allows)

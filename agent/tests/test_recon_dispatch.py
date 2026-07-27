@@ -237,3 +237,57 @@ def test_host_enum_dispatch_one_stage_error_does_not_abort_others(monkeypatch):
 
     result = dispatch_host_enum_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
     assert result == [("ok.example.com", "core")]
+
+
+def test_content_discovery_dispatch_runs_multiple_stages_concurrently(monkeypatch):
+    import time
+    from amaterasu.agent import recon_dispatch
+    monkeypatch.setattr(recon_dispatch, "RECON_DISPATCH_WAVE_WIDTH", 2)
+    monkeypatch.setattr(recon_dispatch, "RECON_DISPATCH_WAVE_WALL_S", 5.0)
+
+    stages = [{"tool": "waybackurls", "host": "a.example.com", "reason": "r"},
+              {"tool": "waybackurls", "host": "b.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target):
+        time.sleep(0.2)
+        return _Res(f"https://{target}/api/x?id=1\n")
+
+    start = time.monotonic()
+    result = dispatch_content_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 0.35
+    urls = {r["url"] for r in result}
+    assert "https://a.example.com/api/x?id=1" in urls
+    assert "https://b.example.com/api/x?id=1" in urls
+
+
+def test_content_discovery_dispatch_width1_stays_sequential_and_correct(monkeypatch):
+    from amaterasu.agent import recon_dispatch
+    monkeypatch.setattr(recon_dispatch, "RECON_DISPATCH_WAVE_WIDTH", 1)
+
+    stages = [{"tool": "waybackurls", "host": "a.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target):
+        return _Res("https://a.example.com/api/users?id=1\n")
+
+    result = dispatch_content_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    urls = {r["url"] for r in result}
+    assert "https://a.example.com/api/users?id=1" in urls
+
+
+def test_content_discovery_dispatch_one_stage_error_does_not_abort_others(monkeypatch):
+    from amaterasu.agent import recon_dispatch
+    monkeypatch.setattr(recon_dispatch, "RECON_DISPATCH_WAVE_WIDTH", 2)
+
+    stages = [{"tool": "waybackurls", "host": "a.example.com", "reason": "r"},
+              {"tool": "waybackurls", "host": "b.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target):
+        if target == "a.example.com":
+            raise RuntimeError("tool crashed")
+        return _Res(f"https://{target}/ok\n")
+
+    result = dispatch_content_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    urls = {r["url"] for r in result}
+    assert urls == {"https://b.example.com/ok"}
