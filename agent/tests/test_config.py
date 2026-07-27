@@ -204,3 +204,19 @@ def test_ollama_num_ctx_and_predict_defaults_and_env_override(monkeypatch):
         monkeypatch.delenv("OLLAMA_NUM_CTX", raising=False)
         monkeypatch.delenv("OLLAMA_NUM_PREDICT", raising=False)
         importlib.reload(config)   # restore module-level state for later tests
+
+
+def test_recon_strategist_budget_proportional_floor_of_one():
+    from amaterasu.agent.config import recon_strategist_budget
+    assert recon_strategist_budget(0) == 1
+    assert recon_strategist_budget(1) == 1
+    assert recon_strategist_budget(4) == 1
+    assert recon_strategist_budget(5) == 1
+    assert recon_strategist_budget(6) == 2
+    assert recon_strategist_budget(20) == 4
+
+
+def test_recon_strategist_floor_seconds_is_a_positive_int():
+    from amaterasu.agent.config import RECON_STRATEGIST_FLOOR_SECONDS
+    assert isinstance(RECON_STRATEGIST_FLOOR_SECONDS, int)
+    assert RECON_STRATEGIST_FLOOR_SECONDS > 0

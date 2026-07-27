@@ -407,6 +407,17 @@ def strategist_budget(live_hosts: int) -> int:
 DISTILL_MIN_REFLECTIONS = 2   # a run with fewer reflections + no confirmed isn't worth distilling
 
 
+# --- Recon-Strategist (checklist-depth reasoning, Part 3) --------------------
+RECON_STRATEGIST_FLOOR_SECONDS = 45   # min seconds between recon-strategist calls
+
+
+def recon_strategist_budget(live_hosts: int) -> int:
+    """Proportional recon-strategist budget per run: max(1, ceil(hosts / 5)).
+    Separate from strategist_budget so recon-depth reasoning never competes
+    with the hunt Strategist's own budget for the same run."""
+    return max(1, math.ceil((live_hosts or 0) / 5))
+
+
 def compute_hunt_budget(explicit, live_hosts: int, surface_leads: int = 0) -> int:
     """Effective hunt budget. Explicit --max-hunts honored verbatim; unset scales
     with program size (>= one hunt per host) AND with the ranked surface actually
