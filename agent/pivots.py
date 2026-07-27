@@ -41,9 +41,20 @@ def make_lead(*, url: str, host: str, param: str = "", vuln_class: str = "",
               signal: bool = False) -> Lead:
     """Build a Lead with its priority precomputed. Lower `priority` pops first
     (heapq is a min-heap), so we negate the score: impact weight + seed confidence
-    + a small bonus when the spawning probe showed a positive signal."""
-    conf = float((seed or {}).get("confidence", 0) or 0)
-    score = config.impact_weight(vuln_class) + conf + (0.25 if signal else 0.0)
+    + the endpoint matrix's rank_boost + a concreteness bonus (a mined/crawled real
+    endpoint outranks a bare always-on class baseline) + a small positive-signal bonus.
+
+    Folding rank_boost + concreteness in is what stops generic misconfig baselines
+    (info-disclosure/cors/host-header, base_conf 0.3, no concrete endpoint) from
+    out-ranking the real mined surface (e.g. a business-logic money endpoint whose
+    impact_weight is 0.0 but whose matrix rank_boost is high) — the failure mode where
+    the real API got ~1% of the hunt budget."""
+    s = seed or {}
+    conf = float(s.get("confidence", 0) or 0)
+    boost = float(s.get("rank_boost", 0) or 0) * 0.25   # matrix rank (1-3) -> 0.25-0.75
+    concrete = 0.4 if s.get("source") in ("js_api_miner", "crawl") else 0.0
+    score = (config.impact_weight(vuln_class) + conf + boost + concrete
+             + (0.25 if signal else 0.0))
     return Lead(priority=-score, url=url, host=host, param=param,
                 vuln_class=vuln_class, seed=seed, case=case, depth=depth)
 
