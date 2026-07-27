@@ -147,6 +147,31 @@ unlimited).
 | 7. Param mapping | `arjun`, `gf` | when an endpoint with parameters lacks a clear vuln-class signal | serial |
 | 8. Vuln baseline | `nuclei` (existing) | always runs | serial |
 
+### Part 3A build notes (for Part 3B to inherit correctly)
+
+Part 3A (the standalone `ReconStrategist` mechanism, `agent/recon_strategist.py`)
+is built and merged; its final review surfaced two gaps Part 3B must close,
+not assume already solved:
+
+- **Grounding is not actually wired.** `ReconStrategist.suggest()` calls
+  `run_agent(..., tools_on=False)`, and `agent/personas.py`'s `_ROLE_SKILL`
+  has no `"recon_strategist"` entry (`recon-playbook` is currently
+  `_REFERENCE_ONLY`, exempted from auto-injection). The Part 3A persona was
+  corrected to stop claiming a live `rag_search` call / auto-loaded skill it
+  doesn't have — it now reasons from the methodology already written into
+  its own prompt. Part 3B must either add `"recon_strategist": "recon-playbook"`
+  to `_ROLE_SKILL` (and remove `recon-playbook` from `_REFERENCE_ONLY`,
+  checking whatever reachability test currently asserts that exemption) or
+  deliberately keep it reference-only and rely on the in-persona methodology
+  as the real grounding — pick one and update the persona wording to match.
+- **The recon-strategist budget is orphaned.** `agent/config.py`'s
+  `recon_strategist_budget()` is defined but not consumed anywhere yet, and
+  `StrategistLedger.__init__` has no budget-override hook (only
+  `floor_seconds` is overridable) — a caller currently has no way to hand it
+  a `recon_strategist_budget(live_hosts)` value without either changing
+  `StrategistLedger`'s constructor or mutating `.remaining` post-construction.
+  Part 3B needs to resolve this before instantiating the ledger for real.
+
 ### Loop safety (Ebb & Flow bound)
 
 Since cost/time is intentionally not the gate here, the stop condition is
