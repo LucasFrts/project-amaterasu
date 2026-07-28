@@ -453,3 +453,19 @@ def test_param_discovery_dispatch_dedupes_params():
     result = dispatch_param_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
     assert len(result) == 1
     assert result[0]["param"] == "id"
+
+
+def test_param_discovery_dispatch_keeps_same_param_name_across_different_hosts():
+    """Dedup must be keyed by (target, param), not param alone -- a common param
+    name like 'id' discovered on two different hosts must yield two leads, not
+    silently collapse into one and drop the second host's real surface."""
+    stages = [{"tool": "arjun", "host": "a.example.com", "reason": "r1"},
+              {"tool": "arjun", "host": "b.example.com", "reason": "r2"}]
+
+    def runner_fn(tool, target):
+        return _Res(f'{{"{target}": ["id"]}}')
+
+    result = dispatch_param_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    urls = {r["url"] for r in result}
+    assert urls == {"https://a.example.com", "https://b.example.com"}
+    assert len(result) == 2

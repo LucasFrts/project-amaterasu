@@ -195,7 +195,13 @@ def dispatch_param_discovery_stages(stages: list[dict], *, gate, runner_fn) -> l
         pairs.append((stage, target_url(h)))   # arjun needs a full target URL
 
     out: list[dict] = []
-    seen: set[str] = set()
+    # Keyed on (dispatch_target, param), not param alone -- a bare param-name key
+    # would silently drop a legitimate lead for host B when host A's theory stage
+    # already discovered the same common param name (e.g. "id", "token"), since
+    # every dispatch function in this module keys its dedup by the target the
+    # lead actually belongs to (mirrors dispatch_content_discovery_stages's
+    # (url, param, vuln_class) key).
+    seen: set[tuple[str, str]] = set()
     for pair, res in _dispatch_targets(pairs, runner_fn=runner_fn):
         if res is None:
             continue
@@ -211,9 +217,12 @@ def dispatch_param_discovery_stages(stages: list[dict], *, gate, runner_fn) -> l
             if not isinstance(params, list):
                 continue
             for p in params:
-                if not isinstance(p, str) or p in seen:
+                if not isinstance(p, str):
                     continue
-                seen.add(p)
+                key = (dispatch_target, p)
+                if key in seen:
+                    continue
+                seen.add(key)
                 out.append({"url": dispatch_target, "host": stage["host"].strip().lower(),
                             "param": p, "vuln_class": "generic", "impact_tier": 2,
                             "rank_boost": 1, "method": "GET", "resource": "",
