@@ -127,3 +127,12 @@ def test_gowitness_registered():
     assert "{target}" in idx["gowitness"]["invoke"]
     assert idx["gowitness"]["safety"] == "passive"
     assert validate_registry(tools) == []
+
+
+def test_arjun_invoke_requests_structured_json_output():
+    from amaterasu.arsenal.registry import load_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "-oJ" in idx["arjun"]["invoke"]
+    assert "/dev/stdout" in idx["arjun"]["invoke"]
+    assert validate_registry(tools) == []

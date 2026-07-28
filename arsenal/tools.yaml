@@ -265,7 +265,7 @@ tools:
   - name: arjun
     category: param
     engine: kali
-    invoke: "arjun -u {target}"
+    invoke: "arjun -u {target} -oJ /dev/stdout"
     target_arg: target
     scope_required: true
     safety: active
