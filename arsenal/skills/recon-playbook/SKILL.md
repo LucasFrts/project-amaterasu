@@ -76,6 +76,83 @@ done
 nuclei -u https://TARGET -t ~/nuclei-templates/exposures/tokens/ -silent
 ```
 
+### Broader Subdomain Enumeration
+
+`subfinder` (Phase 0) misses sources other passive tools catch, and a wildcard
+zone with few passive hits needs active brute-force. Run these ALONGSIDE
+subfinder, not instead of it — cross-source agreement is itself a signal:
+
+```bash
+# Second/third passive sources (different provider mix than subfinder)
+assetfinder --subs-only TARGET
+findomain --quiet -t TARGET
+
+# Active brute-force — only worth it on a wildcard zone with thin passive results
+shuffledns -d TARGET -w subdomains-wordlist.txt -r resolvers.txt -mode bruteforce -silent
+
+# vhost brute-force on one confirmed live host (finds sibling apps behind the same IP)
+ffuf -u "http://TARGET/" -H "Host: FUZZ.TARGET" -w subdomains-wordlist.txt -fc 400,401,403,404
+```
+
+### Port & Service Scan
+
+Only worth running when Phase 1's tech-detect shows **no WAF/CDN** in front
+of the host — a CDN-fronted target's real ports aren't reachable anyway, and
+scanning it just burns time and raises noise for zero signal.
+
+```bash
+naabu -host TARGET -silent
+```
+
+Non-web ports (admin panels, dev databases, forgotten internal services) are
+recon-by-domain's blind spot — this is the only checklist step that looks
+past 80/443.
+
+### Content Discovery (beyond JS mining)
+
+When the crawl (JS mining above) surfaces little, brute-force what a crawler
+can't find — unlinked admin paths, backup files, forgotten exports:
+
+```bash
+# Historical URLs (Wayback Machine CDX API directly — different source than gau)
+waybackurls TARGET
+
+# Directory/file brute-force — pick one, running all three is redundant
+gobuster dir -u https://TARGET -w common-wordlist.txt -q
+dirsearch -u https://TARGET -e php,html,js,json,bak,zip -q
+```
+
+### Parameter Mapping
+
+Once an endpoint is confirmed live but has no obvious parameters, hidden
+params are frequently where the real injection/IDOR/SSRF surface lives —
+crawlers only see what's linked, not what a form or an old API version
+still accepts.
+
+```bash
+# One endpoint at a time — arjun is not a crawler, feed it URLs from katana/gau first
+arjun -u https://TARGET/api/endpoint -oJ /dev/stdout
+
+# Classify already-collected URLs by likely vuln class before hunting them
+cat all_urls.txt | gf xss > xss_targets.txt
+cat all_urls.txt | gf sqli > sqli_targets.txt
+cat all_urls.txt | gf ssrf > ssrf_targets.txt
+```
+
+### Vulnerability Baseline
+
+A cheap, always-run pass for known CVEs and common misconfigurations before
+manual hunting starts — catches the low-hanging fruit a human would waste
+time re-discovering by hand:
+
+```bash
+nuclei -l alive.txt -severity medium,high,critical -silent
+```
+
+Treat a nuclei hit as a starting signal, not a finding — confirm
+exploitability manually before reporting; templates false-positive on
+version strings alone.
+
 ---
 
 ## Fingerprinting Heuristics
