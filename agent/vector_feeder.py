@@ -48,8 +48,15 @@ def propose_classes(host, fingerprint, endpoints, *, provider, rag_query_fn,
             "on THIS target, each {\"vuln_class\": str, \"confidence\": 0..1}. "
             "Only choose from the candidate classes above."
         )
-        data = extract_json(provider.complete(prompt, model=DEFAULT_MODEL,
-                                              max_turns=1, tools_on=False) or "")
+        try:
+            reply = provider.complete(prompt, model=DEFAULT_MODEL,
+                                      max_turns=1, tools_on=False) or ""
+        except Exception:
+            # A provider-level failure (timeout, connection drop) must not crash
+            # the whole orchestrator run -- degrade to no KB-proposed classes for
+            # this host, same as the "nothing in the catalog" branch above.
+            reply = ""
+        data = extract_json(reply)
         result = []
         seen = set()
         for row in (data or []):
