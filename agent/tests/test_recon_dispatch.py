@@ -1,7 +1,9 @@
 from amaterasu.agent.recon_dispatch import (
     HOST_ENUM_TOOLS, CONTENT_DISCOVERY_TOOLS, PORT_SCAN_TOOLS, SCREENSHOT_TOOLS,
+    PARAM_DISCOVERY_TOOLS,
     dispatch_host_enum_stages, dispatch_content_discovery_stages,
     dispatch_port_scan_stages, dispatch_screenshot_stages,
+    dispatch_param_discovery_stages,
 )
 
 
@@ -392,3 +394,62 @@ def test_screenshot_dispatch_one_stage_error_does_not_abort_others():
 
     result = dispatch_screenshot_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
     assert result == ["b.example.com"]
+
+
+def test_param_discovery_tools_set_is_exactly_arjun():
+    assert PARAM_DISCOVERY_TOOLS == frozenset({"arjun"})
+
+
+def test_param_discovery_dispatch_parses_arjun_json_output():
+    stages = [{"tool": "arjun", "host": "a.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target):
+        assert target == "https://a.example.com"   # arjun needs target_url(), not a bare host
+        return _Res('{"https://a.example.com": ["id", "redirect_url"]}')
+
+    result = dispatch_param_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    params = {r["param"] for r in result}
+    assert params == {"id", "redirect_url"}
+    for r in result:
+        assert r["url"] == "https://a.example.com"
+        assert r["vuln_class"] == "generic"
+        assert r["source"] == "recon-dispatch"
+        assert r["case"] == "recon-endpoint"
+
+
+def test_param_discovery_dispatch_fails_open_on_unparseable_output():
+    stages = [{"tool": "arjun", "host": "a.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target):
+        return _Res("Arjun v2.x\n[+] Parameters found: id, name\n")   # not JSON
+
+    result = dispatch_param_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert result == []
+
+
+def test_param_discovery_dispatch_never_calls_runner_on_out_of_scope_target():
+    stages = [{"tool": "arjun", "host": "evil.com", "reason": "r"}]
+    calls = []
+
+    def runner_fn(tool, target):
+        calls.append(target)
+        return _Res('{"https://evil.com": ["id"]}')
+
+    class _DenyAll:
+        def allows(self, url):
+            return False
+
+    result = dispatch_param_discovery_stages(stages, gate=_DenyAll(), runner_fn=runner_fn)
+    assert calls == []
+    assert result == []
+
+
+def test_param_discovery_dispatch_dedupes_params():
+    stages = [{"tool": "arjun", "host": "a.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target):
+        return _Res('{"https://a.example.com/x": ["id"], "https://a.example.com/y": ["id"]}')
+
+    result = dispatch_param_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert len(result) == 1
+    assert result[0]["param"] == "id"

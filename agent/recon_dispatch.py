@@ -5,6 +5,8 @@ triage phase. Reuses recon._valid_host so a bogus/policy-prose "host" can
 never slip through here either."""
 from __future__ import annotations
 
+import json
+
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.config import RECON_DISPATCH_WAVE_WALL_S, RECON_DISPATCH_WAVE_WIDTH
 from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, url_to_endpoint
@@ -16,6 +18,7 @@ HOST_ENUM_TOOLS = frozenset({"amass", "assetfinder", "findomain", "shuffledns", 
 CONTENT_DISCOVERY_TOOLS = frozenset({"waybackurls", "gobuster", "dirsearch"})
 PORT_SCAN_TOOLS = frozenset({"naabu"})
 SCREENSHOT_TOOLS = frozenset({"gowitness"})
+PARAM_DISCOVERY_TOOLS = frozenset({"arjun"})
 
 
 def _dispatch_targets(pairs: list[tuple[dict, str]], *, runner_fn):
@@ -174,4 +177,45 @@ def dispatch_screenshot_stages(stages: list[dict], *, gate, runner_fn) -> list[s
         if res is None:
             continue
         out.append(hosts[i])
+    return out
+
+
+def dispatch_param_discovery_stages(stages: list[dict], *, gate, runner_fn) -> list[dict]:
+    pairs: list[tuple[dict, str]] = []
+    for stage in stages or []:
+        tool = (stage or {}).get("tool")
+        if tool not in PARAM_DISCOVERY_TOOLS:
+            continue
+        target = stage.get("host")
+        if not target:
+            continue
+        h = target.strip().lower()
+        if not _valid_host(h) or not gate.allows("https://" + h):
+            continue
+        pairs.append((stage, target_url(h)))   # arjun needs a full target URL
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    for pair, res in _dispatch_targets(pairs, runner_fn=runner_fn):
+        if res is None:
+            continue
+        stage, dispatch_target = pair
+        stdout = getattr(res, "stdout", "") or ""
+        try:
+            data = json.loads(stdout)
+        except Exception:
+            continue   # fail open -- unparseable output yields no params, never raises
+        if not isinstance(data, dict):
+            continue
+        for params in data.values():
+            if not isinstance(params, list):
+                continue
+            for p in params:
+                if not isinstance(p, str) or p in seen:
+                    continue
+                seen.add(p)
+                out.append({"url": dispatch_target, "host": stage["host"].strip().lower(),
+                            "param": p, "vuln_class": "generic", "impact_tier": 2,
+                            "rank_boost": 1, "method": "GET", "resource": "",
+                            "case": "recon-endpoint", "source": "recon-dispatch"})
     return out

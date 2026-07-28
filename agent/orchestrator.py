@@ -897,6 +897,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         if screenshotted:
                             elog.emit("recon_dispatch", host=sub["host"], phase="triage",
                                       detail={"screenshotted": screenshotted})
+                        from amaterasu.agent.recon_dispatch import dispatch_param_discovery_stages
+                        new_param_surface = dispatch_param_discovery_stages(
+                            theory.stages, gate=gate, runner_fn=runner_fn)
+                        if new_param_surface:
+                            sd.add_surface(new_param_surface)
+                            elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                      detail={"new_param_surface_count": len(new_param_surface)})
                 elog.emit("triage_batch", host=sub["host"], phase="triage",
                           parent=llm_call_id,
                           detail={"batch_hosts": batch_hosts, "model": actual_model,
