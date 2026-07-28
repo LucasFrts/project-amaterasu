@@ -57,6 +57,37 @@ Endpoints: /remoting/, /invoker/, /jmx-console/, /wls-wsat/
 
 ---
 
+## Pre-Exploit Gate — Confirm the Sink Before Building Any Payload
+
+The 6 phases below each assume you already know WHICH language/format applies
+and WHERE the serialized blob goes in the request. Do not skip straight to a
+gadget chain on a guess — a made-up injection point (e.g. a query param named
+`code` or `cmd`) is not how any of these formats are actually triggered, and
+wastes the one high-signal probe you get before a WAF/rate-limit notices.
+
+1. **What does the endpoint actually consume?** — a specific cookie, a
+   specific header, the request body (JSON/form/multipart/raw), or a URL
+   path segment. If you cannot point to the exact field, you do not have a
+   sink yet — keep looking (response headers, error messages, JS bundle
+   references to the param name) before touching Phase 1-6.
+2. **Is there a direct format signal?** — magic bytes (`AC ED 00 05`/`rO0A`
+   for Java, `\x80\x04` for pickle), a literal `O:8:"stdClass"` shape, a
+   `_VIEWSTATE` field, a `rememberMe=` cookie. No signal = no confirmed
+   format; do not assume one from the tech stack alone (e.g. "it's Python"
+   does not mean "it uses pickle here").
+3. **No confirmed sink?** Send one BENIGN, well-formed value in the
+   candidate format (an empty valid pickle, an empty valid PHP object, an
+   unmodified copy of an existing cookie/param) and diff the response
+   against a normal request. A behavior change (500 vs 200, different error
+   body, timing delta) confirms deserialization is happening on that field
+   BEFORE you spend a gadget attempt. No behavior change = kill this lead,
+   don't guess a payload shape.
+4. Only after step 3 confirms a real sink do you pick the matching Phase
+   1-6 below and build the actual gadget chain for that exact
+   language/field.
+
+---
+
 ## Step-by-Step Hunting Methodology
 
 ### Phase 1 — Java Deserialization (ysoserial)
