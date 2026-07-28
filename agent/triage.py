@@ -156,9 +156,15 @@ def run_triage_batch(hosts: list[dict], *, in_scope: list[str], provider,
         sector_by_host[item["host"]] = hits[0] if hits else None
 
     body = _batch_body(hosts, det_by_host, sector_by_host)
-    res = run_agent("triage_batch", body, in_scope, provider=provider,
-                    model=model, max_turns=TRIAGE_BATCH_MAX_TURNS)
-    raw = res["data"] if isinstance(res["data"], list) else []
+    try:
+        res = run_agent("triage_batch", body, in_scope, provider=provider,
+                        model=model, max_turns=TRIAGE_BATCH_MAX_TURNS)
+        raw = res["data"] if isinstance(res["data"], list) else []
+    except Exception:
+        # A provider-level failure (timeout, connection drop) must not crash the
+        # whole orchestrator run — degrade to deterministic-only signals for this
+        # batch, same fallback already used for a malformed/missing agent reply.
+        raw = []
     agent_by_host: dict[str, list[dict]] = {
         row.get("host"): row.get("suspected", [])
         for row in raw if isinstance(row, dict) and row.get("host")
