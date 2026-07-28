@@ -606,6 +606,38 @@ def test_triage_phase_dispatches_port_scan_stages_and_records_open_ports(tmp_pat
     assert {"host": "h0.t.com", "port": 8080} in open_ports
 
 
+def test_triage_phase_dispatches_screenshot_stages(tmp_path):
+    from amaterasu.agent.blackboard import Apex
+    from amaterasu.agent.provider import FakeProvider
+
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("h0.t.com", live=True, tech=[], tier="core")
+    apex.subdomain("h0.t.com").set_fingerprint(
+        {"server": {"tech": ["none"], "cve": []}, "client": {}, "js": {}})
+
+    triage_batch_reply = '```json\n[{"host": "h0.t.com", "suspected": []}]\n```'
+    recon_theory_reply = ('```json\n{"stages": [{"tool": "gowitness", '
+                          '"host": "h0.t.com", "reason": "r"}]}\n```')
+    provider = FakeProvider([triage_batch_reply, recon_theory_reply])
+
+    seen_targets = []
+
+    class _Res:
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+    def runner_fn(tool, target):
+        if tool == "gowitness":
+            seen_targets.append(target)
+        return _Res("")
+
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+        phases=["triage"], max_hunts=0, recon_strategist_enabled=True)
+
+    assert "https://h0.t.com" in seen_targets
+
+
 def test_hunt_not_marked_tested_when_agent_raises(tmp_path):
     # run_agent raising mid-hunt must NOT leave the item in tested[] —
     # otherwise a crash/VPN-drop resume silently skips it forever.

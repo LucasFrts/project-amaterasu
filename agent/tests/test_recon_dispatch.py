@@ -1,7 +1,7 @@
 from amaterasu.agent.recon_dispatch import (
-    HOST_ENUM_TOOLS, CONTENT_DISCOVERY_TOOLS, PORT_SCAN_TOOLS,
+    HOST_ENUM_TOOLS, CONTENT_DISCOVERY_TOOLS, PORT_SCAN_TOOLS, SCREENSHOT_TOOLS,
     dispatch_host_enum_stages, dispatch_content_discovery_stages,
-    dispatch_port_scan_stages,
+    dispatch_port_scan_stages, dispatch_screenshot_stages,
 )
 
 
@@ -345,3 +345,50 @@ def test_port_scan_dispatch_dedupes_host_port_pairs():
 
     result = dispatch_port_scan_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
     assert result == [{"host": "a.example.com", "port": 443}]
+
+
+def test_screenshot_tools_set_is_exactly_gowitness():
+    assert SCREENSHOT_TOOLS == frozenset({"gowitness"})
+
+
+def test_screenshot_dispatch_uses_target_url_and_returns_dispatched_hosts():
+    stages = [{"tool": "gowitness", "host": "a.example.com", "reason": "r"}]
+    seen_targets = []
+
+    def runner_fn(tool, target):
+        seen_targets.append(target)
+        return _Res("")
+
+    result = dispatch_screenshot_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert seen_targets == ["https://a.example.com"]   # gowitness needs target_url(), not a bare host
+    assert result == ["a.example.com"]
+
+
+def test_screenshot_dispatch_never_calls_runner_on_out_of_scope_target():
+    stages = [{"tool": "gowitness", "host": "evil.com", "reason": "r"}]
+    calls = []
+
+    def runner_fn(tool, target):
+        calls.append(target)
+        return _Res("")
+
+    class _DenyAll:
+        def allows(self, url):
+            return False
+
+    result = dispatch_screenshot_stages(stages, gate=_DenyAll(), runner_fn=runner_fn)
+    assert calls == []
+    assert result == []
+
+
+def test_screenshot_dispatch_one_stage_error_does_not_abort_others():
+    stages = [{"tool": "gowitness", "host": "a.example.com", "reason": "r1"},
+              {"tool": "gowitness", "host": "b.example.com", "reason": "r2"}]
+
+    def runner_fn(tool, target):
+        if "a.example.com" in target:
+            raise RuntimeError("tool crashed")
+        return _Res("")
+
+    result = dispatch_screenshot_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert result == ["b.example.com"]

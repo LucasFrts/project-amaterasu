@@ -15,6 +15,7 @@ from amaterasu.agent.targeturl import target_url
 HOST_ENUM_TOOLS = frozenset({"amass", "assetfinder", "findomain", "shuffledns", "dnsx"})
 CONTENT_DISCOVERY_TOOLS = frozenset({"waybackurls", "gobuster", "dirsearch"})
 PORT_SCAN_TOOLS = frozenset({"naabu"})
+SCREENSHOT_TOOLS = frozenset({"gowitness"})
 
 
 def _dispatch_targets(pairs: list[tuple[dict, str]], *, runner_fn):
@@ -149,4 +150,28 @@ def dispatch_port_scan_stages(stages: list[dict], *, gate, runner_fn) -> list[di
                 continue
             seen.add(key)
             out.append({"host": host_part, "port": int(port_part)})
+    return out
+
+
+def dispatch_screenshot_stages(stages: list[dict], *, gate, runner_fn) -> list[str]:
+    pairs: list[tuple[dict, str]] = []
+    hosts: list[str] = []
+    for stage in stages or []:
+        tool = (stage or {}).get("tool")
+        if tool not in SCREENSHOT_TOOLS:
+            continue
+        target = stage.get("host")
+        if not target:
+            continue
+        h = target.strip().lower()
+        if not _valid_host(h) or not gate.allows("https://" + h):
+            continue
+        pairs.append((stage, target_url(h)))   # gowitness needs a full target URL
+        hosts.append(h)
+
+    out: list[str] = []
+    for i, (_pair, res) in enumerate(_dispatch_targets(pairs, runner_fn=runner_fn)):
+        if res is None:
+            continue
+        out.append(hosts[i])
     return out

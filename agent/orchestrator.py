@@ -891,6 +891,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                 sd.save()
                                 elog.emit("recon_dispatch", host=sub["host"], phase="triage",
                                           detail={"new_open_ports": len(added)})
+                        from amaterasu.agent.recon_dispatch import dispatch_screenshot_stages
+                        screenshotted = dispatch_screenshot_stages(
+                            theory.stages, gate=gate, runner_fn=runner_fn)
+                        if screenshotted:
+                            elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                      detail={"screenshotted": screenshotted})
                 elog.emit("triage_batch", host=sub["host"], phase="triage",
                           parent=llm_call_id,
                           detail={"batch_hosts": batch_hosts, "model": actual_model,
