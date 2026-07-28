@@ -878,6 +878,19 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                             sd.add_surface(new_surface)
                             elog.emit("recon_dispatch", host=sub["host"], phase="triage",
                                       detail={"new_surface_count": len(new_surface)})
+                        from amaterasu.agent.recon_dispatch import dispatch_port_scan_stages
+                        new_ports = dispatch_port_scan_stages(
+                            theory.stages, gate=gate, runner_fn=runner_fn)
+                        if new_ports:
+                            existing_ports = {(p["host"], p["port"])
+                                              for p in sd.state.get("open_ports", [])}
+                            added = [p for p in new_ports
+                                    if (p["host"], p["port"]) not in existing_ports]
+                            if added:
+                                sd.state.setdefault("open_ports", []).extend(added)
+                                sd.save()
+                                elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                          detail={"new_open_ports": len(added)})
                 elog.emit("triage_batch", host=sub["host"], phase="triage",
                           parent=llm_call_id,
                           detail={"batch_hosts": batch_hosts, "model": actual_model,

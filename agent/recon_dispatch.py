@@ -14,6 +14,7 @@ from amaterasu.agent.targeturl import target_url
 
 HOST_ENUM_TOOLS = frozenset({"amass", "assetfinder", "findomain", "shuffledns", "dnsx"})
 CONTENT_DISCOVERY_TOOLS = frozenset({"waybackurls", "gobuster", "dirsearch"})
+PORT_SCAN_TOOLS = frozenset({"naabu"})
 
 
 def _dispatch_targets(pairs: list[tuple[dict, str]], *, runner_fn):
@@ -112,4 +113,40 @@ def dispatch_content_discovery_stages(stages: list[dict], *, gate, runner_fn) ->
                                 "case": "recon-endpoint", "source": "recon-dispatch"})
             except Exception:
                 continue
+    return out
+
+
+def dispatch_port_scan_stages(stages: list[dict], *, gate, runner_fn) -> list[dict]:
+    pairs: list[tuple[dict, str]] = []
+    for stage in stages or []:
+        tool = (stage or {}).get("tool")
+        if tool not in PORT_SCAN_TOOLS:
+            continue
+        target = stage.get("host")
+        if not target:
+            continue
+        h = target.strip().lower()
+        # Same fail-closed target gate every dispatch function in this module uses.
+        if not _valid_host(h) or not gate.allows("https://" + h):
+            continue
+        pairs.append((stage, h))   # naabu takes a bare host, not a URL
+
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for _pair, res in _dispatch_targets(pairs, runner_fn=runner_fn):
+        if res is None:
+            continue
+        stdout = getattr(res, "stdout", "") or ""
+        for line in stdout.splitlines():
+            line = line.strip()
+            if ":" not in line:
+                continue
+            host_part, _, port_part = line.rpartition(":")
+            if not host_part or not port_part.isdigit():
+                continue
+            key = (host_part, int(port_part))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"host": host_part, "port": int(port_part)})
     return out

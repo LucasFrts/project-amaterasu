@@ -1,6 +1,7 @@
 from amaterasu.agent.recon_dispatch import (
-    HOST_ENUM_TOOLS, CONTENT_DISCOVERY_TOOLS,
+    HOST_ENUM_TOOLS, CONTENT_DISCOVERY_TOOLS, PORT_SCAN_TOOLS,
     dispatch_host_enum_stages, dispatch_content_discovery_stages,
+    dispatch_port_scan_stages,
 )
 
 
@@ -291,3 +292,56 @@ def test_content_discovery_dispatch_one_stage_error_does_not_abort_others(monkey
     result = dispatch_content_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
     urls = {r["url"] for r in result}
     assert urls == {"https://b.example.com/ok"}
+
+
+def test_port_scan_tools_set_is_exactly_naabu():
+    assert PORT_SCAN_TOOLS == frozenset({"naabu"})
+
+
+def test_port_scan_dispatch_parses_host_port_lines():
+    stages = [{"tool": "naabu", "host": "a.example.com", "reason": "no WAF"}]
+
+    def runner_fn(tool, target):
+        assert target == "a.example.com"   # naabu takes a bare host, not a URL
+        return _Res("a.example.com:22\na.example.com:8080\n")
+
+    result = dispatch_port_scan_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert {"host": "a.example.com", "port": 22} in result
+    assert {"host": "a.example.com", "port": 8080} in result
+
+
+def test_port_scan_dispatch_ignores_malformed_lines():
+    stages = [{"tool": "naabu", "host": "a.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target):
+        return _Res("not-a-port-line\na.example.com:not-a-number\na.example.com:443\n")
+
+    result = dispatch_port_scan_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert result == [{"host": "a.example.com", "port": 443}]
+
+
+def test_port_scan_dispatch_never_calls_runner_on_out_of_scope_target():
+    stages = [{"tool": "naabu", "host": "evil.com", "reason": "r"}]
+    calls = []
+
+    def runner_fn(tool, target):
+        calls.append(target)
+        return _Res("evil.com:22\n")
+
+    class _DenyAll:
+        def allows(self, url):
+            return False
+
+    result = dispatch_port_scan_stages(stages, gate=_DenyAll(), runner_fn=runner_fn)
+    assert calls == []
+    assert result == []
+
+
+def test_port_scan_dispatch_dedupes_host_port_pairs():
+    stages = [{"tool": "naabu", "host": "a.example.com", "reason": "r1"}]
+
+    def runner_fn(tool, target):
+        return _Res("a.example.com:443\na.example.com:443\n")
+
+    result = dispatch_port_scan_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert result == [{"host": "a.example.com", "port": 443}]
