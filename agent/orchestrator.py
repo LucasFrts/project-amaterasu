@@ -1668,6 +1668,11 @@ def _build_parser() -> argparse.ArgumentParser:
                    default="chrome-cdp",
                    help="cloud browser provider (default chrome-cdp; cloud bypasses the "
                         "egress mesh, gated)")
+    p.add_argument("--recon-strategist", action="store_true",
+                   help="enable the recon-strategist reasoning pass during triage (off by "
+                        "default): a bounded MODEL_HEAVY call per host decides which "
+                        "recon-checklist stages (subdomain/port/content-discovery/param "
+                        "enum) to actually dispatch, grounded in the recon-playbook skill.")
     return p
 
 
@@ -1809,7 +1814,8 @@ def main(argv: list[str] | None = None) -> int:
                    seed_surface=crawl_seed, session=sess,
                    crawl_anon=bool(getattr(args, "crawl", False)) and not args.mock,
                    browser_driver=args.browser_driver,
-                   memory_writer=NullMemoryWriter() if args.mock else None)
+                   memory_writer=NullMemoryWriter() if args.mock else None,
+                   recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)))
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)
