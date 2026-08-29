@@ -1,6 +1,10 @@
 ---
 name: idor-replay
 description: Use when hunting an authenticated surface and you hold a concrete object-scoped request (a captured or observed XHR/fetch with a real object id in the path/params). Replay it as a second account or unauthenticated to test IDOR/BAC, or fire a race to test double-spend / limited-resource abuse. Requires >=1 saved AuthContext for the apex.
+capability_id: idor-replay
+doc_id: idor-replay
+category: web
+vuln_class: null
 ---
 
 # IDOR / BAC / race replay

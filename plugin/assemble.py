@@ -1,6 +1,7 @@
 """Assemble the Claude Code plugin layout from amaterasu's canonical assets."""
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -121,14 +122,28 @@ def assemble(root: Path, *, link: bool = True) -> dict:
     for name, desc, body in _COMMANDS:
         (cmds_dst / f"{name}.md").write_text(render_command(name, desc, body), encoding="utf-8")
 
-    return {"skills": n_skills, "agents": n_agents, "commands": len(_COMMANDS)}
+    # Claude Code's plugin loader discovers MCP servers from a `.mcp.json` at
+    # the plugin root — copy the canonical bundle there so the interactive
+    # plugin gets the same MCP hands (rag/memory/replay/arsenal/capabilities/
+    # burp/hackerone/chrome) the autonomous CLI already wires via
+    # --mcp-config. Previously never copied, so the interactive plugin had
+    # zero MCP servers regardless of amaterasu-mcp.json's content.
+    n_mcp_servers = 0
+    mcp_src = root / "agent" / "mcp" / "amaterasu-mcp.json"
+    if mcp_src.exists():
+        shutil.copy(mcp_src, root / ".mcp.json")
+        n_mcp_servers = len(json.loads(mcp_src.read_text())["mcpServers"])
+
+    return {"skills": n_skills, "agents": n_agents, "commands": len(_COMMANDS),
+            "mcp_servers": n_mcp_servers}
 
 
 def main() -> None:
     # repo root (the amaterasu/ package dir): plugin/assemble.py -> plugin -> amaterasu
     counts = assemble(Path(__file__).resolve().parent.parent)
     print(f"Assembled plugin: {counts['skills']} skills, {counts['agents']} agents, "
-          f"{counts['commands']} commands -> amaterasu/{{skills,agents,commands}}/")
+          f"{counts['commands']} commands, {counts['mcp_servers']} MCP servers -> "
+          f"amaterasu/{{skills,agents,commands,.mcp.json}}")
 
 
 if __name__ == "__main__":

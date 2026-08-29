@@ -17,6 +17,10 @@ def _fake_root(tmp_path):
     (tmp_path / "agent" / "roles").mkdir(parents=True)
     (tmp_path / "agent" / "roles" / "hunt.md").write_text(
         "---\nname: amaterasu-hunt\n---\nhunt", encoding="utf-8")
+    (tmp_path / "agent" / "mcp").mkdir(parents=True)
+    (tmp_path / "agent" / "mcp" / "amaterasu-mcp.json").write_text(
+        '{"mcpServers": {"rag": {"command": "python3", "args": ["-m", "x"]}}}',
+        encoding="utf-8")
     return tmp_path
 
 
@@ -39,3 +43,27 @@ def test_assemble_is_idempotent(tmp_path):
     counts = assemble(root, link=False)   # second run must not error or duplicate
     assert counts["skills"] == 1
     assert len(list((root / "skills").iterdir())) == 1
+
+
+def test_assemble_writes_root_level_mcp_json(tmp_path):
+    # Claude Code's plugin loader discovers MCP servers from a .mcp.json at the
+    # plugin root — assemble() must copy the canonical bundle there so the
+    # interactive plugin gets the same MCP hands the autonomous CLI already
+    # wires via --mcp-config (bug: previously never copied, so the interactive
+    # plugin had zero MCP servers regardless of amaterasu-mcp.json's content).
+    import json
+    root = _fake_root(tmp_path)
+    counts = assemble(root, link=False)
+    assert counts["mcp_servers"] == 1
+    dst = root / ".mcp.json"
+    assert dst.exists()
+    assert json.loads(dst.read_text()) == json.loads(
+        (root / "agent" / "mcp" / "amaterasu-mcp.json").read_text())
+
+
+def test_assemble_mcp_json_idempotent(tmp_path):
+    root = _fake_root(tmp_path)
+    assemble(root, link=False)
+    counts = assemble(root, link=False)
+    assert counts["mcp_servers"] == 1
+    assert (root / ".mcp.json").exists()
