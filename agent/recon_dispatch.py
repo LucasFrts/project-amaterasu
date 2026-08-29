@@ -299,6 +299,19 @@ def status_buckets(screenshots: list[dict]) -> dict[str, list[dict]]:
     return buckets
 
 
+def visual_signal_summary(screenshots: list[dict], host: str) -> str:
+    """One-line-per-record summary of a host's gowitness captures, for the
+    triage prompt (status_buckets() is for programmatic grouping; this is
+    for the LLM to read). No captures for the host -> ""."""
+    hits = [s for s in (screenshots or []) if s.get("host") == host]
+    if not hits:
+        return ""
+    return "\n".join(
+        f"- status {s.get('status_code', 0)}, title \"{s.get('title', '')}\", "
+        f"tech: {', '.join(s.get('tech') or []) or 'n/a'}"
+        for s in hits)
+
+
 def dispatch_dork_stages(apex_host: str, *, gate, runner_fn) -> list[dict]:
     """Run google-dork once for the apex, scope-filter and wrap results into
     the exact surface-entry shape dispatch_content_discovery_stages already

@@ -108,6 +108,17 @@ Non-web ports (admin panels, dev databases, forgotten internal services) are
 recon-by-domain's blind spot — this is the only checklist step that looks
 past 80/443.
 
+Once naabu has open ports, get service/version detail on exactly those
+ports (never a blind full-range sweep — noisy, ToS-risky):
+
+```bash
+nmap -Pn -n -sV -T4 -p PORT1,PORT2,... TARGET
+```
+
+Non-HTTP service versions (databases, admin services) feed the CVE
+matcher directly — this is often how a forgotten internal service's known
+CVE gets found instead of missed.
+
 ### Content Discovery (beyond JS mining)
 
 When the crawl (JS mining above) surfaces little, brute-force what a crawler
@@ -121,6 +132,21 @@ waybackurls TARGET
 gobuster dir -u https://TARGET -w common-wordlist.txt -q
 dirsearch -u https://TARGET -e php,html,js,json,bak,zip -q
 ```
+
+### Screenshot Triage
+
+Once a batch of hosts is live, capture a structured visual snapshot of
+each — cheaper than opening every host by hand, and status/title/tech
+data from the same pass tells triage which hosts are actually worth
+attention before any manual look:
+
+```bash
+gowitness scan single --url TARGET --write-jsonl OUTPUT.jsonl
+```
+
+A host bucketed 5xx/403 across a whole subdomain sweep is a strong WAF/
+dev-environment signal; a clean 2xx sweep with distinct titles means real,
+differentiated app surface worth triaging host-by-host.
 
 ### Parameter Mapping
 
@@ -152,6 +178,19 @@ nuclei -l alive.txt -severity medium,high,critical -silent
 Treat a nuclei hit as a starting signal, not a finding — confirm
 exploitability manually before reporting; templates false-positive on
 version strings alone.
+
+### Google Dorking (once per program, not per host)
+
+Publicly indexed content a live crawl never touches — exposed backups,
+admin panels, leaked docs:
+
+```bash
+google-dork APEX_DOMAIN
+```
+
+Run this once against the apex early in recon, not per-subdomain — it's
+budget-capped (Custom Search free tier) and scoped by `site:APEX_DOMAIN`
+in every query, so results are in-scope by construction.
 
 ---
 

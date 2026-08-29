@@ -38,7 +38,8 @@ def _render_recall_hits(recall_hits: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def recon_strategist_body(host: str, digest: str, recall_hits: list[dict]) -> str:
+def recon_strategist_body(host: str, digest: str, recall_hits: list[dict],
+                          policy_denials: list[str] | None = None) -> str:
     return (
         f"You are deciding recon depth for host {host}.\n"
         "You NEVER send traffic yourself — you only name which recon-checklist "
@@ -48,6 +49,8 @@ def recon_strategist_body(host: str, digest: str, recall_hits: list[dict]) -> st
         f"WHAT MEMORY RECALLS (a stage that already ran with no new surface on a "
         f"prior run of this same target is a dead end, not worth repeating):\n"
         f"{_render_recall_hits(recall_hits)}\n\n"
+        f"POLICY-DENIED (never suggest these — this program's ROE forbids "
+        f"them): {', '.join(policy_denials) if policy_denials else '(none)'}\n\n"
         "Ground your choice in the recon-playbook skill's checklist sections. "
         "Return a single ```json``` object with this shape:\n"
         '{"stages": [{"tool": str, "host": str, "reason": str}]}\n'
@@ -75,7 +78,8 @@ class ReconStrategist:
         self._recall = recall_fn or (lambda *a, **kw: [])
         self._thinking = thinking
 
-    def suggest(self, host, sd_state, *, trigger, lead_key, recall_hits=None):
+    def suggest(self, host, sd_state, *, trigger, lead_key, recall_hits=None,
+                policy_denials: list[str] | None = None):
         try:
             digest = state_digest(sd_state)
             state_hash = hashlib.sha256(digest.encode("utf-8")).hexdigest()
@@ -85,7 +89,8 @@ class ReconStrategist:
             hits = recall_hits if recall_hits is not None else self._recall(
                 f"{host} recon stages dead ends")
             res = self._run_agent(
-                "recon_strategist", recon_strategist_body(host, digest, hits),
+                "recon_strategist",
+                recon_strategist_body(host, digest, hits, policy_denials),
                 self.in_scope, provider=self.provider, model=self.model,
                 thinking=self._thinking, tools_on=False)
             theory = ReconTheory.from_reply(
