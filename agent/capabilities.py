@@ -65,3 +65,61 @@ def _load_pipeline_capability() -> list[Capability]:
         description="Run the full amaterasu hunt pipeline (recon through "
                     "report) unchanged, via the existing orchestrator CLI.",
         required_args=["target", "in_scope"])]
+
+
+def list_capabilities(*, kind: str | None = None,
+                      vuln_class: str | None = None) -> list[Capability]:
+    all_caps = (_load_arsenal_capabilities() + _load_skill_capabilities()
+               + _load_persona_capabilities() + _load_pipeline_capability())
+    if kind is not None:
+        all_caps = [c for c in all_caps if c.kind == kind]
+    if vuln_class is not None:
+        all_caps = [c for c in all_caps if c.vuln_class == vuln_class]
+    return all_caps
+
+
+def _scope_file(in_scope: list[str]):
+    import tempfile
+    f = tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False)
+    f.write("\n".join(in_scope) + "\n")
+    f.close()
+    return f.name
+
+
+def invoke_capability(cap_id: str, *, target: str, in_scope: list[str],
+                      args: dict | None = None, provider=None) -> dict:
+    args = args or {}
+    caps = {c.id: c for c in list_capabilities()}
+    if cap_id not in caps:
+        raise ValueError(f"unknown capability {cap_id!r}")
+    cap = caps[cap_id]
+
+    if cap.kind == "arsenal_tool":
+        from amaterasu.arsenal.runner import run_tool
+        res = run_tool(cap_id, target, scope_file=_scope_file(in_scope),
+                       confirm=bool(args.get("confirm", False)))
+        return {"ok": res.ok, "output": res.output}
+
+    if cap.kind == "skill":
+        from amaterasu.agent.personas import load_skill
+        return {"content": load_skill(cap_id)}
+
+    if cap.kind == "persona":
+        from amaterasu.agent.dispatch import run_agent
+        res = run_agent(cap_id, args.get("body", f"Hunt {target}."), in_scope,
+                        provider=provider)
+        return res
+
+    if cap.kind == "pipeline":
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        scope_dir = tempfile.mkdtemp()
+        (Path(scope_dir) / "program.txt").write_text("\n".join(in_scope) + "\n")
+        cmd = ["python3", "-m", "amaterasu.agent.orchestrator", target,
+              "--scope", scope_dir]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        return {"returncode": proc.returncode, "stdout": proc.stdout,
+                "stderr": proc.stderr}
+
+    raise ValueError(f"unhandled capability kind {cap.kind!r}")  # pragma: no cover

@@ -65,3 +65,68 @@ def test_load_pipeline_capability_is_a_single_full_hunt_entry():
     assert caps[0].id == "full_hunt"
     assert caps[0].kind == "pipeline"
     assert caps[0].required_args == ["target", "in_scope"]
+
+
+def test_list_capabilities_concatenates_all_four_kinds():
+    from amaterasu.agent.capabilities import list_capabilities
+    kinds = {c.kind for c in list_capabilities()}
+    assert kinds == {"arsenal_tool", "skill", "persona", "pipeline"}
+
+
+def test_list_capabilities_filters_by_kind():
+    from amaterasu.agent.capabilities import list_capabilities
+    only_skills = list_capabilities(kind="skill")
+    assert only_skills and all(c.kind == "skill" for c in only_skills)
+
+
+def test_invoke_capability_unknown_id_raises():
+    from amaterasu.agent.capabilities import invoke_capability
+    import pytest
+    with pytest.raises(ValueError):
+        invoke_capability("not-a-real-capability", target="x", in_scope=["*.x.com"])
+
+
+def test_invoke_capability_requires_in_scope_keyword():
+    from amaterasu.agent.capabilities import invoke_capability
+    import pytest
+    with pytest.raises(TypeError):
+        invoke_capability("httpx", target="x")   # in_scope omitted
+
+
+def test_invoke_capability_arsenal_tool_routes_through_run_tool(monkeypatch, tmp_path):
+    calls = []
+    def fake_run_tool(tool_name, target, extra_args=(), scope_file=None, confirm=False, **kw):
+        calls.append((tool_name, target, scope_file))
+        class _Res:
+            ok, output = True, "fake output"
+        return _Res()
+    monkeypatch.setattr("amaterasu.arsenal.runner.run_tool", fake_run_tool)
+    from amaterasu.agent.capabilities import invoke_capability
+    result = invoke_capability("httpx", target="api.t.com", in_scope=["*.t.com"])
+    assert calls[0][0] == "httpx"
+    assert calls[0][1] == "api.t.com"
+    # scope_file must be a real path invoke_capability wrote in_scope into
+    from pathlib import Path
+    written = Path(calls[0][2]).read_text()
+    assert "*.t.com" in written
+
+
+def test_invoke_capability_skill_returns_content_no_target_call(monkeypatch):
+    from amaterasu.agent.capabilities import invoke_capability
+    result = invoke_capability("account-takeover", target="unused",
+                               in_scope=["*.t.com"])
+    assert "ATO" in result["content"] or "account takeover" in result["content"].lower()
+
+
+def test_invoke_capability_persona_routes_through_run_agent(monkeypatch):
+    calls = []
+    def fake_run_agent(role, body, in_scope, *, provider, **kw):
+        calls.append((role, in_scope, provider))
+        return {"raw": "fake hunt result"}
+    monkeypatch.setattr("amaterasu.agent.dispatch.run_agent", fake_run_agent)
+    from amaterasu.agent.capabilities import invoke_capability
+    result = invoke_capability("hunt", target="api.t.com", in_scope=["*.t.com"],
+                               provider="fake-provider-sentinel")
+    assert calls[0][0] == "hunt"
+    assert calls[0][1] == ["*.t.com"]
+    assert calls[0][2] == "fake-provider-sentinel"
