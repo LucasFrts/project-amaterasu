@@ -374,14 +374,21 @@ def test_screenshot_dispatch_never_calls_runner_on_out_of_scope_target(tmp_path)
 def test_screenshot_dispatch_one_stage_error_does_not_abort_others(tmp_path):
     stages = [{"tool": "gowitness", "host": "a.example.com", "reason": "r1"},
               {"tool": "gowitness", "host": "b.example.com", "reason": "r2"}]
+    calls = []
 
     def runner_fn(tool, target, extra_args=()):
+        calls.append(target)
         if "a.example.com" in target:
             raise RuntimeError("tool crashed")
         return _Res("")
 
     result = dispatch_screenshot_stages(
         stages, apex_dir=tmp_path, gate=_AllowAll(), runner_fn=runner_fn)
+    # Proves the loop actually continued to host b after a's runner_fn
+    # raised -- not just that the final result happens to be empty (b's
+    # fake runner_fn writes no jsonl file, so its absence in `result` alone
+    # can't distinguish "attempted but no file" from "never attempted").
+    assert any("b.example.com" in c for c in calls)
     assert result == []   # a's runner raises (skipped); b's runner writes no jsonl file either
 
 
