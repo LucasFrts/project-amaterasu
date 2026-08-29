@@ -29,3 +29,20 @@ def _load_arsenal_capabilities() -> list[Capability]:
             vuln_class=None, description=tool.get("when_to_use", ""),
             required_args=required))
     return caps
+
+
+def _load_skill_capabilities() -> list[Capability]:
+    from pathlib import Path
+    from amaterasu.rag.ingest import parse_md
+    from amaterasu.agent.config import SKILLS_DIR
+    caps = []
+    for skill_dir in sorted(SKILLS_DIR.iterdir()):
+        md = skill_dir / "SKILL.md"
+        if not md.exists():
+            continue
+        fm, _body = parse_md(md.read_text(encoding="utf-8"))
+        caps.append(Capability(
+            id=fm.get("capability_id", skill_dir.name), kind="skill",
+            category=fm.get("category", ""), vuln_class=fm.get("vuln_class"),
+            description=fm.get("description", ""), required_args=[]))
+    return caps

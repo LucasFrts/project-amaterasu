@@ -1,4 +1,4 @@
-from amaterasu.agent.capabilities import Capability, _load_arsenal_capabilities
+from amaterasu.agent.capabilities import Capability, _load_arsenal_capabilities, _load_skill_capabilities
 
 
 def test_load_arsenal_capabilities_matches_tools_yaml_count():
@@ -22,3 +22,21 @@ def test_load_arsenal_capabilities_exploit_tool_requires_confirm_arg():
     caps = {c.id: c for c in _load_arsenal_capabilities()}
     sqlmap = caps["sqlmap"]
     assert "confirm" in sqlmap.required_args
+
+
+def test_load_skill_capabilities_finds_account_takeover():
+    caps = {c.id: c for c in _load_skill_capabilities()}
+    ato = caps["account-takeover"]
+    assert ato.kind == "skill"
+    assert ato.category == "auth"
+    assert ato.vuln_class == "account-takeover"
+    assert "9 distinct paths to ATO" in ato.description
+
+
+def test_load_skill_capabilities_covers_every_skill_dir():
+    from pathlib import Path
+    from amaterasu.agent.config import SKILLS_DIR
+    skill_dirs = [p for p in SKILLS_DIR.iterdir()
+                 if p.is_dir() and (p / "SKILL.md").exists()]
+    caps = _load_skill_capabilities()
+    assert len(caps) == len(skill_dirs)
