@@ -97,22 +97,35 @@ def invoke_capability(cap_id: str, *, target: str, in_scope: list[str],
 Four loaders build the registry, each reading an existing source
 unchanged:
 
-- **`_load_arsenal_capabilities()`** — parses `arsenal/manifest.yaml`'s 61
-  capability clusters (`id, vuln_class, category, impact_tier` already
-  present in each entry). `invoke` routes to `arsenal.runner.run_tool(...)`
-  — `target`/`in_scope` map to `run_tool`'s existing `target`/`scope_file`
-  params, so the fail-closed scope check in `run_tool` is unchanged and
-  un-bypassable.
-- **`_load_skill_capabilities()`** — parses `skills/*/SKILL.md` frontmatter.
-  This is nearly free: skills already carry `capability_id`, `category`,
+- **`_load_arsenal_capabilities()`** — **correction made 2026-08-29, before
+  planning:** the initial draft of this spec assumed `arsenal/manifest.yaml`
+  was the tool registry; reading the actual files during this session showed
+  it is not. `arsenal/manifest.yaml` is a curation *audit trail* (61 asset
+  clusters → `adopt`/`merge`/`drop` decisions, each `target:` pointing at a
+  `skills/` directory) — it already materialized into `skills/`, which
+  `_load_skill_capabilities()` below covers. The real *runnable*-tool
+  registry is `arsenal/tools.yaml` (42 entries today: `subfinder`, `httpx`,
+  `sqlmap`, `nuclei`, etc.), loaded via `arsenal.registry.load_registry()`.
+  Each entry has `name, category, safety (passive|active|exploit),
+  requires_confirmation, when_to_use, what_for, avoid_when` — this loader
+  reads that file. `invoke` routes to `arsenal.runner.run_tool(tool_name=...,
+  target=..., scope_file=..., confirm=...)` — the existing signature,
+  unchanged; an `exploit`-safety tool with `requires_confirmation: true`
+  still requires the caller to pass `confirm=True` explicitly, exactly as
+  `run_tool` already enforces — the registry adds no new confirm bypass.
+- **`_load_skill_capabilities()`** — parses `skills/*/SKILL.md` frontmatter
+  (66+ skills, the materialized output of the manifest's curation). This is
+  nearly free: skills already carry `capability_id`, `category`,
   `vuln_class`, and `description` fields in their frontmatter (verified
   against `skills/account-takeover/SKILL.md`, `skills/ai-llm-hunting/SKILL.md`
   — the field names already match this registry's shape almost exactly).
   `invoke` on a skill capability returns the skill body text — no side
   effects, no scope check needed (reading a skill touches no target).
-- **`_load_persona_capabilities()`** — reads `agent/roles/*.md` (11 personas:
-  `auth_hunt, cve-analyst, explore, hunt, recon, recon_strategist, report,
-  senior, strategist, triage, triage_batch, validate`). `invoke` routes to
+- **`_load_persona_capabilities()`** — reads `agent/roles/*.md` (12 files on
+  disk today: `auth_hunt, cve-analyst, explore, hunt, recon,
+  recon_strategist, report, senior, strategist, triage, triage_batch,
+  validate`; CLAUDE.md's Layout Notes says "11 roles" — a pre-existing
+  one-off drift in the docs, not something this spec fixes). `invoke` routes to
   `dispatch.run_agent(role=..., body=..., in_scope=..., provider=...)` — the
   existing signature, unchanged; `in_scope` flows straight through.
   **Note:** `agent/roles/*.md` frontmatter is inconsistent today (some have
@@ -149,14 +162,15 @@ the existing `rag`, `hackerone`, `burp`, `arsenal`, `replay`, `memory`,
 Caller (interactive Claude Code session today; an autonomous
         agent loop, once Part B exists)
   │
-  ├─ list_capabilities(kind="arsenal_tool", vuln_class="ssrf")
-  │     → agent/capabilities.py → arsenal/manifest.yaml (read-only)
-  │     → [{"id": "ssrf-hunting", "kind": "arsenal_tool", ...}, ...]
+  ├─ list_capabilities(kind="arsenal_tool", category="fuzz")
+  │     → agent/capabilities.py → arsenal/tools.yaml (read-only, via
+  │       arsenal.registry.load_registry())
+  │     → [{"id": "ffuf", "kind": "arsenal_tool", ...}, ...]
   │
-  └─ invoke_capability("ssrf-hunting", target="api.example.com",
+  └─ invoke_capability("ffuf", target="api.example.com",
                        in_scope=["*.example.com"], args={...})
         → agent/capabilities.py routes by kind
-        → arsenal.runner.run_tool("ssrf-hunting", "api.example.com",
+        → arsenal.runner.run_tool("ffuf", "api.example.com",
                                   scope_file=..., ...)
         → same fail-closed scope check run_tool already has
         → ToolResult back to caller, unchanged shape
@@ -177,10 +191,10 @@ widened/narrowed/defaulted by the registry.
 ## Testing
 
 - **Loader tests** (`agent/tests/test_capabilities.py`, new): given a real
-  (or fixture) `arsenal/manifest.yaml`, `skills/` dir, and `agent/roles/`
-  dir, `list_capabilities()` returns the expected count/shape per kind —
-  e.g. exactly 61 `arsenal_tool` entries matching the manifest's cluster
-  count, exactly one `pipeline` entry.
+  (or fixture) `arsenal/tools.yaml`, `skills/` dir, and `agent/roles/` dir,
+  `list_capabilities()` returns the expected count/shape per kind — e.g.
+  exactly as many `arsenal_tool` entries as `arsenal/tools.yaml` has `tools`
+  rows (42 today), exactly one `pipeline` entry.
 - **Routing tests**: `invoke_capability` with a fake/injected backend
   (mirroring the existing `FakeProvider`/injected-`runner_fn` pattern used
   throughout `agent/tests/`) confirms the right backend function is called
