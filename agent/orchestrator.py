@@ -1584,15 +1584,22 @@ def _make_provider(name: str, *, in_scope, mcp_config, allowed_tools):
 
 def _build_runner_fn(run_tool_fn, *, scope_check, exec_fn, egress: str,
                      allow_bare: bool = False, auth: dict | None = None):
-    """The `(tool, target) -> ToolResult` callable the deterministic phases
-    (recon/fingerprint) use. Threads the operator-chosen egress tier into every
-    tool call — without it run_tool defaults to --egress off and refuses every
-    in-scope target (bare-IP guard), so no external tool ever fires. Also
-    threads the (optional) authenticated session into every tool call so
-    deterministic phases can hunt as a logged-in user."""
-    return lambda tool, target: run_tool_fn(
-        tool, target, scope_check=scope_check, exec_fn=exec_fn,
-        egress=egress, allow_bare=allow_bare, auth=auth)
+    """The `(tool, target, extra_args=()) -> ToolResult` callable the
+    deterministic phases (recon/fingerprint) use. Threads the operator-chosen
+    egress tier into every tool call — without it run_tool defaults to
+    --egress off and refuses every in-scope target (bare-IP guard), so no
+    external tool ever fires. Also threads the (optional) authenticated
+    session into every tool call so deterministic phases can hunt as a
+    logged-in user. extra_args is optional and backward compatible — every
+    existing 2-arg call site (runner_fn(tool, target)) is unaffected; new
+    dispatchers (nmap service-scan, gowitness jsonl/xml output paths,
+    google-dork) pass it explicitly."""
+    def runner_fn(tool, target, extra_args=()):
+        return run_tool_fn(
+            tool, target, scope_check=scope_check, exec_fn=exec_fn,
+            egress=egress, allow_bare=allow_bare, auth=auth,
+            extra_args=extra_args)
+    return runner_fn
 
 
 def _build_parser() -> argparse.ArgumentParser:
