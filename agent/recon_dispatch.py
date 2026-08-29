@@ -6,10 +6,13 @@ never slip through here either."""
 from __future__ import annotations
 
 import json
+import xml.etree.ElementTree as ET
+from pathlib import Path
 
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.config import RECON_DISPATCH_WAVE_WALL_S, RECON_DISPATCH_WAVE_WIDTH
 from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, url_to_endpoint
+from amaterasu.agent.evidence_paths import container_path, evidence_dir
 from amaterasu.agent.fingerprint import _ffuf_urls, _scope_lines
 from amaterasu.agent.recon import _valid_host
 from amaterasu.agent.targeturl import target_url
@@ -153,6 +156,71 @@ def dispatch_port_scan_stages(stages: list[dict], *, gate, runner_fn) -> list[di
                 continue
             seen.add(key)
             out.append({"host": host_part, "port": int(port_part)})
+    return out
+
+
+def dispatch_service_scan_stages(open_ports: list[dict], *, apex_dir: Path,
+                                 gate, runner_fn) -> list[dict]:
+    """Run nmap -sV once per host, scoped to exactly the ports naabu already
+    found for that host (never a blind sweep) -oX'd to a shared evidence
+    file, parsed into {host, port, service, product, version} entries.
+    Fail-soft throughout: an out-of-scope host, a runner exception, or
+    unparseable XML yields nothing for that host, never raises."""
+    by_host: dict[str, list[int]] = {}
+    for p in open_ports or []:
+        h = str(p.get("host", "")).strip().lower()
+        port = p.get("port")
+        if not h or not isinstance(port, int) or not _valid_host(h) or \
+                not gate.allows("https://" + h):
+            continue
+        by_host.setdefault(h, []).append(port)
+
+    ev_dir = evidence_dir(apex_dir)
+    out: list[dict] = []
+    for host, ports in by_host.items():
+        xml_path = ev_dir / f"{host}-nmap.xml"
+        # Insertion-order dedup (not sorted) -- preserves the order naabu's
+        # results (and callers' open_ports) surfaced the ports in.
+        ports_csv = ",".join(str(p) for p in dict.fromkeys(ports))
+        # container_path() only resolves paths under the amaterasu checkout's
+        # parent (real apex_dir values, e.g. targets/<apex>/..., always are).
+        # A test-only apex_dir elsewhere (pytest tmp_path) can't be mapped
+        # into the container -- fall back to the host path as the -oX arg so
+        # that failure alone never suppresses the (fail-soft) nmap dispatch.
+        try:
+            oxml = container_path(xml_path)
+        except ValueError:
+            oxml = str(xml_path)
+        try:
+            res = runner_fn("nmap", host,
+                            extra_args=["-p", ports_csv, "-oX", oxml])
+        except Exception:
+            continue
+        # The fake runner in tests writes XML straight to stdout; the real
+        # arsenal runner writes the file inside the container (visible here
+        # via the same mount, see evidence_paths.py) and returns no stdout --
+        # prefer the file if it exists, else fall back to stdout so unit
+        # tests don't need a real container.
+        xml_text = xml_path.read_text(encoding="utf-8") if xml_path.exists() \
+            else getattr(res, "stdout", "") or ""
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            continue
+        for port_el in root.findall(".//port"):
+            state = port_el.find("state")
+            if state is None or state.get("state") != "open":
+                continue
+            portid = port_el.get("portid")
+            svc = port_el.find("service")
+            if not portid or svc is None:
+                continue
+            out.append({
+                "host": host, "port": int(portid),
+                "service": svc.get("name", ""),
+                "product": svc.get("product", "").lower(),
+                "version": svc.get("version", ""),
+            })
     return out
 
 

@@ -469,3 +469,64 @@ def test_param_discovery_dispatch_keeps_same_param_name_across_different_hosts()
     urls = {r["url"] for r in result}
     assert urls == {"https://a.example.com", "https://b.example.com"}
     assert len(result) == 2
+
+
+def test_dispatch_service_scan_runs_nmap_scoped_to_open_ports(tmp_path):
+    from amaterasu.agent.recon_dispatch import dispatch_service_scan_stages
+
+    open_ports = [{"host": "a.example.com", "port": 8080},
+                  {"host": "a.example.com", "port": 22}]
+    calls = []
+    nmap_xml = (
+        '<?xml version="1.0"?><nmaprun>'
+        '<host><address addr="1.2.3.4"/>'
+        '<ports><port portid="8080"><state state="open"/>'
+        '<service name="http" product="Jetty" version="9.4.31"/></port>'
+        '<port portid="22"><state state="open"/>'
+        '<service name="ssh" product="OpenSSH" version="8.2"/></port>'
+        '</ports></host></nmaprun>')
+
+    def runner_fn(tool, target, extra_args=()):
+        calls.append((tool, target, tuple(extra_args)))
+        return _Res(stdout=nmap_xml)
+
+    result = dispatch_service_scan_stages(
+        open_ports, apex_dir=tmp_path, gate=_AllowAll(), runner_fn=runner_fn)
+
+    assert calls[0][0] == "nmap"
+    assert "-p" in calls[0][2] and "8080,22" in calls[0][2]
+    by_port = {r["port"]: r for r in result}
+    assert by_port[8080] == {"host": "a.example.com", "port": 8080,
+                             "service": "http", "product": "jetty",
+                             "version": "9.4.31"}
+    assert by_port[22]["product"] == "openssh"
+
+
+def test_dispatch_service_scan_ignores_out_of_scope_host(tmp_path):
+    from amaterasu.agent.recon_dispatch import dispatch_service_scan_stages
+
+    class _DenyAll:
+        def allows(self, url):
+            return False
+
+    open_ports = [{"host": "evil.example.com", "port": 80}]
+
+    def runner_fn(tool, target, extra_args=()):
+        raise AssertionError("must never be called for an out-of-scope host")
+
+    result = dispatch_service_scan_stages(
+        open_ports, apex_dir=tmp_path, gate=_DenyAll(), runner_fn=runner_fn)
+    assert result == []
+
+
+def test_dispatch_service_scan_handles_malformed_xml(tmp_path):
+    from amaterasu.agent.recon_dispatch import dispatch_service_scan_stages
+
+    open_ports = [{"host": "a.example.com", "port": 80}]
+
+    def runner_fn(tool, target, extra_args=()):
+        return _Res(stdout="not xml at all")
+
+    result = dispatch_service_scan_stages(
+        open_ports, apex_dir=tmp_path, gate=_AllowAll(), runner_fn=runner_fn)
+    assert result == []   # never raises
