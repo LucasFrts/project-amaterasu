@@ -625,14 +625,14 @@ tools:
   - name: gowitness
     category: recon
     engine: kali
-    invoke: "gowitness scan single --url {target} --screenshot-path /workspace/evidence"
+    invoke: "gowitness scan single --url {target}"
     target_arg: target
     scope_required: true
     safety: passive
     output: file
     requires_confirmation: false
-    when_to_use: "On a validated live host to capture a visual snapshot — fast triage of what an app actually looks like across dozens of hosts without opening each one."
-    what_for: "A screenshot evidencing the app's state at recon time (login pages, error pages, admin panels, default installs) — cheap visual triage and later PoC evidence."
+    when_to_use: "On a validated live host to capture a visual snapshot AND structured status/title/tech data — fast triage of what an app actually looks like across dozens of hosts without opening each one."
+    what_for: "A JSON-lines record (response_code, title, screenshot path, technologies) per host, bucketed by status class for triage, plus the screenshot file itself as report evidence."
     avoid_when: "Headless browser navigation still resolves DNS/sends a real request to the target — respect the same scope/egress rules as any other live probe."
 
   # ── OSINT / dorking ─────────────────────────────────────────────────────────

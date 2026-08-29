@@ -224,12 +224,17 @@ def dispatch_service_scan_stages(open_ports: list[dict], *, apex_dir: Path,
     return out
 
 
-def dispatch_screenshot_stages(stages: list[dict], *, gate, runner_fn) -> list[str]:
-    pairs: list[tuple[dict, str]] = []
-    hosts: list[str] = []
+def dispatch_screenshot_stages(stages: list[dict], *, apex_dir: Path, gate,
+                               runner_fn) -> list[dict]:
+    """Run gowitness per host, --write-jsonl'd to a shared evidence file
+    (evidence_paths.py) so the structured record (status/title/screenshot
+    path/tech) survives instead of being discarded — the file gowitness's
+    own JsonWriter produces (response_code/title/screenshot/technologies,
+    upstream pkg/models/models.go), not stdout."""
+    ev_dir = evidence_dir(apex_dir)
+    out: list[dict] = []
     for stage in stages or []:
-        tool = (stage or {}).get("tool")
-        if tool not in SCREENSHOT_TOOLS:
+        if (stage or {}).get("tool") not in SCREENSHOT_TOOLS:
             continue
         target = stage.get("host")
         if not target:
@@ -237,15 +242,61 @@ def dispatch_screenshot_stages(stages: list[dict], *, gate, runner_fn) -> list[s
         h = target.strip().lower()
         if not _valid_host(h) or not gate.allows("https://" + h):
             continue
-        pairs.append((stage, target_url(h)))   # gowitness needs a full target URL
-        hosts.append(h)
-
-    out: list[str] = []
-    for i, (_pair, res) in enumerate(_dispatch_targets(pairs, runner_fn=runner_fn)):
-        if res is None:
+        jsonl_path = ev_dir / f"{h}.jsonl"
+        # container_path() only resolves paths under the amaterasu checkout's
+        # parent (real apex_dir values, e.g. targets/<apex>/..., always are).
+        # A test-only apex_dir elsewhere (pytest tmp_path) can't be mapped
+        # into the container -- fall back to the host path as the arg so
+        # that failure alone never suppresses the (fail-soft) gowitness
+        # dispatch (mirrors dispatch_service_scan_stages's oxml fallback).
+        try:
+            jsonl_arg = container_path(jsonl_path)
+        except ValueError:
+            jsonl_arg = str(jsonl_path)
+        try:
+            runner_fn("gowitness", target_url(h),
+                      extra_args=["--write-jsonl", jsonl_arg])
+        except Exception:
             continue
-        out.append(hosts[i])
+        if not jsonl_path.exists():
+            continue
+        for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            screenshot_name = rec.get("screenshot") or ""
+            out.append({
+                "host": h,
+                "status_code": rec.get("response_code", 0) or 0,
+                "title": rec.get("title", "") or "",
+                "screenshot_path": str(ev_dir / screenshot_name) if screenshot_name else "",
+                "tech": [t.get("value", "") for t in (rec.get("technologies") or [])
+                        if isinstance(t, dict) and t.get("value")],
+            })
     return out
+
+
+def status_buckets(screenshots: list[dict]) -> dict[str, list[dict]]:
+    """Group screenshot records by HTTP status class — the "categorized
+    picture" downstream triage reads instead of re-deriving per host."""
+    buckets: dict[str, list[dict]] = {"2xx": [], "3xx": [], "4xx": [], "5xx": [], "failed": []}
+    for rec in screenshots or []:
+        code = rec.get("status_code", 0) or 0
+        if 200 <= code < 300:
+            buckets["2xx"].append(rec)
+        elif 300 <= code < 400:
+            buckets["3xx"].append(rec)
+        elif 400 <= code < 500:
+            buckets["4xx"].append(rec)
+        elif 500 <= code < 600:
+            buckets["5xx"].append(rec)
+        else:
+            buckets["failed"].append(rec)
+    return buckets
 
 
 def dispatch_param_discovery_stages(stages: list[dict], *, gate, runner_fn) -> list[dict]:
