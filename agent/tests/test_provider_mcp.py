@@ -58,4 +58,4 @@ def test_bundle_json_declares_servers():
     data = json.loads(bundle.read_text())
     # caido removed: dead npm pkg (@caido/mcp-server 404), redundant with burp,
     # and never in DEFAULT_ALLOWED. See agent/AGENT.md.
-    assert set(data["mcpServers"]) == {"rag", "hackerone", "burp", "arsenal", "chrome", "replay", "memory"}
+    assert set(data["mcpServers"]) == {"rag", "hackerone", "burp", "arsenal", "chrome", "replay", "memory", "capabilities"}
