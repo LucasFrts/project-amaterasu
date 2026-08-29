@@ -46,3 +46,14 @@ def _load_skill_capabilities() -> list[Capability]:
             category=fm.get("category", ""), vuln_class=fm.get("vuln_class"),
             description=fm.get("description", ""), required_args=[]))
     return caps
+
+
+def _load_persona_capabilities() -> list[Capability]:
+    from pathlib import Path
+    caps = []
+    for role_file in sorted(Path("agent/roles").glob("*.md")):
+        caps.append(Capability(
+            id=role_file.stem, kind="persona", category="hunt",
+            vuln_class=None, description=f"amaterasu hunt persona: {role_file.stem}",
+            required_args=["target", "in_scope"]))
+    return caps

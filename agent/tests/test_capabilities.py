@@ -40,3 +40,19 @@ def test_load_skill_capabilities_covers_every_skill_dir():
                  if p.is_dir() and (p / "SKILL.md").exists()]
     caps = _load_skill_capabilities()
     assert len(caps) == len(skill_dirs)
+
+
+def test_load_persona_capabilities_covers_every_role_file():
+    from amaterasu.agent.capabilities import _load_persona_capabilities
+    from pathlib import Path
+    role_files = list(Path("agent/roles").glob("*.md"))
+    caps = _load_persona_capabilities()
+    assert len(caps) == len(role_files)
+    assert all(c.kind == "persona" for c in caps)
+
+
+def test_load_persona_capabilities_hunt_persona_present():
+    from amaterasu.agent.capabilities import _load_persona_capabilities
+    ids = {c.id for c in _load_persona_capabilities()}
+    assert "hunt" in ids
+    assert "auth_hunt" in ids
