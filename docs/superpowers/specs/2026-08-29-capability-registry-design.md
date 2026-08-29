@@ -113,7 +113,17 @@ unchanged:
   unchanged; an `exploit`-safety tool with `requires_confirmation: true`
   still requires the caller to pass `confirm=True` explicitly, exactly as
   `run_tool` already enforces — the registry adds no new confirm bypass.
-- **`_load_skill_capabilities()`** — parses `skills/*/SKILL.md` frontmatter
+- **`_load_skill_capabilities()`** — **second correction, made 2026-08-29
+  during implementation:** the initial draft assumed `skills/` at repo root
+  was the source directory — it was tested from a checkout where `./install.sh`
+  had already run, which symlinks each `arsenal/skills/<name>` into a
+  root-level `skills/<name>` (per `plugin/assemble.py`'s installable-layout
+  step) — a generated, gitignored convenience, not the tracked source. A
+  fresh worktree checkout has no `skills/` at all. The real source is
+  `arsenal/skills/`, already named by `agent.config.SKILLS_DIR` and already
+  used by `agent/personas.py` (`load_skill`, reused below) — this loader
+  uses that same constant, not a literal `"skills"` path. Parses
+  `arsenal/skills/*/SKILL.md` frontmatter
   (66+ skills, the materialized output of the manifest's curation). This is
   nearly free: skills already carry `capability_id`, `category`,
   `vuln_class`, and `description` fields in their frontmatter (verified
