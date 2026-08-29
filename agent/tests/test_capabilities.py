@@ -98,7 +98,8 @@ def test_invoke_capability_arsenal_tool_routes_through_run_tool(monkeypatch, tmp
     def fake_run_tool(tool_name, target, extra_args=(), scope_file=None, confirm=False, **kw):
         calls.append((tool_name, target, scope_file))
         class _Res:
-            ok, output = True, "fake output"
+            ran, scope_ok, exit_code = True, True, 0
+            stdout, stderr = "fake output", ""
         return _Res()
     monkeypatch.setattr("amaterasu.arsenal.runner.run_tool", fake_run_tool)
     from amaterasu.agent.capabilities import invoke_capability

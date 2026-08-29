@@ -98,7 +98,8 @@ def invoke_capability(cap_id: str, *, target: str, in_scope: list[str],
         from amaterasu.arsenal.runner import run_tool
         res = run_tool(cap_id, target, scope_file=_scope_file(in_scope),
                        confirm=bool(args.get("confirm", False)))
-        return {"ok": res.ok, "output": res.output}
+        return {"ok": res.ran and res.scope_ok and res.exit_code == 0,
+                "output": res.stdout or res.stderr}
 
     if cap.kind == "skill":
         from amaterasu.agent.personas import load_skill
