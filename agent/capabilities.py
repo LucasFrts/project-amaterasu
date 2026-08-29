@@ -49,9 +49,9 @@ def _load_skill_capabilities() -> list[Capability]:
 
 
 def _load_persona_capabilities() -> list[Capability]:
-    from pathlib import Path
+    from amaterasu.agent.config import ROLES_DIR
     caps = []
-    for role_file in sorted(Path("agent/roles").glob("*.md")):
+    for role_file in sorted(ROLES_DIR.glob("*.md")):
         caps.append(Capability(
             id=role_file.stem, kind="persona", category="hunt",
             vuln_class=None, description=f"amaterasu hunt persona: {role_file.stem}",
