@@ -196,6 +196,106 @@ reads the file by hand.
   without the check. Extending it to the other 32 existing tools is a
   follow-on, not bundled here (Non-goals).
 
+## Consumption wiring (no decorative tools)
+
+Audited who actually *reads* each state key today before writing this
+section, because the repo has a known pattern of this exact failure mode
+(`project_pipeline_wiring_audit`, `project_skill_injection_audit` —
+data/skills written or shipped but never consumed downstream). Findings:
+
+- `state["open_ports"]` has **zero readers today** — `orchestrator.py` is
+  the only thing that touches it, deduping against its own prior writes.
+  `cve_match.match_cves(fp)` reads a completely separate structure
+  (`fp["server"]["versions"]`, built by `fingerprint._versions()` from
+  httpx-tech-detect only). Adding service/version to `open_ports` without
+  also merging it into `fp["server"]` would make Component 2 exactly the
+  kind of decorative addition being guarded against here.
+- `state["screenshots"]` (new) has no planned reader in the original draft
+  of this spec beyond "triage/hunt can read it" — too vague to hold anyone
+  accountable. Fixed below with concrete call sites.
+- Recon-dispatch surface (google-dork's output path) already has a real
+  consumer chain (`dispatch_content_discovery_stages` → `sd.add_surface`
+  → `endpoint_matrix` → `suspected`), confirmed wired — no gap there.
+
+Each component now has an explicit, named consumer:
+
+**Component 1 (screenshots):**
+- `status_buckets(screenshots)` output is added to the per-host `dict`
+  already passed into `triage_mod.run_triage_batch` (`batch_items` in
+  `orchestrator.py:826`, alongside `fp` and `cve_leads`) as
+  `"visual_signal"` — a host bucketed `5xx`/`403` (WAF-blocked/erroring)
+  vs `2xx` (fully live) changes what the fast analyst should suspect, the
+  same way `cve_leads` already does. `triage.py`'s prompt template gets
+  one more templated field.
+- `screenshot_path` per host is added to the context the report phase
+  reads (`agent/roles/report.md` + whatever assembles its input in
+  `orchestrator.py`'s report-phase block) so a confirmed finding's report
+  can cite the visual evidence gowitness already captured, instead of the
+  report agent having no visual reference at all.
+
+**Component 2 (nmap enrichment):**
+- `dispatch_service_scan_stages`'s merge target is not just
+  `state["open_ports"]` — it also updates `fp["server"]["versions"]` and
+  `fp["server"]["tech"]` (the exact dict `cve_match.match_cves` and
+  `tool_playbook.detect_profile`/`target_type` already read) via a small
+  `fingerprint.merge_service_scan(fp, open_ports) -> fp` helper.
+- Because this dispatch runs *after* `cve_match.match_cves(fp)` already
+  ran once for that host in the same triage batch
+  (`orchestrator.py:824`, before the recon-dispatch block at `:866-906`),
+  the enrichment step re-invokes `cve_match.match_cves(fp)` for that one
+  host immediately after the merge and overwrites
+  `sd.state["context_cves"]`. This is deterministic code (no LLM), so
+  re-running it is cheap — the alternative (leaving nmap-derived CVEs to
+  surface only on a future resumed run) would silently bury the exact
+  quick-wins Group B is chasing.
+
+**Component 3 (google-dork):** already wired via the existing surface
+path (see above) — no additional consumer work needed.
+
+**Component 4 (policy gate):**
+- A denial is not just skipped silently — it's `elog.emit("policy_deny",
+  ...)` (same telemetry pattern as every other `recon_dispatch` event) so
+  `cost_report.py`/the dashboard show it happened, and it's recorded on
+  the `ReconTheory`/`StrategistLedger` for that run (same shape as the
+  existing zone-already-enumerated skip in `agent/recon.py:_zone_done`)
+  so the Strategist doesn't keep re-suggesting a tool this program's ROE
+  already ruled out.
+
+**Definition of done per component** (what the implementation plan should
+be checked against, not just "code exists"):
+1. Screenshots — a triage run on a real target shows `visual_signal` in
+   at least one triage prompt, and a completed report references a
+   `screenshot_path`.
+2. Nmap — `sd.state["context_cves"]` for a host with a non-HTTP service
+   changes (grows or updates) after the service-scan merge, in the same
+   run, not a resumed one.
+3. Google-dork — `sd.state["surface"]` contains at least one entry with
+   `source == "google-dork"` on a target where dorking found something.
+4. Policy gate — a program with an explicit ROE restriction produces a
+   `policy_deny` telemetry event AND the Strategist's next suggestion for
+   that tool category is absent (not repeated).
+
+## Agent-facing documentation (how the agent knows to use these tools)
+
+`arsenal/tools.yaml`'s `when_to_use`/`what_for`/`avoid_when` fields are the
+mechanism every existing tool uses to tell the LLM (persona/strategist
+prompts) when and why to reach for it — this is not new infrastructure,
+it's the existing pattern, applied to the two new catalog entries:
+- `nmap`: `when_to_use` = "naabu already found open ports beyond 80/443 on
+  this host"; `what_for` = "service/product/version for CVE matching and
+  gowitness's http(s)-service auto-detection"; `avoid_when` = "no naabu
+  results yet, or the port list is empty — this is not a discovery scanner
+  here, naabu already did that."
+- `google-dork`: `when_to_use` = "early recon, once the apex is known";
+  `what_for` = "publicly indexed candidate URLs (exposed panels, docs,
+  backups) a live crawl won't surface"; `avoid_when` = "API keys absent
+  (skips itself), or the daily query budget for this run is spent."
+
+`agent/personas.py` is checked for which personas list
+`google-dorks-catalog` (currently one) — `nmap`/`google-dork` tool access
+follows the same persona-to-tool assignment already governing the other 35
+tools; no new assignment mechanism needed, just entries.
+
 ## Data flow / state shape additions
 
 ```jsonc
