@@ -202,6 +202,18 @@ regardless of which door the caller used.
   phase runs) already gives the Strategist a way to insert an out-of-order
   phase call without discarding the proven fixed-sequence auto mode.
 
+## Open verification item (found 2026-08-29, post-approval)
+
+dsh's own MCP-client support is **unconfirmed** — `docs/architecture.md` documents
+`ctx.tools` as dsh's own model-facing tool registry, with no explicit mention of
+MCP-as-a-protocol anywhere in the architecture doc. If dsh turns out not to speak
+MCP, the "MCP path" in the dsh usage section above doesn't exist yet on dsh's side
+— only the CLI path (`ctx.shell`/`ctx.subprocess`, which dsh clearly supports) is
+confirmed to work today. This does not change Component 1-5's design (the `phases`
+MCP server is still built for Claude Code and any confirmed MCP client regardless
+of dsh), but verify dsh's actual MCP support before advertising the MCP path as
+dsh-ready in Components 2-5's follow-up plan.
+
 ## Risks
 
 - **Component 1 (phase extraction) is the only real risk** — a refactor of
