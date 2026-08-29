@@ -136,6 +136,43 @@ def test_direct_raw_syn_routes_to_scan_container():
     assert seen["container"] == SCAN_CONTAINER
 
 
+def test_host_env_passthrough_forwards_declared_vars_to_exec(monkeypatch):
+    """A tool that needs a host secret (google-dork's Custom Search key) runs via
+    `docker exec` — the var only reaches it if the runner forwards it."""
+    monkeypatch.setenv("GOOGLE_CSE_API_KEY", "k-123")
+    # a name that can never be present (not in the host env, not in .env)
+    monkeypatch.delenv("AMATERASU_ABSENT_TEST_VAR", raising=False)
+    seen = {}
+
+    def fake_exec(parts, *, container=None, env=None):
+        seen["env"] = env
+        return 0, "", ""
+
+    reg = _reg({"name": "google-dork", "invoke": "google-dork {target}",
+                "host_env_passthrough": ["GOOGLE_CSE_API_KEY",
+                                         "AMATERASU_ABSENT_TEST_VAR"]})
+    res = run_tool("google-dork", "https://api.t.com", registry=reg,
+                   scope_check=lambda *_: True, exec_fn=fake_exec, egress="proxy")
+    assert res.ran is True
+    assert seen["env"]["GOOGLE_CSE_API_KEY"] == "k-123"
+    # unset on the host -> silently absent, no KeyError
+    assert "AMATERASU_ABSENT_TEST_VAR" not in seen["env"]
+    # and the egress tier's own env is not clobbered
+    assert seen["env"]["HTTP_PROXY"] == PROXY_URL
+
+
+def test_no_host_env_passthrough_leaves_env_untouched():
+    seen = {}
+
+    def fake_exec(parts, *, container=None, env=None):
+        seen["env"] = env
+        return 0, "", ""
+
+    run_tool("httpx", "https://api.t.com", registry=_reg(),
+             scope_check=lambda *_: True, exec_fn=fake_exec, egress="proxy")
+    assert set(seen["env"]) == {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}
+
+
 def test_off_egress_blocked_against_in_scope_target_without_allow_bare():
     res = run_tool("httpx", "https://api.t.com", registry=_reg(),
                    scope_check=lambda *_: True, exec_fn=lambda *a, **k: (0, "", ""),

@@ -353,24 +353,11 @@ def test_screenshot_tools_set_is_exactly_gowitness():
     assert SCREENSHOT_TOOLS == frozenset({"gowitness"})
 
 
-def test_screenshot_dispatch_uses_target_url_and_returns_dispatched_hosts():
-    stages = [{"tool": "gowitness", "host": "a.example.com", "reason": "r"}]
-    seen_targets = []
-
-    def runner_fn(tool, target):
-        seen_targets.append(target)
-        return _Res("")
-
-    result = dispatch_screenshot_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
-    assert seen_targets == ["https://a.example.com"]   # gowitness needs target_url(), not a bare host
-    assert result == ["a.example.com"]
-
-
-def test_screenshot_dispatch_never_calls_runner_on_out_of_scope_target():
+def test_screenshot_dispatch_never_calls_runner_on_out_of_scope_target(tmp_path):
     stages = [{"tool": "gowitness", "host": "evil.com", "reason": "r"}]
     calls = []
 
-    def runner_fn(tool, target):
+    def runner_fn(tool, target, extra_args=()):
         calls.append(target)
         return _Res("")
 
@@ -378,22 +365,31 @@ def test_screenshot_dispatch_never_calls_runner_on_out_of_scope_target():
         def allows(self, url):
             return False
 
-    result = dispatch_screenshot_stages(stages, gate=_DenyAll(), runner_fn=runner_fn)
+    result = dispatch_screenshot_stages(
+        stages, apex_dir=tmp_path, gate=_DenyAll(), runner_fn=runner_fn)
     assert calls == []
     assert result == []
 
 
-def test_screenshot_dispatch_one_stage_error_does_not_abort_others():
+def test_screenshot_dispatch_one_stage_error_does_not_abort_others(tmp_path):
     stages = [{"tool": "gowitness", "host": "a.example.com", "reason": "r1"},
               {"tool": "gowitness", "host": "b.example.com", "reason": "r2"}]
+    calls = []
 
-    def runner_fn(tool, target):
+    def runner_fn(tool, target, extra_args=()):
+        calls.append(target)
         if "a.example.com" in target:
             raise RuntimeError("tool crashed")
         return _Res("")
 
-    result = dispatch_screenshot_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
-    assert result == ["b.example.com"]
+    result = dispatch_screenshot_stages(
+        stages, apex_dir=tmp_path, gate=_AllowAll(), runner_fn=runner_fn)
+    # Proves the loop actually continued to host b after a's runner_fn
+    # raised -- not just that the final result happens to be empty (b's
+    # fake runner_fn writes no jsonl file, so its absence in `result` alone
+    # can't distinguish "attempted but no file" from "never attempted").
+    assert any("b.example.com" in c for c in calls)
+    assert result == []   # a's runner raises (skipped); b's runner writes no jsonl file either
 
 
 def test_param_discovery_tools_set_is_exactly_arjun():
@@ -469,3 +465,203 @@ def test_param_discovery_dispatch_keeps_same_param_name_across_different_hosts()
     urls = {r["url"] for r in result}
     assert urls == {"https://a.example.com", "https://b.example.com"}
     assert len(result) == 2
+
+
+def test_dispatch_service_scan_runs_nmap_scoped_to_open_ports(tmp_path):
+    from amaterasu.agent.recon_dispatch import dispatch_service_scan_stages
+
+    open_ports = [{"host": "a.example.com", "port": 8080},
+                  {"host": "a.example.com", "port": 22}]
+    calls = []
+    nmap_xml = (
+        '<?xml version="1.0"?><nmaprun>'
+        '<host><address addr="1.2.3.4"/>'
+        '<ports><port portid="8080"><state state="open"/>'
+        '<service name="http" product="Jetty" version="9.4.31"/></port>'
+        '<port portid="22"><state state="open"/>'
+        '<service name="ssh" product="OpenSSH" version="8.2"/></port>'
+        '</ports></host></nmaprun>')
+
+    def runner_fn(tool, target, extra_args=()):
+        calls.append((tool, target, tuple(extra_args)))
+        return _Res(stdout=nmap_xml)
+
+    result = dispatch_service_scan_stages(
+        open_ports, apex_dir=tmp_path, gate=_AllowAll(), runner_fn=runner_fn)
+
+    assert calls[0][0] == "nmap"
+    assert "-p" in calls[0][2] and "8080,22" in calls[0][2]
+    by_port = {r["port"]: r for r in result}
+    assert by_port[8080] == {"host": "a.example.com", "port": 8080,
+                             "service": "http", "product": "jetty",
+                             "version": "9.4.31"}
+    assert by_port[22]["product"] == "openssh"
+
+
+def test_dispatch_service_scan_ignores_out_of_scope_host(tmp_path):
+    from amaterasu.agent.recon_dispatch import dispatch_service_scan_stages
+
+    class _DenyAll:
+        def allows(self, url):
+            return False
+
+    open_ports = [{"host": "evil.example.com", "port": 80}]
+
+    def runner_fn(tool, target, extra_args=()):
+        raise AssertionError("must never be called for an out-of-scope host")
+
+    result = dispatch_service_scan_stages(
+        open_ports, apex_dir=tmp_path, gate=_DenyAll(), runner_fn=runner_fn)
+    assert result == []
+
+
+def test_dispatch_service_scan_handles_malformed_xml(tmp_path):
+    from amaterasu.agent.recon_dispatch import dispatch_service_scan_stages
+
+    open_ports = [{"host": "a.example.com", "port": 80}]
+
+    def runner_fn(tool, target, extra_args=()):
+        return _Res(stdout="not xml at all")
+
+    result = dispatch_service_scan_stages(
+        open_ports, apex_dir=tmp_path, gate=_AllowAll(), runner_fn=runner_fn)
+    assert result == []   # never raises
+
+
+def test_dispatch_screenshot_parses_jsonl_into_structured_records(tmp_path):
+    from amaterasu.agent.recon_dispatch import dispatch_screenshot_stages
+
+    stages = [{"tool": "gowitness", "host": "a.example.com", "reason": "r"}]
+    calls = []
+
+    def runner_fn(tool, target, extra_args=()):
+        calls.append((tool, target, list(extra_args)))
+        return _Res(stdout="")
+
+    result = dispatch_screenshot_stages(
+        stages, apex_dir=tmp_path, gate=_AllowAll(), runner_fn=runner_fn)
+    # Flag arity matters (upstream cmd/scan.go): --write-jsonl is a BOOLEAN
+    # enable flag taking no value; the path goes to --write-jsonl-file. And
+    # without --screenshot-path the images land in the container's cwd
+    # ./screenshots, where the screenshot_path we build can never find them.
+    ev_dir = tmp_path / "evidence"
+    assert calls == [("gowitness", "https://a.example.com",
+                      ["--write-jsonl", "--write-jsonl-file",
+                       str(ev_dir / "a.example.com.jsonl"),
+                       "--screenshot-path", str(ev_dir)])]
+    # No file was actually written by the fake runner above (no container) —
+    # confirms the "file never appears" path degrades to [] rather than
+    # raising.
+    assert result == []
+
+
+def test_dispatch_screenshot_reads_jsonl_file_gowitness_wrote(tmp_path):
+    from amaterasu.agent.recon_dispatch import dispatch_screenshot_stages
+    import json
+
+    stages = [{"tool": "gowitness", "host": "a.example.com", "reason": "r"}]
+    ev_dir = tmp_path / "evidence"
+    ev_dir.mkdir()
+
+    def runner_fn(tool, target, extra_args=()):
+        jsonl_path = tmp_path / "evidence" / "a.example.com.jsonl"
+        jsonl_path.write_text(json.dumps({
+            "url": "https://a.example.com", "response_code": 200,
+            "title": "Welcome", "screenshot": "a.example.com.png",
+            "technologies": [{"value": "nginx"}],
+        }) + "\n", encoding="utf-8")
+        return _Res(stdout="")
+
+    result = dispatch_screenshot_stages(
+        stages, apex_dir=tmp_path, gate=_AllowAll(), runner_fn=runner_fn)
+    assert result == [{
+        "host": "a.example.com", "status_code": 200, "title": "Welcome",
+        "screenshot_path": str(ev_dir / "a.example.com.png"),
+        "tech": ["nginx"],
+    }]
+
+
+def test_dispatch_screenshot_never_parses_a_prior_runs_stale_jsonl(tmp_path):
+    """The jsonl path is host-keyed and survives runs. If THIS run's gowitness
+    call writes nothing (crash / egress block), the prior run's file must not
+    be re-read as if it were fresh."""
+    from amaterasu.agent.recon_dispatch import dispatch_screenshot_stages
+    import json
+
+    ev_dir = tmp_path / "evidence"
+    ev_dir.mkdir()
+    (ev_dir / "a.example.com.jsonl").write_text(
+        json.dumps({"response_code": 200, "title": "STALE"}) + "\n", encoding="utf-8")
+
+    stages = [{"tool": "gowitness", "host": "a.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target, extra_args=()):
+        return _Res(stdout="")      # writes nothing this run
+
+    result = dispatch_screenshot_stages(
+        stages, apex_dir=tmp_path, gate=_AllowAll(), runner_fn=runner_fn)
+    assert result == []
+    assert not (ev_dir / "a.example.com.jsonl").exists()
+
+
+def test_dispatch_service_scan_never_parses_a_prior_runs_stale_xml(tmp_path):
+    from amaterasu.agent.recon_dispatch import dispatch_service_scan_stages
+
+    ev_dir = tmp_path / "evidence"
+    ev_dir.mkdir()
+    (ev_dir / "a.example.com-nmap.xml").write_text(
+        '<?xml version="1.0"?><nmaprun><host><ports><port portid="8080">'
+        '<state state="open"/><service name="http" product="StaleJetty"/>'
+        '</port></ports></host></nmaprun>', encoding="utf-8")
+
+    def runner_fn(tool, target, extra_args=()):
+        return _Res(stdout="")      # writes nothing, returns nothing this run
+
+    result = dispatch_service_scan_stages(
+        [{"host": "a.example.com", "port": 8080}], apex_dir=tmp_path,
+        gate=_AllowAll(), runner_fn=runner_fn)
+    assert result == []
+    assert not (ev_dir / "a.example.com-nmap.xml").exists()
+
+
+def test_status_buckets_groups_by_status_class():
+    from amaterasu.agent.recon_dispatch import status_buckets
+
+    screenshots = [
+        {"host": "a", "status_code": 200, "title": "", "screenshot_path": "", "tech": []},
+        {"host": "b", "status_code": 403, "title": "", "screenshot_path": "", "tech": []},
+        {"host": "c", "status_code": 502, "title": "", "screenshot_path": "", "tech": []},
+        {"host": "d", "status_code": 0, "title": "", "screenshot_path": "", "tech": []},
+    ]
+    buckets = status_buckets(screenshots)
+    assert [r["host"] for r in buckets["2xx"]] == ["a"]
+    assert [r["host"] for r in buckets["4xx"]] == ["b"]
+    assert [r["host"] for r in buckets["5xx"]] == ["c"]
+    assert [r["host"] for r in buckets["failed"]] == ["d"]
+
+
+def test_dispatch_dork_stages_wraps_urls_as_surface_entries():
+    from amaterasu.agent.recon_dispatch import dispatch_dork_stages
+
+    def runner_fn(tool, target, extra_args=()):
+        assert tool == "google-dork"
+        return _Res(stdout="https://example.com/backup.sql\nhttps://example.com/admin\n")
+
+    result = dispatch_dork_stages("example.com", gate=_AllowAll(), runner_fn=runner_fn)
+    urls = {e["url"] for e in result}
+    assert urls == {"https://example.com/backup.sql", "https://example.com/admin"}
+    assert all(e["source"] == "google-dork" for e in result)
+
+
+def test_dispatch_dork_stages_scope_filters_results():
+    from amaterasu.agent.recon_dispatch import dispatch_dork_stages
+
+    class _OnlyExample:
+        def allows(self, url):
+            return "example.com" in url
+
+    def runner_fn(tool, target, extra_args=()):
+        return _Res(stdout="https://example.com/ok\nhttps://evil.com/no\n")
+
+    result = dispatch_dork_stages("example.com", gate=_OnlyExample(), runner_fn=runner_fn)
+    assert [e["url"] for e in result] == ["https://example.com/ok"]

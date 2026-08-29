@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -442,7 +443,7 @@ def _tool_evidence_text(*, tool, target, command, exit_code, ran, scope_ok,
 
 
 def _instrument_runner(runner_fn, elog, evidence_dir: Path):
-    """Wrap a (tool, target)->ToolResult callable so every call lands on the
+    """Wrap a (tool, target, extra_args=())->ToolResult callable so every call lands on the
     timeline as a tool_run event. Every run — including ones that exit non-zero
     or produce no stdout — writes a full evidence/tool_<n>.txt (command + exit +
     both streams); the event keeps 200-char stdout/stderr summaries + a relative
@@ -453,8 +454,13 @@ def _instrument_runner(runner_fn, elog, evidence_dir: Path):
     counter = {"n": 0}
     lock = threading.Lock()
 
-    def wrapped(tool, target):
-        res = runner_fn(tool, target)
+    def wrapped(tool, target, extra_args=()):
+        # extra_args must be forwarded, not swallowed: run() wraps the runner
+        # before any phase sees it, so dropping it here would make every
+        # extra_args-using dispatcher (nmap -oX, gowitness --write-jsonl) raise
+        # TypeError inside its own fail-soft except and silently produce nothing.
+        res = runner_fn(tool, target, extra_args=extra_args) if extra_args \
+            else runner_fn(tool, target)
         stdout = getattr(res, "stdout", "") or ""
         stderr = getattr(res, "stderr", "") or ""
         tgt = getattr(res, "target", None) or target
@@ -600,6 +606,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         event_log: EventLog | None = None,
         egress: str = "off",
         context_text: str = "",
+        roe_text: str = "",
         compaction: bool = HUNT_COMPACTION,
         session: dict | None = None,
         vpn_check_fn=None,
@@ -624,6 +631,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     apex_host = resolve_apex_dir(apex_host, base)
     apex = Apex(Path(base) / apex_host)
     apex.state["scope"] = {"in": in_scope, "out": out_scope or []}
+    # Stash the program's ROE prose on the apex so a resumed run (which may not
+    # re-read the scope dir) still has it for the policy gate.
+    if roe_text:
+        apex.state["roe_text"] = roe_text
 
     elog = event_log or EventLog(apex.dir)
     if session:
@@ -796,6 +807,47 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 ledger=StrategistLedger(len(apex.state["subdomains"]),
                                         budget=recon_strategist_budget(len(apex.state["subdomains"]))),
                 elog=elog)
+        # Program ROE -> tool denylist, built ONCE per program (cached on the apex
+        # keyed by the ROE text's hash) and consulted before every dispatch below.
+        # Fail-open: no ROE text (or a failed extraction) denies nothing.
+        from amaterasu.agent.policy_gate import PolicyGate
+        policy_gate = None
+        roe_state_text = apex.state.get("roe_text", "")
+        if roe_state_text and not mock:
+            roe_hash = hashlib.sha256(roe_state_text.encode("utf-8")).hexdigest()
+            cached = apex.state.get("policy")
+            if isinstance(cached, dict) and cached.get("roe_hash") == roe_hash:
+                policy_gate = PolicyGate(
+                    deny_tools=set(cached.get("deny_tools", [])),
+                    deny_categories=set(cached.get("deny_categories", [])))
+            else:
+                policy_gate = PolicyGate.from_roe_text(
+                    roe_state_text, provider=provider, in_scope=in_scope)
+                apex.state["policy"] = {
+                    "deny_tools": sorted(policy_gate.deny_tools),
+                    "deny_categories": sorted(policy_gate.deny_categories),
+                    "roe_hash": roe_hash}
+                apex.save()
+        if policy_gate is None:
+            policy_gate = PolicyGate()   # fail-open default (no ROE text available)
+        policy_denials = sorted(policy_gate.deny_tools | policy_gate.deny_categories)
+        # Google dorking is apex-level, run once per program (never per subdomain
+        # — the Custom Search budget is per run, not per host). dork_ran is a
+        # persisted flag so a resumed run doesn't re-spend that budget.
+        if not mock and not apex.state.get("dork_ran"):
+            if policy_gate.allows_tool("google-dork", "osint"):
+                from amaterasu.agent.recon_dispatch import dispatch_dork_stages
+                dork_surface = dispatch_dork_stages(
+                    apex_host, gate=gate, runner_fn=runner_fn)
+                if dork_surface:
+                    apex.subdomain(apex_host).add_surface(dork_surface)
+                elog.emit("recon_dispatch", host=apex_host, phase="triage",
+                          detail={"dork_surface": len(dork_surface)})
+            else:
+                elog.emit("policy_deny", host=apex_host, phase="triage",
+                          detail={"tool": "google-dork", "category": "osint"})
+            apex.state["dork_ran"] = True
+            apex.save()
         _feeder_cache: dict = {}
         if mock:
             _rag_query_fn = None
@@ -815,16 +867,73 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         ranked = sorted(eligible, key=_triage_score, reverse=True)
         sonnet_hosts = {s["host"] for s in ranked[:TRIAGE_SONNET_CAP]}
 
+        def _merge_screenshots(sd, screenshots) -> int:
+            """Extend sd.state['screenshots'] with only the records not already
+            there. Without the dedup a resumed run re-appends the same host's
+            captures every time (the state list grows unbounded and the triage
+            visual_signal repeats each line)."""
+            if not screenshots:
+                return 0
+            cur = sd.state.setdefault("screenshots", [])
+            have = {(r.get("host"), r.get("status_code"), r.get("screenshot_path"))
+                    for r in cur}
+            fresh = []
+            for r in screenshots:
+                key = (r.get("host"), r.get("status_code"), r.get("screenshot_path"))
+                if key in have:
+                    continue
+                have.add(key)
+                fresh.append(r)
+            if fresh:
+                cur.extend(fresh)
+                sd.save()
+            return len(fresh)
+
         for i in range(0, len(ranked), TRIAGE_BATCH_SIZE):
             chunk = ranked[i:i + TRIAGE_BATCH_SIZE]
+            # Screenshots FIRST, before batch_items is built -- visual_signal is
+            # read out of sd.state["screenshots"], so capturing after the triage
+            # call (as the recon-theory dispatch below does) means the signal only
+            # ever reaches the LLM on a LATER run. The recon Strategist is
+            # post_triage by construction (it consumes `suspected`), so this pass
+            # can't be theory-driven: gowitness on an already-fingerprinted host
+            # is a deterministic, passive, per-host capture -- exactly the kind of
+            # step this codebase prefers to run as code. Still scope-gated (inside
+            # the dispatcher) and policy-gated (ROE) like every other dispatch.
+            shot_hosts: set[str] = set()
+            for sub in chunk:
+                sd = apex.subdomain(sub["host"])
+                if sd.state.get("screenshots"):
+                    shot_hosts.add(sub["host"])
+                    continue        # already captured (resumed run) — don't re-shoot
+                if not policy_gate.allows_tool("gowitness", "recon"):
+                    elog.emit("policy_deny", host=sub["host"], phase="triage",
+                              detail={"tool": "gowitness", "category": "recon"})
+                    continue
+                from amaterasu.agent.recon_dispatch import (
+                    dispatch_screenshot_stages, status_buckets)
+                screenshots = dispatch_screenshot_stages(
+                    [{"tool": "gowitness", "host": sub["host"],
+                      "reason": "pre-triage visual signal"}],
+                    apex_dir=apex.dir, gate=gate, runner_fn=runner_fn)
+                shot_hosts.add(sub["host"])
+                if _merge_screenshots(sd, screenshots):
+                    elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                              detail={"screenshots": len(screenshots),
+                                      "buckets": {k: len(v) for k, v in
+                                                  status_buckets(screenshots).items()}})
+
             batch_items = []
             for sub in chunk:
                 sd = apex.subdomain(sub["host"])
                 fp = sd.state.get("fingerprint", {})
                 context_cves = cve_match_mod.match_cves(fp)
                 sd.state["context_cves"] = context_cves
+                from amaterasu.agent.recon_dispatch import visual_signal_summary
                 batch_items.append({"host": sub["host"], "fp": fp,
-                                    "cve_leads": _format_cve_leads(context_cves)})
+                                    "cve_leads": _format_cve_leads(context_cves),
+                                    "visual_signal": visual_signal_summary(
+                                        sd.state.get("screenshots", []), sub["host"])})
             batch_score = max((_triage_score(sub) for sub in chunk), default=0)
             in_top = any(item["host"] in sonnet_hosts for item in batch_items)
             batch_model = triage_model_for(signal_score=batch_score, in_top=in_top, override=model)
@@ -859,7 +968,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 if recon_strategist is not None:
                     theory = recon_strategist.suggest(
                         sub["host"], sd.state, trigger="post_triage",
-                        lead_key=f"{sub['host']}:recon")
+                        lead_key=f"{sub['host']}:recon",
+                        policy_denials=policy_denials)
                     sd.state["recon_theory_stages"] = theory.stages if theory else []
                     sd.save()
                     if theory and theory.stages:
@@ -891,12 +1001,29 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                 sd.save()
                                 elog.emit("recon_dispatch", host=sub["host"], phase="triage",
                                           detail={"new_open_ports": len(added)})
-                        from amaterasu.agent.recon_dispatch import dispatch_screenshot_stages
-                        screenshotted = dispatch_screenshot_stages(
-                            theory.stages, gate=gate, runner_fn=runner_fn)
-                        if screenshotted:
-                            elog.emit("recon_dispatch", host=sub["host"], phase="triage",
-                                      detail={"screenshotted": screenshotted})
+                        # A theory stage may name a host this run has NOT already
+                        # screenshotted above (e.g. a subdomain enumerated a moment
+                        # ago) — dispatch those, skip the ones already captured so
+                        # the pre-triage pass isn't paid for twice.
+                        shot_stages = [
+                            s for s in theory.stages
+                            if str((s or {}).get("host", "")).strip().lower()
+                            not in shot_hosts]
+                        if not policy_gate.allows_tool("gowitness", "recon"):
+                            if shot_stages:
+                                elog.emit("policy_deny", host=sub["host"], phase="triage",
+                                          detail={"tool": "gowitness", "category": "recon"})
+                        elif shot_stages:
+                            from amaterasu.agent.recon_dispatch import (
+                                dispatch_screenshot_stages, status_buckets)
+                            screenshots = dispatch_screenshot_stages(
+                                shot_stages, apex_dir=apex.dir, gate=gate,
+                                runner_fn=runner_fn)
+                            if _merge_screenshots(sd, screenshots):
+                                elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                          detail={"screenshots": len(screenshots),
+                                                  "buckets": {k: len(v) for k, v in
+                                                              status_buckets(screenshots).items()}})
                         from amaterasu.agent.recon_dispatch import dispatch_param_discovery_stages
                         new_param_surface = dispatch_param_discovery_stages(
                             theory.stages, gate=gate, runner_fn=runner_fn)
@@ -904,6 +1031,41 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                             sd.add_surface(new_param_surface)
                             elog.emit("recon_dispatch", host=sub["host"], phase="triage",
                                       detail={"new_param_surface_count": len(new_param_surface)})
+                # Service/version detail on exactly the ports naabu found (never
+                # a blind sweep) -> fingerprint -> a re-run of the deterministic
+                # CVE matcher, so a non-HTTP service's known CVE is found, not
+                # missed. Triggered by "state holds an UN-ENRICHED port", not by
+                # "this run discovered a new port": ports recorded by an earlier
+                # run would otherwise sit there forever without a service. Also
+                # lifted out of the Strategist block — enrichment of known ports
+                # doesn't need a theory.
+                if any("service" not in p
+                       for p in sd.state.get("open_ports", []) or []):
+                    if policy_gate.allows_tool("nmap", "probe"):
+                        from amaterasu.agent.recon_dispatch import \
+                            dispatch_service_scan_stages
+                        from amaterasu.agent.fingerprint import merge_service_scan
+                        service_scans = dispatch_service_scan_stages(
+                            sd.state.get("open_ports", []),
+                            apex_dir=apex.dir, gate=gate, runner_fn=runner_fn)
+                        if service_scans:
+                            by_key = {(p["host"], p["port"]): p for p in service_scans}
+                            for p in sd.state.get("open_ports", []):
+                                enriched = by_key.get((p["host"], p["port"]))
+                                if enriched:
+                                    p.update({k: v for k, v in enriched.items()
+                                              if k not in ("host", "port")})
+                            fp_sd = merge_service_scan(
+                                sd.state.get("fingerprint", {}),
+                                service_scans, sub["host"])
+                            sd.state["fingerprint"] = fp_sd
+                            sd.state["context_cves"] = cve_match_mod.match_cves(fp_sd)
+                            sd.save()
+                            elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                      detail={"service_scans": len(service_scans)})
+                    else:
+                        elog.emit("policy_deny", host=sub["host"], phase="triage",
+                                  detail={"tool": "nmap", "category": "probe"})
                 elog.emit("triage_batch", host=sub["host"], phase="triage",
                           parent=llm_call_id,
                           detail={"batch_hosts": batch_hosts, "model": actual_model,
@@ -1518,7 +1680,17 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             (apex.dir / "report.md").write_text(
                 _fallback_report(apex.state), encoding="utf-8")
         else:
-            rres = run_agent("report", f"Write a report for: {apex.state['confirmed']}",
+            # Visual evidence for the hosts that actually have confirmed findings
+            # — gowitness captures on disk the report can cite (never re-described
+            # in prose). Empty/absent -> the prompt is byte-identical to before.
+            shots: dict[str, list[dict]] = {}
+            for _h in {f.get("host") for f in apex.state["confirmed"] if f.get("host")}:
+                _s = apex.subdomain(_h).state.get("screenshots", [])
+                if _s:
+                    shots[_h] = _s
+            _shot_txt = f"\n\nScreenshots on disk (visual evidence): {shots}" if shots else ""
+            rres = run_agent("report",
+                             f"Write a report for: {apex.state['confirmed']}{_shot_txt}",
                              in_scope, provider=provider, model=pick("report"),
                              thinking=think("report"))
             # When the LLM report is unavailable (empty / usage limit / error), fall
@@ -1584,15 +1756,22 @@ def _make_provider(name: str, *, in_scope, mcp_config, allowed_tools):
 
 def _build_runner_fn(run_tool_fn, *, scope_check, exec_fn, egress: str,
                      allow_bare: bool = False, auth: dict | None = None):
-    """The `(tool, target) -> ToolResult` callable the deterministic phases
-    (recon/fingerprint) use. Threads the operator-chosen egress tier into every
-    tool call — without it run_tool defaults to --egress off and refuses every
-    in-scope target (bare-IP guard), so no external tool ever fires. Also
-    threads the (optional) authenticated session into every tool call so
-    deterministic phases can hunt as a logged-in user."""
-    return lambda tool, target: run_tool_fn(
-        tool, target, scope_check=scope_check, exec_fn=exec_fn,
-        egress=egress, allow_bare=allow_bare, auth=auth)
+    """The `(tool, target, extra_args=()) -> ToolResult` callable the
+    deterministic phases (recon/fingerprint) use. Threads the operator-chosen
+    egress tier into every tool call — without it run_tool defaults to
+    --egress off and refuses every in-scope target (bare-IP guard), so no
+    external tool ever fires. Also threads the (optional) authenticated
+    session into every tool call so deterministic phases can hunt as a
+    logged-in user. extra_args is optional and backward compatible — every
+    existing 2-arg call site (runner_fn(tool, target)) is unaffected; new
+    dispatchers (nmap service-scan, gowitness jsonl/xml output paths,
+    google-dork) pass it explicitly."""
+    def runner_fn(tool, target, extra_args=()):
+        return run_tool_fn(
+            tool, target, scope_check=scope_check, exec_fn=exec_fn,
+            egress=egress, allow_bare=allow_bare, auth=auth,
+            extra_args=extra_args)
+    return runner_fn
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1704,6 +1883,7 @@ def main(argv: list[str] | None = None) -> int:
     in_scope = _read_scope(args.scope)
     out_scope = _read_out_scope(args.scope)
     context_text = _read_context(args.scope)
+    roe_text = _read_roe(args.scope)
     phases = args.phases.split(",") if args.phases else None
     out_base = Path(args.out_dir) if args.out_dir else TARGETS_DIR
     # Resolve the apex dir up front (unconditionally) — recon seed-surface (crawl +
@@ -1809,7 +1989,7 @@ def main(argv: list[str] | None = None) -> int:
                    model=args.model, phases=phases, tier=args.tier,
                    fingerprint_workers=args.fingerprint_workers,
                    egress=eff_egress, auth_transport=_resolve_auth_transport(args),
-                   context_text=context_text,
+                   context_text=context_text, roe_text=roe_text,
                    compaction=args.compact_hunt or HUNT_COMPACTION,
                    seed_surface=crawl_seed, session=sess,
                    crawl_anon=bool(getattr(args, "crawl", False)) and not args.mock,
@@ -2276,6 +2456,54 @@ def _read_context(scope) -> str:
         if f.exists():
             parts.append(f.read_text(encoding="utf-8", errors="ignore")[:4096])
     return "\n".join(parts)
+
+
+# Headings a program's 00-scope.md uses for its Rules of Engagement section
+# (the scaffolder writes Portuguese; hand-written scope files often English).
+_ROE_HEADINGS = ("regras de engajamento", "rules of engagement", "roe")
+
+
+def _extract_roe_section(scope_md_text: str) -> str:
+    """Return the raw text of the Rules-of-Engagement section of a 00-scope.md
+    (everything from its heading up to the next same-or-higher-level heading),
+    or "" when the file has no such section. Deliberately dumb string work —
+    the LLM-side extraction (policy_gate.PolicyGate.from_roe_text) is what
+    turns this prose into a denylist."""
+    lines = (scope_md_text or "").splitlines()
+    start = None
+    start_level = 0
+    for i, line in enumerate(lines):
+        if not line.startswith("#"):
+            continue
+        level = len(line) - len(line.lstrip("#"))
+        title = line.lstrip("#").strip().lower().rstrip(":")
+        if any(title.startswith(h) for h in _ROE_HEADINGS):
+            start, start_level = i, level
+            break
+    if start is None:
+        return ""
+    out = [lines[start]]
+    for line in lines[start + 1:]:
+        if line.startswith("#"):
+            level = len(line) - len(line.lstrip("#"))
+            if level <= start_level:
+                break
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+def _read_roe(scope) -> str:
+    """Rules-of-Engagement prose from a scope DIR's 00-scope.md ("" when the
+    scope is a bare patterns file or has no ROE section). Read in full (not
+    capped like _read_context) — the ROE section is often near the end of the
+    file, past that cap."""
+    p = Path(scope)
+    if not p.is_dir():
+        return ""
+    f = p / "00-scope.md"
+    if not f.exists():
+        return ""
+    return _extract_roe_section(f.read_text(encoding="utf-8", errors="ignore"))
 
 
 if __name__ == "__main__":

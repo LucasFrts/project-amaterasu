@@ -66,7 +66,7 @@ _BANNED_FLAGS = ["-T5", "--min-rate", "risk=3", "risk=4", "--level=5"]
 # Table tools that amaterasu does NOT ship (intentional forward-refs); the
 # drift-guard test (Task 2) allows these to be absent from tools.yaml.
 # "chrome" is MCP-based (mcp__chrome__*), never a tools.yaml CLI entry.
-_KNOWN_ABSENT = {"gobuster", "wpscan", "x8", "jaeles", "nmap", "chrome"}
+_KNOWN_ABSENT = {"gobuster", "wpscan", "x8", "jaeles", "chrome"}
 
 _API_HINTS = ("/api", "/graphql", "/rest", "/v1", "/v2", "grpc", "swagger", "openapi")
 

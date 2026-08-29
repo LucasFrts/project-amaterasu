@@ -167,6 +167,19 @@ tools:
     what_for: "Open ports that expose non-web services or forgotten apps — surface that recon-by-domain misses."
     avoid_when: "Active port scanning is noisy — confirm the host is in scope first; don't blanket-scan whole ranges."
 
+  - name: nmap
+    category: probe
+    engine: kali
+    invoke: "nmap -Pn -n -sV -T4 {target}"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: file
+    requires_confirmation: false
+    when_to_use: "naabu already found open ports beyond 80/443 on this host — nmap adds service name/product/version on top of naabu's bare port list."
+    what_for: "Service/product/version strings that feed CVE matching (agent/cve_match.py) and let gowitness auto-detect which discovered ports are HTTP(S) instead of guessing."
+    avoid_when: "No naabu results yet, or the port list is empty — this is not a discovery scanner here, naabu already did that. Never run a blind full-range sweep (-p 0-65535) or -A/NSE scripts here — too noisy/ToS-risky for bug-bounty scope; that tier is confirm-gated separately in agent/tool_playbook.py."
+
   # ── Crawl: URL / endpoint discovery ─────────────────────────────────────────
   - name: katana
     category: crawl
@@ -612,12 +625,29 @@ tools:
   - name: gowitness
     category: recon
     engine: kali
-    invoke: "gowitness scan single --url {target} --screenshot-path /workspace/evidence"
+    invoke: "gowitness scan single --url {target}"
     target_arg: target
     scope_required: true
     safety: passive
     output: file
     requires_confirmation: false
-    when_to_use: "On a validated live host to capture a visual snapshot — fast triage of what an app actually looks like across dozens of hosts without opening each one."
-    what_for: "A screenshot evidencing the app's state at recon time (login pages, error pages, admin panels, default installs) — cheap visual triage and later PoC evidence."
+    when_to_use: "On a validated live host to capture a visual snapshot AND structured status/title/tech data — fast triage of what an app actually looks like across dozens of hosts without opening each one."
+    what_for: "A JSON-lines record (response_code, title, screenshot path, technologies) per host, bucketed by status class for triage, plus the screenshot file itself as report evidence."
     avoid_when: "Headless browser navigation still resolves DNS/sends a real request to the target — respect the same scope/egress rules as any other live probe."
+
+  # ── OSINT / dorking ─────────────────────────────────────────────────────────
+  - name: google-dork
+    category: osint
+    engine: cbb-script
+    invoke: "python3 /workspace/amaterasu/dependencies/google_dork.py {target}"
+    target_arg: target
+    scope_required: true
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    # google_dork.py reads these from os.environ, but it runs via `docker exec`
+    # inside the arsenal container — forward them from the host's env (.env).
+    host_env_passthrough: ["GOOGLE_CSE_API_KEY", "GOOGLE_CSE_ID"]
+    when_to_use: "Early recon, once the apex is known — run once per program, not per subdomain."
+    what_for: "Publicly indexed candidate URLs (exposed panels, docs, backup files, login pages) a live crawl won't surface, via Google Custom Search over a curated dork-query catalog."
+    avoid_when: "GOOGLE_CSE_API_KEY/GOOGLE_CSE_ID absent in .env (the script skips itself, logs once, never crashes), or the daily Custom Search free-tier budget (100 queries) for this run is already spent."
