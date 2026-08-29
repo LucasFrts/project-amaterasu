@@ -56,3 +56,12 @@ def test_load_persona_capabilities_hunt_persona_present():
     ids = {c.id for c in _load_persona_capabilities()}
     assert "hunt" in ids
     assert "auth_hunt" in ids
+
+
+def test_load_pipeline_capability_is_a_single_full_hunt_entry():
+    from amaterasu.agent.capabilities import _load_pipeline_capability
+    caps = _load_pipeline_capability()
+    assert len(caps) == 1
+    assert caps[0].id == "full_hunt"
+    assert caps[0].kind == "pipeline"
+    assert caps[0].required_args == ["target", "in_scope"]

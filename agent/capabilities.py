@@ -57,3 +57,11 @@ def _load_persona_capabilities() -> list[Capability]:
             vuln_class=None, description=f"amaterasu hunt persona: {role_file.stem}",
             required_args=["target", "in_scope"]))
     return caps
+
+
+def _load_pipeline_capability() -> list[Capability]:
+    return [Capability(
+        id="full_hunt", kind="pipeline", category="pipeline", vuln_class=None,
+        description="Run the full amaterasu hunt pipeline (recon through "
+                    "report) unchanged, via the existing orchestrator CLI.",
+        required_args=["target", "in_scope"])]
