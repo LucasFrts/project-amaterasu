@@ -867,8 +867,62 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         ranked = sorted(eligible, key=_triage_score, reverse=True)
         sonnet_hosts = {s["host"] for s in ranked[:TRIAGE_SONNET_CAP]}
 
+        def _merge_screenshots(sd, screenshots) -> int:
+            """Extend sd.state['screenshots'] with only the records not already
+            there. Without the dedup a resumed run re-appends the same host's
+            captures every time (the state list grows unbounded and the triage
+            visual_signal repeats each line)."""
+            if not screenshots:
+                return 0
+            cur = sd.state.setdefault("screenshots", [])
+            have = {(r.get("host"), r.get("status_code"), r.get("screenshot_path"))
+                    for r in cur}
+            fresh = []
+            for r in screenshots:
+                key = (r.get("host"), r.get("status_code"), r.get("screenshot_path"))
+                if key in have:
+                    continue
+                have.add(key)
+                fresh.append(r)
+            if fresh:
+                cur.extend(fresh)
+                sd.save()
+            return len(fresh)
+
         for i in range(0, len(ranked), TRIAGE_BATCH_SIZE):
             chunk = ranked[i:i + TRIAGE_BATCH_SIZE]
+            # Screenshots FIRST, before batch_items is built -- visual_signal is
+            # read out of sd.state["screenshots"], so capturing after the triage
+            # call (as the recon-theory dispatch below does) means the signal only
+            # ever reaches the LLM on a LATER run. The recon Strategist is
+            # post_triage by construction (it consumes `suspected`), so this pass
+            # can't be theory-driven: gowitness on an already-fingerprinted host
+            # is a deterministic, passive, per-host capture -- exactly the kind of
+            # step this codebase prefers to run as code. Still scope-gated (inside
+            # the dispatcher) and policy-gated (ROE) like every other dispatch.
+            shot_hosts: set[str] = set()
+            for sub in chunk:
+                sd = apex.subdomain(sub["host"])
+                if sd.state.get("screenshots"):
+                    shot_hosts.add(sub["host"])
+                    continue        # already captured (resumed run) — don't re-shoot
+                if not policy_gate.allows_tool("gowitness", "recon"):
+                    elog.emit("policy_deny", host=sub["host"], phase="triage",
+                              detail={"tool": "gowitness", "category": "recon"})
+                    continue
+                from amaterasu.agent.recon_dispatch import (
+                    dispatch_screenshot_stages, status_buckets)
+                screenshots = dispatch_screenshot_stages(
+                    [{"tool": "gowitness", "host": sub["host"],
+                      "reason": "pre-triage visual signal"}],
+                    apex_dir=apex.dir, gate=gate, runner_fn=runner_fn)
+                shot_hosts.add(sub["host"])
+                if _merge_screenshots(sd, screenshots):
+                    elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                              detail={"screenshots": len(screenshots),
+                                      "buckets": {k: len(v) for k, v in
+                                                  status_buckets(screenshots).items()}})
+
             batch_items = []
             for sub in chunk:
                 sd = apex.subdomain(sub["host"])
@@ -947,53 +1001,29 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                 sd.save()
                                 elog.emit("recon_dispatch", host=sub["host"], phase="triage",
                                           detail={"new_open_ports": len(added)})
-                                # Service/version detail on exactly the ports naabu
-                                # found (never a blind sweep) -> fingerprint -> a
-                                # re-run of the deterministic CVE matcher, so a
-                                # non-HTTP service's known CVE is found, not missed.
-                                if policy_gate.allows_tool("nmap", "probe"):
-                                    from amaterasu.agent.recon_dispatch import \
-                                        dispatch_service_scan_stages
-                                    from amaterasu.agent.fingerprint import merge_service_scan
-                                    service_scans = dispatch_service_scan_stages(
-                                        sd.state.get("open_ports", []),
-                                        apex_dir=apex.dir, gate=gate, runner_fn=runner_fn)
-                                    if service_scans:
-                                        by_key = {(p["host"], p["port"]): p
-                                                  for p in service_scans}
-                                        for p in sd.state.get("open_ports", []):
-                                            enriched = by_key.get((p["host"], p["port"]))
-                                            if enriched:
-                                                p.update({k: v for k, v in enriched.items()
-                                                          if k not in ("host", "port")})
-                                        fp_sd = merge_service_scan(
-                                            sd.state.get("fingerprint", {}),
-                                            service_scans, sub["host"])
-                                        sd.state["fingerprint"] = fp_sd
-                                        sd.state["context_cves"] = cve_match_mod.match_cves(fp_sd)
-                                        sd.save()
-                                        elog.emit("recon_dispatch", host=sub["host"],
-                                                  phase="triage",
-                                                  detail={"service_scans": len(service_scans)})
-                                else:
-                                    elog.emit("policy_deny", host=sub["host"], phase="triage",
-                                              detail={"tool": "nmap", "category": "probe"})
-                        if policy_gate.allows_tool("gowitness", "recon"):
+                        # A theory stage may name a host this run has NOT already
+                        # screenshotted above (e.g. a subdomain enumerated a moment
+                        # ago) — dispatch those, skip the ones already captured so
+                        # the pre-triage pass isn't paid for twice.
+                        shot_stages = [
+                            s for s in theory.stages
+                            if str((s or {}).get("host", "")).strip().lower()
+                            not in shot_hosts]
+                        if not policy_gate.allows_tool("gowitness", "recon"):
+                            if shot_stages:
+                                elog.emit("policy_deny", host=sub["host"], phase="triage",
+                                          detail={"tool": "gowitness", "category": "recon"})
+                        elif shot_stages:
                             from amaterasu.agent.recon_dispatch import (
                                 dispatch_screenshot_stages, status_buckets)
                             screenshots = dispatch_screenshot_stages(
-                                theory.stages, apex_dir=apex.dir, gate=gate,
+                                shot_stages, apex_dir=apex.dir, gate=gate,
                                 runner_fn=runner_fn)
-                            if screenshots:
-                                sd.state.setdefault("screenshots", []).extend(screenshots)
-                                sd.save()
+                            if _merge_screenshots(sd, screenshots):
                                 elog.emit("recon_dispatch", host=sub["host"], phase="triage",
                                           detail={"screenshots": len(screenshots),
                                                   "buckets": {k: len(v) for k, v in
                                                               status_buckets(screenshots).items()}})
-                        else:
-                            elog.emit("policy_deny", host=sub["host"], phase="triage",
-                                      detail={"tool": "gowitness", "category": "recon"})
                         from amaterasu.agent.recon_dispatch import dispatch_param_discovery_stages
                         new_param_surface = dispatch_param_discovery_stages(
                             theory.stages, gate=gate, runner_fn=runner_fn)
@@ -1001,6 +1031,41 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                             sd.add_surface(new_param_surface)
                             elog.emit("recon_dispatch", host=sub["host"], phase="triage",
                                       detail={"new_param_surface_count": len(new_param_surface)})
+                # Service/version detail on exactly the ports naabu found (never
+                # a blind sweep) -> fingerprint -> a re-run of the deterministic
+                # CVE matcher, so a non-HTTP service's known CVE is found, not
+                # missed. Triggered by "state holds an UN-ENRICHED port", not by
+                # "this run discovered a new port": ports recorded by an earlier
+                # run would otherwise sit there forever without a service. Also
+                # lifted out of the Strategist block — enrichment of known ports
+                # doesn't need a theory.
+                if any("service" not in p
+                       for p in sd.state.get("open_ports", []) or []):
+                    if policy_gate.allows_tool("nmap", "probe"):
+                        from amaterasu.agent.recon_dispatch import \
+                            dispatch_service_scan_stages
+                        from amaterasu.agent.fingerprint import merge_service_scan
+                        service_scans = dispatch_service_scan_stages(
+                            sd.state.get("open_ports", []),
+                            apex_dir=apex.dir, gate=gate, runner_fn=runner_fn)
+                        if service_scans:
+                            by_key = {(p["host"], p["port"]): p for p in service_scans}
+                            for p in sd.state.get("open_ports", []):
+                                enriched = by_key.get((p["host"], p["port"]))
+                                if enriched:
+                                    p.update({k: v for k, v in enriched.items()
+                                              if k not in ("host", "port")})
+                            fp_sd = merge_service_scan(
+                                sd.state.get("fingerprint", {}),
+                                service_scans, sub["host"])
+                            sd.state["fingerprint"] = fp_sd
+                            sd.state["context_cves"] = cve_match_mod.match_cves(fp_sd)
+                            sd.save()
+                            elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                      detail={"service_scans": len(service_scans)})
+                    else:
+                        elog.emit("policy_deny", host=sub["host"], phase="triage",
+                                  detail={"tool": "nmap", "category": "probe"})
                 elog.emit("triage_batch", host=sub["host"], phase="triage",
                           parent=llm_call_id,
                           detail={"batch_hosts": batch_hosts, "model": actual_model,

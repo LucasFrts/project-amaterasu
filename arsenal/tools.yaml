@@ -645,6 +645,9 @@ tools:
     safety: passive
     output: lines
     requires_confirmation: false
+    # google_dork.py reads these from os.environ, but it runs via `docker exec`
+    # inside the arsenal container — forward them from the host's env (.env).
+    host_env_passthrough: ["GOOGLE_CSE_API_KEY", "GOOGLE_CSE_ID"]
     when_to_use: "Early recon, once the apex is known — run once per program, not per subdomain."
     what_for: "Publicly indexed candidate URLs (exposed panels, docs, backup files, login pages) a live crawl won't surface, via Google Custom Search over a curated dork-query catalog."
     avoid_when: "GOOGLE_CSE_API_KEY/GOOGLE_CSE_ID absent in .env (the script skips itself, logs once, never crashes), or the daily Custom Search free-tier budget (100 queries) for this run is already spent."

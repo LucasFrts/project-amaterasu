@@ -191,6 +191,11 @@ def dispatch_service_scan_stages(open_ports: list[dict], *, apex_dir: Path,
             oxml = container_path(xml_path)
         except ValueError:
             oxml = str(xml_path)
+        # Staleness guard: the evidence path is host-keyed and survives runs. If
+        # this run's tool call never writes (crash, egress block, denied exec),
+        # a PRIOR run's file would otherwise be parsed as if it were fresh.
+        # Drop it first -> a failed write leaves nothing to misread.
+        xml_path.unlink(missing_ok=True)
         try:
             res = runner_fn("nmap", host,
                             extra_args=["-p", ports_csv, "-oX", oxml])
@@ -226,7 +231,7 @@ def dispatch_service_scan_stages(open_ports: list[dict], *, apex_dir: Path,
 
 def dispatch_screenshot_stages(stages: list[dict], *, apex_dir: Path, gate,
                                runner_fn) -> list[dict]:
-    """Run gowitness per host, --write-jsonl'd to a shared evidence file
+    """Run gowitness per host, --write-jsonl-file'd to a shared evidence file
     (evidence_paths.py) so the structured record (status/title/screenshot
     path/tech) survives instead of being discarded — the file gowitness's
     own JsonWriter produces (response_code/title/screenshot/technologies,
@@ -254,8 +259,22 @@ def dispatch_screenshot_stages(stages: list[dict], *, apex_dir: Path, gate,
         except ValueError:
             jsonl_arg = str(jsonl_path)
         try:
+            shot_dir_arg = container_path(ev_dir)
+        except ValueError:
+            shot_dir_arg = str(ev_dir)
+        # Staleness guard (mirrors dispatch_service_scan_stages): drop a prior
+        # run's host-keyed jsonl BEFORE dispatch so a failed write this run is
+        # read as absent, never as fresh.
+        jsonl_path.unlink(missing_ok=True)
+        try:
+            # gowitness's --write-jsonl is a BOOLEAN enable flag (cmd/scan.go:
+            # BoolVar); the output path is the separate --write-jsonl-file.
+            # --screenshot-path pins the images next to the jsonl (its
+            # `screenshot` field is relative to that dir) instead of the
+            # container-cwd default ./screenshots, which nothing can find.
             runner_fn("gowitness", target_url(h),
-                      extra_args=["--write-jsonl", jsonl_arg])
+                      extra_args=["--write-jsonl", "--write-jsonl-file", jsonl_arg,
+                                  "--screenshot-path", shot_dir_arg])
         except Exception:
             continue
         if not jsonl_path.exists():

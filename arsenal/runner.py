@@ -261,13 +261,30 @@ def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
     if egress == "off" and _is_loopback_target(target):
         container = HOST_EXEC
 
+    # Host -> container secret passthrough. A tool that needs a host credential
+    # (API key read from the repo-root .env into os.environ) declares the env-var
+    # NAMES in tools.yaml `host_env_passthrough:`; they ride the same `docker exec
+    # -e` channel the egress tier already uses for *_PROXY. Generic on purpose --
+    # no per-tool hardcoding here. A name unset on the host is silently skipped
+    # (the tool is responsible for degrading gracefully without it).
+    env = dict(plan.env)
+    passthrough = tool.get("host_env_passthrough") or []
+    if passthrough:
+        # The orchestrator already load_env()s at startup, but the standalone
+        # `arsenal.runner` CLI does not -- do it here so both entrypoints see
+        # the repo-root .env. Never overrides an already-set var.
+        from amaterasu.agent.config import load_env
+        load_env()
+        env.update({name: os.environ[name]
+                    for name in passthrough if name in os.environ})
+
     start = time.monotonic()
     # Per-tool timeout override (tools.yaml `timeout:`), passed only when set so
     # exec_fn fakes without a timeout kwarg stay compatible. Slow scanners (nuclei)
     # get a longer cap than the global default.
     extra = {"timeout": tool["timeout"]} if tool.get("timeout") else {}
     exit_code, out, err = exec_fn(plan.argv, container=container,
-                                  env=plan.env, **extra)
+                                  env=env, **extra)
     return ToolResult(tool_name, target, cmd_str, exit_code, stdout=out, stderr=err,
                       duration_s=round(time.monotonic() - start, 3),
                       scope_ok=True, ran=True)

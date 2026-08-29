@@ -532,22 +532,23 @@ def test_dispatch_screenshot_parses_jsonl_into_structured_records(tmp_path):
     from amaterasu.agent.recon_dispatch import dispatch_screenshot_stages
 
     stages = [{"tool": "gowitness", "host": "a.example.com", "reason": "r"}]
+    calls = []
 
     def runner_fn(tool, target, extra_args=()):
-        # simulate gowitness writing its --write-jsonl file
-        for tok in extra_args:
-            pass
-        jsonl_idx = list(extra_args).index("--write-jsonl") + 1
-        path = extra_args[jsonl_idx]
-        # strip the /workspace/... prefix back to a real tmp path is the
-        # dispatcher's job in production; the test writes straight to the
-        # host-visible path the dispatcher itself computed and passed in
-        # (container_path is deterministic, so re-derive the host path here
-        # is unnecessary — the dispatcher re-reads its own ev_dir file).
+        calls.append((tool, target, list(extra_args)))
         return _Res(stdout="")
 
     result = dispatch_screenshot_stages(
         stages, apex_dir=tmp_path, gate=_AllowAll(), runner_fn=runner_fn)
+    # Flag arity matters (upstream cmd/scan.go): --write-jsonl is a BOOLEAN
+    # enable flag taking no value; the path goes to --write-jsonl-file. And
+    # without --screenshot-path the images land in the container's cwd
+    # ./screenshots, where the screenshot_path we build can never find them.
+    ev_dir = tmp_path / "evidence"
+    assert calls == [("gowitness", "https://a.example.com",
+                      ["--write-jsonl", "--write-jsonl-file",
+                       str(ev_dir / "a.example.com.jsonl"),
+                       "--screenshot-path", str(ev_dir)])]
     # No file was actually written by the fake runner above (no container) —
     # confirms the "file never appears" path degrades to [] rather than
     # raising.
@@ -578,6 +579,49 @@ def test_dispatch_screenshot_reads_jsonl_file_gowitness_wrote(tmp_path):
         "screenshot_path": str(ev_dir / "a.example.com.png"),
         "tech": ["nginx"],
     }]
+
+
+def test_dispatch_screenshot_never_parses_a_prior_runs_stale_jsonl(tmp_path):
+    """The jsonl path is host-keyed and survives runs. If THIS run's gowitness
+    call writes nothing (crash / egress block), the prior run's file must not
+    be re-read as if it were fresh."""
+    from amaterasu.agent.recon_dispatch import dispatch_screenshot_stages
+    import json
+
+    ev_dir = tmp_path / "evidence"
+    ev_dir.mkdir()
+    (ev_dir / "a.example.com.jsonl").write_text(
+        json.dumps({"response_code": 200, "title": "STALE"}) + "\n", encoding="utf-8")
+
+    stages = [{"tool": "gowitness", "host": "a.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target, extra_args=()):
+        return _Res(stdout="")      # writes nothing this run
+
+    result = dispatch_screenshot_stages(
+        stages, apex_dir=tmp_path, gate=_AllowAll(), runner_fn=runner_fn)
+    assert result == []
+    assert not (ev_dir / "a.example.com.jsonl").exists()
+
+
+def test_dispatch_service_scan_never_parses_a_prior_runs_stale_xml(tmp_path):
+    from amaterasu.agent.recon_dispatch import dispatch_service_scan_stages
+
+    ev_dir = tmp_path / "evidence"
+    ev_dir.mkdir()
+    (ev_dir / "a.example.com-nmap.xml").write_text(
+        '<?xml version="1.0"?><nmaprun><host><ports><port portid="8080">'
+        '<state state="open"/><service name="http" product="StaleJetty"/>'
+        '</port></ports></host></nmaprun>', encoding="utf-8")
+
+    def runner_fn(tool, target, extra_args=()):
+        return _Res(stdout="")      # writes nothing, returns nothing this run
+
+    result = dispatch_service_scan_stages(
+        [{"host": "a.example.com", "port": 8080}], apex_dir=tmp_path,
+        gate=_AllowAll(), runner_fn=runner_fn)
+    assert result == []
+    assert not (ev_dir / "a.example.com-nmap.xml").exists()
 
 
 def test_status_buckets_groups_by_status_class():
