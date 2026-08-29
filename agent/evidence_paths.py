@@ -23,5 +23,5 @@ def evidence_dir(apex_dir: Path) -> Path:
 def container_path(host_path: Path) -> str:
     """The /workspace/... path `host_path` (anywhere under the amaterasu
     checkout's parent) is visible at inside the arsenal container."""
-    rel = Path(host_path).relative_to(_REPO_PARENT)
+    rel = Path(host_path).resolve().relative_to(_REPO_PARENT)
     return "/workspace/" + str(rel)
