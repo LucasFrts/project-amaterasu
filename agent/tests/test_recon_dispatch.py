@@ -594,3 +594,30 @@ def test_status_buckets_groups_by_status_class():
     assert [r["host"] for r in buckets["4xx"]] == ["b"]
     assert [r["host"] for r in buckets["5xx"]] == ["c"]
     assert [r["host"] for r in buckets["failed"]] == ["d"]
+
+
+def test_dispatch_dork_stages_wraps_urls_as_surface_entries():
+    from amaterasu.agent.recon_dispatch import dispatch_dork_stages
+
+    def runner_fn(tool, target, extra_args=()):
+        assert tool == "google-dork"
+        return _Res(stdout="https://example.com/backup.sql\nhttps://example.com/admin\n")
+
+    result = dispatch_dork_stages("example.com", gate=_AllowAll(), runner_fn=runner_fn)
+    urls = {e["url"] for e in result}
+    assert urls == {"https://example.com/backup.sql", "https://example.com/admin"}
+    assert all(e["source"] == "google-dork" for e in result)
+
+
+def test_dispatch_dork_stages_scope_filters_results():
+    from amaterasu.agent.recon_dispatch import dispatch_dork_stages
+
+    class _OnlyExample:
+        def allows(self, url):
+            return "example.com" in url
+
+    def runner_fn(tool, target, extra_args=()):
+        return _Res(stdout="https://example.com/ok\nhttps://evil.com/no\n")
+
+    result = dispatch_dork_stages("example.com", gate=_OnlyExample(), runner_fn=runner_fn)
+    assert [e["url"] for e in result] == ["https://example.com/ok"]

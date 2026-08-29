@@ -1,0 +1,57 @@
+# One templated Google Custom Search query per line. `{}` is replaced with
+# the apex domain via str.format. Combines the starter set from Task 6's
+# brief with arsenal/skills/google-dorks-catalog/SKILL.md (itself sourced
+# from recon-skills/meta/google-dorks-catalog and the chr3st5an/
+# Google-Dorking cheat sheet), deduplicated. Lines starting with # are
+# ignored. Order matters: GOOGLE_DORK_QUERY_BUDGET slices from the top, so
+# the highest-signal queries are listed first.
+site:{} filetype:pdf
+site:{} filetype:sql
+site:{} filetype:log
+site:{} inurl:admin
+site:{} inurl:login
+site:{} inurl:backup
+site:{} intitle:"index of"
+site:{} ext:env
+site:{} inurl:wp-admin
+site:{} inurl:api/v1
+site:{} "APP_KEY"
+site:{} "DB_PASSWORD"
+site:{} "-----BEGIN RSA PRIVATE KEY-----"
+site:{} filetype:env
+site:{} inurl:git/config
+site:{} intitle:"index of" ".env"
+site:{} "api_key" OR "apikey" OR "secret_key"
+site:{} "firebase" "apiKey"
+site:{} "supabase" "anon" "key"
+site:{} inurl:"/.env" "DB_PASSWORD"
+site:{} "client_secret" "redirect_uris" extension:json
+site:{} "private_key" "client_email" extension:json
+site:{} ext:log | ext:txt | ext:conf | ext:cnf | ext:ini | ext:env | ext:sh | ext:bak | ext:backup | ext:swp | ext:old | ext:~ | ext:git | ext:svn | ext:htpasswd | ext:htaccess | ext:json
+site:{} "supabase.co" "anon_key" OR "SUPABASE_ANON_KEY"
+site:{} "NEXT_PUBLIC_SUPABASE_URL" OR "SUPABASE_SERVICE_ROLE_KEY"
+site:{} "firebase-adminsdk" "private_key_id" extension:json
+site:{} "firebaseio.com" "apiKey" "authDomain"
+site:{} "AKIA" filetype:env NOT example NOT test
+site:{} "aws_access_key_id" "aws_secret_access_key"
+site:{} "SG." filetype:env NOT example
+site:{} "SENDGRID_API_KEY"
+site:{} "mongodb+srv://" "password"
+site:{} "postgresql://" "password" ext:env
+site:{} "mysql://" "password" ext:env
+site:{} "JWT_SECRET" OR "jwt_secret" filetype:env
+site:{} "SESSION_SECRET" OR "NEXTAUTH_SECRET"
+site:{} "sk-" filetype:env OR filetype:txt
+site:{} "ghp_" OR "gho_" OR "ghu_"
+site:{} "xoxb-" OR "xoxp-"
+site:{} inurl:admin intitle:"Login"
+site:{} inurl:/admin/login
+site:{} inurl:/phpmyadmin
+site:{} intitle:"Kibana" inurl:5601
+site:{} intitle:"Grafana" inurl:/login
+site:{} inurl:/jenkins intitle:"Dashboard"
+site:{} intitle:"Traefik" inurl:dashboard
+site:{} intitle:"index of" (backup OR archive OR dump)
+site:{} ext:sql OR ext:dump "INSERT INTO"
+site:{} ext:tar.gz OR ext:zip intitle:"index of"
+site:{} inurl:/backup/ ext:sql

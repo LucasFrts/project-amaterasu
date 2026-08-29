@@ -299,6 +299,35 @@ def status_buckets(screenshots: list[dict]) -> dict[str, list[dict]]:
     return buckets
 
 
+def dispatch_dork_stages(apex_host: str, *, gate, runner_fn) -> list[dict]:
+    """Run google-dork once for the apex, scope-filter and wrap results into
+    the exact surface-entry shape dispatch_content_discovery_stages already
+    produces — reuses the existing surface -> endpoint_matrix -> suspected
+    consumer chain, no new consumer needed."""
+    try:
+        res = runner_fn("google-dork", apex_host)
+    except Exception:
+        return []
+    stdout = getattr(res, "stdout", "") or ""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for u in _scope_lines(stdout, gate.allows):
+        if u in seen:
+            continue
+        seen.add(u)
+        try:
+            ep = url_to_endpoint(u)
+            for cls, param, tier, rank in endpoint_vuln_classes(ep):
+                out.append({"url": u, "host": apex_host, "param": param,
+                            "vuln_class": cls, "impact_tier": tier,
+                            "rank_boost": rank, "method": "GET",
+                            "resource": ep.get("path", ""),
+                            "case": "recon-endpoint", "source": "google-dork"})
+        except Exception:
+            continue
+    return out
+
+
 def dispatch_param_discovery_stages(stages: list[dict], *, gate, runner_fn) -> list[dict]:
     pairs: list[tuple[dict, str]] = []
     for stage in stages or []:
