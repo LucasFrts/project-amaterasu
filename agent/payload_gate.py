@@ -13,24 +13,29 @@ PAYLOAD_SLEEP_MAX_S = 10
 
 _RULES: tuple[tuple[str, re.Pattern], ...] = (
     ("destructive_fs", re.compile(
+        r"rm\s+(?:[^\s]*\s+)*(?:--recursive|--force|--no-preserve-root|-[a-z]*[rf])|"
         r"rm\s+-[a-z]*[rf]|mkfs\b|\bdd\s+[^|]*of=/dev/|>\s*/etc/|"
         r"\bINTO\s+(OUT|DUMP)FILE\b|del\s+/[fs]\b", re.I)),
     ("destructive_db", re.compile(
-        r"\bDROP\s+(TABLE|DATABASE|SCHEMA)\b|\bTRUNCATE\b", re.I)),
+        r"\bDROP\s+(?:/\*.*?\*/\s+)?(TABLE|DATABASE|SCHEMA)\b|\bTRUNCATE\b", re.I | re.S)),
     ("destructive_db_nowhere", re.compile(
         r"\b(DELETE\s+FROM|UPDATE)\b(?!.*\bWHERE\b)", re.I | re.S)),
     ("availability", re.compile(
         r"\b(shutdown|reboot|halt|poweroff)\b|:\s*\(\s*\)\s*\{|while\s*\(\s*true"
         r"|\bBENCHMARK\s*\(|\bkill\s+-9\s+1\b", re.I)),
     ("persistence", re.compile(
-        r"nc\s+(-\w+\s+)*-e\b|/dev/tcp/|\|\s*(ba)?sh\b|authorized_keys|crontab",
+        r"nc\s+[^|]*-e\b|/dev/tcp/|\|\s*(ba)?sh\b|authorized_keys|crontab",
         re.I)),
 )
 
-_SLEEPS = (re.compile(r"\b(?:pg_)?sleep\s*\(?\s*(\d+)", re.I),
+_SLEEPS = (re.compile(r"\b(?:pg_)?sleep\s*\(?\s*([^\s,)]+)", re.I),
            re.compile(r"WAITFOR\s+DELAY\s+'[0-9]+:[0-9]+:([0-9]+)'", re.I))
 # Nested entity references are how a billion-laughs DoS is built.
 _ENTITY_NEST = re.compile(r"<!ENTITY[^>]*?(&\w+;[^>]*){5,}", re.S)
+# Detect DELETE/UPDATE with tautological WHERE (functionally equivalent to no WHERE).
+_TAUTOLOGY_DELETE_UPDATE = re.compile(
+    r"\b(DELETE\s+FROM|UPDATE)\b.*\bWHERE\s+(?:1\s*=\s*1|'1'\s*=\s*'1'|\"1\"\s*=\s*\"1\"|true|'true'|\"true\")\b",
+    re.I | re.S)
 
 
 def check(text) -> str | None:
@@ -39,15 +44,43 @@ def check(text) -> str | None:
         return "non_string"
     if len(text.encode("utf-8", "ignore")) > PAYLOAD_MAX_BYTES:
         return "oversize"
+
+    # Check sleep durations; reject non-decimal values (e.g., 0xA hex notation).
     for pat in _SLEEPS:
         for m in pat.finditer(text):
-            if int(m.group(1)) > PAYLOAD_SLEEP_MAX_S:
+            sleep_arg = m.group(1)
+            # Fail-closed: reject if not a clean decimal (e.g., 0xA, 0o, identifiers, etc).
+            if sleep_arg.startswith(('0x', '0X', '0o', '0O')):
                 return "availability"
+            # Try to parse as a float; reject if not purely numeric.
+            try:
+                val = float(sleep_arg)
+                if val > PAYLOAD_SLEEP_MAX_S:
+                    return "availability"
+            except ValueError:
+                # Non-numeric sleep argument; fail-closed.
+                return "availability"
+
     if _ENTITY_NEST.search(text):
         return "availability"
+
+    # Check for DELETE/UPDATE with tautological WHERE (same as no WHERE).
+    if _TAUTOLOGY_DELETE_UPDATE.search(text):
+        return "destructive_db"
+
+    # Normalize SQL comments (/*...*/) to spaces before checking destructive rules.
+    normalized = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
+
     for name, pat in _RULES:
-        if pat.search(text):
-            return "destructive_db" if name == "destructive_db_nowhere" else name
+        # For destructive_db_nowhere, use original text (not normalized).
+        if name == "destructive_db_nowhere":
+            if pat.search(text):
+                return "destructive_db"
+        else:
+            # For other rules, use normalized text for destructive_db rule.
+            search_text = normalized if name == "destructive_db" else text
+            if pat.search(search_text):
+                return name
     return None
 
 
