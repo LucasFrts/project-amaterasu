@@ -156,6 +156,27 @@ def test_nmap_product_reaches_context_cves_in_the_same_run(tmp_path, monkeypatch
     assert "jetty" in {c["product"] for c in sd.state.get("context_cves", [])}
 
 
+def test_context_cves_carry_msf_note_after_triage_batch(tmp_path, monkeypatch):
+    """match_cves() output must be annotate()-d with msf_note before it's
+    stored on sd.state['context_cves'] -- i.e. Task 3's orchestrator wiring
+    of the service-scan re-enrichment call site actually ran, not just
+    Task 2's standalone msf_match.annotate()."""
+    calls = []
+
+    def fake_annotate(cves, runner_fn):
+        calls.append(len(cves))
+        return [{**c, "msf_note": "TEST-SENTINEL"} for c in cves]
+
+    monkeypatch.setattr(orchestrator.msf_match_mod, "annotate", fake_annotate)
+    apex = _run(tmp_path, monkeypatch, _StubProvider())
+    sd = apex.subdomain("h0.t.com")
+
+    assert calls, "msf_match.annotate() was never called from the orchestrator wiring"
+    cves = sd.state.get("context_cves", [])
+    assert cves, "context_cves is empty -- nothing to annotate (fixture regression)"
+    assert all(c.get("msf_note") == "TEST-SENTINEL" for c in cves)
+
+
 def test_roe_denied_tool_is_not_dispatched_and_emits_policy_deny(tmp_path, monkeypatch):
     apex = _run(tmp_path, monkeypatch, _StubProvider())
     # (c) the fake ROE forbids dorking -> no dispatch (runner asserts) + an event

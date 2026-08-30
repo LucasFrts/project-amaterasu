@@ -1061,7 +1061,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                 sd.state.get("fingerprint", {}),
                                 service_scans, sub["host"])
                             sd.state["fingerprint"] = fp_sd
-                            sd.state["context_cves"] = cve_match_mod.match_cves(fp_sd)
+                            sd.state["context_cves"] = msf_match_mod.annotate(
+                                cve_match_mod.match_cves(fp_sd), runner_fn)
                             sd.save()
                             elog.emit("recon_dispatch", host=sub["host"], phase="triage",
                                       detail={"service_scans": len(service_scans)})
