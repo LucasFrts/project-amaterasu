@@ -6,10 +6,19 @@ from amaterasu.agent.provider import FakeProvider, ClaudeCodeProvider
 
 @pytest.fixture(autouse=True)
 def _no_cve_corpus(monkeypatch):
-	"""Hermetic: the cve_analyst phase must not depend on the real CVE index.
-	Force match_cves -> [] so context_cves is empty and the analyst
-	short-circuits regardless of whether the local watchstack-cve index exists."""
+	"""Hermetic: the cve_analyst phase must not depend on the real CVE index,
+	and must not fire unexpectedly for tests that don't care about it.
+	Force match_cves -> [] so context_cves is empty regardless of whether the
+	local watchstack-cve index exists, AND force fp_products -> [] so the
+	staleness-fallback gate (orchestrator.py) doesn't fire for every test that
+	happens to mock a tech-fingerprinted host (e.g. tech: ["nginx"], used
+	throughout this file as a generic placeholder) -- that extra provider
+	call would otherwise shift call-order/index assertions in unrelated
+	tests. Tests that specifically exercise the fallback gate re-patch
+	fp_products back to the real _fp_products themselves."""
 	monkeypatch.setattr("amaterasu.agent.cve_match.match_cves",
+	                    lambda *a, **k: [])
+	monkeypatch.setattr("amaterasu.agent.cve_match.fp_products",
 	                    lambda *a, **k: [])
 
 
@@ -401,15 +410,14 @@ def test_per_phase_models_selected(monkeypatch, tmp_path):
         return {"subfinder": _Res("api.t.com\n"),
                 "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
                 "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
-    # triage -> suspected ssrf@0.9 (high -> MID hunt); cve_analyst fires too
-    # (bare "nginx" tech token is enough for cve_match.fp_products(), even with
-    # no parsed version -> the staleness-fallback gate); hunt -> 1 cand;
-    # validate CONFIRMS (in-scope poc) so the report phase has a finding to
-    # write up.
+    # triage -> suspected ssrf@0.9 (high -> MID hunt); hunt -> 1 cand; validate
+    # CONFIRMS (in-scope poc) so the report phase has a finding to write up.
+    # cve_analyst does NOT fire here: the file's autouse _no_cve_corpus
+    # fixture forces both match_cves() and fp_products() to [] for hermeticity
+    # (see that fixture's docstring) so this test's call-order stays 4 calls.
     provider = FakeProvider([
         't ```json\n[{"host": "api.t.com", "suspected": '
         '[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]}]\n```',
-        'cve ```json\n[]\n```',
         'h ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p","request":"GET / HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET https://api.t.com/?u=x"}\n```',
         'r ```json\n{}\n```',
@@ -423,11 +431,10 @@ def test_per_phase_models_selected(monkeypatch, tmp_path):
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
                max_hunts=5)        # model=None -> policy
-    # call order: triage, cve_analyst, hunt, validate, report
+    # call order: triage, hunt, validate, report
     assert provider.models[0] == MODEL_CHEAP      # triage: bare nginx = weak signal (0.4 < cut)
-    assert provider.models[1] == MODEL_MID        # cve_analyst: PHASE_MODELS -> MODEL_MID
-    assert provider.models[2] == MODEL_MID        # hunt: suspected conf 0.9 >= 0.6
-    assert provider.models[3] == MODEL_MID        # validate
+    assert provider.models[1] == MODEL_MID        # hunt: suspected conf 0.9 >= 0.6
+    assert provider.models[2] == MODEL_MID        # validate
     assert apex.state["confirmed"]                # finding confirmed -> report runs
     assert provider.models[-1] == MODEL_CHEAP     # report (last phase, only when findings)
 
@@ -727,10 +734,14 @@ def test_two_confirmed_cves_both_get_hunted(tmp_path):
     assert any("CVE-BB" in c for c in hunt_calls), "CVE-BB was never hunted"
 
 
-def test_cve_analyst_fires_on_fingerprinted_product_with_no_local_match(tmp_path):
+def test_cve_analyst_fires_on_fingerprinted_product_with_no_local_match(tmp_path, monkeypatch):
     # match_cves() -> [] (autouse _no_cve_corpus fixture), but the host's
     # fingerprint names a real product+version -> cve_analyst must still run
     # (staleness fallback), not skip silently like an unfingerprinted host.
+    # This test specifically exercises that gate, so restore the REAL
+    # fp_products (the autouse fixture forces it to [] for every other test).
+    from amaterasu.agent.cve_match import _fp_products
+    monkeypatch.setattr("amaterasu.agent.cve_match.fp_products", _fp_products)
     import json
     host = "vuln.t.com"
     apex_dir = tmp_path / "t.com"
@@ -767,10 +778,15 @@ def test_cve_analyst_fires_on_fingerprinted_product_with_no_local_match(tmp_path
     assert result_state["definitive_cves"] == [{"cve_id": "CVE-2099-1", "verdict": "plausible"}]
 
 
-def test_orchestrator_fp_products_reach_cve_analyst_payload(tmp_path):
+def test_orchestrator_fp_products_reach_cve_analyst_payload(tmp_path, monkeypatch):
     """Seam test: the fingerprinted product name computed by the orchestrator's
     fp_products gate actually reaches run_cve_analyst's LLM payload end-to-end
     (not just unit-tested in isolation on each side of the seam)."""
+    # This test specifically exercises the fp_products gate, so restore the
+    # REAL fp_products (the autouse fixture forces it to [] for every other
+    # test in this file to prevent an unrelated extra cve_analyst call).
+    from amaterasu.agent.cve_match import _fp_products
+    monkeypatch.setattr("amaterasu.agent.cve_match.fp_products", _fp_products)
     import json
     host = "vuln2.t.com"
     apex_dir = tmp_path / "t.com"
