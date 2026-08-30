@@ -1899,6 +1899,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         "default): a bounded MODEL_HEAVY call per host decides which "
                         "recon-checklist stages (subdomain/port/content-discovery/param "
                         "enum) to actually dispatch, grounded in the recon-playbook skill.")
+    p.add_argument("--payload-forge", default="on", choices=["on", "off"],
+                   help="forge encoded, oracle-carrying payload scenarios for "
+                        "payload-dependent classes before each hunt (default on)")
     return p
 
 
@@ -2042,7 +2045,8 @@ def main(argv: list[str] | None = None) -> int:
                    crawl_anon=bool(getattr(args, "crawl", False)) and not args.mock,
                    browser_driver=args.browser_driver,
                    memory_writer=NullMemoryWriter() if args.mock else None,
-                   recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)))
+                   recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)),
+                   payload_forge=(args.payload_forge == "on"))
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)
