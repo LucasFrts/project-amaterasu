@@ -130,6 +130,12 @@ hunt, auth_hunt, validate, report`. (`rank` is an internal deterministic step, n
     race); `auth_hunt.py` — the authenticated hunt phase that drives it.
   - `crawl.py` — deep authenticated endpoint harvest into the worklist.
   - `copilot.py` / `copilot_control.py` — shared-drive interactive control over a run.
+  - `payload_forge.py` + `payload_mutate.py` + `payload_gate.py` — proactive payload
+    craft: for a lead in `PAYLOAD_CLASSES` the `payload_smith` role forges base
+    payloads (LLM, RAG-grounded), deterministic code expands encoding variants,
+    drops destructive ones, ranks/caps to 6, caches per `(host, class, tech_sig)`,
+    and injects a TEST SCENARIOS block into the hunt body. `--payload-forge off`
+    disables it; every failure path degrades to the unforged hunt.
   - Support: `browser.py`/`browser_backend.py`/`agent_browser.py`, `sector.py`,
     `telemetry.py`, `cost_report.py`, `egress_guard.py`, `session.py`, `credentials.py`,
     `preflight.py`, `vpn_check.py`, `verdict.py`, `diff.py`, `cve_match.py`.

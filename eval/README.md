@@ -20,6 +20,20 @@ loopback targets run on the **host** (not the arsenal container) — safe becaus
 loopback never leaves the host. The source clone + manifest are read out-of-band by
 the oracle (black-box wall, asserted at runtime). Scorecards land in `eval/results/`.
 
+### Payload-forge ablation
+
+Run the benchmark twice, changing only the flag:
+
+```bash
+python3 -m amaterasu.eval.run_eval juice-shop --sha <sha>                       # forge on (default)
+python3 -m amaterasu.eval.run_eval juice-shop --sha <sha> -- --payload-forge off  # baseline
+```
+
+Acceptance criterion for the forge: injection/XSS **candidates** above the
+`--payload-forge off` baseline at comparable cost. Compare `payload_forge` events
+(cache-hit rate, `n_rejected`) and per-scenario confirmation rate via
+`agent/cost_report.py`.
+
 ## Caveats (v1)
 - Reduced phase set: `recon,fingerprint,triage,hunt`, `--burp off`.
 - `--egress off` alone suffices for localhost — loopback targets are exempt from
