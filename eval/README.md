@@ -34,6 +34,33 @@ Acceptance criterion for the forge: injection/XSS **candidates** above the
 (cache-hit rate, `n_rejected`) and per-scenario confirmation rate by reading the
 run's `events.jsonl`.
 
+### Subsystem health report
+
+Every measured run also writes `eval/results/<date>-juice-shop-health.md`, which
+grades each pipeline subsystem from `events.jsonl` alone:
+
+| status | meaning |
+|---|---|
+| `FIRED` | emitted evidence of real work |
+| `DEAD` | **alarm** — its input existed and it produced nothing |
+| `SKIPPED` | disabled for this run, upstream never fired, or the run never reached it |
+| `ERROR` | emitted an `error` counter |
+| `NOT_WIRED` | unreachable from the autonomous loop by design (`capabilities`) |
+
+The scorecard says how well the run scored; the health report says whether each
+subsystem actually ran. A merge that turns one into a no-op moves the score
+without ever naming a culprit — `DEAD` names it. The runner prints
+`SUBSYSTEM ALARM: …` when anything grades DEAD/ERROR. A report failure never
+fails a measured run.
+
+Grade any past run directly:
+
+```bash
+python3 -c "from amaterasu.agent.telemetry import parse_events; \
+from amaterasu.eval.health_report import grade, render_health_md; from pathlib import Path; \
+print(render_health_md(grade(parse_events(Path('targets/<apex>/events.jsonl')))))"
+```
+
 ## Caveats (v1)
 - Reduced phase set: `recon,fingerprint,triage,hunt`, `--burp off`.
 - `--egress off` alone suffices for localhost — loopback targets are exempt from

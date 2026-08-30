@@ -53,6 +53,49 @@ def test_run_benchmark_wires_pipeline_oracle_scorecard(tmp_path):
     assert (tmp_path / "results" / "2026-07-13-juice-shop.json").exists()
 
 
+def test_run_benchmark_writes_subsystem_health_report(tmp_path):
+    """Every measured run must leave a health report beside the scorecard: the
+    scorecard says how well the pipeline scored, the health report says whether
+    each subsystem actually ran. A merge that turns one into a no-op moves the
+    score without ever naming a culprit."""
+    fetch = iter([[{"name": "Login Admin", "solved": False}],
+                  [{"name": "Login Admin", "solved": True}]])
+    ticks = iter([0.0, 1.0])
+    # fingerprint fired with products -> msf_match had input and stayed silent.
+    events = [{"type": "session_start",
+               "detail": {"phases": ["recon", "fingerprint", "triage"]}},
+              {"type": "subsystem", "detail": {"name": "fingerprint", "products": 2}}]
+    run_benchmark(
+        spec_path=SPEC, scope_dir=tmp_path / "scope", source_clone=tmp_path / "clone",
+        agent_workdir=tmp_path / "wd", out_dir=tmp_path / "results", date="2026-08-30",
+        up_fn=lambda: None, wait_healthy_fn=lambda: None, reset_fn=lambda: None,
+        run_pipeline_fn=lambda: None, fetch_challenges_fn=lambda: next(fetch),
+        read_state_fn=lambda: {}, read_events_fn=lambda: events,
+        read_report_fn=lambda: "", pipeline_sha="deadbeef", clock=lambda: next(ticks),
+    )
+    health = (tmp_path / "results" / "2026-08-30-juice-shop-health.md").read_text()
+    assert "ALARM" in health and "msf_match" in health
+
+
+def test_health_report_failure_never_fails_a_measured_run(tmp_path, monkeypatch):
+    """A paid benchmark run must not be lost to a reporting bug."""
+    monkeypatch.setattr(run_eval, "grade",
+                        lambda events: (_ for _ in ()).throw(RuntimeError("boom")))
+    fetch = iter([[{"name": "Login Admin", "solved": False}],
+                  [{"name": "Login Admin", "solved": True}]])
+    ticks = iter([0.0, 1.0])
+    sc = run_benchmark(
+        spec_path=SPEC, scope_dir=tmp_path / "scope", source_clone=tmp_path / "clone",
+        agent_workdir=tmp_path / "wd", out_dir=tmp_path / "results", date="2026-08-30",
+        up_fn=lambda: None, wait_healthy_fn=lambda: None, reset_fn=lambda: None,
+        run_pipeline_fn=lambda: None, fetch_challenges_fn=lambda: next(fetch),
+        read_state_fn=lambda: {}, read_events_fn=lambda: [],
+        read_report_fn=lambda: "", pipeline_sha="deadbeef", clock=lambda: next(ticks),
+    )
+    assert (tmp_path / "results" / "2026-08-30-juice-shop.json").exists()
+    assert sc["pipeline_sha"] == "deadbeef"
+
+
 def test_default_pipeline_resets_stale_workdir(tmp_path, monkeypatch):
     """Each run must start from a clean agent workdir — else state.json resumes and
     events.jsonl appends across runs, contaminating the trace AND the scorecard
