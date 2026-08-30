@@ -3,7 +3,8 @@ from amaterasu.agent.orchestrator import _build_runner_fn, _build_parser
 
 def test_build_runner_fn_threads_auth():
     seen = {}
-    def fake_run_tool(tool, target, *, scope_check, exec_fn, egress, allow_bare, auth):
+    def fake_run_tool(tool, target, *, scope_check, exec_fn, egress, allow_bare, auth,
+                      extra_args=()):
         seen["auth"] = auth
         return "ok"
     ctx = {"name": "u", "origin_apex": "t.com", "cookies": {"sid": "abc"}, "headers": {}}
@@ -15,7 +16,8 @@ def test_build_runner_fn_threads_auth():
 
 def test_build_runner_fn_defaults_auth_none():
     seen = {}
-    def fake_run_tool(tool, target, *, scope_check, exec_fn, egress, allow_bare, auth):
+    def fake_run_tool(tool, target, *, scope_check, exec_fn, egress, allow_bare, auth,
+                      extra_args=()):
         seen["auth"] = auth
         return "ok"
     fn = _build_runner_fn(fake_run_tool, scope_check=lambda *a: True,

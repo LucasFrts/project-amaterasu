@@ -626,7 +626,7 @@ def test_triage_phase_dispatches_screenshot_stages(tmp_path):
         def __init__(self, stdout):
             self.stdout = stdout
 
-    def runner_fn(tool, target):
+    def runner_fn(tool, target, extra_args=()):
         if tool == "gowitness":
             seen_targets.append(target)
         return _Res("")

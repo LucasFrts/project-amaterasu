@@ -136,6 +136,26 @@ def test_exact_product_still_matches(tmp_path):
     assert len(out) == 1 and out[0]["tier"] == "confirmed-version"
 
 
+def test_fp_products_public_wrapper_matches_private():
+    from amaterasu.agent.cve_match import fp_products, _fp_products
+    fp = {"server": {"versions": {"nginx": "1.18.0"}, "tech": [], "webserver": ""},
+          "client": {"frameworks": []}}
+    assert fp_products(fp) == _fp_products(fp)
+    assert fp_products(fp) == [("nginx", "1.18.0")]
+
+
+def test_fp_products_filters_junk_tokens():
+    from amaterasu.agent.cve_match import fp_products
+
+    junk_fp = {"server": {"versions": {}, "tech": ["server"], "webserver": ""},
+               "client": {"frameworks": []}}
+    assert fp_products(junk_fp) == []
+
+    real_fp = {"server": {"versions": {}, "tech": ["nginx"], "webserver": ""},
+               "client": {"frameworks": []}}
+    assert fp_products(real_fp) == [("nginx", None)]
+
+
 def test_end_to_end_fingerprint_to_triage_cve_block(tmp_path):
     """fingerprint -> match_cves -> _format_cve_leads -> triage prompt block."""
     from amaterasu.agent.orchestrator import _format_cve_leads

@@ -39,8 +39,10 @@ symlink. In Claude Code, run:
     /plugin marketplace add ${PLUGIN_DIR}
     /plugin install amaterasu@amaterasu
 
-Then restart Claude Code. The 55 skills auto-load by topic; /amaterasu-hunt,
-/amaterasu-recon, /amaterasu-validate become available.
+Then restart Claude Code. The 74 skills auto-load by topic; /amaterasu-hunt,
+/amaterasu-recon, /amaterasu-validate become available, and the 8 MCP
+servers (rag/hackerone/burp/arsenal/replay/memory/chrome/capabilities) are
+wired via .mcp.json at the plugin root.
 
 =============================================================================
 REQUIRED BEFORE HUNTING — egress/VPN layer (the host runs NO VPN; this layer

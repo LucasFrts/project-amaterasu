@@ -66,6 +66,29 @@ def test_run_cve_analyst_filters_non_dict_and_missing_cve_id():
     assert [c["cve_id"] for c in out] == ["CVE-2026-1"]
 
 
+def test_run_cve_analyst_fires_on_fp_products_without_local_candidates():
+    prov = FakeProvider([_REPLY])
+    out = run_cve_analyst("db.t.com", [], _PLAYBOOK, in_scope=["*.t.com"],
+                          provider=prov, fp_products=[("dbgate", "7.1.8")])
+    assert out and out[0]["cve_id"] == "CVE-2026-48017"
+    assert prov.calls  # LLM WAS called, unlike the plain-empty-candidates case
+
+
+def test_run_cve_analyst_payload_includes_fp_products():
+    prov = FakeProvider([_REPLY])
+    run_cve_analyst("db.t.com", [], _PLAYBOOK, in_scope=["*.t.com"],
+                    provider=prov, fp_products=[("dbgate", "7.1.8")])
+    sent = prov.calls[0]
+    assert "fp_products" in sent and "dbgate" in sent and "7.1.8" in sent
+
+
+def test_run_cve_analyst_still_short_circuits_when_both_empty():
+    prov = FakeProvider([_REPLY])
+    out = run_cve_analyst("db.t.com", [], _PLAYBOOK, in_scope=["*.t.com"],
+                          provider=prov, fp_products=[])
+    assert out == [] and prov.calls == []
+
+
 def test_end_to_end_candidates_playbook_to_confirmed_seed(tmp_path):
     """match_cves + recommend_tools -> run_cve_analyst -> _confirmed_cve_seeds."""
     from amaterasu.agent.cve_match import match_cves

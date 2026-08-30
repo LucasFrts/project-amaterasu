@@ -108,6 +108,31 @@ def _versions(tech: list[str], webserver: str) -> dict:
     return out
 
 
+def merge_service_scan(fp: dict, service_scans: list[dict], host: str) -> dict:
+    """Merge nmap service/product/version entries for `host` into a COPY of
+    `fp` — the same server.versions/server.tech shape cve_match._fp_products
+    and flat_tech already read, so nmap-discovered non-HTTP services reach
+    CVE matching without a separate consumer. Entries with no product are
+    skipped (nothing to key a CVE lookup on). Never mutates the input."""
+    import copy
+    out = copy.deepcopy(fp) if fp else {"server": {"tech": [], "versions": {}}}
+    server = out.setdefault("server", {})
+    versions = server.setdefault("versions", {})
+    tech = server.setdefault("tech", [])
+    for entry in service_scans or []:
+        if entry.get("host") != host:
+            continue
+        product = str(entry.get("product") or "").strip().lower()
+        if not product:
+            continue
+        version = str(entry.get("version") or "").strip()
+        if version:
+            versions[product] = version
+        if product not in tech:
+            tech.append(product)
+    return out
+
+
 def _waf(tokens: list[str]) -> str:
     blob = " ".join(t for t in tokens if t).lower()
     for w in _WAF_NAMES:

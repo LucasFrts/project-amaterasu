@@ -74,13 +74,19 @@ def default_connect_fn(tier: str):
 
 
 def bootstrap_real_ip(*, bare_fetch_fn) -> str | None:
-    """The operator's real public IP via one direct fetch; None on any failure
-    or empty body (treated as unsafe by egress_safe)."""
-    try:
-        ip = bare_fetch_fn()
-    except Exception:
-        return None
-    return (ip or "").strip() or None
+    """The operator's real public IP via a direct fetch; None only after every
+    attempt fails or returns empty (treated as unsafe by egress_safe). Retried
+    like default_proxy_fetch_fn: a single flaky direct request must not
+    fail-close the whole run's recon+fingerprint phases, since the verdict is
+    bootstrapped once and cached for the run."""
+    for _ in range(EGRESS_FETCH_ATTEMPTS):
+        try:
+            ip = (bare_fetch_fn() or "").strip()
+        except Exception:
+            continue
+        if ip:
+            return ip
+    return None
 
 
 def egress_safe(tier: str, *, real_ip, connect_fn, proxy_fetch_fn) -> bool:

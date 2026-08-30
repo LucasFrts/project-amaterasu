@@ -1,12 +1,12 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "amaterasu",
-  "description": "Impact-first bug-bounty agent — 60+ curated skills, scope-safe tool runner, RAG-grounded hunt/validate/report.",
+  "description": "Impact-first bug-bounty agent — 74 curated skills, scope-safe tool runner, RAG-grounded hunt/validate/report.",
   "owner": {"name": "lucas"},
   "plugins": [
     {
       "name": "amaterasu",
-      "description": "Autonomous + interactive bug-bounty: skills auto-load by topic, /amaterasu-hunt|recon|validate slash commands, MCP hands (Burp/HackerOne/rag_search), scope-safe tool runner.",
+      "description": "Autonomous + interactive bug-bounty: skills auto-load by topic, /amaterasu-hunt|recon|validate slash commands, MCP hands (Burp/HackerOne/rag_search/capability registry), scope-safe tool runner.",
       "source": "./",
       "category": "security"
     }

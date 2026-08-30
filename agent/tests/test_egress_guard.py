@@ -14,6 +14,22 @@ def test_bootstrap_real_ip_failure_is_none():
     assert egress_guard.bootstrap_real_ip(bare_fetch_fn=lambda: "") is None
 
 
+def test_bootstrap_real_ip_retries_over_a_flaky_first_attempt():
+    # A single flaky direct request must not fail-close the whole run: the
+    # verdict is bootstrapped once and cached, so bare_fetch_fn gets the same
+    # retry allowance as default_proxy_fetch_fn's flaky-relay retries.
+    calls = {"n": 0}
+
+    def flaky_then_ok():
+        calls["n"] += 1
+        if calls["n"] < 2:
+            raise OSError("transient")
+        return "1.2.3.4"
+
+    assert egress_guard.bootstrap_real_ip(bare_fetch_fn=flaky_then_ok) == "1.2.3.4"
+    assert calls["n"] == 2
+
+
 def test_egress_safe_truth_table():
     ok = dict(real_ip="1.1.1.1", connect_fn=lambda: True,
               proxy_fetch_fn=lambda: "9.9.9.9")

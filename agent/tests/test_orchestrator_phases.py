@@ -6,10 +6,19 @@ from amaterasu.agent.provider import FakeProvider, ClaudeCodeProvider
 
 @pytest.fixture(autouse=True)
 def _no_cve_corpus(monkeypatch):
-	"""Hermetic: the cve_analyst phase must not depend on the real CVE index.
-	Force match_cves -> [] so context_cves is empty and the analyst
-	short-circuits regardless of whether the local watchstack-cve index exists."""
+	"""Hermetic: the cve_analyst phase must not depend on the real CVE index,
+	and must not fire unexpectedly for tests that don't care about it.
+	Force match_cves -> [] so context_cves is empty regardless of whether the
+	local watchstack-cve index exists, AND force fp_products -> [] so the
+	staleness-fallback gate (orchestrator.py) doesn't fire for every test that
+	happens to mock a tech-fingerprinted host (e.g. tech: ["nginx"], used
+	throughout this file as a generic placeholder) -- that extra provider
+	call would otherwise shift call-order/index assertions in unrelated
+	tests. Tests that specifically exercise the fallback gate re-patch
+	fp_products back to the real _fp_products themselves."""
 	monkeypatch.setattr("amaterasu.agent.cve_match.match_cves",
+	                    lambda *a, **k: [])
+	monkeypatch.setattr("amaterasu.agent.cve_match.fp_products",
 	                    lambda *a, **k: [])
 
 
@@ -403,6 +412,9 @@ def test_per_phase_models_selected(monkeypatch, tmp_path):
                 "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
     # triage -> suspected ssrf@0.9 (high -> MID hunt); hunt -> 1 cand; validate
     # CONFIRMS (in-scope poc) so the report phase has a finding to write up.
+    # cve_analyst does NOT fire here: the file's autouse _no_cve_corpus
+    # fixture forces both match_cves() and fp_products() to [] for hermeticity
+    # (see that fixture's docstring) so this test's call-order stays 4 calls.
     provider = FakeProvider([
         't ```json\n[{"host": "api.t.com", "suspected": '
         '[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]}]\n```',
@@ -720,6 +732,96 @@ def test_two_confirmed_cves_both_get_hunted(tmp_path):
     hunt_calls = [c for c in provider.calls if "# ROLE: hunt" in c]
     assert any("CVE-AA" in c for c in hunt_calls), "CVE-AA was never hunted"
     assert any("CVE-BB" in c for c in hunt_calls), "CVE-BB was never hunted"
+
+
+def test_cve_analyst_fires_on_fingerprinted_product_with_no_local_match(tmp_path, monkeypatch):
+    # match_cves() -> [] (autouse _no_cve_corpus fixture), but the host's
+    # fingerprint names a real product+version -> cve_analyst must still run
+    # (staleness fallback), not skip silently like an unfingerprinted host.
+    # This test specifically exercises that gate, so restore the REAL
+    # fp_products (the autouse fixture forces it to [] for every other test).
+    from amaterasu.agent.cve_match import _fp_products
+    monkeypatch.setattr("amaterasu.agent.cve_match.fp_products", _fp_products)
+    import json
+    host = "vuln.t.com"
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir()
+    sub_dir = apex_dir / host
+    sub_dir.mkdir()
+
+    apex_state = {
+        "name": "t.com", "phase": "init", "created": "2026-01-01T00:00:00Z",
+        "scope": {"in": ["*.t.com"], "out": []},
+        "subdomains": [{"host": host, "live": True, "tech": ["nginx"], "tier": "core"}],
+        "intel": [], "confirmed": [],
+    }
+    (apex_dir / "state.json").write_text(json.dumps(apex_state))
+
+    sub_state = {
+        "host": host, "phase": "init", "surface": [],
+        "fingerprint": {"status_code": 200,
+                        "server": {"webserver": "", "tech": [],
+                                  "versions": {"nginx": "1.18.0"}},
+                        "client": {"frameworks": []}, "js": {"endpoints": []}},
+        "context_cves": [],   # match_cves() found nothing locally
+        "suspected": [], "tested": [], "candidates": [], "confirmed": [],
+    }
+    (sub_dir / "state.json").write_text(json.dumps(sub_state))
+
+    reply = '[{"cve_id": "CVE-2099-1", "verdict": "plausible"}]'
+    provider = FakeProvider([reply])
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=lambda tool, target: _Res(""),
+        query_fn=lambda t: [], phases=["cve_analyst"])
+
+    result_state = json.loads((sub_dir / "state.json").read_text())
+    assert result_state["definitive_cves"] == [{"cve_id": "CVE-2099-1", "verdict": "plausible"}]
+
+
+def test_orchestrator_fp_products_reach_cve_analyst_payload(tmp_path, monkeypatch):
+    """Seam test: the fingerprinted product name computed by the orchestrator's
+    fp_products gate actually reaches run_cve_analyst's LLM payload end-to-end
+    (not just unit-tested in isolation on each side of the seam)."""
+    # This test specifically exercises the fp_products gate, so restore the
+    # REAL fp_products (the autouse fixture forces it to [] for every other
+    # test in this file to prevent an unrelated extra cve_analyst call).
+    from amaterasu.agent.cve_match import _fp_products
+    monkeypatch.setattr("amaterasu.agent.cve_match.fp_products", _fp_products)
+    import json
+    host = "vuln2.t.com"
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir()
+    sub_dir = apex_dir / host
+    sub_dir.mkdir()
+
+    apex_state = {
+        "name": "t.com", "phase": "init", "created": "2026-01-01T00:00:00Z",
+        "scope": {"in": ["*.t.com"], "out": []},
+        "subdomains": [{"host": host, "live": True, "tech": ["nginx"], "tier": "core"}],
+        "intel": [], "confirmed": [],
+    }
+    (apex_dir / "state.json").write_text(json.dumps(apex_state))
+
+    sub_state = {
+        "host": host, "phase": "init", "surface": [],
+        "fingerprint": {"status_code": 200,
+                        "server": {"webserver": "", "tech": [],
+                                  "versions": {"nginx": "1.18.0"}},
+                        "client": {"frameworks": []}, "js": {"endpoints": []}},
+        "context_cves": [],
+        "suspected": [], "tested": [], "candidates": [], "confirmed": [],
+    }
+    (sub_dir / "state.json").write_text(json.dumps(sub_state))
+
+    reply = '[{"cve_id": "CVE-2099-2", "verdict": "plausible"}]'
+    provider = FakeProvider([reply])
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=lambda tool, target: _Res(""),
+        query_fn=lambda t: [], phases=["cve_analyst"])
+
+    assert len(provider.calls) == 1
+    sent = provider.calls[0]
+    assert "nginx" in sent and "1.18.0" in sent
 
 
 def test_fingerprint_one_host_error_does_not_abort_others(tmp_path):

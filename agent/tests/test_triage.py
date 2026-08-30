@@ -156,6 +156,20 @@ def test_run_triage_batch_sector_advisory_still_per_host():
     assert advisory[0]["signal"] == "healthcare"
 
 
+def test_run_triage_batch_provider_exception_falls_back_to_deterministic():
+    # A transient provider failure (timeout, connection drop) must not raise
+    # out of run_triage_batch -- it would crash the whole orchestrator run.
+    class _RaisingProvider:
+        def complete(self, *a, **k):
+            raise TimeoutError("timed out")
+
+    fp = {"server": {"tech": ["nginx"], "cve": []}, "client": {}, "js": {}}
+    out = run_triage_batch(
+        [{"host": "a.t.com", "fp": fp, "cve_leads": ""}],
+        in_scope=["*.t.com"], provider=_RaisingProvider())
+    assert any(s["vuln_class"] == "ssrf" for s in out["a.t.com"])
+
+
 def test_run_triage_batch_uses_batch_max_turns():
     from amaterasu.agent.config import TRIAGE_BATCH_MAX_TURNS
     fp = {"server": {"tech": ["nginx"], "cve": []}, "client": {}, "js": {}}

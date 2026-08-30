@@ -59,6 +59,7 @@ hunt/validate agents get MCP tools via `amaterasu/agent/mcp/amaterasu-mcp.json`:
   + `get_program_stats` work; `search_disclosed_reports` is degraded (H1 removed the
   public `hacktivity_items` query) and points callers to `rag_search` for prior-art.
 - `burp` — proxy hands: send/replay requests through Burp (auditable). Optional.
+- `cve` — NVD CVE lookups for the cve-analyst phase (optional `NVD_API_KEY`).
 
 ### Burp MCP setup (one-time)
 

@@ -98,7 +98,7 @@ def run_triage(host: str, fp: dict, *, in_scope: list[str], provider,
 
 
 def _host_block(host: str, fp: dict, det: list[dict], sector: dict | None,
-                cve_leads: str) -> str:
+                cve_leads: str, visual_signal: str = "") -> str:
     lines = [
         f"### HOST: {host}",
         f"FINGERPRINT: {fp}",
@@ -117,11 +117,19 @@ def _host_block(host: str, fp: dict, det: list[dict], sector: dict | None,
             "KNOWN-STACK CVEs (B2 intel — prioritise; chase the PoC link, "
             "confirm in-scope before acting):\n" + cve_leads
         )
+    if visual_signal:
+        lines.append(
+            "VISUAL/STATUS SIGNAL (gowitness — status class, title, tech; "
+            "a 5xx/403-heavy host suggests WAF/erroring, a clean 2xx "
+            "suggests fully live app surface):\n" + visual_signal
+        )
     return "\n".join(lines)
 
 
 def _batch_body(hosts: list[dict], det_by_host: dict[str, list[dict]],
                 sector_by_host: dict[str, dict | None]) -> str:
+    """hosts: [{"host", "fp", "cve_leads", optional "visual_signal"}, ...] —
+    the optional keys degrade to an omitted block, never an error."""
     header = (
         f"Triage {len(hosts)} hosts from their fingerprints ONLY — no live "
         "requests in this pass. For each host below, decide the suspected "
@@ -129,7 +137,8 @@ def _batch_body(hosts: list[dict], det_by_host: dict[str, list[dict]],
     )
     blocks = [
         _host_block(item["host"], item["fp"], det_by_host[item["host"]],
-                    sector_by_host[item["host"]], item.get("cve_leads", ""))
+                    sector_by_host[item["host"]], item.get("cve_leads", ""),
+                    item.get("visual_signal", ""))
         for item in hosts
     ]
     footer = (
@@ -142,7 +151,8 @@ def _batch_body(hosts: list[dict], det_by_host: dict[str, list[dict]],
 
 def run_triage_batch(hosts: list[dict], *, in_scope: list[str], provider,
                      model: str = DEFAULT_MODEL, context_text: str = "") -> dict[str, list[dict]]:
-    """hosts: [{"host": str, "fp": dict, "cve_leads": str}, ...], typically
+    """hosts: [{"host": str, "fp": dict, "cve_leads": str,
+    "visual_signal": str (optional)}, ...], typically
     len <= TRIAGE_BATCH_SIZE. Returns {host: merged_suspected_list} for every
     host in the input, in the same order. Deterministic signals and sector
     detection are computed per host in Python (same logic as run_triage);
@@ -156,9 +166,15 @@ def run_triage_batch(hosts: list[dict], *, in_scope: list[str], provider,
         sector_by_host[item["host"]] = hits[0] if hits else None
 
     body = _batch_body(hosts, det_by_host, sector_by_host)
-    res = run_agent("triage_batch", body, in_scope, provider=provider,
-                    model=model, max_turns=TRIAGE_BATCH_MAX_TURNS)
-    raw = res["data"] if isinstance(res["data"], list) else []
+    try:
+        res = run_agent("triage_batch", body, in_scope, provider=provider,
+                        model=model, max_turns=TRIAGE_BATCH_MAX_TURNS)
+        raw = res["data"] if isinstance(res["data"], list) else []
+    except Exception:
+        # A provider-level failure (timeout, connection drop) must not crash the
+        # whole orchestrator run — degrade to deterministic-only signals for this
+        # batch, same fallback already used for a malformed/missing agent reply.
+        raw = []
     agent_by_host: dict[str, list[dict]] = {
         row.get("host"): row.get("suspected", [])
         for row in raw if isinstance(row, dict) and row.get("host")
