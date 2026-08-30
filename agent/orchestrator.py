@@ -1106,6 +1106,17 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 sub["host"], candidates, playbook, in_scope=in_scope,
                 provider=provider, model=analyst_model, confirm=False,
                 fp_products=fp_prods)
+            # Carry msf_note from the annotated candidates onto the matching
+            # definitive_cves entries -- definitive_cves (not context_cves) is
+            # what seeds confirmed findings/the report (_confirmed_cve_seeds
+            # below), so without this the msf-module evidence never reaches
+            # the 7-Q gate/report despite being computed above.
+            _msf_notes = {c.get("cve_id"): c.get("msf_note", "")
+                          for c in candidates if c.get("cve_id")}
+            for d in definitive:
+                note = _msf_notes.get(d.get("cve_id"))
+                if note:
+                    d["msf_note"] = note
             sd.state["definitive_cves"] = definitive
             sd.save()          # persist the checkpoint so resume skips this host
             print(f"cve_analyst {sub['host']}: "

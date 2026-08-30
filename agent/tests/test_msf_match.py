@@ -22,6 +22,27 @@ def test_parse_msf_search_extracts_rows():
     assert rows[2]["module_type"] == "auxiliary"
 
 
+_SEARCH_OUTPUT_BLANK_DATE = """
+Matching Modules
+================
+
+   #   Name                                        Disclosure Date  Rank       Check  Description
+   -   ----                                        ----------------  ----       -----  -----------
+   0   auxiliary/scanner/http/blank_date_scanner                      normal     Yes    Blank-date aux scanner
+"""
+
+
+def test_parse_msf_search_handles_blank_disclosure_date():
+    # Real msfconsole output frequently omits the Disclosure Date column,
+    # especially for auxiliary modules (the primary safe-verify class) --
+    # this must not be dropped or misparsed (e.g. rank='No').
+    rows = parse_msf_search(_SEARCH_OUTPUT_BLANK_DATE)
+    assert len(rows) == 1
+    assert rows[0] == {"module_path": "auxiliary/scanner/http/blank_date_scanner",
+                       "module_type": "auxiliary", "rank": "normal",
+                       "check_supported": True}
+
+
 def test_parse_msf_search_no_matches_returns_empty():
     assert parse_msf_search("No results from search\n") == []
 
@@ -85,6 +106,39 @@ def test_lookup_fails_soft_on_missing_stdout_attr():
     assert lookup("CVE-2024-12345", lambda t, c: None) == []
 
 
+def test_lookup_rejects_malformed_cve_id_without_calling_runner():
+    # A CVE id containing ';' could inject arbitrary msfconsole commands via
+    # the -x argument (msfconsole treats ';' as a command separator) -- this
+    # must be rejected BEFORE runner_fn is ever invoked, not just yield [].
+    calls = []
+
+    def fake_runner(tool_name, target):
+        calls.append((tool_name, target))
+        return _FakeResult(_SEARCH_OUTPUT)
+
+    assert lookup("CVE-2024-1;exploit", fake_runner) == []
+    assert calls == [], "runner_fn must not be called for a malformed cve_id"
+
+
+def test_lookup_rejects_empty_cve_id_without_calling_runner():
+    calls = []
+
+    def fake_runner(tool_name, target):
+        calls.append((tool_name, target))
+        return _FakeResult(_SEARCH_OUTPUT)
+
+    assert lookup("", fake_runner) == []
+    assert calls == []
+
+
+def test_lookup_accepts_well_formed_cve_id():
+    def fake_runner(tool_name, target):
+        return _FakeResult(_SEARCH_OUTPUT)
+
+    out = lookup("CVE-2024-12345", fake_runner)
+    assert len(out) == 3
+
+
 def test_annotate_adds_msf_note_safe_verify_first():
     def fake_runner(tool_name, target):
         return _FakeResult(_SEARCH_OUTPUT)
@@ -105,6 +159,38 @@ def test_annotate_empty_note_when_no_candidates():
 
     out = annotate([{"cve_id": "CVE-X"}], empty_runner)
     assert out[0]["msf_note"] == ""
+
+
+def test_annotate_only_looks_up_first_cap_candidates():
+    calls = []
+
+    def fake_runner(tool_name, target):
+        calls.append(target)
+        return _FakeResult("No results from search\n")
+
+    cves = [{"cve_id": f"CVE-2024-{1000 + i}"} for i in range(12)]
+    out = annotate(cves, fake_runner)
+    assert len(out) == 12
+    # only the first 8 (the same cap _format_cve_leads renders) trigger a
+    # lookup -- the rest get msf_note: "" without spawning msfconsole.
+    assert len(calls) == 8
+    assert calls == [c["cve_id"] for c in cves[:8]]
+    for c in out[8:]:
+        assert c["msf_note"] == ""
+
+
+def test_annotate_memoizes_lookup_by_cve_id_within_one_call():
+    calls = []
+
+    def fake_runner(tool_name, target):
+        calls.append(target)
+        return _FakeResult(_SEARCH_OUTPUT)
+
+    cves = [{"cve_id": "CVE-2024-9999"}, {"cve_id": "CVE-2024-9999"}]
+    out = annotate(cves, fake_runner)
+    assert calls == ["CVE-2024-9999"], "duplicate cve_id must only trigger one runner_fn call"
+    assert out[0]["msf_note"] == out[1]["msf_note"]
+    assert out[0]["msf_note"] != ""
 
 
 def test_annotate_preserves_all_original_cve_fields():

@@ -1084,6 +1084,49 @@ def test_context_cves_carry_msf_note_after_triage_batch(tmp_path, monkeypatch):
         "annotated msf_note did not reach the triage prompt's cve_leads text")
 
 
+def test_definitive_cves_carry_msf_note_from_context_cves(tmp_path, monkeypatch):
+    """msf_note must also reach sd.state['definitive_cves'] -- _confirmed_cve_seeds
+    (which seeds confirmed findings/the report) reads definitive_cves, NOT
+    context_cves, so the evidence-flow claim in spec §4 requires the
+    orchestrator to merge msf_note from the annotated context_cves candidates
+    onto the matching definitive_cves entries after cve_analyst runs."""
+    from amaterasu.agent.blackboard import Apex
+    from amaterasu.agent import cve_analyst as cve_analyst_mod
+
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("h0.t.com", live=True, tech=[], tier="core")
+    sd = apex.subdomain("h0.t.com")
+    sd.set_fingerprint({"server": {"tech": ["jetty"], "cve": []}, "client": {}, "js": {}})
+    sd.state["context_cves"] = [
+        {"cve_id": "CVE-2024-1111", "product": "jetty", "fp_version": "",
+         "version_range": "", "severity": "HIGH", "cvss": 7.0,
+         "impact_vector": "RCE", "exploit_links": [], "tier": "possible",
+         "confidence": 0.4, "msf_note": "TEST-SENTINEL-MSF-NOTE"},
+    ]
+    sd.save()
+
+    def fake_run_cve_analyst(host, candidates, playbook, **kw):
+        # returns a definitive record for the same cve_id, WITHOUT an
+        # msf_note -- exactly cve_analyst's real shape (it never sees
+        # msf_note, only cve_candidates JSON built from `candidates`).
+        return [{"cve_id": "CVE-2024-1111", "verdict": "confirmed",
+                 "evidence": "manual PoC"}]
+
+    monkeypatch.setattr(cve_analyst_mod, "run_cve_analyst", fake_run_cve_analyst)
+
+    provider = FakeProvider([])
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=lambda *_: None, query_fn=lambda t: [],
+        phases=["cve_analyst"], max_hunts=0)
+
+    definitive = apex.subdomain("h0.t.com").state["definitive_cves"]
+    assert len(definitive) == 1
+    assert definitive[0]["cve_id"] == "CVE-2024-1111"
+    assert definitive[0]["msf_note"] == "TEST-SENTINEL-MSF-NOTE", (
+        "msf_note from the matching context_cves candidate did not reach "
+        "definitive_cves")
+
+
 # ---------------------------------------------------------------------------
 # _confirmed_cve_seeds tests (Task 5)
 # ---------------------------------------------------------------------------
