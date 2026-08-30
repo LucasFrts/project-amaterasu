@@ -992,6 +992,98 @@ def test_format_cve_leads_respects_cap():
     assert len(_format_cve_leads(cves, cap=8).splitlines()) == 8
 
 
+def test_format_cve_leads_appends_msf_note_when_present():
+    cves = [
+        {"cve_id": "CVE-1", "product": "DbGate", "fp_version": "7.1.8",
+         "version_range": "<=7.1.8", "severity": "HIGH", "cvss": 8.8,
+         "impact_vector": "RCE", "exploit_links": ["https://poc/1"],
+         "tier": "confirmed-version", "confidence": 0.9,
+         "msf_note": "msf: exploit/multi/http/foo_rce (rank excellent) — safe to verify (check-only)"},
+    ]
+    line = _format_cve_leads(cves).splitlines()[0]
+    assert "CVE-1" in line
+    assert "msf: exploit/multi/http/foo_rce" in line
+
+
+def test_format_cve_leads_no_msf_note_key_still_works():
+    # backward-compat: a cve dict without msf_note (e.g. from a test fixture
+    # that predates this feature) must not raise
+    cves = [{"cve_id": "CVE-1", "product": "X", "fp_version": "", "version_range": "",
+            "severity": "HIGH", "cvss": 1.0, "impact_vector": "RCE",
+            "exploit_links": [], "tier": "possible", "confidence": 0.4}]
+    assert "CVE-1" in _format_cve_leads(cves)
+
+
+def test_context_cves_carry_msf_note_after_triage_batch(tmp_path, monkeypatch):
+    """match_cves() output must be annotate()-d with msf_note before it feeds
+    the triage prompt's cve_leads text -- i.e. Task 3's orchestrator wiring
+    actually ran, not just Task 2's standalone msf_match.annotate().
+
+    NOTE: the plan brief for this task described this test living in
+    agent/tests/test_group_a_wiring.py, reusing module-level fixtures
+    (_run/_setup_apex/_StubProvider/_runner_fn/_stub_rag/_fake_match_cves)
+    said to be defined there. That file does not exist anywhere in this
+    repo's history (confirmed via `git log --all -- agent/tests/test_group_a_wiring.py`),
+    so this test is written here instead, following this file's own
+    triage-phase e2e pattern (see test_triage_caps_sonnet_to_top_n_by_deterministic_confidence
+    above) with local monkeypatches standing in for the described fixtures.
+
+    Also NOTE (pre-existing, unrelated to this task): the triage batch loop's
+    `sd.state["context_cves"] = context_cves` assignment (agent/orchestrator.py,
+    triage phase) is never followed by `sd.save()` before that `sd` object goes
+    out of scope, so it never reaches state.json/cve_analyst in a real run --
+    confirmed empirically, independent of this task's changes. The msf_note
+    DOES correctly reach the triage LLM prompt (`cve_leads`, built in the same
+    loop iteration from the same annotated list before persistence would
+    matter), which is what this test asserts. Not fixed here -- out of this
+    task's scope (agent/orchestrator.py wiring of msf_match.annotate() +
+    _format_cve_leads only).
+    """
+    from amaterasu.agent.blackboard import Apex
+    from amaterasu.agent import cve_match as cve_match_mod
+    from amaterasu.agent import msf_match as msf_match_mod
+    from amaterasu.agent import triage as triage_mod
+
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("h0.t.com", live=True, tech=[], tier="core")
+    apex.subdomain("h0.t.com").set_fingerprint(
+        {"server": {"tech": ["jetty"], "cve": []}, "client": {}, "js": {}})
+
+    fake_cves = [{"cve_id": "CVE-FAKE", "product": "jetty", "fp_version": "",
+                  "version_range": "", "severity": "HIGH", "cvss": 7.0,
+                  "impact_vector": "RCE", "exploit_links": [], "tier": "possible",
+                  "confidence": 0.4}]
+    monkeypatch.setattr(cve_match_mod, "match_cves", lambda fp: fake_cves)
+
+    calls = []
+
+    def fake_annotate(cves, runner_fn):
+        calls.append(len(cves))
+        return [{**c, "msf_note": "TEST-SENTINEL"} for c in cves]
+
+    monkeypatch.setattr(msf_match_mod, "annotate", fake_annotate)
+
+    captured_batches = []
+    real_run_triage_batch = triage_mod.run_triage_batch
+
+    def spy_run_triage_batch(hosts, **kw):
+        captured_batches.append(hosts)
+        return real_run_triage_batch(hosts, **kw)
+
+    monkeypatch.setattr(triage_mod, "run_triage_batch", spy_run_triage_batch)
+
+    provider = FakeProvider([])
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=lambda *_: None, query_fn=lambda t: [],
+        phases=["triage"], max_hunts=0)
+
+    assert calls, "msf_match.annotate() was never called from the orchestrator wiring"
+    assert captured_batches, "triage batch never ran (fixture regression)"
+    item = next(i for i in captured_batches[0] if i["host"] == "h0.t.com")
+    assert "TEST-SENTINEL" in item["cve_leads"], (
+        "annotated msf_note did not reach the triage prompt's cve_leads text")
+
+
 # ---------------------------------------------------------------------------
 # _confirmed_cve_seeds tests (Task 5)
 # ---------------------------------------------------------------------------

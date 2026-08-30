@@ -18,6 +18,7 @@ from amaterasu.agent import consult as consult_mod
 from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent import cve_analyst as cve_analyst_mod
 from amaterasu.agent import cve_match as cve_match_mod
+from amaterasu.agent import msf_match as msf_match_mod
 from amaterasu.agent import tool_playbook as tool_playbook_mod
 from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
@@ -822,6 +823,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 sd = apex.subdomain(sub["host"])
                 fp = sd.state.get("fingerprint", {})
                 context_cves = cve_match_mod.match_cves(fp)
+                context_cves = msf_match_mod.annotate(context_cves, runner_fn)
                 sd.state["context_cves"] = context_cves
                 batch_items.append({"host": sub["host"], "fp": fp,
                                     "cve_leads": _format_cve_leads(context_cves)})
@@ -2250,8 +2252,11 @@ def _format_cve_leads(cves: list[dict], cap: int = 8) -> str:
     for c in cves[:cap]:
         poc = (c.get("exploit_links") or [""])[0]
         ver = f"@{c['fp_version']}" if c.get("fp_version") else ""
+        note = c.get("msf_note") or ""
+        note_sfx = f" | {note}" if note else ""
         lines.append(f"[{c['tier']}] {c['cve_id']} | {str(c['product']).lower()}{ver} | "
-                     f"{c['severity']} {c['cvss']} | {c['impact_vector']} | PoC: {poc}")
+                     f"{c['severity']} {c['cvss']} | {c['impact_vector']} | PoC: {poc}"
+                     f"{note_sfx}")
     return "\n".join(lines)
 
 
