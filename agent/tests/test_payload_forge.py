@@ -29,3 +29,143 @@ def test_payload_smith_persona_loads_with_its_skill():
     ctx = build_context("payload_smith")
     assert "AGENT PERSONA (payload_smith)" in ctx
     assert "SKILL: payloads-waf-bypass" in ctx
+
+
+import json
+
+from amaterasu.agent import payload_forge as pf
+from amaterasu.agent.provider import FakeProvider
+
+ITEM = {"url": "https://t.example/search", "param": "q", "vuln_class": "ssti",
+        "seed": {"signal": "template error on quote"}}
+FP = {"server": "nginx", "products": ["thymeleaf"], "waf": "cloudflare"}
+
+GOOD_REPLY = "```json\n" + json.dumps([
+    {"payload": "${7*7}",
+     "inject_at": {"location": "param", "name": "q"},
+     "request": "GET /search?q=%24%7B7*7%7D HTTP/1.1\nHost: t.example",
+     "oracle": {"type": "reflect", "marker": "49", "expect": "body contains 49"},
+     "why": "thymeleaf SpEL"},
+]) + "\n```"
+
+
+def _ledger(tmp_path, hosts=1):
+    return pf.ForgeLedger(hosts, cache_path=tmp_path / "payload-cache.json")
+
+
+def _forge(item=ITEM, *, provider, ledger, run_agent=None, model="m"):
+    kw = {"run_agent": run_agent} if run_agent else {}
+    return pf.forge(item, FP, host="t.example", provider=provider,
+                    in_scope=["t.example"], ledger=ledger, model=model, **kw)
+
+
+def test_tech_sig_is_stable_and_order_insensitive():
+    a = pf.tech_sig({"server": "nginx", "products": ["a", "b"], "waf": "cf"})
+    b = pf.tech_sig({"waf": "cf", "products": ["b", "a"], "server": "nginx"})
+    assert a == b and len(a) == 8
+
+
+def test_forge_key_includes_host_class_and_tech():
+    key = pf.forge_key("t.example", "SSTI", FP)
+    assert key.startswith("t.example|ssti|")
+
+
+def test_forge_returns_scenarios_with_ids_ranks_and_encodings(tmp_path):
+    prov = FakeProvider([GOOD_REPLY])
+    out = _forge(provider=prov, ledger=_ledger(tmp_path))
+    assert out and out[0]["id"] == "s1" and out[0]["rank"] == 1
+    assert out[0]["vuln_class"] == "ssti"
+    assert all("encoding" in s and "oracle" in s for s in out)
+    # base payload first, mutated variants after it
+    assert out[0]["encoding"] == []
+    assert len(out) <= 6
+
+
+def test_second_call_with_same_key_is_a_cache_hit(tmp_path):
+    prov = FakeProvider([GOOD_REPLY, GOOD_REPLY])
+    ledger = _ledger(tmp_path)
+    first = _forge(provider=prov, ledger=ledger)
+    calls_after_first = len(prov.calls)
+    second = _forge(provider=prov, ledger=ledger)
+    assert len(prov.calls) == calls_after_first     # no second LLM dispatch
+    assert second == first
+
+
+def test_cache_persists_across_ledger_instances(tmp_path):
+    prov = FakeProvider([GOOD_REPLY])
+    first = _forge(provider=prov, ledger=_ledger(tmp_path))
+    prov2 = FakeProvider([])                        # would return "" -> no scenarios
+    second = _forge(provider=prov2, ledger=_ledger(tmp_path))
+    assert second == first and prov2.calls == []
+
+
+def test_non_payload_class_is_not_forged(tmp_path):
+    prov = FakeProvider([GOOD_REPLY])
+    out = _forge({**ITEM, "vuln_class": "open-redirect"},
+                 provider=prov, ledger=_ledger(tmp_path))
+    assert out == [] and prov.calls == []
+
+
+def test_budget_exhausted_returns_empty(tmp_path):
+    prov = FakeProvider([GOOD_REPLY] * 10)
+    ledger = _ledger(tmp_path)
+    ledger.remaining = 0
+    assert _forge(provider=prov, ledger=ledger) == []
+    assert prov.calls == []
+
+
+def test_malformed_reply_returns_empty(tmp_path):
+    assert _forge(provider=FakeProvider(["no json here"]),
+                  ledger=_ledger(tmp_path)) == []
+
+
+def test_scenario_without_oracle_is_discarded(tmp_path):
+    reply = "```json\n" + json.dumps([{"payload": "${7*7}"}]) + "\n```"
+    assert _forge(provider=FakeProvider([reply]), ledger=_ledger(tmp_path)) == []
+
+
+def test_destructive_scenarios_are_gated_out(tmp_path):
+    reply = "```json\n" + json.dumps([
+        {"payload": "'; DROP TABLE users;--",
+         "oracle": {"type": "error", "marker": "sql", "expect": "sql error"}}]) + "\n```"
+    assert _forge({**ITEM, "vuln_class": "sqli"},
+                  provider=FakeProvider([reply]), ledger=_ledger(tmp_path)) == []
+
+
+def test_run_agent_raising_does_not_propagate(tmp_path):
+    def boom(*a, **kw):
+        raise RuntimeError("provider down")
+    assert _forge(provider=FakeProvider([]), ledger=_ledger(tmp_path),
+                  run_agent=boom) == []
+
+
+def test_forge_dispatches_the_payload_smith_role(tmp_path):
+    seen = {}
+
+    def spy(role, body, in_scope, **kw):
+        seen.update(role=role, body=body, model=kw.get("model"))
+        return {"role": role, "raw": GOOD_REPLY, "data": json.loads(
+            GOOD_REPLY.split("```json")[1].split("```")[0])}
+
+    _forge(provider=FakeProvider([]), ledger=_ledger(tmp_path), run_agent=spy,
+           model="the-model")
+    assert seen["role"] == "payload_smith"
+    assert seen["model"] == "the-model"
+    assert "thymeleaf" in seen["body"] and "q" in seen["body"]
+
+
+def test_render_block_lists_scenarios_and_instructs_ordered_execution():
+    scenarios = [{"id": "s1", "payload": "${7*7}", "encoding": ["url"],
+                  "inject_at": {"location": "param", "name": "q"},
+                  "request": "GET /search?q=x HTTP/1.1",
+                  "oracle": {"type": "reflect", "marker": "49", "expect": "49 in body"},
+                  "why": "spel", "rank": 1}]
+    block = pf.render_block(scenarios)
+    assert "TEST SCENARIOS" in block
+    assert "s1" in block and "${7*7}" in block and "49" in block
+    assert "in order" in block.lower()
+    assert "scenario_id" in block
+
+
+def test_render_block_empty_is_empty_string():
+    assert pf.render_block([]) == ""
