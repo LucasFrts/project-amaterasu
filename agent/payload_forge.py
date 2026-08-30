@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from amaterasu.agent.config import (PAYLOAD_CLASSES, PAYLOAD_MAX_SCENARIOS,
@@ -156,13 +157,57 @@ def _emit_rejections(elog, host: str, vc: str, rejected) -> None:
                           if isinstance(s, dict) else ""})
 
 
+_REQUEST_LINE_RE = re.compile(r"^[A-Za-z]+[ \t]+(\S+)[ \t]+HTTP/\d")
+_HOST_HEADER_RE = re.compile(r"^[Hh][Oo][Ss][Tt][ \t]*:[ \t]*(\S+)$")
+# absolute-form target only: the scheme must START the target, otherwise a
+# `/?url=http://x/` origin-form path would be mistaken for a proxy-style request
+_ABS_URI_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
+
+
+def _authority(token: str) -> str:
+    """The bare authority of a URI/host token — no scheme, path, query or userinfo."""
+    rest = token.split("://", 1)[1] if "://" in token else token
+    for sep in ("/", "?", "#"):
+        rest = rest.split(sep, 1)[0]
+    return rest.rpartition("@")[2]
+
+
+def request_destinations(req: str) -> list[str]:
+    """Where a raw HTTP request is actually SENT: the absolute-URI authority in the
+    request line (proxy-style requests) plus the `Host:` header — and nothing else.
+
+    A host appearing in the query string, the body, or an XML entity is payload
+    content aimed AT the destination (SSRF/XXE/callback oracles), not a destination,
+    so it must not be audited here. Returns [] when no destination is recognizable
+    (no request line, no host anywhere) — callers treat that as fail-closed."""
+    lines = (req or "").replace("\r\n", "\n").split("\n")
+    m = _REQUEST_LINE_RE.match(lines[0].strip()) if lines else None
+    if not m:
+        return []                     # not a raw request we can reason about -> drop
+    dests: list[str] = []
+    target = m.group(1)
+    if _ABS_URI_RE.match(target):
+        dests.append(_authority(target))
+    for line in lines[1:]:
+        if not line.strip():
+            break                     # headers end at the blank line; the rest is body
+        hm = _HOST_HEADER_RE.match(line.strip())
+        if hm:
+            dests.append(_authority(hm.group(1)))
+            break                     # only the first Host: header is the destination
+    return [d for d in dests if d]
+
+
 def scope_filter(scenarios, in_scope) -> tuple[list[dict], list[tuple[dict, str]]]:
-    """Drop scenarios whose raw `request` targets an out-of-scope host.
+    """Drop scenarios whose raw `request` is SENT to an out-of-scope host.
 
     The forge hands the hunter a ready-to-send raw HTTP request with an "execute
     these in order" instruction, so a hallucinated absolute URL or `Host:` header
-    would be sent BEFORE the post-PoC audit could notice. Fail-closed: if the gate
-    cannot be built, any scenario carrying a request is dropped."""
+    would be sent BEFORE the post-PoC audit could notice. Only the request's
+    DESTINATION is audited (see `request_destinations`) — auditing the whole text
+    would drop legitimate SSRF/XXE/callback payloads that merely *mention* another
+    host. Fail-closed: if the gate cannot be built, or the destination is missing,
+    out of scope, or unparseable, the scenario is dropped."""
     try:
         gate = ScopeGate(list(in_scope or []))
     except Exception:
@@ -174,7 +219,13 @@ def scope_filter(scenarios, in_scope) -> tuple[list[dict], list[tuple[dict, str]
         if not req:
             allowed.append(s)
             continue
-        bad = scope_audit(req, gate) if gate is not None else ["<gate-unavailable>"]
+        dests = request_destinations(req)
+        if gate is None or not dests:
+            bad = ["<no-destination>"]
+        else:
+            # scope_audit owns the host matching (incl. its malformed-token
+            # fail-closed path); feed it one scheme'd destination at a time.
+            bad = [h for d in dests for h in scope_audit("https://" + d, gate)]
         (rejected.append((s, OUT_OF_SCOPE_RULE)) if bad else allowed.append(s))
     return allowed, rejected
 

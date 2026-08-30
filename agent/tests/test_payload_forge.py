@@ -189,6 +189,58 @@ def test_in_scope_request_survives_the_scope_filter(tmp_path):
     assert out and out[0]["request"].endswith("Host: t.example")
 
 
+def _scenario(request):
+    return {"payload": "x", "request": request, "inject_at": {},
+            "oracle": {"type": "reflect", "expect": "e"}, "why": ""}
+
+
+def _kept(request, in_scope=("t.example",)):
+    allowed, rejected = pf.scope_filter([_scenario(request)], list(in_scope))
+    assert len(allowed) + len(rejected) == 1
+    return bool(allowed)
+
+
+# The payload may legitimately MENTION an out-of-scope host — that is the whole
+# point of SSRF/XXE/callback oracles. Only the DESTINATION is scope-relevant.
+PAYLOAD_CARRIED_HOSTS = [
+    "GET /?url=http://abc123.oast.fun/ HTTP/1.1\nHost: t.example",
+    "GET /?url=http://127.0.0.1:8080/ HTTP/1.1\nHost: t.example",
+    "GET /?url=http://169.254.169.254/latest/meta-data/ HTTP/1.1\nHost: t.example",
+    ('POST /x HTTP/1.1\nHost: t.example\nContent-Type: application/xml\n\n'
+     '<?xml version="1.0"?><!DOCTYPE d [<!ENTITY e SYSTEM '
+     '"http://xx.oast.fun/e">]><d>&e;</d>'),
+]
+
+
+def test_out_of_band_payload_hosts_do_not_drop_an_in_scope_request():
+    for req in PAYLOAD_CARRIED_HOSTS:
+        assert _kept(req), req
+
+
+def test_out_of_scope_host_header_is_still_dropped():
+    assert not _kept("GET /search?q=x HTTP/1.1\nHost: evil.tld")
+
+
+def test_out_of_scope_absolute_uri_request_line_is_still_dropped():
+    """Proxy-style request line — the Host header alone would miss this."""
+    assert not _kept("GET http://evil.tld/x HTTP/1.1\nHost: t.example")
+
+
+def test_absolute_uri_destination_ignores_hosts_in_its_query():
+    assert _kept("GET http://t.example/?url=http://evil.tld/ HTTP/1.1\n"
+                 "Host: t.example")
+
+
+def test_request_without_a_recognizable_destination_is_dropped():
+    assert not _kept("GET /search?q=x HTTP/1.1")          # no Host header
+    assert not _kept("just some prose, not a request")     # no request line
+
+
+def test_empty_scope_drops_every_request_carrying_scenario():
+    for req in PAYLOAD_CARRIED_HOSTS + ["GET / HTTP/1.1\nHost: t.example"]:
+        assert not _kept(req, in_scope=[]), req
+
+
 def test_scope_drop_is_emitted_with_its_own_rule_name(tmp_path):
     events = []
 
