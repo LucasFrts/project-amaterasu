@@ -581,7 +581,7 @@ def _retain_suspected(suspected_all, cap, playbook_classes):
     return kept
 
 
-def _forge_scenarios(item, sd, *, ledger, in_scope, provider, model, elog, host):
+def _forge_scenarios(item, sd, *, ledger, in_scope, provider, model, elog, host) -> list[dict]:
     """Forged test scenarios for one lead, or []. Never raises: a forge failure must
     degrade to today's hunt, not break it."""
     if ledger is None:

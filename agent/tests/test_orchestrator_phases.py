@@ -96,13 +96,26 @@ def test_fingerprint_and_triage_populate_state(tmp_path):
     assert "request-smuggling" in classes        # deterministic from nginx
 
 
-def test_specialized_dispatch_uses_suspected_topn_and_seed(tmp_path):
+def test_specialized_dispatch_uses_suspected_topn_and_seed(monkeypatch, tmp_path):
     from amaterasu.agent.provider import FakeProvider
     def runner_fn(tool, target):
         import json
         return {"subfinder": _Res("api.t.com\n"),
                 "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
                 "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
+    # Pinned to width=1: this test seeds TWO suspected classes (ssrf + idor), both
+    # dispatched in the SAME wave. At the real default HUNT_WAVE_WIDTH=4 they (and
+    # any always-on baseline leads sharing the wave) race to append to the shared
+    # FakeProvider.calls list concurrently, making `next(c for c in provider.calls
+    # if "# ROLE: hunt" in c)` pick whichever hunt call happened to land first —
+    # nondeterministic. Confirmed via 5x-repeat reproduction, including on
+    # a35aef4 (before payload_forge existed): this is a pre-existing race, not a
+    # payload_forge-caused one, that simply never got the width=1 pin its sibling
+    # tests in this file already carry (see test_compaction_chains_hunt_laps_then_
+    # confirms / test_per_phase_models_selected / test_hunt_consult_dispatches_
+    # senior_and_rehunts above and below for the identical rationale).
+    from amaterasu.agent import orchestrator as _orch
+    monkeypatch.setattr(_orch, "HUNT_WAVE_WIDTH", 1)
     # calls in order: triage(batch) -> hunt(class1) -> validate -> hunt(class2) -> validate -> report
     provider = FakeProvider([
         't ```json\n[{"host": "api.t.com", "suspected": '
