@@ -69,6 +69,7 @@ def test_default_pipeline_resets_stale_workdir(tmp_path, monkeypatch):
 
     monkeypatch.setattr(run_eval.subprocess, "run", fake_run)
     monkeypatch.setattr(run_eval, "_kill_orphan_agents", lambda: None)
+    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir: None)
     run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path)()
     assert ran["called"]                          # pipeline still spawned
     assert not (apex / "state.json").exists()      # stale state cleared first

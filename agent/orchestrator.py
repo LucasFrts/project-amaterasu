@@ -20,6 +20,7 @@ from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent import cve_analyst as cve_analyst_mod
 from amaterasu.agent import cve_match as cve_match_mod
 from amaterasu.agent import msf_match as msf_match_mod
+from amaterasu.agent import payload_forge as pf
 from amaterasu.agent import tool_playbook as tool_playbook_mod
 from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
@@ -74,7 +75,8 @@ def _session_context_block(session: dict | None) -> str:
 
 def _hunt_body(item: dict, *, carry: str | None = None,
                allow_continue: bool = False, probe_memory: list[dict] | None = None,
-               session: dict | None = None, briefing: str = "") -> str:
+               session: dict | None = None, briefing: str = "",
+               scenarios: list[dict] | None = None) -> str:
     # Retrieval-first (spec §4): no probe_memory dump, no raw intel dump. The
     # hunter PULLS what it needs — analyst hits + prior probes are in RunMemory,
     # reachable via mcp__memory__recall.
@@ -111,12 +113,20 @@ def _hunt_body(item: dict, *, carry: str | None = None,
         "mcp__rag__rag_search(\"<tech + vuln_class>\") ONCE to choose your payloads.\n"
         "- Then STOP searching. Do NOT re-query memory or the knowledge base between "
         "payloads — pick the highest-signal payloads for this class and fire them.\n")
+    # The forged TEST SCENARIOS block carries its own request budget ("execute these
+    # in order, STOP at the first satisfied oracle"); a fixed 2-4 count here would
+    # contradict it. Keep exactly one budget instruction in the prompt.
+    budget_clause = ("Work the TEST SCENARIOS above in order, read each full "
+                     "response, then decide"
+                     if scenarios else
+                     "Send 2-4 DECISIVE requests, read each full response, "
+                     "then decide")
     objective_line = (
         f"# THIS LEAD: prove {item.get('vuln_class')} at {item.get('url')} "
-        f"(param={item.get('param')}). Send 2-4 DECISIVE requests, read each full "
-        "response, then decide: confirmed / dead / continue. Do not wander to other "
-        "classes or endpoints — this lead only.\n")
+        f"(param={item.get('param')}). {budget_clause}: confirmed / dead / continue. "
+        "Do not wander to other classes or endpoints — this lead only.\n")
     return (session_block +
+            pf.render_block(scenarios or []) +
             (briefing + "\n" if briefing else "") +
             objective_line +
             f"{app_line}{seed_line}{carry_line}"
@@ -578,8 +588,27 @@ def _retain_suspected(suspected_all, cap, playbook_classes):
     return kept
 
 
+def _forge_scenarios(item, sd, *, ledger, in_scope, provider, model, elog, host) -> list[dict]:
+    """Forged test scenarios for one lead, or []. Never raises: a forge failure must
+    degrade to today's hunt, not break it."""
+    if ledger is None:
+        return []
+    try:
+        fp = sd.state.get("fingerprint", {}) or {}
+        scenarios = pf.forge(item, fp, host=host, provider=provider,
+                             in_scope=in_scope, ledger=ledger, model=model,
+                             thinking=think("payload_smith"), elog=elog)
+        if scenarios:
+            sd.set_scenarios(pf.forge_key(host, item.get("vuln_class") or "", fp),
+                             scenarios)
+        return scenarios
+    except Exception:
+        return []
+
+
 def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
-                   in_scope, provider, model, max_turns, thinking, compaction) -> dict:
+                   in_scope, provider, model, max_turns, thinking, compaction,
+                   scenarios=None) -> dict:
     """Run ONE lead's hunt (the blocking run_hunt lap-chain) and return its result.
     Pure w.r.t. shared state: no sd/worklist/elog mutation, no validate/consult — the
     main thread does all of that after the wave. This is the unit a wave runs in
@@ -591,7 +620,7 @@ def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
         lambda carry, _r=resumed: _hunt_body(
             item, carry=(carry if carry is not None else _r),
             allow_continue=compaction, probe_memory=host_mem,
-            session=session, briefing=briefing),
+            session=session, briefing=briefing, scenarios=scenarios),
         in_scope, provider=provider, model=model, max_turns=max_turns,
         lap_turns=HUNT_LAP_MAX_TURNS, compaction=compaction,
         vuln_class=_vc, on_lap=on_lap, thinking=thinking,
@@ -614,7 +643,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         crawl_anon: bool = False, browser_driver: str = "agent-browser",
         memory_writer=None, strategist=None,
         auth_transport: str = "browser", always_on: bool = True,
-        recon_strategist_enabled: bool = False) -> Apex:
+        recon_strategist_enabled: bool = False,
+        payload_forge: bool = True) -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES]
     if unknown:
@@ -1160,6 +1190,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     analyst_cache: dict[tuple, list] = {}
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
                                        cache_path=apex.dir / "consult-cache.json")
+    forge_ledger = (pf.ForgeLedger(len(apex.state["subdomains"]),
+                                   cache_path=apex.dir / "payload-cache.json")
+                    if payload_forge else None)
     heavy = model if model else MODEL_HEAVY      # --model override forces senior too
     if strategist is None and isinstance(memory_writer, MemoryWriter):
         from amaterasu.agent.strategist import Strategist, StrategistLedger
@@ -1542,7 +1575,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     "max_turns": hunt_max_turns(
                         case=("suspected" if item.get("case") == "always_on"
                               else item.get("case")), seed=item.get("seed")),
-                    "thinking": think("hunt", case=item.get("case"), seed=item.get("seed"))})
+                    "thinking": think("hunt", case=item.get("case"), seed=item.get("seed")),
+                    "scenarios": _forge_scenarios(
+                        item, sd, ledger=forge_ledger, in_scope=in_scope,
+                        provider=provider, model=pick("payload_smith"),
+                        elog=elog, host=sub["host"])})
             if not prepared:
                 continue
             _briefing = strategist.current_briefing() if strategist else ""
@@ -1551,7 +1588,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     p["item"], on_lap=p["on_lap"], resumed=p["resumed"],
                     host_mem=p["host_mem"], session=session, briefing=_b,
                     in_scope=in_scope, provider=provider, model=p["model"],
-                    max_turns=p["max_turns"], thinking=p["thinking"], compaction=compaction)
+                    max_turns=p["max_turns"], thinking=p["thinking"],
+                    compaction=compaction, scenarios=p.get("scenarios"))
             results = wave_mod.run_wave(prepared, _run_one, width=HUNT_WAVE_WIDTH,
                                         wall=HUNT_WAVE_WALL_S)
             # MAIN THREAD: merge each result in wave order.
@@ -1868,6 +1906,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         "default): a bounded MODEL_HEAVY call per host decides which "
                         "recon-checklist stages (subdomain/port/content-discovery/param "
                         "enum) to actually dispatch, grounded in the recon-playbook skill.")
+    p.add_argument("--payload-forge", default="on", choices=["on", "off"],
+                   help="forge encoded, oracle-carrying payload scenarios for "
+                        "payload-dependent classes before each hunt (default on)")
     return p
 
 
@@ -2011,7 +2052,8 @@ def main(argv: list[str] | None = None) -> int:
                    crawl_anon=bool(getattr(args, "crawl", False)) and not args.mock,
                    browser_driver=args.browser_driver,
                    memory_writer=NullMemoryWriter() if args.mock else None,
-                   recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)))
+                   recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)),
+                   payload_forge=(args.payload_forge == "on"))
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)

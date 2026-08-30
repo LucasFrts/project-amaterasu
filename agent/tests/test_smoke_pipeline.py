@@ -99,7 +99,10 @@ def run_pipeline(monkeypatch, tmp_path):
         pre.add_subdomain(_HOST, live=True, tech=[], tier="core")
         pre.save()
 
-        replies = []
+        # payload_smith (the seed lead below is "ssrf", a PAYLOAD_CLASSES member ->
+        # the forge dispatches once before the FIRST hunt call; empty scenarios
+        # keep every hunt body in this lock-step queue byte-for-byte as scripted).
+        replies = ['```json\n[]\n```']
         if hunt_replies:
             for r in hunt_replies:
                 replies.append(r.replace("HOST", _HOST))
@@ -226,8 +229,16 @@ def test_forced_consult_rehunt_evidence_less_rc_not_confirmed(monkeypatch, tmp_p
     senior_advice = '```json\n{"assessment":"try ;id;","next_step":"add semicolon"}\n```'
     rehunt_no_evidence = '```json\n[{"vuln_class":"rce","poc":"y"}]\n```'
     validate2 = '```json\n{"confirmed":true,"severity":"critical","poc":"y"}\n```'
+    # payload_smith (the seed below is "rce", a PAYLOAD_CLASSES member -> the forge
+    # dispatches once before the FIRST hunt call; empty scenarios keep the 5-step
+    # story below byte-for-byte as scripted). The forced-consult re-hunt (step 4)
+    # bypasses the forge entirely — _run_consult calls run_agent("hunt", ...)
+    # directly, not through _hunt_one_lead/_forge_scenarios — so no second forge
+    # dispatch is consumed there.
+    forge_empty = '```json\n[]\n```'
 
-    provider = FakeProvider([hunt1, validate1, senior_advice, rehunt_no_evidence, validate2])
+    provider = FakeProvider(
+        [forge_empty, hunt1, validate1, senior_advice, rehunt_no_evidence, validate2])
 
     seed = [{"url": f"https://{HOST}/", "param": "cmd", "vuln_class": "rce",
              "impact_tier": 0}]
