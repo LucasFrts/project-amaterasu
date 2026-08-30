@@ -113,11 +113,18 @@ def _hunt_body(item: dict, *, carry: str | None = None,
         "mcp__rag__rag_search(\"<tech + vuln_class>\") ONCE to choose your payloads.\n"
         "- Then STOP searching. Do NOT re-query memory or the knowledge base between "
         "payloads — pick the highest-signal payloads for this class and fire them.\n")
+    # The forged TEST SCENARIOS block carries its own request budget ("execute these
+    # in order, STOP at the first satisfied oracle"); a fixed 2-4 count here would
+    # contradict it. Keep exactly one budget instruction in the prompt.
+    budget_clause = ("Work the TEST SCENARIOS above in order, read each full "
+                     "response, then decide"
+                     if scenarios else
+                     "Send 2-4 DECISIVE requests, read each full response, "
+                     "then decide")
     objective_line = (
         f"# THIS LEAD: prove {item.get('vuln_class')} at {item.get('url')} "
-        f"(param={item.get('param')}). Send 2-4 DECISIVE requests, read each full "
-        "response, then decide: confirmed / dead / continue. Do not wander to other "
-        "classes or endpoints — this lead only.\n")
+        f"(param={item.get('param')}). {budget_clause}: confirmed / dead / continue. "
+        "Do not wander to other classes or endpoints — this lead only.\n")
     return (session_block +
             pf.render_block(scenarios or []) +
             (briefing + "\n" if briefing else "") +

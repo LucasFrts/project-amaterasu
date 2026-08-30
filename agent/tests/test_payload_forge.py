@@ -154,6 +154,83 @@ def test_forge_dispatches_the_payload_smith_role(tmp_path):
     assert "thymeleaf" in seen["body"] and "q" in seen["body"]
 
 
+def test_forge_bounds_the_smiths_turn_budget(tmp_path):
+    """F8: the forge is a one-shot advisor, not a 40-turn agent."""
+    seen = {}
+
+    def spy(role, body, in_scope, **kw):
+        seen.update(kw)
+        return {"role": role, "raw": "", "data": []}
+
+    _forge(provider=FakeProvider([]), ledger=_ledger(tmp_path), run_agent=spy)
+    assert 1 <= seen["max_turns"] <= 5
+
+
+OOS_REPLY = "```json\n" + json.dumps([
+    {"payload": "${7*7}",
+     "inject_at": {"location": "param", "name": "q"},
+     "request": "GET /search?q=x HTTP/1.1\nHost: evil.tld",
+     "oracle": {"type": "reflect", "marker": "49", "expect": "body contains 49"},
+     "why": "hallucinated host"},
+]) + "\n```"
+
+
+def test_out_of_scope_request_is_dropped(tmp_path):
+    """F5: the hunter is told to SEND these requests verbatim."""
+    out = _forge(provider=FakeProvider([OOS_REPLY]), ledger=_ledger(tmp_path))
+    # the base scenario carried the hallucinated host and is gone; the encoded
+    # variants survive only because they carry no raw request at all
+    assert all(not s.get("request") for s in out)
+    assert not any("evil.tld" in json.dumps(s) for s in out)
+
+
+def test_in_scope_request_survives_the_scope_filter(tmp_path):
+    out = _forge(provider=FakeProvider([GOOD_REPLY]), ledger=_ledger(tmp_path))
+    assert out and out[0]["request"].endswith("Host: t.example")
+
+
+def test_scope_drop_is_emitted_with_its_own_rule_name(tmp_path):
+    events = []
+
+    class _Elog:
+        def emit(self, kind, **kw):
+            events.append((kind, kw))
+
+    pf.forge(ITEM, FP, host="t.example", provider=FakeProvider([OOS_REPLY]),
+             in_scope=["t.example"], ledger=_ledger(tmp_path), model="m",
+             elog=_Elog())
+    rules = [kw["detail"]["rule"] for k, kw in events if k == "payload_rejected"]
+    assert pf.OUT_OF_SCOPE_RULE in rules
+
+
+def test_cache_hit_is_revalidated_and_regated(tmp_path):
+    """F7: a wrong-shaped or pre-hardening cache entry must not reach render_block."""
+    ledger = _ledger(tmp_path)
+    key = pf.forge_key("t.example", "ssti", FP)
+    ledger.cache_put(key, [
+        "not-a-dict",
+        {"payload": "no oracle here"},
+        {"payload": "'; DROP TABLE users;--", "encoding": [],
+         "oracle": {"type": "error", "expect": "sql error"}},
+        {"payload": "${7*7}", "encoding": ["url"], "request": "",
+         "inject_at": {"location": "param", "name": "q"},
+         "oracle": {"type": "reflect", "marker": "49", "expect": "49 in body"}},
+    ])
+    out = _forge(provider=FakeProvider([]), ledger=ledger)
+    assert [s["payload"] for s in out] == ["${7*7}"]
+    assert out[0]["id"] == "s1" and out[0]["encoding"] == ["url"]
+    assert pf.render_block(out)          # renders without raising
+
+
+def test_cache_hit_with_out_of_scope_request_is_dropped(tmp_path):
+    ledger = _ledger(tmp_path)
+    ledger.cache_put(pf.forge_key("t.example", "ssti", FP), [
+        {"payload": "${7*7}", "encoding": [],
+         "request": "GET / HTTP/1.1\nHost: evil.tld",
+         "inject_at": {}, "oracle": {"type": "reflect", "expect": "49"}}])
+    assert _forge(provider=FakeProvider([]), ledger=ledger) == []
+
+
 def test_render_block_lists_scenarios_and_instructs_ordered_execution():
     scenarios = [{"id": "s1", "payload": "${7*7}", "encoding": ["url"],
                   "inject_at": {"location": "param", "name": "q"},

@@ -76,8 +76,10 @@ def _gzip_b64(p: str) -> str:
     return base64.b64encode(gzip.compress(p.encode())).decode()
 
 
-def _b64_wrapper(p: str) -> str:
-    return f"echo {_b64(p)}|base64 -d|sh"
+# NOTE: a `echo <b64>|base64 -d|sh` wrapper mutator used to live here. It is gone
+# on purpose: its output always matches the gate's `persistence` rule (`|sh`), so it
+# could never reach the hunter — it only burned a variant slot per base payload and
+# emitted a spurious payload_rejected event.
 
 
 def _nested_template(p: str) -> str | None:
@@ -142,7 +144,7 @@ MUTATORS = {
     "case_mix": _case_mix, "sql_comment_split": _sql_comment_split,
     "whitespace_alt": _whitespace_alt, "ifs_sub": _ifs_sub,
     "quote_split": _quote_split, "base64": _b64, "gzip_b64": _gzip_b64,
-    "b64_wrapper": _b64_wrapper, "nested_template": _nested_template,
+    "nested_template": _nested_template,
     "ip_decimal": _ip_decimal, "ip_hex": _ip_hex, "ipv6_mapped": _ipv6_mapped,
     "at_userinfo": _at_userinfo, "proto_alt": _proto_alt,
     "param_entity": _param_entity, "utf16": _utf16, "json_op_alt": _json_op_alt,
@@ -151,7 +153,7 @@ MUTATORS = {
 # Encoders the server decodes before the payload executes: the literal marker is
 # absent from the wire bytes but still observable in the response, so a variant that
 # "loses" the marker is legitimate here (and only here).
-MARKER_TRANSPARENT = frozenset({"base64", "gzip_b64", "b64_wrapper", "html_entity",
+MARKER_TRANSPARENT = frozenset({"base64", "gzip_b64", "html_entity",
                                 "from_char_code", "unicode_esc", "url", "double_url"})
 
 MUTATORS_FOR_CLASS = {
@@ -159,8 +161,8 @@ MUTATORS_FOR_CLASS = {
             "case_mix"),
     "sqli": ("sql_comment_split", "case_mix", "whitespace_alt", "url", "double_url"),
     "ssti": ("unicode_esc", "nested_template", "url"),
-    "rce": ("ifs_sub", "quote_split", "b64_wrapper", "url"),
-    "command-injection": ("ifs_sub", "quote_split", "b64_wrapper", "url"),
+    "rce": ("ifs_sub", "quote_split", "url"),
+    "command-injection": ("ifs_sub", "quote_split", "url"),
     "deserialization": ("base64", "gzip_b64", "url"),
     "xxe": ("utf16", "param_entity"),
     "ssrf": ("ip_decimal", "ip_hex", "ipv6_mapped", "at_userinfo"),

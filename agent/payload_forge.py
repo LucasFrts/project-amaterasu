@@ -15,9 +15,14 @@ from amaterasu.agent.config import (PAYLOAD_CLASSES, PAYLOAD_MAX_SCENARIOS,
 from amaterasu.agent.dispatch import run_agent as _run_agent
 from amaterasu.agent.payload_gate import filter_scenarios
 from amaterasu.agent.payload_mutate import expand
+from amaterasu.agent.scope_gate import ScopeGate, scope_audit
 from amaterasu.agent.vuln_catalog import normalize_vuln_class
 
 _ORACLE_TYPES = frozenset({"reflect", "timing", "callback", "error", "diff"})
+# turns the "read-only advisor" into a bounded one: the DeepSeek provider ignores
+# tools_on, so an unbounded turn budget is a real cost/traffic risk here
+FORGE_MAX_TURNS = 4
+OUT_OF_SCOPE_RULE = "out_of_scope_request"
 
 
 def tech_sig(fingerprint: dict) -> str:
@@ -128,6 +133,52 @@ def _expand_all(base: list[dict]) -> list[dict]:
     return grown[:PAYLOAD_MAX_SCENARIOS]
 
 
+def _revalidate_cached(cached, vuln_class: str) -> list[dict]:
+    """Re-run structural validation over cached entries, one at a time so a single
+    wrong-shaped entry cannot take the rest (or the hunt) down. The deterministic
+    `encoding` field is carried over — validate_scenarios does not emit it."""
+    out: list[dict] = []
+    for entry in (cached if isinstance(cached, list) else []):
+        ok = validate_scenarios([entry], vuln_class)
+        if not ok:
+            continue
+        enc = entry.get("encoding") if isinstance(entry, dict) else None
+        ok[0]["encoding"] = list(enc) if isinstance(enc, list) else []
+        out.append(ok[0])
+    return out[:PAYLOAD_MAX_SCENARIOS]
+
+
+def _emit_rejections(elog, host: str, vc: str, rejected) -> None:
+    for s, rule in rejected or []:
+        elog.emit("payload_rejected", host=host, phase="hunt",
+                  detail={"rule": rule, "vuln_class": vc,
+                          "payload": str((s or {}).get("payload"))[:120]
+                          if isinstance(s, dict) else ""})
+
+
+def scope_filter(scenarios, in_scope) -> tuple[list[dict], list[tuple[dict, str]]]:
+    """Drop scenarios whose raw `request` targets an out-of-scope host.
+
+    The forge hands the hunter a ready-to-send raw HTTP request with an "execute
+    these in order" instruction, so a hallucinated absolute URL or `Host:` header
+    would be sent BEFORE the post-PoC audit could notice. Fail-closed: if the gate
+    cannot be built, any scenario carrying a request is dropped."""
+    try:
+        gate = ScopeGate(list(in_scope or []))
+    except Exception:
+        gate = None
+    allowed: list[dict] = []
+    rejected: list[tuple[dict, str]] = []
+    for s in scenarios or []:
+        req = (s.get("request") or "") if isinstance(s, dict) else ""
+        if not req:
+            allowed.append(s)
+            continue
+        bad = scope_audit(req, gate) if gate is not None else ["<gate-unavailable>"]
+        (rejected.append((s, OUT_OF_SCOPE_RULE)) if bad else allowed.append(s))
+    return allowed, rejected
+
+
 def forge(item: dict, fingerprint: dict, *, host: str, provider, in_scope: list[str],
           ledger: ForgeLedger, model: str, thinking=None, elog=None,
           run_agent=_run_agent) -> list[dict]:
@@ -139,16 +190,24 @@ def forge(item: dict, fingerprint: dict, *, host: str, provider, in_scope: list[
         key = forge_key(host, vc, fingerprint)
         cached = ledger.cache_get(key)
         if cached is not None:
+            # NEVER trust the cache: the file is user-writable and entries written
+            # before a gate/scope hardening must be re-checked, not replayed.
+            safe = _revalidate_cached(cached, vc)
+            safe, _ = filter_scenarios(safe)
+            safe, oos = scope_filter(safe, in_scope)
+            for i, s in enumerate(safe, start=1):
+                s["id"], s["rank"] = f"s{i}", i
             if elog is not None:
                 elog.emit("payload_forge", host=host, phase="hunt",
                           detail={"key": key, "cache_hit": True,
-                                  "vuln_class": vc, "n_scenarios": len(cached)})
-            return cached
+                                  "vuln_class": vc, "n_scenarios": len(safe)})
+                _emit_rejections(elog, host, vc, oos)
+            return safe
         if not ledger.admit():
             return []
         res = run_agent("payload_smith", _forge_body(item, fingerprint), in_scope,
                         provider=provider, model=model, vuln_class=vc,
-                        thinking=thinking)
+                        thinking=thinking, max_turns=FORGE_MAX_TURNS)
         ledger.record()
         base = validate_scenarios(res.get("data"), vc)
         # Gate the BASE payloads before expansion: a destructive base must never be
@@ -157,7 +216,8 @@ def forge(item: dict, fingerprint: dict, *, host: str, provider, in_scope: list[
         base_allowed, base_rejected = filter_scenarios(base)
         grown = _expand_all(base_allowed)
         allowed, rejected = filter_scenarios(grown)
-        rejected = base_rejected + rejected
+        allowed, oos = scope_filter(allowed, in_scope)
+        rejected = base_rejected + rejected + oos
         for i, s in enumerate(allowed, start=1):
             s["id"], s["rank"] = f"s{i}", i          # re-number after gating
         ledger.cache_put(key, allowed)
@@ -168,11 +228,7 @@ def forge(item: dict, fingerprint: dict, *, host: str, provider, in_scope: list[
                               "n_after_mutate": len(grown),
                               "n_rejected": len(rejected),
                               "n_scenarios": len(allowed)})
-            for s, rule in rejected:
-                elog.emit("payload_rejected", host=host, phase="hunt",
-                          detail={"rule": rule, "vuln_class": vc,
-                                  "payload": str((s or {}).get("payload"))[:120]
-                                  if isinstance(s, dict) else ""})
+            _emit_rejections(elog, host, vc, rejected)
         return allowed
     except Exception:
         return []        # the forge NEVER breaks a hunt

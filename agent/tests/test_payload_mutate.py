@@ -53,6 +53,17 @@ def test_registry_covers_every_payload_class():
         assert all(n in MUTATORS for n in names)
 
 
+def test_no_mutator_output_is_dead_on_arrival_at_the_gate():
+    """F2: a mutator whose output the gate always rejects burns a variant slot for
+    nothing (the `echo <b64>|base64 -d|sh` wrapper did exactly that)."""
+    from amaterasu.agent.payload_gate import check
+    assert "b64_wrapper" not in MUTATORS
+    for vuln_class, names in MUTATORS_FOR_CLASS.items():
+        assert "b64_wrapper" not in names
+        for text, _enc in expand("cat /etc/hostname", vuln_class, cap=9):
+            assert check(text) is None, (vuln_class, text)
+
+
 def test_expand_returns_base_first_and_respects_cap():
     out = expand("<svg onload=alert(1)>", "xss", cap=2)
     assert out[0] == ("<svg onload=alert(1)>", [])

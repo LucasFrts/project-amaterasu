@@ -21,6 +21,16 @@ def test_hunt_body_without_scenarios_is_unchanged():
     assert "TEST SCENARIOS" not in orch._hunt_body(ITEM, scenarios=[])
 
 
+def test_hunt_body_has_one_coherent_request_budget():
+    """F6: the scenarios block owns the budget when it is present; the fixed
+    '2-4 DECISIVE requests' clause must not contradict it."""
+    with_scen = orch._hunt_body(ITEM, scenarios=SCEN)
+    without = orch._hunt_body(ITEM)
+    assert "2-4 DECISIVE requests" in without
+    assert "2-4 DECISIVE requests" not in with_scen
+    assert "in order" in with_scen.lower()
+
+
 def test_hunt_one_lead_passes_scenarios_into_the_body(monkeypatch):
     seen = {}
 
