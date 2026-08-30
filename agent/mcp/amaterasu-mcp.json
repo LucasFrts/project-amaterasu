@@ -28,6 +28,11 @@
       "command": "python3",
       "args": ["-m", "amaterasu.agent.mcp.capabilities_mcp_server"]
     },
+    "cve": {
+      "command": "python3",
+      "args": ["-m", "cve_mcp.server"],
+      "env": { "NVD_API_KEY": "${NVD_API_KEY:-}" }
+    },
     "chrome": {
       "command": "npx",
       "args": ["chrome-devtools-mcp@1.5.0", "--no-usage-statistics", "--headless",

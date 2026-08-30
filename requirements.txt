@@ -4,3 +4,4 @@ chromadb>=0.5
 sentence-transformers>=3.0
 mcp>=1.0
 openai>=1.40
+cve-mcp-server @ git+https://github.com/mukul975/cve-mcp-server.git@d666bac3743574cecc98bcbf524558c2bf0d8e61

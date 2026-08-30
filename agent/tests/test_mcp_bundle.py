@@ -13,3 +13,9 @@ def test_bundle_has_no_external_paths():
             if arg.endswith(".py"):
                 # vendored python servers must live inside amaterasu/
                 assert arg.startswith("amaterasu/") or "-m" in srv["args"], (name, arg)
+
+
+def test_registry_has_cve_server():
+    cfg = json.loads(BUNDLE.read_text())
+    assert "cve" in cfg["mcpServers"]
+    assert cfg["mcpServers"]["cve"]["args"] == ["-m", "cve_mcp.server"]
