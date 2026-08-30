@@ -19,3 +19,14 @@ def test_registry_has_cve_server():
     cfg = json.loads(BUNDLE.read_text())
     assert "cve" in cfg["mcpServers"]
     assert cfg["mcpServers"]["cve"]["args"] == ["-m", "cve_mcp.server"]
+
+
+def test_cve_allowlist_prefix_matches_registry_key():
+    """Renaming the registry key (or the allowlist prefix) without updating
+    the other should fail here instead of silently disabling the tools."""
+    from amaterasu.agent.provider import DEFAULT_ALLOWED
+    cfg = json.loads(BUNDLE.read_text())
+    key = next(k for k in cfg["mcpServers"] if "cve" in k)
+    cve_tools = [n for n in DEFAULT_ALLOWED if "cve" in n]
+    assert cve_tools
+    assert all(n.startswith(f"mcp__{key}__") for n in cve_tools)

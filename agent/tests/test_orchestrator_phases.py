@@ -767,6 +767,47 @@ def test_cve_analyst_fires_on_fingerprinted_product_with_no_local_match(tmp_path
     assert result_state["definitive_cves"] == [{"cve_id": "CVE-2099-1", "verdict": "plausible"}]
 
 
+def test_orchestrator_fp_products_reach_cve_analyst_payload(tmp_path):
+    """Seam test: the fingerprinted product name computed by the orchestrator's
+    fp_products gate actually reaches run_cve_analyst's LLM payload end-to-end
+    (not just unit-tested in isolation on each side of the seam)."""
+    import json
+    host = "vuln2.t.com"
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir()
+    sub_dir = apex_dir / host
+    sub_dir.mkdir()
+
+    apex_state = {
+        "name": "t.com", "phase": "init", "created": "2026-01-01T00:00:00Z",
+        "scope": {"in": ["*.t.com"], "out": []},
+        "subdomains": [{"host": host, "live": True, "tech": ["nginx"], "tier": "core"}],
+        "intel": [], "confirmed": [],
+    }
+    (apex_dir / "state.json").write_text(json.dumps(apex_state))
+
+    sub_state = {
+        "host": host, "phase": "init", "surface": [],
+        "fingerprint": {"status_code": 200,
+                        "server": {"webserver": "", "tech": [],
+                                  "versions": {"nginx": "1.18.0"}},
+                        "client": {"frameworks": []}, "js": {"endpoints": []}},
+        "context_cves": [],
+        "suspected": [], "tested": [], "candidates": [], "confirmed": [],
+    }
+    (sub_dir / "state.json").write_text(json.dumps(sub_state))
+
+    reply = '[{"cve_id": "CVE-2099-2", "verdict": "plausible"}]'
+    provider = FakeProvider([reply])
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=lambda tool, target: _Res(""),
+        query_fn=lambda t: [], phases=["cve_analyst"])
+
+    assert len(provider.calls) == 1
+    sent = provider.calls[0]
+    assert "nginx" in sent and "1.18.0" in sent
+
+
 def test_fingerprint_one_host_error_does_not_abort_others(tmp_path):
     # one host's runner_fn raises (e.g. subprocess timeout/IO error) -- this must
     # not abort the ex.map loop / crash run(); the other host must still be
