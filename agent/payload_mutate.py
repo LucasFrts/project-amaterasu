@@ -12,6 +12,8 @@ import gzip
 import re
 from urllib.parse import quote
 
+from amaterasu.agent.config import PAYLOAD_MAX_VARIANTS_PER_BASE
+
 _IPV4 = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
 
 
@@ -167,7 +169,7 @@ MUTATORS_FOR_CLASS = {
 }
 
 
-def expand(payload: str, vuln_class: str, *, cap: int = 3,
+def expand(payload: str, vuln_class: str, *, cap: int = PAYLOAD_MAX_VARIANTS_PER_BASE,
            marker: str | None = None) -> list[tuple[str, list[str]]]:
     """Base payload + up to `cap` deduped variants, as (text, encodings) pairs."""
     if not isinstance(payload, str) or not payload:

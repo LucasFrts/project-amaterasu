@@ -294,7 +294,8 @@ DEFAULT_MODEL = DS_PRO  # default LLM for phases not explicitly configured
 DEFAULT_PROVIDER = "deepseek"
 
 PHASE_MODELS  = {"triage": MODEL_CHEAP, "cve_analyst": MODEL_MID,
-                 "validate": MODEL_MID, "report": MODEL_CHEAP}
+                 "validate": MODEL_MID, "report": MODEL_CHEAP,
+                 "payload_smith": MODEL_MID}
 TRIAGE_SONNET_CAP = 10           # triage: at most the top-N hosts by deterministic-
                                   # signal confidence are *eligible* for the pro tier
 TRIAGE_PRO_SIGNAL_CUT = 0.5      # …and only if their signal actually clears this bar.
@@ -349,7 +350,7 @@ def hunt_max_turns(*, case: str | None = None, seed: dict | None = None) -> int:
 
 
 # Phases/cases that earn thinking mode, with effort. Everything else: disabled.
-_THINK_HIGH = frozenset({"validate"})
+_THINK_HIGH = frozenset({"validate", "payload_smith"})
 _THINK_HUNT_CASES = frozenset({"impact"})   # staged: impact-class hunt leads
 
 
@@ -364,6 +365,22 @@ def thinking_for(phase: str, *, case: str | None = None, seed: dict | None = Non
     if phase == "hunt" and case in _THINK_HUNT_CASES:
         return (True, "high")
     return (False, "")
+
+
+# --- Payload forge (payload_smith specialist) -------------------------------
+# Vuln classes whose proof depends on a well-crafted, often encoded payload.
+PAYLOAD_CLASSES = frozenset({"rce", "command-injection", "deserialization", "xss",
+                             "ssti", "sqli", "xxe", "ssrf", "nosqli",
+                             "prototype-pollution"})
+PAYLOAD_MAX_SCENARIOS = 6          # scenarios injected into one hunt body
+PAYLOAD_MAX_VARIANTS_PER_BASE = 3  # encoding variants per base payload
+PAYLOAD_MAX_BYTES = 4096           # hard size ceiling for a single payload
+PAYLOAD_SLEEP_MAX_S = 10           # a longer sleep is a DoS, not a timing oracle
+
+
+def forge_budget(live_hosts: int) -> int:
+    """LLM forges allowed per run. Cache hits do not consume it."""
+    return max(4, int(live_hosts) * 2)
 
 
 # --- Senior consult layer (opus) ---------------------------------------------

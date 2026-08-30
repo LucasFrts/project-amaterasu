@@ -8,8 +8,7 @@ from __future__ import annotations
 
 import re
 
-PAYLOAD_MAX_BYTES = 4096
-PAYLOAD_SLEEP_MAX_S = 10
+from amaterasu.agent.config import PAYLOAD_MAX_BYTES, PAYLOAD_SLEEP_MAX_S
 
 _RULES: tuple[tuple[str, re.Pattern], ...] = (
     ("destructive_fs", re.compile(

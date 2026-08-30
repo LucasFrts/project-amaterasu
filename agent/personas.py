@@ -43,7 +43,8 @@ _SKILL_ALIASES = {
 # Roles whose skill is fixed (always inlined).
 _ROLE_SKILL = {"validate": "finding-validation", "report": "report-writing",
                "recon": "web-recon-pipeline", "senior": "methodology-mindset",
-               "recon_strategist": "recon-playbook"}
+               "recon_strategist": "recon-playbook",
+               "payload_smith": "payloads-waf-bypass"}
 # Hunt with no known vuln_class (root surface): name these for the agent to pull
 # via rag_search after it recons and picks a class.
 _HUNT_DEFAULTS = ["methodology-mindset", "attack-surface-ranking"]
