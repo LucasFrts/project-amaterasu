@@ -462,6 +462,32 @@ tools:
     what_for: "A reproducible exploit (shell/SSRF/auth-bypass) proving the vuln is real and weaponizable for the report."
     avoid_when: "Never on scope alone (requires --confirm); exploit modules can crash services and run code — last resort, with explicit authorization."
 
+  - name: msf-search
+    category: intel
+    engine: extra
+    invoke: "msfconsole -q -x 'search cve:{target}; exit'"
+    target_arg: target
+    scope_required: false
+    safety: passive
+    output: lines
+    requires_confirmation: false
+    when_to_use: "After a CVE id is confirmed (cve_match.py or the cve MCP), to check whether a known msf module exists for it."
+    what_for: "module name/type/rank/Check-support for agent/msf_match.py's safe/unsafe classification."
+    avoid_when: "Never a substitute for msfconsole itself — this only searches msf's local module DB, never loads or runs a module."
+
+  - name: msf-check
+    category: exploit
+    engine: extra
+    invoke: "msfconsole -q -x 'use {target}; check; exit'"
+    target_arg: target
+    scope_required: true
+    safety: active
+    output: lines
+    requires_confirmation: true
+    when_to_use: "On a msf_match.py 'safe-verify' exploit-type candidate (Check: Yes) — verifies the vulnerability is present WITHOUT firing the exploit payload."
+    what_for: "Non-destructive confirmation of a known msf-cataloged vuln, safe to run against a live target."
+    avoid_when: "Only for candidates msf_match.py classified safe-verify; never for an 'unsafe' candidate — there is no safe invocation of those, document them instead."
+
   # ── CBB orchestrators ───────────────────────────────────────────────────────
   - name: cloud-recon
     category: cloud

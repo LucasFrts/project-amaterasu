@@ -136,3 +136,32 @@ def test_arjun_invoke_requests_structured_json_output():
     assert "-oJ" in idx["arjun"]["invoke"]
     assert "/dev/stdout" in idx["arjun"]["invoke"]
     assert validate_registry(tools) == []
+
+
+def test_msf_search_registered_read_only():
+    from amaterasu.arsenal.registry import load_registry, index_by_name, validate_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "msf-search" in idx
+    t = idx["msf-search"]
+    assert t["safety"] == "passive"
+    assert t["requires_confirmation"] is False
+    assert "search cve:" in t["invoke"]
+    assert "{target}" in t["invoke"]        # cve id is passed as the target arg
+    assert validate_registry(tools) == []
+
+
+def test_msf_check_registered_confirm_gated_and_verb_locked():
+    from amaterasu.arsenal.registry import load_registry, index_by_name, validate_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "msf-check" in idx
+    t = idx["msf-check"]
+    assert t["safety"] == "active"
+    assert t["requires_confirmation"] is True
+    # invoke template only ever runs the non-destructive `check` verb —
+    # never a bare {resource} the caller could smuggle a run/exploit command into
+    assert "check" in t["invoke"]
+    assert "exploit" not in t["invoke"].lower()
+    assert "{target}" in t["invoke"]        # module path is passed as the target arg
+    assert validate_registry(tools) == []
