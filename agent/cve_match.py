@@ -124,21 +124,28 @@ def _norm_products(cve: dict) -> list[str]:
     return out
 
 
+def _fp_ok(tok: str) -> bool:
+    """Junk-token guard shared with _norm_products: real product tokens only."""
+    return len(tok) > 2 and tok not in _JUNK_PRODUCTS
+
+
 def _fp_products(fp: dict) -> list[tuple]:
     """(product_token, version_or_None) pairs from a fingerprint."""
     pairs: list[tuple] = []
     server = fp.get("server", {}) or {}
     for name, ver in (server.get("versions") or {}).items():
-        pairs.append((str(name).lower(), str(ver) if ver else None))
+        tok = str(name).lower()
+        if _fp_ok(tok):
+            pairs.append((tok, str(ver) if ver else None))
     have = {p for p, _ in pairs}
     for t in list(server.get("tech", [])) + [server.get("webserver", "")]:
         base = re.split(r"[/:]", str(t).lower())[0].strip()
-        if base and base not in have:
+        if base and base not in have and _fp_ok(base):
             m = re.search(r"(\d+\.[\w.]+)", str(t))
             pairs.append((base, m.group(1) if m else None))
     for f in (fp.get("client", {}) or {}).get("frameworks", []):
         n = str(f.get("name", "")).lower()
-        if n:
+        if n and _fp_ok(n):
             pairs.append((n, str(f.get("version")) if f.get("version") else None))
     return pairs
 
