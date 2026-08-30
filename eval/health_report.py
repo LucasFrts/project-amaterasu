@@ -1,0 +1,185 @@
+"""Grade every pipeline subsystem in a finished run as FIRED / DEAD / SKIPPED /
+ERROR from events.jsonl alone.
+
+Why this exists: 50 commits and 6 new subsystems landed between two evals, and
+several of them emitted no telemetry at all. A subsystem that silently became a
+no-op does not fail a test, does not raise, and does not move the scorecard in
+any way an operator can attribute — the run just quietly gets worse. This module
+is the regression net: DEAD means "its input existed and it produced nothing",
+which is the signature of a break introduced by a merge.
+
+Pure aggregation over already-parsed events. No LLM judgment, no I/O.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable
+
+FIRED, DEAD, SKIPPED, ERROR, NOT_WIRED = "FIRED", "DEAD", "SKIPPED", "ERROR", "NOT_WIRED"
+
+
+def _named(name: str) -> Callable[[dict], bool]:
+    """Match the uniform `subsystem` grammar (type=subsystem, detail.name=X)."""
+    def _m(ev: dict) -> bool:
+        return (ev.get("type") == "subsystem"
+                and (ev.get("detail") or {}).get("name") == name)
+    return _m
+
+
+def _types(*types: str) -> Callable[[dict], bool]:
+    """Match subsystems that predate the `subsystem` grammar and emit their own
+    event types. Reading those directly avoids a pointless rewrite of working
+    telemetry."""
+    def _m(ev: dict) -> bool:
+        return ev.get("type") in types
+    return _m
+
+
+def _any(*matchers: Callable[[dict], bool]) -> Callable[[dict], bool]:
+    return lambda ev: any(m(ev) for m in matchers)
+
+
+@dataclass
+class Spec:
+    name: str
+    match: Callable[[dict], bool]
+    note: str
+    #: name of a subsystem that must have FIRED for this one to have had input.
+    #: When the upstream did not fire, silence here is SKIPPED (expected), not DEAD.
+    requires: str | None = None
+    #: an event proving this subsystem was actually reached (a hunt started, a
+    #: candidate arrived at validate). Some subsystems sit behind a runtime
+    #: condition no phase list captures; without this they read DEAD on every run
+    #: that simply never got that far, and an alarm that always fires is ignored.
+    requires_event: Callable[[dict], bool] | None = None
+    #: run-config predicate over the session_start detail. False -> the operator
+    #: turned this off, so silence is expected.
+    enabled: Callable[[dict], bool] = field(default=lambda cfg: True)
+    #: True for subsystems intentionally unreachable from the autonomous loop.
+    not_wired: bool = False
+
+
+def _entered_phase(p: str) -> Callable[[dict], bool]:
+    """A phase_change into *p* — proof the run actually reached that phase, which
+    a configured phase list alone does not give (a run can abort earlier)."""
+    def _m(ev: dict) -> bool:
+        return (ev.get("type") == "phase_change"
+                and (ev.get("detail") or {}).get("new") == p)
+    return _m
+
+
+def _validated_candidate(ev: dict) -> bool:
+    """A candidate reached the 7-Q gate — the only condition under which the
+    finding gate has anything to canonicalize or dedupe."""
+    return (ev.get("type") == "decision"
+            and (ev.get("detail") or {}).get("action") == "validate")
+
+
+def _phase(p: str) -> Callable[[dict], bool]:
+    """Phase-gated subsystem. A run with no session_start record is itself broken,
+    so an unknown config counts as ENABLED — masking every subsystem as SKIPPED
+    would turn the one case that most needs an alarm into a clean report."""
+    def _e(cfg: dict) -> bool:
+        phases = cfg.get("phases")
+        return True if phases is None else p in phases
+    return _e
+
+
+# Order matters: `requires` may only name a spec listed earlier.
+SPECS: tuple[Spec, ...] = (
+    Spec("fingerprint", _named("fingerprint"),
+         "per-host tech/js/product extraction — the input of everything below",
+         enabled=_phase("fingerprint")),
+    Spec("cve_match", _named("cve_match"),
+         "deterministic fingerprint->CVE candidate matching",
+         requires="fingerprint"),
+    Spec("msf_match", _named("msf_match"),
+         "Group C: CVE -> metasploit module safe/unsafe classification",
+         requires="fingerprint"),
+    Spec("cve_analyst", _named("cve_analyst"),
+         "Group B: tool-enabled CVE confirmation (cve MCP + RAG fallback)",
+         requires="fingerprint", enabled=_phase("cve_analyst")),
+    Spec("policy_gate", _any(_named("policy_gate"), _types("policy_deny")),
+         "ROE-derived tool/category deny gate",
+         enabled=_phase("triage"), requires_event=_entered_phase("triage")),
+    Spec("recon_dispatch", _types("recon_dispatch"),
+         "Group A: screenshots, service scans, dorking",
+         enabled=_phase("triage"), requires_event=_entered_phase("triage")),
+    Spec("recon_strategist", _types("recon_theory"),
+         "LLM recon theory (opt-in via --recon-strategist)",
+         enabled=lambda cfg: bool(cfg.get("recon_strategist"))),
+    Spec("triage", _types("triage_batch"),
+         "batched analyst -> suspected vuln classes",
+         requires="fingerprint", enabled=_phase("triage")),
+    Spec("payload_forge", _types("payload_forge", "payload_rejected"),
+         "forged test scenarios injected into the hunt body",
+         enabled=lambda cfg: cfg.get("payload_forge", True) is not False,
+         requires_event=_entered_phase("hunt")),
+    Spec("finding_gate", _types("finding", "finding_deduped"),
+         "canonicalization + duplicate suppression of confirmed findings",
+         enabled=_phase("validate"), requires_event=_validated_candidate),
+    Spec("capabilities", lambda ev: False,
+         "capability registry MCP — deliberately absent from provider "
+         "DEFAULT_ALLOWED; unreachable from the hunt loop by design",
+         not_wired=True),
+)
+
+
+def run_config(events: list[dict]) -> dict:
+    """The run's own record of how it was configured, from session_start."""
+    for ev in events:
+        if ev.get("type") == "session_start":
+            return dict(ev.get("detail") or {})
+    return {}
+
+
+def grade(events: list[dict]) -> dict:
+    """Map subsystem name -> {status, count, note}. Never raises on odd input."""
+    events = [e for e in (events or []) if isinstance(e, dict)]
+    cfg = run_config(events)
+    out: dict[str, dict] = {}
+    for spec in SPECS:
+        if spec.not_wired:
+            out[spec.name] = {"status": NOT_WIRED, "count": 0, "note": spec.note}
+            continue
+        own = [e for e in events if spec.match(e)]
+        errs = [e for e in own if (e.get("detail") or {}).get("error")]
+        if errs:
+            reasons = ", ".join(str((e.get("detail") or {}).get("error"))[:120]
+                                for e in errs[:3])
+            status, note = ERROR, f"{spec.note} — errors: {reasons}"
+        elif own:
+            status, note = FIRED, spec.note
+        elif not spec.enabled(cfg):
+            status, note = SKIPPED, f"{spec.note} — disabled for this run"
+        elif spec.requires and out.get(spec.requires, {}).get("status") != FIRED:
+            status = SKIPPED
+            note = f"{spec.note} — upstream {spec.requires} never fired"
+        elif spec.requires_event and not any(spec.requires_event(e) for e in events):
+            status = SKIPPED
+            note = f"{spec.note} — the run never reached it"
+        else:
+            status = DEAD
+            note = f"{spec.note} — INPUT EXISTED, NO OUTPUT"
+        out[spec.name] = {"status": status, "count": len(own), "note": note}
+    return out
+
+
+def render_health_md(graded: dict) -> str:
+    """Alarms first (an operator scanning the top must see breakage), then the
+    full table so a clean run is still auditable."""
+    alarms = [n for n, g in graded.items() if g["status"] in (DEAD, ERROR)]
+    lines = ["# subsystem health", ""]
+    if alarms:
+        lines += [f"**ALARM — {len(alarms)} subsystem(s) produced no output "
+                  f"despite having input:**", ""]
+        lines += [f"- `{n}` ({graded[n]['status']}) — {graded[n]['note']}"
+                  for n in alarms]
+        lines.append("")
+    else:
+        lines += ["no dead subsystems — every enabled subsystem with input "
+                  "produced output.", ""]
+    lines += ["| subsystem | status | events | note |", "|---|---|---|---|"]
+    for name, g in graded.items():
+        lines.append(f"| {name} | {g['status']} | {g['count']} | {g['note']} |")
+    return "\n".join(lines) + "\n"

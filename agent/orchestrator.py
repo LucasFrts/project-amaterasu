@@ -683,7 +683,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     from amaterasu.agent.memory.drain import EventDrain
     mem_drain = EventDrain(memory_writer, apex.dir / "events.jsonl")
     runner_fn = _instrument_runner(runner_fn, elog, apex.dir / "evidence")
-    elog.emit("session_start", detail={"apex": apex_host, "phases": phases, "tier": tier})
+    # The run's own record of how it was configured. eval/health_report.py needs
+    # it to tell "the operator disabled this subsystem" from "this subsystem
+    # broke": without the flags, every optional subsystem reads as dead.
+    elog.emit("session_start", detail={"apex": apex_host, "phases": phases, "tier": tier,
+                                       "payload_forge": bool(payload_forge),
+                                       "recon_strategist": bool(recon_strategist_enabled),
+                                       "egress": egress, "model": model,
+                                       "provider": type(provider).__name__})
     elog.emit("run_memory", detail={"run_id": run_ctx.run_id,
                                     "enabled": memory_writer is not None})
     elog.start_heartbeat()
@@ -809,6 +816,18 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         sub = next(s for s in apex.state["subdomains"] if s["host"] == host)
                         sub["tech"] = tech
                         apex.save()
+                        # Everything downstream (cve_match -> msf_match ->
+                        # cve_analyst, triage, hunt surface) consumes these
+                        # counters, so they are also the upstream signal the
+                        # health report uses to decide whether a silent
+                        # downstream subsystem is dead or merely starved.
+                        elog.subsystem(
+                            "fingerprint", host=host, phase="fingerprint",
+                            products=len(cve_match_mod.fp_products(fp)),
+                            endpoints=len((fp.get("js") or {}).get("endpoints") or []),
+                            secrets=len(secs), sourcemaps=len(maps),
+                            cves=len((fp.get("server") or {}).get("cve") or []),
+                            tech=len(tech))
                         print(f"fingerprint {host}: tech={tech} "
                               f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
 
@@ -862,6 +881,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         if policy_gate is None:
             policy_gate = PolicyGate()   # fail-open default (no ROE text available)
         policy_denials = sorted(policy_gate.deny_tools | policy_gate.deny_categories)
+        # policy_deny only fires when the gate BLOCKS something, so a gate that
+        # silently stopped being consulted looks identical to a permissive one.
+        # Record its construction so the allow-side is observable too.
+        elog.subsystem("policy_gate", phase="triage",
+                       deny_tools=len(policy_gate.deny_tools),
+                       deny_categories=len(policy_gate.deny_categories),
+                       source="roe" if (roe_state_text and not mock) else "default")
         # Google dorking is apex-level, run once per program (never per subdomain
         # — the Custom Search budget is per run, not per host). dork_ran is a
         # persisted flag so a resumed run doesn't re-spend that budget.
@@ -959,7 +985,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 sd = apex.subdomain(sub["host"])
                 fp = sd.state.get("fingerprint", {})
                 context_cves = cve_match_mod.match_cves(fp)
+                elog.subsystem("cve_match", host=sub["host"], phase="triage",
+                               cves=len(context_cves))
                 context_cves = msf_match_mod.annotate(context_cves, runner_fn)
+                elog.subsystem("msf_match", host=sub["host"], phase="triage",
+                               cves=len(context_cves),
+                               annotated=sum(1 for c in context_cves
+                                             if c.get("msf_note")))
                 sd.state["context_cves"] = context_cves
                 from amaterasu.agent.recon_dispatch import visual_signal_summary
                 batch_items.append({"host": sub["host"], "fp": fp,
@@ -1091,8 +1123,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                 sd.state.get("fingerprint", {}),
                                 service_scans, sub["host"])
                             sd.state["fingerprint"] = fp_sd
-                            sd.state["context_cves"] = msf_match_mod.annotate(
+                            _rescan_cves = msf_match_mod.annotate(
                                 cve_match_mod.match_cves(fp_sd), runner_fn)
+                            sd.state["context_cves"] = _rescan_cves
+                            elog.subsystem(
+                                "msf_match", host=sub["host"], phase="triage",
+                                cves=len(_rescan_cves), source="service_scan",
+                                annotated=sum(1 for c in _rescan_cves
+                                              if c.get("msf_note")))
                             sd.save()
                             elog.emit("recon_dispatch", host=sub["host"], phase="triage",
                                       detail={"service_scans": len(service_scans)})
@@ -1136,6 +1174,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 sub["host"], candidates, playbook, in_scope=in_scope,
                 provider=provider, model=analyst_model, confirm=False,
                 fp_products=fp_prods)
+            elog.subsystem("cve_analyst", host=sub["host"], phase="cve_analyst",
+                           candidates=len(candidates), fp_products=len(fp_prods),
+                           definitive=len(definitive or []), model=analyst_model)
             # Carry msf_note from the annotated candidates onto the matching
             # definitive_cves entries -- definitive_cves (not context_cves) is
             # what seeds confirmed findings/the report (_confirmed_cve_seeds

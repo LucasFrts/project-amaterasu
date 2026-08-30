@@ -65,6 +65,21 @@ class EventLog:
                 print(f"telemetry: failed to write event ({exc}) — continuing")
             return eid
 
+    def subsystem(self, name: str, *, host: str | None = None,
+                  phase: str | None = None, **counters) -> None:
+        """Record that a pipeline subsystem ran, with the counters that prove it
+        did work (`error=` marks a failure).
+
+        A subsystem that emits nothing is indistinguishable from one that silently
+        became a no-op after a merge — that gap is what this grammar closes, and
+        eval/health_report.py grades every run against it. Counters must be
+        JSON-serializable scalars; anything else is stringified rather than
+        allowed to raise, because telemetry may never abort a hunt."""
+        detail: dict = {"name": name}
+        for k, v in counters.items():
+            detail[k] = v if isinstance(v, (str, int, float, bool, type(None))) else repr(v)
+        self.emit("subsystem", host=host, phase=phase, detail=detail)
+
     def note_position(self, *, phase: str | None = None, host=_UNSET) -> None:
         """Track current phase/host so heartbeats and provider events (llm_call/
         tool_call read _current_host at emit time) carry live context. Passing
