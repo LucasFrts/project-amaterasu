@@ -220,6 +220,9 @@ def test_compaction_chains_hunt_laps_then_confirms(monkeypatch, tmp_path):
     provider = FakeProvider([
         't ```json\n[{"host": "api.t.com", "suspected": '
         '[{"vuln_class":"ssrf","signal":"u","confidence":0.9,"evidence":"e"}]}]\n```',
+        # payload_smith (ssrf is a PAYLOAD_CLASSES member -> forge dispatches once
+        # before the first hunt lap; empty scenarios keeps the lap-chain untouched).
+        'pf ```json\n[]\n```',
         'lap1 ```json\n{"status":"continue","carry_forward":"reached /api, ssrf next"}\n```',
         'lap2 ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p","request":"GET / HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET https://api.t.com/?u=x"}\n```',
@@ -418,6 +421,9 @@ def test_per_phase_models_selected(monkeypatch, tmp_path):
     provider = FakeProvider([
         't ```json\n[{"host": "api.t.com", "suspected": '
         '[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]}]\n```',
+        # payload_smith (ssrf is a PAYLOAD_CLASSES member -> forge dispatches once
+        # before the hunt call below; empty scenarios keeps the hunt body untouched).
+        'pf ```json\n[]\n```',
         'h ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p","request":"GET / HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET https://api.t.com/?u=x"}\n```',
         'r ```json\n{}\n```',
@@ -431,10 +437,11 @@ def test_per_phase_models_selected(monkeypatch, tmp_path):
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
                max_hunts=5)        # model=None -> policy
-    # call order: triage, hunt, validate, report
+    # call order: triage, payload_smith (forge), hunt, validate, report
     assert provider.models[0] == MODEL_CHEAP      # triage: bare nginx = weak signal (0.4 < cut)
-    assert provider.models[1] == MODEL_MID        # hunt: suspected conf 0.9 >= 0.6
-    assert provider.models[2] == MODEL_MID        # validate
+    assert provider.models[1] == MODEL_MID        # payload_smith forge dispatch
+    assert provider.models[2] == MODEL_MID        # hunt: suspected conf 0.9 >= 0.6
+    assert provider.models[3] == MODEL_MID        # validate
     assert apex.state["confirmed"]                # finding confirmed -> report runs
     assert provider.models[-1] == MODEL_CHEAP     # report (last phase, only when findings)
 
@@ -478,6 +485,12 @@ def test_hunt_consult_dispatches_senior_and_rehunts(monkeypatch, tmp_path):
     provider = FakeProvider([
         't ```json\n[{"host": "api.t.com", "suspected": '
         '[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]}]\n```',
+        # payload_smith (ssrf is a PAYLOAD_CLASSES member -> forge dispatches once
+        # before the first hunt call below; empty scenarios keeps this lock-step
+        # untouched. The senior-advised rehunt below bypasses the forge entirely
+        # (it calls run_agent("hunt", ...) directly from _run_consult), so no
+        # second forge dispatch is consumed here.
+        'pf ```json\n[]\n```',
         'h ```json\n{"reason":"strong_candidate","host":"api.t.com","vuln_class":"ssrf",'
         '"goal":"prove ssrf","tried":["GET /fetch?url=http://127.0.0.1 -> 200"],'
         '"signal":"timing diff on internal host","blockers":"WAF on raw IP",'

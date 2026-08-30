@@ -72,6 +72,9 @@ def test_consult_emits_consult_event(tmp_path):
         return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
 
     provider = FakeProvider([
+        # payload_smith (ssrf is a PAYLOAD_CLASSES member -> forge dispatches once
+        # before the hunt call below; empty scenarios keeps the hunt body untouched).
+        '```json\n[]\n```',
         # hunt -> a consult request (admissible: whitelisted reason + signal + tried)
         '```json\n{"reason":"blocked","host":"api.t.com","vuln_class":"ssrf",'
         '"signal":"500 on payload","tried":["curl x"],"question":"how bypass?"}\n```',
@@ -126,6 +129,9 @@ def test_consult_event_carries_cache_hit_false_on_fresh(tmp_path):
         return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
 
     provider = FakeProvider([
+        # payload_smith (ssrf is a PAYLOAD_CLASSES member -> forge dispatches once
+        # before the hunt call below; empty scenarios keeps the hunt body untouched).
+        '```json\n[]\n```',
         '```json\n{"reason":"blocked","host":"api.t.com","vuln_class":"ssrf",'
         '"signal":"500 on payload","tried":["curl x"],"question":"how bypass?"}\n```',
         '```json\n{"assessment":"try a bypass"}\n```',
@@ -161,6 +167,10 @@ def test_consult_event_cache_hit_true_when_preseeded(tmp_path):
 
     # No senior response scripted: a cache hit must NOT dispatch the senior.
     provider = FakeProvider([
+        # payload_smith (ssrf is a PAYLOAD_CLASSES member -> forge dispatches once
+        # before the hunt call below; the forge cache is preseeded separately from
+        # the consult cache, so this dispatch is NOT a cache hit and still fires).
+        '```json\n[]\n```',
         '```json\n{"reason":"blocked","host":"api.t.com","vuln_class":"ssrf",'
         '"signal":"500 on payload","tried":["curl x"],"question":"how?"}\n```',
         '```json\n[]\n```',     # continued hunt (after cached advice)

@@ -56,6 +56,12 @@ class Subdomain:
         self.state["suspected"] = items
         self.save()
 
+    def set_scenarios(self, key: str, scenarios: list[dict]) -> None:
+        """Persist the forged payload scenarios for one (host, class, tech) key so a
+        run is auditable and replayable from state alone."""
+        self.state.setdefault("payload_scenarios", {})[key] = scenarios
+        self.save()
+
     def mark_tested(self, key: str) -> None:
         if key not in self.state["tested"]:
             self.state["tested"].append(key)

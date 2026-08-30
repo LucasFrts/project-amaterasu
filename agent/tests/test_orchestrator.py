@@ -228,6 +228,10 @@ def test_hunt_emits_reasoning_parenting_the_finding(monkeypatch, tmp_path):
 
     provider = FakeProvider([
         '```json\n[{"vuln_class":"lfi","signal":"seeded","confidence":0.9,"evidence":""}]\n```',
+        # payload_smith (xss is a PAYLOAD_CLASSES member -> forge dispatches once
+        # before the hunt call below; empty scenarios keeps this test's hunt-body
+        # assertions untouched).
+        '```json\n[]\n```',
         '```json\n[{"vuln_class":"xss","url":"https://api.t.com/x","poc":"curl x","proof_note":"reflected in q","request":"GET /x HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         '```json\n{"confirmed":true,"severity":"high","poc":"curl https://api.t.com/x"}\n```',
         '```json\n{}\n```',

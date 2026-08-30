@@ -99,7 +99,10 @@ def run_pipeline(monkeypatch, tmp_path):
         pre.add_subdomain(_HOST, live=True, tech=[], tier="core")
         pre.save()
 
-        replies = []
+        # payload_smith (the seed lead below is "ssrf", a PAYLOAD_CLASSES member ->
+        # the forge dispatches once before the FIRST hunt call; empty scenarios
+        # keep every hunt body in this lock-step queue byte-for-byte as scripted).
+        replies = ['```json\n[]\n```']
         if hunt_replies:
             for r in hunt_replies:
                 replies.append(r.replace("HOST", _HOST))
