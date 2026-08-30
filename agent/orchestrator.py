@@ -1089,7 +1089,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 continue
             elog.note_position(host=sub["host"])   # attribute cve_analyst llm_calls to this host
             candidates = sd.state.get("context_cves", [])
-            if not candidates:
+            fp_prods = cve_match_mod.fp_products(fp)
+            if not candidates and not fp_prods:
                 sd.state["definitive_cves"] = []
                 sd.save()      # persist the checkpoint so resume skips this host
                 continue
@@ -1100,7 +1101,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # destructive/aggressive tool calls from the analyst).
             definitive = cve_analyst_mod.run_cve_analyst(
                 sub["host"], candidates, playbook, in_scope=in_scope,
-                provider=provider, model=analyst_model, confirm=False)
+                provider=provider, model=analyst_model, confirm=False,
+                fp_products=fp_prods)
             sd.state["definitive_cves"] = definitive
             sd.save()          # persist the checkpoint so resume skips this host
             print(f"cve_analyst {sub['host']}: "

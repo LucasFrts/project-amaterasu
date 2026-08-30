@@ -401,11 +401,15 @@ def test_per_phase_models_selected(monkeypatch, tmp_path):
         return {"subfinder": _Res("api.t.com\n"),
                 "httpx-fp": _Res(json.dumps({"status_code": 200, "tech": ["nginx"]})),
                 "nuclei": _Res(""), "katana": _Res("")}.get(tool, _Res(""))
-    # triage -> suspected ssrf@0.9 (high -> MID hunt); hunt -> 1 cand; validate
-    # CONFIRMS (in-scope poc) so the report phase has a finding to write up.
+    # triage -> suspected ssrf@0.9 (high -> MID hunt); cve_analyst fires too
+    # (bare "nginx" tech token is enough for cve_match.fp_products(), even with
+    # no parsed version -> the staleness-fallback gate); hunt -> 1 cand;
+    # validate CONFIRMS (in-scope poc) so the report phase has a finding to
+    # write up.
     provider = FakeProvider([
         't ```json\n[{"host": "api.t.com", "suspected": '
         '[{"vuln_class":"ssrf","signal":"url param","confidence":0.9,"evidence":"e"}]}]\n```',
+        'cve ```json\n[]\n```',
         'h ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p","request":"GET / HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET https://api.t.com/?u=x"}\n```',
         'r ```json\n{}\n```',
@@ -419,10 +423,11 @@ def test_per_phase_models_selected(monkeypatch, tmp_path):
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
                max_hunts=5)        # model=None -> policy
-    # call order: triage, hunt, validate, report
+    # call order: triage, cve_analyst, hunt, validate, report
     assert provider.models[0] == MODEL_CHEAP      # triage: bare nginx = weak signal (0.4 < cut)
-    assert provider.models[1] == MODEL_MID        # hunt: suspected conf 0.9 >= 0.6
-    assert provider.models[2] == MODEL_MID        # validate
+    assert provider.models[1] == MODEL_MID        # cve_analyst: PHASE_MODELS -> MODEL_MID
+    assert provider.models[2] == MODEL_MID        # hunt: suspected conf 0.9 >= 0.6
+    assert provider.models[3] == MODEL_MID        # validate
     assert apex.state["confirmed"]                # finding confirmed -> report runs
     assert provider.models[-1] == MODEL_CHEAP     # report (last phase, only when findings)
 
@@ -720,6 +725,46 @@ def test_two_confirmed_cves_both_get_hunted(tmp_path):
     hunt_calls = [c for c in provider.calls if "# ROLE: hunt" in c]
     assert any("CVE-AA" in c for c in hunt_calls), "CVE-AA was never hunted"
     assert any("CVE-BB" in c for c in hunt_calls), "CVE-BB was never hunted"
+
+
+def test_cve_analyst_fires_on_fingerprinted_product_with_no_local_match(tmp_path):
+    # match_cves() -> [] (autouse _no_cve_corpus fixture), but the host's
+    # fingerprint names a real product+version -> cve_analyst must still run
+    # (staleness fallback), not skip silently like an unfingerprinted host.
+    import json
+    host = "vuln.t.com"
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir()
+    sub_dir = apex_dir / host
+    sub_dir.mkdir()
+
+    apex_state = {
+        "name": "t.com", "phase": "init", "created": "2026-01-01T00:00:00Z",
+        "scope": {"in": ["*.t.com"], "out": []},
+        "subdomains": [{"host": host, "live": True, "tech": ["nginx"], "tier": "core"}],
+        "intel": [], "confirmed": [],
+    }
+    (apex_dir / "state.json").write_text(json.dumps(apex_state))
+
+    sub_state = {
+        "host": host, "phase": "init", "surface": [],
+        "fingerprint": {"status_code": 200,
+                        "server": {"webserver": "", "tech": [],
+                                  "versions": {"nginx": "1.18.0"}},
+                        "client": {"frameworks": []}, "js": {"endpoints": []}},
+        "context_cves": [],   # match_cves() found nothing locally
+        "suspected": [], "tested": [], "candidates": [], "confirmed": [],
+    }
+    (sub_dir / "state.json").write_text(json.dumps(sub_state))
+
+    reply = '[{"cve_id": "CVE-2099-1", "verdict": "plausible"}]'
+    provider = FakeProvider([reply])
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=lambda tool, target: _Res(""),
+        query_fn=lambda t: [], phases=["cve_analyst"])
+
+    result_state = json.loads((sub_dir / "state.json").read_text())
+    assert result_state["definitive_cves"] == [{"cve_id": "CVE-2099-1", "verdict": "plausible"}]
 
 
 def test_fingerprint_one_host_error_does_not_abort_others(tmp_path):
