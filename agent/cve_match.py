@@ -143,6 +143,13 @@ def _fp_products(fp: dict) -> list[tuple]:
     return pairs
 
 
+def fp_products(fp: dict) -> list[tuple]:
+    """Public wrapper — (product_token, version_or_None) pairs from a
+    fingerprint. See _fp_products for field semantics. Exposed so callers
+    outside this module (cve_analyst.py, orchestrator.py) don't reach into
+    a private name."""
+    return _fp_products(fp)
+
 
 def match_cves(fp: dict, *, index_path=CVE_INDEX) -> list[dict]:
     """Deterministic fingerprint -> known-CVE candidates over the B2 corpus.
