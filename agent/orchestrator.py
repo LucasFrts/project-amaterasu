@@ -31,6 +31,8 @@ from amaterasu.agent import triage as triage_mod
 from amaterasu.agent import evidence as evidence_mod
 from amaterasu.agent.vector_feeder import propose_classes
 from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, url_to_endpoint
+from amaterasu.agent.finding_gate import (canonical_finding_class, finding_endpoint,
+                                          is_duplicate_finding)
 from amaterasu.agent.vuln_catalog import always_on_leads, normalize_vuln_class
 from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent import wave as wave_mod
@@ -73,10 +75,39 @@ def _session_context_block(session: dict | None) -> str:
             "(you are logged in as this user):\n" + lines + "\n")
 
 
+CONFIRMED_BRIEF_MAX = 8   # entries; the brief informs the hunter, never floods it
+
+
+def _confirmed_brief(confirmed: list[dict] | None) -> str:
+    """Compact 'do not re-prove these' block for the hunt prompt.
+
+    The hunter had no way to know what was already confirmed, so it kept
+    abandoning its assigned lead to re-prove the one bug it had already found —
+    five duplicate confirmations in a single run, each costing a full hunt and a
+    full validate. Scoped deliberately to RE-PROVING: the same endpoint under a
+    different class is still fair game, and so is this lead's own class."""
+    rows = []
+    for f in (confirmed or [])[:CONFIRMED_BRIEF_MAX]:
+        if not isinstance(f, dict):
+            continue
+        cls = canonical_finding_class(f.get("vuln_class", "")) or "unknown"
+        ep = finding_endpoint(f)
+        rows.append(f"- {cls} @ {ep}" if ep else f"- {cls}")
+    if not rows:
+        return ""
+    return ("ALREADY CONFIRMED ON THIS TARGET (do not re-prove these):\n"
+            + "\n".join(rows) + "\n"
+            "If your evidence for THIS lead is one of the above, it is not a new "
+            'finding: return {"status":"killed"} naming it, and do not spend more '
+            "turns on it. A DIFFERENT class at the same endpoint, or the same class "
+            "at a different endpoint, IS still worth proving.\n\n")
+
+
 def _hunt_body(item: dict, *, carry: str | None = None,
                allow_continue: bool = False, probe_memory: list[dict] | None = None,
                session: dict | None = None, briefing: str = "",
-               scenarios: list[dict] | None = None) -> str:
+               scenarios: list[dict] | None = None,
+               confirmed: list[dict] | None = None) -> str:
     # Retrieval-first (spec §4): no probe_memory dump, no raw intel dump. The
     # hunter PULLS what it needs — analyst hits + prior probes are in RunMemory,
     # reachable via mcp__memory__recall.
@@ -126,6 +157,7 @@ def _hunt_body(item: dict, *, carry: str | None = None,
         f"(param={item.get('param')}). {budget_clause}: confirmed / dead / continue. "
         "Do not wander to other classes or endpoints — this lead only.\n")
     return (session_block +
+            _confirmed_brief(confirmed) +
             pf.render_block(scenarios or []) +
             (briefing + "\n" if briefing else "") +
             objective_line +
@@ -205,6 +237,17 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
     evidence into the 7-Q gate, and promote on a confirmed + in-scope result. Returns
     True when the candidate was promoted. The 7-Q gate still owns the final decision;
     impact_check is deterministic evidence only, and None → pure-LLM validate."""
+    # Dedup BEFORE spending the validate LLM. The gate used to run only inside
+    # sd.confirm(), i.e. after a full validate call, an impact check and (for impact
+    # classes) a forced senior consult had already been paid for — one run re-proved
+    # the same login SQLi five times, from five unrelated leads.
+    _confirmed = list((getattr(sd, "state", {}) or {}).get("confirmed") or [])
+    if is_duplicate_finding(cand, _confirmed):
+        elog.emit("finding_deduped", host=sub["host"], phase="validate", parent=parent,
+                  detail={"vuln_class": canonical_finding_class(cand.get("vuln_class", "")),
+                          "confirmed": False, "reason": "duplicate_of_confirmed",
+                          "endpoint": finding_endpoint(cand)})
+        return False
     theory = getattr(strategist, "current_theory", None) if strategist else None
     impact = None
     # Record the subsystem on EVERY candidate, including the skips. Grading it by
@@ -245,6 +288,19 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                           "reason": "" if added else "duplicate_of_confirmed"})
         return True
     return False
+
+
+def _record_off_lead(elog, *, host: str, assigned: str, returned: str) -> None:
+    """Count a candidate that answers a DIFFERENT class than its lead asked for.
+
+    This is the mechanism behind the duplicate confirmations: dispatched to hunt
+    rce@/api/upload the hunter returned the login SQLi it already knew. Silent
+    today, so there is no way to tell whether the confirmed-brief fixes it."""
+    a = canonical_finding_class(assigned or "")
+    r = canonical_finding_class(returned or "")
+    if not a or not r or a == r:
+        return
+    elog.subsystem("off_lead", host=host, phase="hunt", assigned=a, returned=r)
 
 
 def _senior_body(item: dict, req: dict, intel: list[dict], fp: dict) -> str:
@@ -646,7 +702,7 @@ def _forge_scenarios(item, sd, *, ledger, in_scope, provider, model, elog, host)
 
 def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
                    in_scope, provider, model, max_turns, thinking, compaction,
-                   scenarios=None) -> dict:
+                   scenarios=None, confirmed=None) -> dict:
     """Run ONE lead's hunt (the blocking run_hunt lap-chain) and return its result.
     Pure w.r.t. shared state: no sd/worklist/elog mutation, no validate/consult — the
     main thread does all of that after the wave. This is the unit a wave runs in
@@ -658,7 +714,8 @@ def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
         lambda carry, _r=resumed: _hunt_body(
             item, carry=(carry if carry is not None else _r),
             allow_continue=compaction, probe_memory=host_mem,
-            session=session, briefing=briefing, scenarios=scenarios),
+            session=session, briefing=briefing, scenarios=scenarios,
+            confirmed=confirmed),
         in_scope, provider=provider, model=model, max_turns=max_turns,
         lap_turns=HUNT_LAP_MAX_TURNS, compaction=compaction,
         vuln_class=_vc, on_lap=on_lap, thinking=thinking,
@@ -1490,6 +1547,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 responses.append(str(cand.get("response", "")))
                 cand["vuln_class"] = normalize_vuln_class(cand.get("vuln_class") or "")
                 vc = cand["vuln_class"]
+                # The hunter answering a different class than it was dispatched for
+                # is the mechanism behind the duplicate confirmations — count it so
+                # the confirmed-brief's effect is measurable.
+                _record_off_lead(elog, host=sub["host"],
+                                 assigned=item.get("vuln_class") or "", returned=vc)
                 pc = _proof_check if vc in PROOF_REQUIRED else None
                 g = evidence_mod.gate(cand, gate.allows, proof_check=pc)
                 elog.emit("evidence", host=sub["host"], phase="hunt",
@@ -1693,6 +1755,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     "lead": lead, "item": item, "key": key,
                     "fresh_intel": fresh_intel, "resumed": resumed, "host_mem": host_mem,
                     "on_lap": _on_lap, "cands_before": cands_before,
+                    "confirmed": list(sd.state.get("confirmed") or []),
                     "probes_before": probes_before,
                     "model": pick("hunt", case=item.get("case"), seed=item.get("seed")),
                     "max_turns": hunt_max_turns(
@@ -1712,7 +1775,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     host_mem=p["host_mem"], session=session, briefing=_b,
                     in_scope=in_scope, provider=provider, model=p["model"],
                     max_turns=p["max_turns"], thinking=p["thinking"],
-                    compaction=compaction, scenarios=p.get("scenarios"))
+                    compaction=compaction, scenarios=p.get("scenarios"),
+                        # snapshot taken on the MAIN thread at prepare time —
+                        # a wave worker must never read shared state
+                        confirmed=p.get("confirmed"))
             results = wave_mod.run_wave(prepared, _run_one, width=HUNT_WAVE_WIDTH,
                                         wall=HUNT_WAVE_WALL_S)
             # MAIN THREAD: merge each result in wave order.

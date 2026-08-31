@@ -169,3 +169,18 @@ def test_provider_hybrid_note_exposes_a_total_local_outage():
     assert g["provider_hybrid"]["status"] == "FIRED"       # it ran...
     assert "local-served 0/3 (0%)" in g["provider_hybrid"]["note"]   # ...but locally, never
     assert "exception" in g["provider_hybrid"]["note"]
+
+
+def test_off_lead_silence_is_never_an_alarm():
+    """off_lead counts a defect, so zero events is the good outcome — grading it
+    DEAD would make a clean run look broken and train the operator to ignore the
+    report."""
+    g = grade([_start(), _phase_change("hunt")])
+    assert g["off_lead"]["status"] == "SKIPPED"
+
+
+def test_off_lead_still_shows_up_when_it_fires():
+    g = grade([_start(), _phase_change("hunt"),
+               _sub("off_lead", assigned="rce", returned="sqli")])
+    assert g["off_lead"]["status"] == "FIRED"
+    assert g["off_lead"]["count"] == 1

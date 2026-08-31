@@ -164,6 +164,10 @@ SPECS: tuple[Spec, ...] = (
          "forged test scenarios injected into the hunt body",
          enabled=lambda cfg: cfg.get("payload_forge", True) is not False,
          requires_event=_entered_phase("hunt")),
+    Spec("off_lead", _named("off_lead"),
+         "hunter answered a different class than its lead asked for — a counter, "
+         "so silence is the GOOD outcome and never an alarm",
+         enabled=lambda cfg: False),
     Spec("finding_gate", _types("finding", "finding_deduped"),
          "canonicalization + duplicate suppression of confirmed findings",
          enabled=_phase("validate"), requires_event=_validated_candidate),
