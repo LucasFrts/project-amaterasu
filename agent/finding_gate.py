@@ -28,11 +28,63 @@ _FAMILY: dict[str, str] = {
 _METHOD_PATH = re.compile(r"\b[A-Z]{3,7}\s+(?:https?://[^/\s]+)?(/[^\s?]*)")
 
 
+# Long-form spellings a hunter writes instead of the canonical token. Ordered
+# longest-first at match time so "nosql injection" never matches as "sql injection".
+_PHRASE_TO_CLASS: dict[str, str] = {
+    "nosql injection": "nosqli", "nosql-injection": "nosqli",
+    "sql injection": "sqli", "sql-injection": "sqli",
+    "cross-site scripting": "xss", "cross site scripting": "xss",
+    "cross-site request forgery": "csrf",
+    "server-side request forgery": "ssrf",
+    "server-side template injection": "ssti",
+    "command injection": "command-injection",
+    "remote code execution": "rce",
+    "path traversal": "path-traversal", "directory traversal": "path-traversal",
+    "local file inclusion": "lfi",
+    "insecure direct object reference": "idor",
+    "broken access control": "auth-bypass",
+    "account takeover": "account-takeover",
+    "open redirect": "open-redirect",
+    "race condition": "race-condition",
+}
+
+# A label's qualifier — "(union, statement-level)", "→ admin account takeover",
+# ": reflected" — describes the instance, not the class.
+_QUALIFIER = re.compile(r"\s*[(\[:]|\s*(?:->|→|—|--)\s*")
+
+
 def canonical_finding_class(vc: str) -> str:
-    """Canonical class for a finding: vuln_catalog aliases + generic normalizations
-    (underscores→hyphens, de-pluralize when the singular is a known canonical class)."""
+    """Canonical class for a finding, read out of a FREE-TEXT label.
+
+    Hunters label the same bug differently every lap ("sqli", "sql injection
+    (authentication bypass → admin account takeover)"). Keying dedup on the raw
+    label let one SQL injection promote five times in a single measured run, each
+    variant forming its own family. An unrecognized label still passes through
+    unchanged: guessing would silently merge genuinely distinct findings, and
+    over-merging is the worse error."""
     from amaterasu.agent import vuln_catalog
-    t = normalize_vuln_class(str(vc or "").replace("_", "-"))
+    raw = str(vc or "").replace("_", "-").strip().lower()
+    t = normalize_vuln_class(raw)
+    if t in vuln_catalog.CANONICAL_CLASSES:
+        return t
+    head_raw = _QUALIFIER.split(raw, 1)[0].strip()
+    head = normalize_vuln_class(head_raw)
+    if head in vuln_catalog.CANONICAL_CLASSES:
+        return head
+    # The HEAD decides before the rest of the label does: in "sql injection
+    # (authentication bypass -> admin account takeover)" the qualifier names two
+    # other classes, and scanning the whole string first returns the impact
+    # ("account takeover") rather than the vulnerability.
+    for scope in (head_raw, raw):
+        for phrase in sorted(_PHRASE_TO_CLASS, key=len, reverse=True):
+            if phrase in scope:
+                return _PHRASE_TO_CLASS[phrase]
+    # Bare canonical token inside a sentence ("IDOR on /api/basket/{id}"), matched
+    # on word boundaries so "cors" can't hit inside "recording".
+    for scope in (head_raw, raw):
+        for cls in sorted(vuln_catalog.CANONICAL_CLASSES, key=len, reverse=True):
+            if re.search(rf"(?<![a-z0-9-]){re.escape(cls)}(?![a-z0-9-])", scope):
+                return cls
     if t.endswith("s") and t[:-1] in vuln_catalog.CANONICAL_CLASSES:
         t = normalize_vuln_class(t[:-1])
     return t

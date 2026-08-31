@@ -216,11 +216,27 @@ def _host(url: str) -> str:
         return ""
 
 
-def from_agent(reply_data: dict, parent: Lead) -> list[Lead]:
+def _pivot_entries(reply_data) -> list:
+    """The proposed pivots, from either reply shape.
+
+    A hunt reply is a JSON ARRAY of candidates, so a dict-only reader saw nothing
+    on every real hunt — the queue ran 26 laps in one run and enqueued zero leads.
+    Accept a `pivots` key on the reply object AND on any element of an array reply
+    (the hunter appends `{"pivots": [...]}` as a trailing element)."""
+    if isinstance(reply_data, dict):
+        return list(reply_data.get("pivots") or [])
+    out: list = []
+    for item in (reply_data or []) if isinstance(reply_data, list) else []:
+        if isinstance(item, dict):
+            out.extend(item.get("pivots") or [])
+    return out
+
+
+def from_agent(reply_data, parent: Lead) -> list[Lead]:
     """Build child Leads from an agent-proposed `pivots` array. Off-host leads are
     kept (push-time scope gate rejects them); only non-dict / url-less entries drop."""
     out: list[Lead] = []
-    for p in (reply_data or {}).get("pivots", []) or []:
+    for p in _pivot_entries(reply_data):
         if not isinstance(p, dict):
             continue
         url = str(p.get("url", "")).strip()

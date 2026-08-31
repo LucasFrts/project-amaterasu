@@ -24,6 +24,10 @@ _ORACLE_TYPES = frozenset({"reflect", "timing", "callback", "error", "diff"})
 # tools_on, so an unbounded turn budget is a real cost/traffic risk here
 FORGE_MAX_TURNS = 4
 OUT_OF_SCOPE_RULE = "out_of_scope_request"
+# A scenario whose request has no parseable destination is dropped for a DIFFERENT
+# reason than one aimed off-host. Reporting both as out_of_scope_request sent a
+# live investigation after a scope bug that did not exist.
+NO_DESTINATION_RULE = "no_parseable_destination"
 
 
 def tech_sig(fingerprint: dict) -> str:
@@ -154,6 +158,10 @@ def _emit_rejections(elog, host: str, vc: str, rejected) -> None:
         elog.emit("payload_rejected", host=host, phase="hunt",
                   detail={"rule": rule, "vuln_class": vc,
                           "payload": str((s or {}).get("payload"))[:120]
+                          if isinstance(s, dict) else "",
+                          # the request head makes a rejection checkable from the
+                          # trace alone, instead of reproducible only by hand
+                          "request_head": str((s or {}).get("request"))[:120]
                           if isinstance(s, dict) else ""})
 
 
@@ -221,11 +229,11 @@ def scope_filter(scenarios, in_scope) -> tuple[list[dict], list[tuple[dict, str]
             continue
         dests = request_destinations(req)
         if gate is None or not dests:
-            bad = ["<no-destination>"]
-        else:
-            # scope_audit owns the host matching (incl. its malformed-token
-            # fail-closed path); feed it one scheme'd destination at a time.
-            bad = [h for d in dests for h in scope_audit("https://" + d, gate)]
+            rejected.append((s, NO_DESTINATION_RULE))
+            continue
+        # scope_audit owns the host matching (incl. its malformed-token
+        # fail-closed path); feed it one scheme'd destination at a time.
+        bad = [h for d in dests for h in scope_audit("https://" + d, gate)]
         (rejected.append((s, OUT_OF_SCOPE_RULE)) if bad else allowed.append(s))
     return allowed, rejected
 

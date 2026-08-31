@@ -149,6 +149,14 @@ def _hunt_body(item: dict, *, carry: str | None = None,
             "vuln_class, url, poc, proof_note, AND the exact request you sent + the "
             "response you got (fields `request`, `response`) — a confirmed impact-class "
             "finding without an attached response cannot be verified. "
+            # The deterministic pivot queue reads reply_data["pivots"]; without this
+            # sentence the hunter was never asked for it, so the queue took 26 laps
+            # in one run and enqueued nothing.
+            "If, while working THIS lead, you noticed other in-scope surface worth "
+            "hunting later (an endpoint in a response, a sibling parameter, an "
+            "interesting redirect), append ONE MORE element to that same array: "
+            '{"pivots":[{"url":..., "param":..., "vuln_class":...}]}. '
+            "Do NOT chase them now — report them and stay on this lead. "
             "You also have the curated arsenal via MCP: mcp__arsenal__arsenal_"
             "<tool> (nuclei, dalfox, ffuf, katana, arjun, interactsh-client, "
             "response-differ, byp4xx, jwt_tool, linkfinder, xsstrike, sspp-probe, "
@@ -1570,7 +1578,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                     replay_send_fn=_iv_send_fn)
             # Enqueue pivots from the hunt reply and from probe response signals.
             new_leads = pivots_mod.merge(
-                pivots_mod.from_agent(data if isinstance(data, dict) else {}, lead),
+                pivots_mod.from_agent(data, lead),
                 pivots_mod.extract_pivots(responses + [hres.get("raw", "")], lead))
             accepted = sum(worklist.push(nl) for nl in new_leads)
             elog.emit("pivot", host=sub["host"], phase="hunt",

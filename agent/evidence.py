@@ -12,6 +12,24 @@ _HOST_HDR = re.compile(r"^host:\s*(.+)$", re.I | re.M)
 _REQ_LINE = re.compile(r"^[A-Z]+\s+(\S+)", re.M)
 
 
+# A hunter sometimes emits its own negative conclusion as a candidate — one run
+# promoted `unauthenticated_file_upload_dead_lead`, which then cost a validate turn
+# (and a forced senior consult) to reject. Matched on the CLASS LABEL only: it is a
+# short, machine-ish field, so a phrase there is a declaration, not prose. Phrases,
+# never bare words — "auth-bypass" and "waf bypass" must keep promoting.
+_DEAD_DECLARATIONS = (
+    "dead_lead", "dead-lead", "dead lead",
+    "not vulnerable", "no vulnerability", "not exploitable",
+    "false positive", "no finding", "not a finding",
+)
+
+
+def declares_itself_dead(cand: dict) -> bool:
+    """True when the candidate's own class label says it is not a finding."""
+    label = str(cand.get("vuln_class") or "").strip().lower()
+    return any(d in label for d in _DEAD_DECLARATIONS)
+
+
 def has_probe_evidence(cand: dict) -> bool:
     return bool(str(cand.get("request", "")).strip()
                 and str(cand.get("response", "")).strip())
@@ -39,6 +57,8 @@ def gate(cand: dict, in_scope_host: Callable[[str], bool], *,
     def out(verdict, source, reason):
         return {"verdict": verdict, "evidence_source": source, "reason": reason}
 
+    if declares_itself_dead(cand):
+        return out("hypothesis", "none", "self_declared_dead")
     if not has_probe_evidence(cand):
         return out("hypothesis", "none", "no_probe")
     host = request_host(cand)

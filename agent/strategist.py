@@ -128,6 +128,24 @@ class StrategistLedger:
         self._reflected_leads.add(lead_key)
 
 
+def _identity_line(st: dict) -> str:
+    """What the target actually IS, from the fingerprint — the one thing the digest
+    used to omit entirely. Without it a reflection invented an application (bets
+    about "Scoold" and H2 stacked queries on a Node/SQLite target), and every hunt
+    brief downstream inherited that fiction. An explicit "unknown" matters: silence
+    reads to an LLM as freedom to assume."""
+    fp = (st.get("fingerprint") or {}) if isinstance(st.get("fingerprint"), dict) else {}
+    server = fp.get("server") if isinstance(fp.get("server"), dict) else {}
+    title = str((server or {}).get("title") or "").strip()
+    tech = (server or {}).get("tech")
+    if isinstance(tech, str):
+        tech = [tech]
+    tech = [str(t) for t in (tech or []) if str(t).strip()][:8]
+    if not title and not tech:
+        return "APP=unknown (no fingerprint yet — do not assume a stack)"
+    return f"APP={title or 'unknown'} STACK={tech or 'unknown'}"
+
+
 def state_digest(sd_state: dict) -> str:
     """Deterministic compact summary of a host's blackboard state — the pull input
     to a reflection AND the basis for the dedup state-hash (spec §3.2)."""
@@ -141,7 +159,8 @@ def state_digest(sd_state: dict) -> str:
              for p in (st.get("probe_memory", []) or [])
              if p.get("verdict") == "killed"]
     susp = [str(s.get("vuln_class", "") or "") for s in (st.get("suspected", []) or [])]
-    return (f"CONFIRMED={conf} CANDIDATES={cand}\n"
+    return (f"{_identity_line(st)}\n"
+            f"CONFIRMED={conf} CANDIDATES={cand}\n"
             f"OPEN_HYPOTHESES={sorted(hyps)}\n"
             f"RECENT_KILLS={sorted(set(kills))}\n"
             f"SUSPECTED={susp}")
