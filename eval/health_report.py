@@ -157,7 +157,7 @@ SPECS: tuple[Spec, ...] = (
     Spec("auth_hunt", _types("auth_hunt_done", "auth_hunt_skipped"),
          "authenticated replay/authz sweep",
          enabled=_phase("auth_hunt"), requires_event=_entered_phase("auth_hunt")),
-    Spec("impact_validation", _types("impact_check"),
+    Spec("impact_validation", _any(_named("impact_validation"), _types("impact_check")),
          "deterministic own/cross/unauth authz replay injected into the 7-Q gate",
          enabled=_phase("validate"), requires_event=_validated_candidate),
     Spec("payload_forge", _types("payload_forge", "payload_rejected"),

@@ -111,6 +111,13 @@ DS_API_TIMEOUT = 120           # per DeepSeek API request (s); < HUNT_TIMEOUT so
 MCP_CALL_TIMEOUT = 90          # per MCP tool JSON-RPC read (s); loop deadline stays reachable
 MCP_CALL_RETRIES = 2           # bounded retries for a slow/transient MCP tool call
 MCP_RETRY_BACKOFF = 1.0        # seconds; attempt N sleeps MCP_RETRY_BACKOFF * 2**(N-1)
+MCP_LOCK_WAIT = 150            # max wait (s) for the shared session lock. One stdio
+                               # session serializes every concurrent hunt thread, so a
+                               # wedged call used to park its siblings forever (caught
+                               # in a live thread dump). Failing fast is attributable.
+MCP_CALL_BUDGET = 480          # total wall clock (s) for one tool call INCLUDING
+                               # retries. Without it, arsenal's 420s read x
+                               # (MCP_CALL_RETRIES + 1) = 21 min under one lock.
 ARSENAL_MCP_CALL_TIMEOUT = 420  # arsenal's own per-tool exec cap already reaches 360s
                                 # (nuclei, arsenal/tools.yaml); MCP_CALL_TIMEOUT's 90s
                                 # was severing the JSON-RPC pipe long before that inner
@@ -264,10 +271,17 @@ def llm_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float | N
 # ── Ollama hybrid provider (CHEAP tier only) ─────────────────────────────────
 # OpenAI-compatible endpoint: https://github.com/ollama/ollama/blob/main/docs/api.md
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.5:9b")
-OLLAMA_API_TIMEOUT = 45   # seconds; one attempt, no retry — a stuck/absent local
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.5:2b")
+OLLAMA_API_TIMEOUT = 60   # seconds; one attempt, no retry — a stuck/absent local
                           # model must fail fast so HybridProvider falls back to
                           # DeepSeek within the phase's own timeout budget.
+                          # 60 (not 45) measured on a 6GB GTX 1660 SUPER against the
+                          # real triage prompt distribution (1011 recorded llm_calls,
+                          # median 14960 in / 638 out): qwen3.5:2b clears 60% of them
+                          # at 45s but 79% at 60s, and saturates after that — the rest
+                          # is the p90=56k-token tail no local model here can take.
+                          # Worst case is still bounded: 60 + DS_API_TIMEOUT (120) on
+                          # fallback = 180s, well inside HUNT_TIMEOUT (600).
 OLLAMA_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "65536"))
 OLLAMA_NUM_PREDICT = int(os.environ.get("OLLAMA_NUM_PREDICT", "4096"))
 # Live Juice Shop run (2026-07-23, --provider ollama) showed a single hunt lap's
@@ -276,7 +290,7 @@ OLLAMA_NUM_PREDICT = int(os.environ.get("OLLAMA_NUM_PREDICT", "4096"))
 # plausibly approaching the old 32768 ceiling, which Ollama's native /api/chat
 # truncates from the FRONT on overflow with no error (silently drops the
 # earliest messages — including the system/skill prompt). 65536 buys real
-# margin without exceeding qwen3.5:9b's declared 262144 context_length.
+# margin without exceeding qwen3.5:2b's declared 262144 context_length.
 # OLLAMA_CTX_SAFETY_MARGIN is the token budget _complete_ollama refuses to
 # cross mid-lap: once one turn's own prompt_tokens gets within this of
 # (OLLAMA_NUM_CTX - OLLAMA_NUM_PREDICT) — the real ceiling, since num_ctx bounds

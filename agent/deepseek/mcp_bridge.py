@@ -13,7 +13,15 @@ import threading
 import time
 from typing import Callable
 
-from amaterasu.agent.config import ARSENAL_MCP_CALL_TIMEOUT, MCP_CALL_TIMEOUT
+from amaterasu.agent.config import (ARSENAL_MCP_CALL_TIMEOUT, MCP_CALL_BUDGET,
+                                     MCP_CALL_TIMEOUT, MCP_LOCK_WAIT,
+                                     MCP_RETRY_BACKOFF)
+
+
+class McpBusy(Exception):
+    """The session is occupied by another thread past MCP_LOCK_WAIT. Distinct from
+    TimeoutError on purpose: a busy server is not a flaky one, so retrying just
+    lengthens the queue that caused the wait."""
 
 _log = logging.getLogger(__name__)
 
@@ -59,7 +67,13 @@ class McpStdioSession:
         self._notify("notifications/initialized", {})
 
     def _rpc(self, method: str, params: dict) -> dict:
-        with self._lock:
+        # Bounded acquire: one stdio session serializes every hunt thread in a
+        # width>1 wave, and an unbounded wait here parked a sibling thread for the
+        # whole of a wedged 420s read chain (live thread dump, 2026-08-31).
+        if not self._lock.acquire(timeout=MCP_LOCK_WAIT):
+            raise McpBusy(f"MCP session busy: '{method}' waited "
+                          f"{MCP_LOCK_WAIT}s for another thread's call")
+        try:
             self._id += 1
             rid = self._id
             msg = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
@@ -76,6 +90,8 @@ class McpStdioSession:
                     continue
                 if obj.get("id") == rid:
                     return obj.get("result", {})
+        finally:
+            self._lock.release()
 
     def _read_line(self, deadline: float, method: str) -> str | None:
         """Read one newline-terminated line from stdout, fully bounded by `deadline`.
@@ -234,11 +250,19 @@ class McpBridge:
         if name not in self._index:
             return f"ERROR: unknown MCP tool '{name}'"
         server, tool = self._index[name]
-        from amaterasu.agent.config import MCP_CALL_RETRIES, MCP_RETRY_BACKOFF
+        from amaterasu.agent.config import MCP_CALL_RETRIES
         last = None
+        # One wall-clock budget for the whole call. Retry COUNT alone let arsenal's
+        # 420s read run three times back to back (21 min) while holding the session
+        # lock every sibling hunt thread needs.
+        started = time.monotonic()
         for attempt in range(MCP_CALL_RETRIES + 1):
             try:
                 return self._sessions[server].call_tool(tool, args)
+            except McpBusy as exc:
+                # An occupied server is not a flaky one — retrying lengthens the
+                # very queue that caused the wait.
+                return f"ERROR: MCP call failed ({exc})"
             except Exception as exc:
                 last = exc
                 # Only retry TRANSIENT failures (slow server, dropped transport).
@@ -246,6 +270,11 @@ class McpBridge:
                 # would just re-issue the (possibly mutating) JSON-RPC for nothing.
                 retryable = isinstance(exc, (TimeoutError, ConnectionError,
                                              BrokenPipeError, OSError))
+                # Count the pending backoff against the budget too — otherwise the
+                # check passes just before a sleep that overruns it anyway.
+                pending = MCP_RETRY_BACKOFF * (2 ** attempt)
+                if time.monotonic() - started + pending >= MCP_CALL_BUDGET:
+                    break
                 if retryable and attempt < MCP_CALL_RETRIES:
                     if self._event_log is not None:
                         self._event_log.emit("mcp_retry",

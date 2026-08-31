@@ -9,14 +9,52 @@ from __future__ import annotations
 
 from amaterasu.agent import replay as replay_mod, diff as diff_mod
 
+# Exact canonical tokens (cheap path) …
 _AUTHZ_CLASSES = {
     "idor", "bac", "broken-access-control", "access-control",
     "broken-object-level-authorization", "bola", "privilege-escalation",
+    "account-takeover", "ato", "auth-bypass",
 }
+# … and the phrases a hunter actually writes. An exact-set match graded this
+# module DEAD on two measured runs: real labels are free text ("IDOR on
+# /api/basket/{id}", "sql injection (authentication bypass)"), never the canonical
+# token. Substrings are specific enough that no injection/XSS label matches — the
+# false-positive cost is real replay traffic, so keep them phrases, not words.
+_AUTHZ_PHRASES = (
+    "idor", "bola", "access control", "access-control",
+    "privilege escalation", "privilege-escalation", "privesc",
+    "account takeover", "account-takeover",
+    "auth bypass", "auth-bypass",
+    "authentication bypass", "authorization bypass",
+)
 
 
 def _is_authz(vuln_class) -> bool:
-    return str(vuln_class or "").strip().lower() in _AUTHZ_CLASSES
+    """True when the candidate's impact is an AUTHORIZATION claim — which is what
+    the own/cross/unauth replay can actually prove. A SQLi that yields an
+    authentication bypass qualifies: the unauth replay IS the impact evidence."""
+    from amaterasu.agent.vuln_catalog import normalize_vuln_class
+    t = normalize_vuln_class(str(vuln_class or "").strip().lower())
+    if t in _AUTHZ_CLASSES:
+        return True
+    return any(p in t for p in _AUTHZ_PHRASES)
+
+
+def skip_reason(cand: dict, *, identities, send_fn) -> str | None:
+    """Why impact_check will not run for this candidate, or None if it will.
+
+    Exists so a skip is ATTRIBUTABLE: silence here previously read the same
+    whether no authz candidate ever arrived or the matcher was broken, which is
+    exactly how this module stayed dead across releases."""
+    if send_fn is None:
+        return "no_transport"
+    if not [c for c in (identities or []) if isinstance(c, dict)]:
+        return "no_identities"
+    if not _is_authz(cand.get("vuln_class")):
+        return "not_authz"
+    if not str(cand.get("url") or cand.get("endpoint") or cand.get("seed_url") or "").strip():
+        return "no_url"
+    return None
 
 
 def _build_instance(cand: dict, *, seed_url: str = "") -> dict | None:

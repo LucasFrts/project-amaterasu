@@ -22,6 +22,11 @@ class _Elog:
         self.events.append((kind, kw))
         return f"id-{len(self.events)}"
 
+    def subsystem(self, name, **counters):
+        # Mirrors telemetry.EventLog.subsystem: every candidate now records whether
+        # the impact check ran, so a skip is attributable in the health report.
+        self.emit("subsystem", detail={"name": name, **counters})
+
 
 def _run_agent_stub(captured):
     def run_agent(role, body, in_scope, *, provider, model, thinking):

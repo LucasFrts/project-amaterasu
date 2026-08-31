@@ -199,7 +199,15 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
     impact_check is deterministic evidence only, and None → pure-LLM validate."""
     theory = getattr(strategist, "current_theory", None) if strategist else None
     impact = None
-    if replay_send_fn is not None and identities:
+    # Record the subsystem on EVERY candidate, including the skips. Grading it by
+    # the impact_check event alone made a broken class matcher indistinguishable
+    # from "no authz candidate arrived" — it stayed dead across two measured runs.
+    _skip = impact_validation.skip_reason(cand, identities=identities,
+                                          send_fn=replay_send_fn)
+    elog.subsystem("impact_validation", host=sub["host"], phase="validate",
+                   vuln_class=str(cand.get("vuln_class") or "")[:80],
+                   ran=_skip is None, skipped=_skip or "")
+    if _skip is None:
         impact = impact_validation.impact_check(
             cand, theory=theory, identities=identities,
             scope_gate=gate, send_fn=replay_send_fn)
@@ -319,7 +327,11 @@ def _host_of(target: str | None) -> str | None:
     return netloc.split("@")[-1].split(":")[0] or None
 
 
-def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress):
+PROVIDER_ERROR = "provider_error"
+
+
+def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress,
+                  had_reply: bool = True):
     """Deterministic terminal classification of a closed lead → (outcome, cut_reason).
     W2 later refines 'killed'/'continue'; W1 only needs a faithful baseline that
     reproduces today's behavior (capped leads that produced no candidate)."""
@@ -329,9 +341,27 @@ def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress
         return ("continue", "agent_continue")
     if isinstance(data, dict) and data.get("status") == "killed":
         return ("killed", str(data.get("kill_reason") or "agent_killed"))
+    if not had_reply:
+        # No completion at all: a rate limit, a dropped connection, an exhausted
+        # balance. Scoring that as a hunt result burned three real Juice Shop
+        # endpoints in one measured run — the lead was never actually hunted.
+        return ("capped", PROVIDER_ERROR)
     if no_progress:  # stalled without a candidate
         return ("capped", "no_progress")
     return ("capped", "no_candidate")  # hunted, produced nothing — NOT a budget event
+
+
+def _requeue_on_provider_error(key: str, seen: dict, *, outcome: str = PROVIDER_ERROR) -> bool:
+    """Whether to put this lead back on the worklist instead of marking it tested.
+
+    Bounded to ONE retry per lead: a persistent outage (an exhausted API balance)
+    must not turn the worklist into an infinite retry loop."""
+    if outcome != PROVIDER_ERROR:
+        return False
+    if seen.get(key):
+        return False
+    seen[key] = True
+    return True
 
 
 def _track_lateral_attempt(attempts: dict, lateraled: dict, surface_key: str,
@@ -1286,6 +1316,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     remaining = sorted(apex.state["subdomains"], key=lambda s: _host_score(s["host"]),
                        reverse=True)
     _director_budget = director_budget(len(apex.state["subdomains"]))
+    _provider_retries: dict = {}   # lead key -> already retried once (provider error)
     _hi = 0
     while _hi < len(remaining):
         sub = remaining[_hi]
@@ -1561,7 +1592,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             outcome, cut = _lead_outcome(data, made_progress,
                                          cands_after=len(sd.state.get("candidates", [])),
                                          cands_before=cands_before,
-                                         no_progress=no_progress)
+                                         no_progress=no_progress,
+                                         had_reply=bool(hres.get("raw")))
             elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
                       detail={"outcome": outcome, "reason": cut,
                               "cut_reason": cut, "turns_used": hres.get("turns_used"),
@@ -1683,7 +1715,6 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 if hres is None:
                     continue                 # worker error on this lead — skip its merge
                 hunts += 1
-                sd.mark_tested(p["key"])
                 no_progress, _outcome = _process_hunt_result(
                     hres, p["item"], p["key"], p["key"], p["cands_before"],
                     p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
@@ -1694,6 +1725,15 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 # Only count genuinely unproductive closes ("no_progress"/
                 # "no_candidate"); a promoted candidate or an agent-continue is
                 # progress (or already terminal), not exhaustion of the vector.
+                # A lead whose hunt never got a completion (rate limit / dropped
+                # connection / exhausted balance) was not hunted: put it back once
+                # instead of consuming it. mark_tested moved BELOW this decision —
+                # marking it first is what made the loss permanent.
+                if _requeue_on_provider_error(p["key"], _provider_retries,
+                                              outcome=_outcome):
+                    worklist.push(p["lead"])
+                else:
+                    sd.mark_tested(p["key"])
                 if _outcome in ("no_progress", "no_candidate"):
                     sk = f"{sub['host']}|{normalize_vuln_class(p['item'].get('vuln_class') or '')}"
                     if _track_lateral_attempt(_attempts, _lateraled, sk, LEAD_ATTEMPT_CAP):
@@ -1995,8 +2035,29 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def enable_stall_dump() -> bool:
+    """Arm SIGUSR1 to dump every thread's stack, so a wedged run can be diagnosed
+    live (`kill -USR1 <pid>`) instead of killed blind.
+
+    A hunt that parks with all threads in futex_wait produces no traceback, and
+    py-spy needs ptrace privileges the operator often does not have — the stall is
+    then unattributable and repeats. Returns False (never raises) if the platform
+    has no SIGUSR1: a debug aid may never keep a hunt from starting."""
+    import faulthandler
+    import signal
+    try:
+        faulthandler.enable()
+        # chain=False is load-bearing: SIGUSR1's default disposition TERMINATES the
+        # process, so chaining prints the dump and then kills the run being diagnosed.
+        faulthandler.register(signal.SIGUSR1, all_threads=True, chain=False)
+        return True
+    except Exception:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    enable_stall_dump()
     # Load repo-root .env into os.environ up front so the preflight (Burp jar/URL)
     # and egress checks below see BURP_MCP_PROXY_JAR / BURP_MCP_URL etc. — these run
     # before any provider is built, which is where .env was previously first loaded.
