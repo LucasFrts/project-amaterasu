@@ -187,16 +187,33 @@ class _OllamaCaller:
 
 
 class HybridProvider(_OllamaCaller):
+    def _record(self, served: str, reason: str) -> None:
+        """Make the silent fallback measurable. Without this counter a hybrid run
+        with a dead/absent Ollama is indistinguishable in the trace from one the
+        local model actually served — every call just lands on DeepSeek. Telemetry
+        may never break a hunt, so any failure here is swallowed."""
+        try:
+            log = self._event_log
+            if log is not None:
+                log.subsystem("provider_hybrid", served=served, reason=reason,
+                              model=self._ollama_model)
+        except Exception:
+            pass
+
     def complete(self, prompt: str, *, model: str, max_turns: int = 40,
                 timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
+        reason = "tier"
         if model == MODEL_CHEAP:
             try:
                 text = self._complete_ollama(prompt, max_turns=max_turns,
                                              timeout=timeout)
                 if text and text.strip():
+                    self._record("ollama", "ok")
                     return text
+                reason = "empty"
             except Exception:
-                pass   # any failure -> fall through to DeepSeek, no retry
+                reason = "exception"   # any failure -> DeepSeek, no retry
+        self._record("deepseek", reason)
         return self._deepseek.complete(prompt, model=model, max_turns=max_turns,
                                        timeout=timeout, tools_on=tools_on,
                                        thinking=thinking)

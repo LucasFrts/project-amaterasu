@@ -689,8 +689,15 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     elog.emit("session_start", detail={"apex": apex_host, "phases": phases, "tier": tier,
                                        "payload_forge": bool(payload_forge),
                                        "recon_strategist": bool(recon_strategist_enabled),
+                                       "crawl": bool(crawl_anon) or bool(seed_surface),
                                        "egress": egress, "model": model,
                                        "provider": type(provider).__name__})
+    if seed_surface:
+        # Seed surface is produced OUTSIDE run() (--crawl deep crawl + JS mining
+        # in main()), so without this the whole pre-run harvest is invisible to
+        # the trace that grades the run.
+        elog.subsystem("crawl", phase="recon", source="seed_surface",
+                       leads=len(seed_surface))
     elog.emit("run_memory", detail={"run_id": run_ctx.run_id,
                                     "enabled": memory_writer is not None})
     elog.start_heartbeat()
@@ -788,6 +795,15 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         recon_surf = _fingerprint_endpoint_surface(fp, host)
                         if recon_surf:
                             sd.add_surface(recon_surf)
+                        # The matrix is the shared endpoint->vuln-class classifier
+                        # every surface producer routes through; if it silently
+                        # stops classifying, the hunt quietly narrows to root
+                        # guesses. `in`>0 with `out`==0 is that break.
+                        _fp_eps = (fp.get("js", {}) or {}).get("endpoints") or []
+                        if _fp_eps:
+                            elog.subsystem("endpoint_matrix", host=host,
+                                           phase="fingerprint",
+                                           endpoints=len(_fp_eps), leads=len(recon_surf))
                         secs = (fp.get("js", {}) or {}).get("secrets", []) or []
                         if secs:
                             if memory_writer is not None:
@@ -810,8 +826,17 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                 sm_surf = _sourcemap_surface(maps, host, base_url=_base, fetch_fn=_fetch)
                                 if sm_surf:
                                     sd.add_surface(sm_surf)
-                            except Exception:
-                                pass
+                                elog.subsystem("js_api_miner", host=host,
+                                               phase="fingerprint",
+                                               sourcemaps=len(maps), leads=len(sm_surf or []))
+                            except Exception as _jm_exc:
+                                # The miner is best-effort, but a miner that throws
+                                # on every host is the difference between a mapped
+                                # API and five root guesses — name it in the trace.
+                                elog.subsystem("js_api_miner", host=host,
+                                               phase="fingerprint",
+                                               sourcemaps=len(maps), leads=0,
+                                               error=repr(_jm_exc)[:200])
                         tech = fingerprint_mod.flat_tech(fp)
                         sub = next(s for s in apex.state["subdomains"] if s["host"] == host)
                         sub["tech"] = tech
@@ -1239,6 +1264,18 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         from amaterasu.agent.strategist import Strategist, StrategistLedger
         from amaterasu.agent.memory.live import build_recall_stores
         _rs, _ts = build_recall_stores(apex.dir, run_ctx.run_id)
+        # build_recall_stores is fail-safe: it returns (None, None) on a missing
+        # embedder/chroma and the hunt runs on unchanged, which is correct but
+        # invisible. Recording built/count here is what separates "memory recall
+        # found nothing" from "memory recall was never there".
+        try:
+            elog.subsystem("memory_recall", phase="hunt",
+                           built=bool(_rs and _ts),
+                           run_items=_rs.count() if _rs else 0,
+                           target_items=_ts.count() if _ts else 0)
+        except Exception as _mem_exc:
+            elog.subsystem("memory_recall", phase="hunt", built=False,
+                           error=repr(_mem_exc)[:200])
         strategist = Strategist(
             provider=provider, in_scope=in_scope, run_store=_rs, target_store=_ts,
             memory_writer=memory_writer, model=heavy,
@@ -1258,10 +1295,15 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         sd = apex.subdomain(sub["host"])
         _waves_this_host = 0
         if crawl_anon and not sub.get("variant_of"):
-            sd.add_surface(_anon_nav_seed(
+            _anon_items = _anon_nav_seed(
                 sub["host"], apex_dir=apex.dir, in_scope=in_scope,
                 out_scope=out_scope, provider=provider,
-                browser_driver=browser_driver))
+                browser_driver=browser_driver)
+            sd.add_surface(_anon_items)
+            # A browser pass that harvests nothing is the known failure signature
+            # of a hung/misconfigured driver, and it is otherwise silent.
+            elog.subsystem("crawl", host=sub["host"], phase="hunt",
+                           source="anon_nav", leads=len(_anon_items or []))
         elog.note_position(host=sub["host"])   # attribute hunt/analyst/consult llm_calls to this host
         # Hunt worklist precedence:
         #   1. external seed_surface (back-compat) — hunt the given URLs/params as-is
@@ -2019,18 +2061,23 @@ def main(argv: list[str] | None = None) -> int:
     else:
         from amaterasu.agent.preflight import PreflightAbort, preflight
         from amaterasu.agent.provider import DEFAULT_ALLOWED
-        from amaterasu.arsenal.runner import (ensure_container, exec_with_timeout,
-                                              run_tool, scope_check_from_patterns)
+        from amaterasu.arsenal.runner import (container_required, ensure_container,
+                                              exec_with_timeout, run_tool,
+                                              scope_check_from_patterns)
         from amaterasu.rag.embed import Embedder
         from amaterasu.rag.query import query as rag_query
         from amaterasu.rag.store import Store
 
         # Bug #2: the runner execs tools via `docker exec <arsenal>`; bring the
         # container up first so a missing container is not silently empty output.
-        if not ensure_container(args.egress):
-            print("orchestrator: arsenal container is DOWN and could not be started. "
-                  "Build/run it (see amaterasu/arsenal/docker/) then retry.")
-            return 3
+        if container_required(args.egress, args.target_base):
+            if not ensure_container(args.egress):
+                print("orchestrator: arsenal container is DOWN and could not be started. "
+                      "Build/run it (see amaterasu/arsenal/docker/) then retry.")
+                return 3
+        else:
+            print("orchestrator: loopback target with egress off — tools run on the "
+                  "HOST (HOST_EXEC); arsenal container not required.")
 
         bundle = Path(__file__).parent / "mcp" / "amaterasu-mcp.json"
         # For a loopback target with egress off (the eval), the egress proxy fronts a

@@ -92,3 +92,80 @@ def test_render_clean_run_says_so():
     md = render_health_md(grade(evs))
     assert "ALARM" not in md
     assert "no dead subsystems" in md
+
+
+# --- subsystems added for the ablation runs -------------------------------
+# Each of these landed since the last measured eval and emitted nothing, which
+# is exactly the blind spot the report exists to close.
+
+def _start(**cfg):
+    base = {"phases": ["fingerprint", "triage", "hunt", "auth_hunt", "validate"]}
+    base.update(cfg)
+    return {"type": "session_start", "detail": base}
+
+
+def _phase_change(new):
+    return {"type": "phase_change", "detail": {"new": new}}
+
+
+def test_js_miner_dead_only_when_sourcemaps_existed():
+    fired = grade([_start(), _sub("fingerprint", products=1, sourcemaps=2)])
+    assert fired["js_api_miner"]["status"] == "DEAD"
+    starved = grade([_start(), _sub("fingerprint", products=1, sourcemaps=0)])
+    assert starved["js_api_miner"]["status"] == "SKIPPED"
+
+
+def test_endpoint_matrix_dead_when_endpoints_existed():
+    g = grade([_start(), _sub("fingerprint", products=1, endpoints=40)])
+    assert g["endpoint_matrix"]["status"] == "DEAD"
+    g2 = grade([_start(), _sub("fingerprint", products=1, endpoints=40),
+                _sub("endpoint_matrix", endpoints=40, leads=12)])
+    assert g2["endpoint_matrix"]["status"] == "FIRED"
+
+
+def test_crawl_graded_only_when_the_run_enabled_it():
+    off = grade([_start(crawl=False), _phase_change("hunt")])
+    assert off["crawl"]["status"] == "SKIPPED"
+    on = grade([_start(crawl=True), _phase_change("hunt")])
+    assert on["crawl"]["status"] == "DEAD"
+
+
+def test_memory_and_strategist_dead_when_hunt_ran_silently():
+    g = grade([_start(), _phase_change("hunt")])
+    assert g["memory_recall"]["status"] == "DEAD"
+    assert g["strategist"]["status"] == "DEAD"
+    assert g["hunt"]["status"] == "DEAD"
+
+
+def test_strategist_fires_on_its_own_legacy_event_types():
+    g = grade([_start(), _phase_change("hunt"), {"type": "pivot", "detail": {}}])
+    assert g["strategist"]["status"] == "FIRED"
+
+
+def test_auth_hunt_skipped_event_still_counts_as_ran():
+    g = grade([_start(), _phase_change("auth_hunt"),
+               {"type": "auth_hunt_skipped", "detail": {"why": "no identities"}}])
+    assert g["auth_hunt"]["status"] == "FIRED"
+
+
+def test_impact_validation_only_graded_once_a_candidate_reached_validate():
+    quiet = grade([_start(), _phase_change("hunt")])
+    assert quiet["impact_validation"]["status"] == "SKIPPED"
+    reached = grade([_start(), {"type": "decision", "detail": {"action": "validate"}}])
+    assert reached["impact_validation"]["status"] == "DEAD"
+
+
+def test_provider_hybrid_only_graded_on_a_hybrid_run():
+    ds = grade([_start(provider="DeepSeekProvider"), _phase_change("hunt")])
+    assert ds["provider_hybrid"]["status"] == "SKIPPED"
+    hy = grade([_start(provider="HybridProvider"), _phase_change("hunt")])
+    assert hy["provider_hybrid"]["status"] == "DEAD"
+
+
+def test_provider_hybrid_note_exposes_a_total_local_outage():
+    evs = [_start(provider="HybridProvider")]
+    evs += [_sub("provider_hybrid", served="deepseek", reason="exception")] * 3
+    g = grade(evs)
+    assert g["provider_hybrid"]["status"] == "FIRED"       # it ran...
+    assert "local-served 0/3 (0%)" in g["provider_hybrid"]["note"]   # ...but locally, never
+    assert "exception" in g["provider_hybrid"]["note"]

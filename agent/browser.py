@@ -83,10 +83,15 @@ def launch_argv(apex: str, apex_dir: Path, in_patterns: list[str], *,
     --allowedUrlPattern per in-scope pattern. NOTE: --allowedUrlPattern needs
     Chrome 149+; on older Chrome it is inert and the post-nav scope audit remains
     the active gate."""
-    argv = ["npx", CDP_MCP_PIN,
-            f"--proxyServer={BROWSER_PROXY_URL}",
-            f"--userDataDir={_profile_dir(apex_dir, context)}",
-            "--no-usage-statistics"]
+    from amaterasu.agent.targeturl import chrome_should_egress_proxy
+    argv = ["npx", CDP_MCP_PIN]
+    # Real target: proxy ALWAYS (host has no VPN — bare chrome leaks the real IP).
+    # Loopback --target-base + egress off (eval): the proxy fronts a VPN exit whose
+    # own localhost is not this host's target, so a proxied nav 500s/hangs.
+    if chrome_should_egress_proxy():
+        argv.append(f"--proxyServer={BROWSER_PROXY_URL}")
+    argv += [f"--userDataDir={_profile_dir(apex_dir, context)}",
+             "--no-usage-statistics"]
     if scope_gate:
         for pat in allowed_url_patterns(in_patterns):
             argv.append(f"--allowedUrlPattern={pat}")
@@ -113,9 +118,11 @@ def chrome_launch_argv(apex: str, apex_dir: Path, in_patterns: list[str], *,
     chrome-devtools-mcp-only flag needing Chrome 149+; it is dropped here, so the
     existing post-nav / post-PoC scope audit remains the active gate — same as it
     already is on any Chrome < 149 (see agent/mcp/BROWSER.md)."""
-    argv = [CHROME_BIN,
-            f"--proxy-server={BROWSER_PROXY_URL}",
-            f"--user-data-dir={_profile_dir(apex_dir, context)}",
+    from amaterasu.agent.targeturl import chrome_should_egress_proxy
+    argv = [CHROME_BIN]
+    if chrome_should_egress_proxy():   # same loopback exemption as launch_argv
+        argv.append(f"--proxy-server={BROWSER_PROXY_URL}")
+    argv += [f"--user-data-dir={_profile_dir(apex_dir, context)}",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--disable-features=WebRtcHideLocalIpsWithMdns",
             "--no-first-run", "--no-default-browser-check",

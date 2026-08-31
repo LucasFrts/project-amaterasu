@@ -146,7 +146,8 @@ def _reset_until_zero(*, reap, soft, hard, wait, fetch_solved):
 
 
 def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None = None,
-                         payload_forge: str = "on"):
+                         payload_forge: str = "on", crawl: bool = False,
+                         recon_strategist: bool = False):
     def _run():
         # Start each run from a clean agent workdir. The orchestrator resumes
         # state.json and appends events.jsonl; without this, re-runs stack into one
@@ -168,6 +169,12 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
             argv += ["--provider", provider]
         if payload_forge != "on":
             argv += ["--payload-forge", payload_forge]
+        # Ablation arms toggle these; the run's own session_start records them, so
+        # the health report can tell "disabled" from "enabled and dead".
+        if crawl:
+            argv += ["--crawl"]
+        if recon_strategist:
+            argv += ["--recon-strategist"]
         subprocess.run(argv, cwd=str(Path(__file__).resolve().parents[2]), check=True)
     return _run
 
@@ -183,6 +190,10 @@ def main(argv=None) -> int:
     ap.add_argument("--sha", default="unknown")
     ap.add_argument("--provider", default=None)
     ap.add_argument("--payload-forge", default="on", choices=["on", "off"])
+    ap.add_argument("--crawl", action="store_true",
+                    help="deep browser crawl seed surface (ablation arm)")
+    ap.add_argument("--recon-strategist", action="store_true",
+                    help="LLM recon theory picking checklist stages (ablation arm)")
     args = ap.parse_args(argv)
 
     scope_file = _HERE / "scope" / "juice-shop"
@@ -242,7 +253,9 @@ def main(argv=None) -> int:
         date=time.strftime("%Y-%m-%d"), up_fn=up_fn, wait_healthy_fn=wait_healthy_fn,
         reset_fn=reset_fn,
         run_pipeline_fn=_default_pipeline_fn(scope_file, workdir, provider=args.provider,
-                                             payload_forge=args.payload_forge),
+                                             payload_forge=args.payload_forge,
+                                             crawl=args.crawl,
+                                             recon_strategist=args.recon_strategist),
         fetch_challenges_fn=fetch_challenges_fn, read_state_fn=read_state_fn,
         read_events_fn=read_events_fn, read_report_fn=read_report_fn, pipeline_sha=args.sha,
     )

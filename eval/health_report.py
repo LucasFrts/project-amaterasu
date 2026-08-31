@@ -57,6 +57,10 @@ class Spec:
     enabled: Callable[[dict], bool] = field(default=lambda cfg: True)
     #: True for subsystems intentionally unreachable from the autonomous loop.
     not_wired: bool = False
+    #: optional extra fact derived from this subsystem's own events, appended to
+    #: the note. FIRED alone can still hide a degraded subsystem (a hybrid run
+    #: that fell back to DeepSeek on every single call "fired" perfectly).
+    summarize: Callable[[list[dict]], str] | None = None
 
 
 def _entered_phase(p: str) -> Callable[[dict], bool]:
@@ -73,6 +77,19 @@ def _validated_candidate(ev: dict) -> bool:
     finding gate has anything to canonicalize or dedupe."""
     return (ev.get("type") == "decision"
             and (ev.get("detail") or {}).get("action") == "validate")
+
+
+def _hybrid_summary(own: list[dict]) -> str:
+    """served-locally vs fell-back split. 0% local on a hybrid run means the local
+    model is effectively absent and the run is a plain DeepSeek run wearing a
+    hybrid label — a cost/latency conclusion drawn from it would be wrong."""
+    served = [(e.get("detail") or {}).get("served") for e in own]
+    local = sum(1 for s in served if s == "ollama")
+    reasons = sorted({str((e.get("detail") or {}).get("reason")) for e in own
+                      if (e.get("detail") or {}).get("served") == "deepseek"})
+    pct = (100 * local // len(served)) if served else 0
+    return (f"local-served {local}/{len(served)} ({pct}%), "
+            f"fallback reasons: {', '.join(reasons) or 'none'}")
 
 
 def _phase(p: str) -> Callable[[dict], bool]:
@@ -111,6 +128,38 @@ SPECS: tuple[Spec, ...] = (
     Spec("triage", _types("triage_batch"),
          "batched analyst -> suspected vuln classes",
          requires="fingerprint", enabled=_phase("triage")),
+    Spec("js_api_miner", _named("js_api_miner"),
+         "sourcemap/JS-bundle API mining -> hunt surface",
+         requires="fingerprint",
+         requires_event=lambda ev: (_named("fingerprint")(ev)
+                                    and (ev.get("detail") or {}).get("sourcemaps", 0) > 0)),
+    Spec("endpoint_matrix", _named("endpoint_matrix"),
+         "shared endpoint -> vuln-class classifier feeding every surface producer",
+         requires="fingerprint",
+         requires_event=lambda ev: (_named("fingerprint")(ev)
+                                    and (ev.get("detail") or {}).get("endpoints", 0) > 0)),
+    Spec("crawl", _named("crawl"),
+         "deep/anon browser crawl + JS-mined seed surface",
+         enabled=lambda cfg: bool(cfg.get("crawl", False))),
+    Spec("memory_recall", _named("memory_recall"),
+         "two-tier memory stores backing strategist/hunter recall",
+         enabled=_phase("hunt"), requires_event=_entered_phase("hunt")),
+    Spec("strategist", _types("hypothesis", "pivot", "reflection"),
+         "theory-of-target reasoning loop briefing the hunter",
+         enabled=_phase("hunt"), requires_event=_entered_phase("hunt")),
+    Spec("provider_hybrid", _named("provider_hybrid"),
+         "local(Ollama) vs DeepSeek routing — silence hides a total local outage",
+         enabled=lambda cfg: cfg.get("provider") == "HybridProvider",
+         summarize=_hybrid_summary),
+    Spec("hunt", _types("hunt_verdict"),
+         "hunt laps producing a verdict per lead",
+         enabled=_phase("hunt"), requires_event=_entered_phase("hunt")),
+    Spec("auth_hunt", _types("auth_hunt_done", "auth_hunt_skipped"),
+         "authenticated replay/authz sweep",
+         enabled=_phase("auth_hunt"), requires_event=_entered_phase("auth_hunt")),
+    Spec("impact_validation", _types("impact_check"),
+         "deterministic own/cross/unauth authz replay injected into the 7-Q gate",
+         enabled=_phase("validate"), requires_event=_validated_candidate),
     Spec("payload_forge", _types("payload_forge", "payload_rejected"),
          "forged test scenarios injected into the hunt body",
          enabled=lambda cfg: cfg.get("payload_forge", True) is not False,
@@ -161,6 +210,11 @@ def grade(events: list[dict]) -> dict:
         else:
             status = DEAD
             note = f"{spec.note} — INPUT EXISTED, NO OUTPUT"
+        if own and spec.summarize:
+            try:
+                note = f"{note} — {spec.summarize(own)}"
+            except Exception as exc:   # a report must never fail a measured run
+                note = f"{note} — summary failed ({exc})"
         out[spec.name] = {"status": status, "count": len(own), "note": note}
     return out
 

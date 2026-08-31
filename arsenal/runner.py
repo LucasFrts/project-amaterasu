@@ -326,6 +326,19 @@ def _import_root() -> str:
     return str(root)
 
 
+def container_required(egress: str, target_base: str | None) -> bool:
+    """Whether this run actually needs the Kali arsenal container up.
+
+    False only for the one case run_tool already special-cases: a loopback target
+    with egress off, where every tool is exec'd on the HOST (HOST_EXEC) because
+    the container's own localhost is not the host's target. Demanding the
+    container there blocks a run that never execs into it. Every other run —
+    any real target, or any run still using an egress tier — needs it."""
+    if egress != "off":
+        return True
+    return not _is_loopback_target(target_base)
+
+
 def ensure_container(mode: str = "off") -> bool:
     """Bring up only the services `mode` needs (via the A3 compose) if down."""
     if mode != "direct" and _container_running():
