@@ -105,26 +105,60 @@ def _looks_logged_out(body: str) -> bool:
 
 
 def session_probe(ctx: dict, runner_fn) -> bool:
-    """True iff the session still reads as logged in: the probe URL returns 200
-    and the body shows no login marker. runner_fn(url, header_args) -> (status, body).
-    Any error => not live (fail closed)."""
+    """True iff the session still reads as logged in. runner_fn(url, header_args)
+    -> (status, body). Any error => not live (fail closed).
+
+    A ctx may name a `live_marker`: a substring that appears in the probe response
+    only when the request was authenticated (an identity field of an API response,
+    say). When present it is the sole test. Without one we fall back to "200 and no
+    login word in the body" — a heuristic that is wrong for any SPA, whose shell
+    ships the word "login" in its markup regardless of auth state, so a live session
+    reads as STALE and the authenticated phases silently no-op."""
     try:
         status, body = runner_fn(probe_url(ctx), header_args(ctx))
     except Exception:
         return False
-    return status == 200 and not _looks_logged_out(body)
+    if status != 200:
+        return False
+    marker = (ctx.get("live_marker") or "").strip()
+    if marker:
+        return marker in (body or "")
+    return not _looks_logged_out(body)
 
 
-def _default_runner():
-    """A real HTTP runner for the CLI. NOTE: this fetches from the host network;
-    route through the egress proxy in a later slice. Kept injectable for tests."""
+# The doctor probes a live target from the operator's machine, which runs no VPN,
+# so the probe goes out through the egress proxy the rest of the pipeline uses.
+EGRESS_PROXY = "http://127.0.0.1:8888"
+# A bare urllib User-Agent is refused outright by a bot-managed edge, which the
+# doctor would misread as a dead session. Present as a browser, as the rest of the
+# probe path does; anything the caller passes explicitly still wins.
+_BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+# Enough of the response to reach an identity field; an API config document buries
+# the user object well past the first few KB.
+_PROBE_READ_BYTES = 262144
+
+
+def _default_runner(proxy: str = EGRESS_PROXY):
+    """A real HTTP runner for the CLI, routed through the egress proxy so the
+    probe never leaves via the host's real IP. Kept injectable for tests."""
     def run(url: str, headers: list[str]):
         req = urllib.request.Request(url)
+        supplied = {h.partition(": ")[0].lower() for h in headers}
+        for k, v in _BROWSER_HEADERS.items():
+            if k.lower() not in supplied:
+                req.add_header(k, v)
         for h in headers:
             k, _, v = h.partition(": ")
             req.add_header(k, v)
-        with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
-            return resp.getcode(), resp.read(4096).decode("utf-8", "replace")
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        with opener.open(req, timeout=20) as resp:  # noqa: S310
+            return resp.getcode(), resp.read(_PROBE_READ_BYTES).decode("utf-8", "replace")
     return run
 
 
