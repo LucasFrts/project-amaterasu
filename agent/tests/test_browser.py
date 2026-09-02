@@ -225,3 +225,25 @@ def test_mcp_registry_has_pinned_chrome():
     joined = " ".join(chrome["args"])
     assert B.CDP_MCP_PIN in joined          # pinned
     assert "@latest" not in joined
+
+
+def test_browser_proxy_defaults_to_the_pinned_egress_front(monkeypatch):
+    """The browser mints cf_clearance; it must leave from the same stable exit the
+    authed raw-HTTP paths use, or the captured cookie is 403'd on every replay."""
+    import importlib
+    from amaterasu.arsenal.egress.config import HAPROXY_PINNED_PORT
+    monkeypatch.delenv("AMATERASU_BROWSER_PROXY", raising=False)
+    import amaterasu.agent.browser as B
+    importlib.reload(B)
+    assert B.BROWSER_PROXY_URL == f"http://127.0.0.1:{HAPROXY_PINNED_PORT}"
+    importlib.reload(B)
+
+
+def test_browser_proxy_env_override_still_wins(monkeypatch):
+    import importlib
+    monkeypatch.setenv("AMATERASU_BROWSER_PROXY", "http://127.0.0.1:9999")
+    import amaterasu.agent.browser as B
+    importlib.reload(B)
+    assert B.BROWSER_PROXY_URL == "http://127.0.0.1:9999"
+    monkeypatch.delenv("AMATERASU_BROWSER_PROXY", raising=False)
+    importlib.reload(B)

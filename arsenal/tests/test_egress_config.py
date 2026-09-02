@@ -16,3 +16,11 @@ def test_pool_and_allowlist_are_sane_defaults():
 
 def test_scan_container_distinct_from_main():
     assert config.SCAN_CONTAINER != "amaterasu-arsenal"
+
+
+def test_pinned_proxy_is_a_second_distinct_endpoint():
+    """Authenticated traffic needs ONE stable exit IP: a Cloudflare cf_clearance
+    cookie is bound to the IP that solved the challenge, so the rotating pool
+    invalidates it on every request."""
+    assert config.HAPROXY_PINNED_PORT != config.HAPROXY_PORT
+    assert config.PROXY_URL_PINNED == f"http://{config.HAPROXY_HOST}:{config.HAPROXY_PINNED_PORT}"

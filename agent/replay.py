@@ -229,8 +229,39 @@ def _default_ip_fn(proxy_url, timeout):
     return fn
 
 
+# The egress leak check costs a full round-trip to the public-IP echo. The replay
+# MCP tool builds a send_fn per request, so without memoization every attack request
+# pays for a second one (187 probes in the 2026-09-01 stripchat run). The exit IP of
+# a relay does not change between two requests seconds apart — cache the verdict.
+EGRESS_CHECK_TTL_S = 300
+_EGRESS_CHECK_CACHE: dict = {}
+
+
+def clear_egress_cache() -> None:
+    _EGRESS_CHECK_CACHE.clear()
+
+
+def _egress_ok_cached(proxy_url, ip_fn, clock):
+    """True if `proxy_url`'s exit is verified different from the host IP. Memoized
+    for EGRESS_CHECK_TTL_S per proxy_url. Fail-closed is preserved: a leaking or
+    unverifiable exit is cached as NOT ok, so it keeps refusing until the TTL is up
+    (and a probe that raises is treated as a leak, exactly as before)."""
+    from amaterasu.agent.browser import egress_leak_ok
+    now = clock()
+    hit = _EGRESS_CHECK_CACHE.get(proxy_url)
+    if hit is not None and hit[1] > now:
+        return hit[0]
+    try:
+        proxy_ip, host_ip = ip_fn()
+    except Exception:
+        proxy_ip = host_ip = ""
+    ok = bool(egress_leak_ok(proxy_ip, host_ip))
+    _EGRESS_CHECK_CACHE[proxy_url] = (ok, now + EGRESS_CHECK_TTL_S)
+    return ok
+
+
 def build_send_fn(*, proxy_url=None, timeout=None, http_fn=None, ip_fn=None,
-                  verify_egress=True):
+                  verify_egress=True, clock=None):
     """A send_fn(method,url,headers,body)->{status,headers,body} routed through the
     egress proxy. FAIL-CLOSED: if the proxy's exit IP can't be verified different
     from the host IP, every call is refused ({"status":0,"refused":"egress-leak"}).
@@ -242,12 +273,21 @@ def build_send_fn(*, proxy_url=None, timeout=None, http_fn=None, ip_fn=None,
     http_fn = http_fn or (_httpx_send_direct(timeout) if loopback
                           else _httpx_send(proxy_url, timeout))
     if verify_egress and not loopback:
-        from amaterasu.agent.browser import egress_leak_ok
-        try:
-            proxy_ip, host_ip = (ip_fn or _default_ip_fn(proxy_url, timeout))()
-        except Exception:
-            proxy_ip = host_ip = ""
-        if not egress_leak_ok(proxy_ip, host_ip):
+        import time as _time
+        clock = clock or _time.monotonic
+        # Only the DEFAULT probe is memoized. An explicitly injected ip_fn is a
+        # caller/test seam and must always be honored — caching it would let one
+        # caller's verdict silently answer for another's.
+        if ip_fn is not None:
+            from amaterasu.agent.browser import egress_leak_ok
+            try:
+                proxy_ip, host_ip = ip_fn()
+            except Exception:
+                proxy_ip = host_ip = ""
+            ok = bool(egress_leak_ok(proxy_ip, host_ip))
+        else:
+            ok = _egress_ok_cached(proxy_url, _default_ip_fn(proxy_url, timeout), clock)
+        if not ok:
             def _refuse(method, url, headers, body):
                 return {"status": 0, "headers": {}, "body": "", "refused": "egress-leak"}
             return _refuse

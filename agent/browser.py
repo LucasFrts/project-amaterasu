@@ -24,14 +24,18 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from amaterasu.agent import session as _session
-from amaterasu.arsenal.egress.config import EGRESS_IP_ECHO_URL
+from amaterasu.arsenal.egress.config import EGRESS_IP_ECHO_URL, HAPROXY_PINNED_PORT
 
 CDP_MCP_PIN = "chrome-devtools-mcp@1.5.0"
 AB_PIN = "agent-browser"  # npm-global; pin the version in install_tools.sh per spike AB_PIN
 
-# The proxy front is haproxy:8888 inside the docker net; for a host-launched
-# Chrome it is published on loopback. Overridable for other topologies.
-BROWSER_PROXY_URL = os.environ.get("AMATERASU_BROWSER_PROXY", "http://127.0.0.1:8888")
+# The PINNED proxy front (haproxy's second bind) — published on loopback for a
+# host-launched Chrome. Pinned, not the rotating pool: this browser solves the
+# Cloudflare challenge and the cf_clearance cookie it earns is bound to the exit
+# IP, so every later authed request (replay, impact validation) has to leave from
+# this same relay or the target answers 403. Overridable for other topologies.
+BROWSER_PROXY_URL = os.environ.get("AMATERASU_BROWSER_PROXY",
+                                   f"http://127.0.0.1:{HAPROXY_PINNED_PORT}")
 
 _WEBRTC_ARGS = (
     "--chromeArg=--force-webrtc-ip-handling-policy=disable_non_proxied_udp",

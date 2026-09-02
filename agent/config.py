@@ -218,6 +218,15 @@ def director_budget(n_hosts: int) -> int:
     return max(1, math.ceil(max(0, n_hosts) / 3))
 
 HUNT_LAP_MAX_TURNS = 10           # turns per lap when compaction is on
+# A hunt whose verdict reports surface_reached=False tested nothing: a 404 guess, a
+# WAF-blocked payload, a dead host. On the 2026-09-01 stripchat run 32 of 40 verdicts
+# looked like that and the run still spent its whole budget, ending with 1330 leads
+# unhunted. Every this-many consecutive unreachable verdicts the hunt emits an
+# `unreachable_streak` telemetry event. Reporting only — the same field also reads
+# False for a hunt that cleared an endpoint without recording a probe, so aborting a
+# host on it would abandon a rich worklist mid-coverage.
+UNREACHABLE_SURFACE_CAP = 6
+
 HUNT_LEAD_LAP_CAP = 10            # hard ceiling on laps a single promising lead may
                                   # earn via 'continue' (Spec 3: 6->10). Laps only
                                   # extend WHILE the lead keeps promoting candidates

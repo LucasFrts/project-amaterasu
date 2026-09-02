@@ -5,6 +5,7 @@ standalone CDP port, so this is a separate builder that spawns real Chrome)."""
 from __future__ import annotations
 
 from amaterasu.agent.browser import CHROME_BIN, BROWSER_PROXY_URL, chrome_launch_argv
+from amaterasu.arsenal.egress.config import HAPROXY_PINNED_PORT
 
 
 def test_chrome_launch_argv_headless_has_proxy_webrtc_cdp_port(tmp_path):
@@ -12,7 +13,9 @@ def test_chrome_launch_argv_headless_has_proxy_webrtc_cdp_port(tmp_path):
                               headless=True, remote_debug_port=9333)
     assert argv[0] == CHROME_BIN
     assert f"--proxy-server={BROWSER_PROXY_URL}" in argv
-    assert BROWSER_PROXY_URL == "http://127.0.0.1:8888"
+    # The PINNED egress front, not the rotating pool: this browser solves the
+    # Cloudflare challenge and the cf_clearance it earns is bound to the exit IP.
+    assert BROWSER_PROXY_URL == f"http://127.0.0.1:{HAPROXY_PINNED_PORT}"
     assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in argv
     assert "--disable-features=WebRtcHideLocalIpsWithMdns" in argv
     assert "--remote-debugging-port=9333" in argv

@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from amaterasu.agent import analyst as analyst_mod
 from amaterasu.agent import auth_hunt as auth_hunt_mod
+from amaterasu.agent import api_version as api_version_mod
 from amaterasu.agent import browser_transport as browser_transport_mod
 from amaterasu.agent import consult as consult_mod
 from amaterasu.agent import crawl as crawl_mod
@@ -42,6 +43,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, PHASES, PROOF_REQUIRED,
+                                    UNREACHABLE_SURFACE_CAP,
                                      SKILL_BUDGET_CHARS_DEDICATED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
@@ -462,6 +464,13 @@ def _next_no_progress(prev: int, *, raw: bool, cand_gain: bool, pivots: int, pro
     if raw or cand_gain or pivots or probed:
         return 0
     return prev + 1
+
+
+def _next_unreachable(prev: int, *, surface_reached: bool) -> int:
+    """Consecutive hunts whose verdict never reached the surface. A hunt that reached
+    it resets the streak; UNREACHABLE_SURFACE_CAP consecutive misses mean the
+    transport to this host is blocked, not that the leads are bad."""
+    return 0 if surface_reached else prev + 1
 
 
 def _verdict_reasoning(verdict: dict, hres: dict, *, why_stopped: str,
@@ -1476,8 +1485,15 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 url=_it.get("url", ""), host=_it.get("host", sub["host"]),
                 param=_param, vuln_class=_it.get("vuln_class", ""),
                 seed=_it.get("seed"), case=_it.get("case", "ranked")))
+        # Deterministic API-version correction (agent/api_version.py). The mined
+        # catalog is the authority on which version of a route the target actually
+        # serves; without this the hunter's invented `/api/front/v1/...` leads 404
+        # before a single payload is sent. Empty catalog -> no-op.
+        _cat_paths = api_version_mod.catalog_paths(apex.dir)
         worklist = pivots_mod.Worklist(
-            seed_leads, is_tested=sd.is_tested, in_scope=gate.allows)
+            seed_leads, is_tested=sd.is_tested, in_scope=gate.allows,
+            canonicalize=(lambda u: api_version_mod.canonicalize_api_version(u, _cat_paths))
+            if _cat_paths else None)
 
         for _pl in pending.drain(sub["host"]):
             worklist.push(_pl)   # scope-gated by push
@@ -1493,6 +1509,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         _iv_send_fn = replay_mod.build_send_fn() if _iv_ids else None
 
         no_progress = 0   # consecutive no-progress hunt counter (reset per host)
+        unreachable = 0   # consecutive hunts whose surface was never reached (per host)
         # pentest-playbook "3-attempt rule": per-surface (host + vuln_class)
         # no-progress/no-candidate attempt count + whether lateral-discovery
         # pivots have already been spawned for that surface.
@@ -1525,19 +1542,26 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             verdict = parse_verdict(data)
             if verdict is not None and verdict["status"] == "killed":
                 sd.mark_tested(key)
+                _killed_reasoning = _verdict_reasoning(verdict, hres,
+                                                       why_stopped="killed_by_agent")
                 elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
                           detail={"outcome": "killed",
                                   "reason": str(verdict.get("kill_reason") or "agent_killed"),
                                   "cut_reason": "killed_by_agent", "turns_used": hres.get("turns_used"),
                                   "lead_key": lk,
                                   "vuln_class": normalize_vuln_class(item.get("vuln_class") or ""),
-                                  **_verdict_reasoning(verdict, hres, why_stopped="killed_by_agent")})
+                                  **_killed_reasoning})
                 _persist_inflight(sd, lead_key=None, carry=None, lap=None)
                 mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
                 _reflect("impact_killed" if _is_impact(item.get("vuln_class")) else "probe_interval", lk)
                 # dead lead — explicit, no silent no_probe→found=0. "killed_by_agent"
                 # mirrors the cut_reason already emitted above for this same branch.
-                return no_progress, "killed_by_agent"
+                # An agent-killed lead is a real judgment on this surface, so it
+                # carries its own surface_reached rather than a hardcoded value: a
+                # kill after reaching the endpoint resets the unreachable streak,
+                # a kill without ever reaching it still counts toward it.
+                return (no_progress, "killed_by_agent",
+                        bool(_killed_reasoning.get("surface_reached")))
             cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
             cands = [c for c in cands if not consult_mod.is_consult(c)]
             responses = []
@@ -1664,12 +1688,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                          cands_before=cands_before,
                                          no_progress=no_progress,
                                          had_reply=bool(hres.get("raw")))
+            reasoning = _verdict_reasoning(verdict or {}, hres or {}, why_stopped=cut,
+                                           probed=probed, responses=responses)
             elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
                       detail={"outcome": outcome, "reason": cut,
                               "cut_reason": cut, "turns_used": hres.get("turns_used"),
                               "lead_key": lk, "vuln_class": normalize_vuln_class(item.get("vuln_class") or ""),
-                              **_verdict_reasoning(verdict or {}, hres or {}, why_stopped=cut,
-                                                   probed=probed, responses=responses)})
+                              **reasoning})
             _persist_inflight(sd, lead_key=None, carry=None, lap=None)  # lead closed
             mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
             _reflect("impact_promoted" if len(sd.state.get("candidates", [])) > cands_before
@@ -1677,7 +1702,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # `cut` is the fine-grained terminal classification (_lead_outcome above) —
             # the director consumes it as free-text context, same vocabulary already
             # used in the hunt_verdict event's cut_reason field. Single source.
-            return no_progress, cut
+            return no_progress, cut, bool(reasoning.get("surface_reached"))
 
         while hunts < max_hunts:
             wave = worklist.pop_wave(min(HUNT_WAVE_WIDTH, max_hunts - hunts))
@@ -1789,9 +1814,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 if hres is None:
                     continue                 # worker error on this lead — skip its merge
                 hunts += 1
-                no_progress, _outcome = _process_hunt_result(
+                no_progress, _outcome, _reached = _process_hunt_result(
                     hres, p["item"], p["key"], p["key"], p["cands_before"],
                     p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
+                unreachable = _next_unreachable(unreachable, surface_reached=_reached)
                 # pentest-playbook "3-attempt rule": counted per SURFACE (host +
                 # vuln_class), not per exact lead key — Worklist's one-shot-per-key
                 # dedup means a given key can only ever pass through this merge
@@ -1823,6 +1849,19 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                           detail={"reason": "consecutive_no_progress",
                                   "consecutive": trip_consecutive,
                                   "phase": "hunt", "host": sub["host"]})
+            # A long streak of hunts that reached no surface means the budget is
+            # going into requests that test nothing (404 guesses, WAF-blocked
+            # payloads, a dead host). This is REPORTED, not acted on: the same
+            # evidence layer reads empty for a hunt that genuinely cleared an
+            # endpoint without recording a probe, so aborting the host on it would
+            # abandon a rich worklist mid-coverage (the failure `_next_no_progress`
+            # exists to avoid). Surfacing it lets the operator and the strategist
+            # see the pattern; deciding it needs a reachability probe per lead, not
+            # an inference from absent telemetry.
+            if unreachable and unreachable % UNREACHABLE_SURFACE_CAP == 0:
+                elog.emit("subsystem", host=sub["host"], phase="hunt",
+                          detail={"name": "unreachable_streak",
+                                  "consecutive": unreachable, "host": sub["host"]})
             _waves_this_host += 1
             if strategist is not None and _waves_this_host <= HUNT_WAVE_CAP:
                 _wave_outcomes = wave_outcomes   # built in the merge loop above,

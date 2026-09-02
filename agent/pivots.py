@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import heapq
 import re as _re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 from urllib.parse import urlparse as _urlparse, parse_qs as _parse_qs, urlsplit as _urlsplit
 
@@ -64,9 +64,15 @@ class Worklist:
     scope and dedup (vs already-tested and already-queued keys)."""
 
     def __init__(self, seeds: list[Lead], *, is_tested: Callable[[str], bool],
-                 in_scope: Callable[[str], bool], diversity: bool = True):
+                 in_scope: Callable[[str], bool], diversity: bool = True,
+                 canonicalize: Callable[[str], str] | None = None):
         self._is_tested = is_tested
         self._in_scope = in_scope
+        # Optional deterministic URL correction applied to EVERY lead on the way in
+        # (see agent/api_version.py): the hunter invents API versions the target
+        # does not serve, and an uncorrected guess costs a whole hunt to 404. Runs
+        # before dedup so two spellings of one route collapse to a single lead.
+        self._canonicalize = canonicalize
         self._queued: set[str] = set()
         self._heap: list[Lead] = []
         self._served: dict[str, int] = {}   # vuln_class -> leads already given
@@ -91,6 +97,13 @@ class Worklist:
     def push(self, lead: Lead) -> bool:
         if lead is None or not lead.url or not lead.host:
             return False
+        if self._canonicalize is not None:
+            try:
+                fixed = self._canonicalize(lead.url)
+            except Exception:
+                fixed = None          # fail-open: a bad catalog must not drop leads
+            if fixed and fixed != lead.url:
+                lead = replace(lead, url=fixed)
         if not _looks_like_url(lead.url):
             return False
         if lead.depth > config.PIVOT_DEPTH_CAP:

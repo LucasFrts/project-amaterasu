@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from amaterasu.arsenal.egress.config import (HAPROXY_CFG, HAPROXY_PORT,
-                                             OVPN_POOL_DIR)
+                                             OVPN_POOL_DIR, POOL_SIZE)
 from amaterasu.arsenal.egress.haproxy import write_haproxy_cfg
 from amaterasu.arsenal.egress.vpngate import (Relay, fetch_csv, parse_relays,
                                               select_relays, write_pool)
@@ -15,7 +15,12 @@ from amaterasu.arsenal.egress.vpngate import (Relay, fetch_csv, parse_relays,
 
 def build_pool(relays: list[Relay]) -> tuple[list[Path], Path]:
     ovpns = write_pool(relays, OVPN_POOL_DIR)
-    backends = [(f"egress-{i + 1}", HAPROXY_PORT) for i in range(len(ovpns))]
+    # Clamp to POOL_SIZE: the backend names must map to egress-N services that
+    # docker-compose actually defines. A stale/larger .ovpn pool would otherwise
+    # render backends docker cannot resolve, and haproxy crash-loops on startup —
+    # taking the entire egress layer (and therefore every hunt) down.
+    n = min(len(ovpns), POOL_SIZE)
+    backends = [(f"egress-{i + 1}", HAPROXY_PORT) for i in range(n)]
     cfg = write_haproxy_cfg(backends, HAPROXY_CFG)
     return ovpns, cfg
 
