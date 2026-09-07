@@ -126,11 +126,24 @@ def allocate(hosts, total: int, *, value_fn, min_per_host: int | None = None,
     rest = total - min_per_host * len(hosts)
     ceiling = max(min_per_host, int(total * max_share))
     pool = sum(vals.values())
-    if rest > 0 and pool > 0:
-        for h in order:
-            share = int(rest * vals[h] / pool)
-            room = max(0, ceiling - alloc[h])
-            alloc[h] += min(share, room)
+    if rest > 0:
+        if pool > 0:
+            for h in order:
+                share = int(rest * vals[h] / pool)
+                room = max(0, ceiling - alloc[h])
+                alloc[h] += min(share, room)
+        else:
+            # even split when all hosts score 0
+            share = rest // len(order)
+            handed = 0
+            for h in order:
+                room = max(0, ceiling - alloc[h])
+                to_give = min(share, room)
+                alloc[h] += to_give
+                handed += to_give
+            if handed < rest:  # remainder — the most valuable host takes it
+                room = max(0, ceiling - alloc[order[0]])
+                alloc[order[0]] += min(rest - handed, room)
     return alloc
 
 

@@ -125,3 +125,15 @@ def test_privy_regression_product_hosts_get_budget():
     assert alloc["home"] <= int(100 * HOST_BUDGET_MAX_SHARE)   # never 87% again
     assert alloc["auth"] >= 15 and alloc["dashboard"] >= 15
     assert alloc["home"] < alloc["auth"] + alloc["dashboard"]
+
+
+def test_allocate_spreads_surplus_when_every_host_scores_zero():
+    """A batch of hosts with no signal and no surface all score 0. The floor alone
+    would hand out 3 of 30 hunts and call the budget spent — the same starvation
+    this module exists to prevent, in the opposite direction."""
+    hosts = ["a", "b", "c"]
+    alloc = hb.allocate(hosts, 30, value_fn=lambda h: 0.0)
+    assert sum(alloc.values()) > len(hosts)          # surplus was distributed
+    assert sum(alloc.values()) <= 30
+    assert all(alloc[h] >= 1 for h in hosts)
+    assert max(alloc.values()) - min(alloc.values()) <= 1   # evenly
