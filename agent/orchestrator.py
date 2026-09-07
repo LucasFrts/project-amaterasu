@@ -749,7 +749,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         memory_writer=None, strategist=None,
         auth_transport: str = "browser", always_on: bool = True,
         recon_strategist_enabled: bool = False,
-        payload_forge: bool = True) -> Apex:
+        payload_forge: bool = True,
+        # reachability_send_fn: injected seam for the S0 host probe. None -> the real
+        # egress-guarded replay.build_send_fn(). Tests and --mock pass a fake.
+        reachability_send_fn=None) -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES]
     if unknown:
@@ -1717,6 +1720,20 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         _host_spent_start = hunts
         _host_quota = _alloc.get(sub["host"], 0)
 
+        _probe = host_budget_mod.probe_reachable(
+            _host_seed_url(sub["host"]),
+            send_fn=(reachability_send_fn or replay_mod.build_send_fn()))
+        if not _probe["reachable"]:
+            elog.emit("host_abandoned", host=sub["host"], phase="hunt",
+                      detail={"reason": "unreachable",
+                              "probe_status": _probe["status"],
+                              "unused_budget": _host_quota})
+            _alloc = host_budget_mod.reclaim(
+                _alloc, sub["host"], _host_quota,
+                remaining=[s["host"] for s in remaining[_hi:]],
+                value_fn=_host_score)
+            continue
+
         while hunts < max_hunts and (hunts - _host_spent_start) < _host_quota:
             wave = worklist.pop_wave(min(HUNT_WAVE_WIDTH, max_hunts - hunts,
                                          _host_quota - (hunts - _host_spent_start)))
@@ -1876,6 +1893,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 elog.emit("subsystem", host=sub["host"], phase="hunt",
                           detail={"name": "unreachable_streak",
                                   "consecutive": unreachable, "host": sub["host"]})
+                _left = max(0, _host_quota - (hunts - _host_spent_start))
+                _demote = _left // 2
+                if _demote:
+                    _host_quota -= _demote
+                    _alloc = host_budget_mod.reclaim(
+                        _alloc, sub["host"], _demote,
+                        remaining=[s["host"] for s in remaining[_hi:]],
+                        value_fn=_host_score)
             _waves_this_host += 1
             if strategist is not None and _waves_this_host <= HUNT_WAVE_CAP:
                 _wave_outcomes = wave_outcomes   # built in the merge loop above,

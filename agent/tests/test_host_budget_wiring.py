@@ -8,6 +8,13 @@ def _seed(host, n):
              "vuln_class": "xss", "impact_tier": 1} for i in range(n)]
 
 
+# The S0 reachability probe now runs a real GET before a host's first lead. These
+# tests use fake hosts (a.t.com etc.) that answer nothing on the real network — a
+# fake send_fn keeps them offline and deterministic, same as the rest of the run.
+def _reachable_send_fn(method, url, headers, body):
+    return {"status": 200, "headers": {}, "body": ""}
+
+
 def _hunt_prompts(calls):
     """Hunt-lead prompts carry the literal '# THIS LEAD:' objective line (see
     orchestrator._hunt_body) — unique to the hunt phase's per-lead prompt, unlike
@@ -31,7 +38,8 @@ def test_quota_caps_hunts_per_host(tmp_path, monkeypatch):
     O.run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
           provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
           seed_surface=_seed("a.t.com", 8) + _seed("b.t.com", 8),
-          phases=["recon", "hunt"], max_hunts=50)
+          phases=["recon", "hunt"], max_hunts=50,
+          reachability_send_fn=_reachable_send_fn)
 
     hunt_prompts = _hunt_prompts(provider.calls)
     assert len(hunt_prompts) > 0, \
@@ -62,7 +70,8 @@ def test_every_non_variant_host_is_priced(tmp_path, monkeypatch):
 
     O.run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
           provider=FakeProvider([]), runner_fn=runner_fn, query_fn=lambda t: [],
-          seed_surface=seed, phases=["recon", "hunt"], max_hunts=4)
+          seed_surface=seed, phases=["recon", "hunt"], max_hunts=4,
+          reachability_send_fn=_reachable_send_fn)
 
     assert seen, "allocate was never called — the quota path is not wired"
 
@@ -90,7 +99,8 @@ def test_unspent_quota_is_reclaimed(tmp_path, monkeypatch):
     O.run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
           provider=FakeProvider([]), runner_fn=runner_fn, query_fn=lambda t: [],
           seed_surface=_seed("a.t.com", 1) + _seed("b.t.com", 1),
-          phases=["recon", "hunt"], max_hunts=50, always_on=False)
+          phases=["recon", "hunt"], max_hunts=50, always_on=False,
+          reachability_send_fn=_reachable_send_fn)
 
     assert calls, "reclaim was never called at host end"
     # First reclaim is for "a.t.com" (it sorts/hunts first): quota 5, spent 1 lead
@@ -133,7 +143,7 @@ def test_reclaim_remaining_excludes_variant_hosts(tmp_path, monkeypatch):
     O.run("t.com", in_scope=["t.com", "*.t.com"], out_scope=[], base=tmp_path,
           provider=FakeProvider([]), runner_fn=runner_fn, query_fn=lambda t: [],
           seed_surface=seed, phases=["recon", "hunt"], max_hunts=50,
-          always_on=False)
+          always_on=False, reachability_send_fn=_reachable_send_fn)
 
     assert calls, "reclaim was never called at host end"
     (_alloc_arg, host_arg, _unused_arg), kwargs = calls[0]
@@ -162,7 +172,7 @@ def test_a_wide_wave_cannot_overshoot_a_hosts_quota(tmp_path, monkeypatch):
     O.run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
           provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
           seed_surface=seed, phases=["recon", "hunt"], max_hunts=50,
-          always_on=False)
+          always_on=False, reachability_send_fn=_reachable_send_fn)
 
     hunt_prompts = [c for c in provider.calls if "# THIS LEAD:" in c]
     assert hunt_prompts, "no hunt ran — the filter or the fixture is wrong"

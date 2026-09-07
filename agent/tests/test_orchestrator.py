@@ -11,6 +11,20 @@ class _Res:
     def __init__(self, out): self.stdout = out
 
 
+@pytest.fixture(autouse=True)
+def _reachable_by_default(monkeypatch):
+    """S0 (Task 3): the hunt loop fires a real GET (host_budget.probe_reachable)
+    before a host's first lead, via replay_mod.build_send_fn() unless the run()
+    call injects reachability_send_fn itself. None of the fake hosts in this file
+    exist on the real network, so default the probe to reachable everywhere;
+    a test that wants to exercise unreachable behavior passes its own
+    reachability_send_fn explicitly and this fixture no longer matters to it."""
+    from amaterasu.agent import replay as replay_mod
+    monkeypatch.setattr(
+        replay_mod, "build_send_fn",
+        lambda *a, **k: (lambda m, u, h, b: {"status": 200, "headers": {}, "body": ""}))
+
+
 # ---------------------------------------------------------------------------
 # Task 3: tool_run instrumentation
 # ---------------------------------------------------------------------------

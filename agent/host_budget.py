@@ -179,3 +179,41 @@ def reclaim(alloc: dict, host: str, unused: int, *, remaining, value_fn) -> dict
     if handed < give:   # integer remainder — the most valuable host takes it
         out[order[0]] = out.get(order[0], 0) + (give - handed)
     return out
+
+
+def probe_reachable(url: str, *, send_fn, retries: int | None = None) -> dict:
+    """Does this host answer at all? One GET of the host root through the caller's
+    send_fn (the orchestrator passes replay.build_send_fn, so the fail-closed egress
+    leak guard and the ROE header come along). Returns
+    {"reachable": bool, "status": int | str}.
+
+    ANY HTTP status counts as reachable, 401/403 included — a login wall proves the
+    host answers. Only a transport failure (timeout, refused connection, egress
+    refusal) is unreachable, and only after `retries` further attempts, so one
+    network hiccup never abandons a host.
+
+    This is the evidence the hunt loop lacked: `unreachable_streak` infers a dead
+    host from absent telemetry, which also reads empty for a hunt that cleared an
+    endpoint without recording a probe. A real probe can be acted on; an inference
+    cannot.
+    """
+    retries = REACHABILITY_PROBE_RETRIES if retries is None else retries
+    last: int | str = 0
+    for _ in range(max(1, int(retries) + 1)):
+        try:
+            resp = send_fn("GET", url, {}, None) or {}
+        except Exception as exc:
+            last = type(exc).__name__
+            continue
+        refused = resp.get("refused")
+        if refused:
+            last = str(refused)
+            continue
+        try:
+            status = int(resp.get("status") or 0)
+        except (TypeError, ValueError):
+            status = 0
+        if status > 0:
+            return {"reachable": True, "status": status}
+        last = status
+    return {"reachable": False, "status": last}
