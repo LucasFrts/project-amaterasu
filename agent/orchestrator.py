@@ -1730,7 +1730,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                               "unused_budget": _host_quota})
             _alloc = host_budget_mod.reclaim(
                 _alloc, sub["host"], _host_quota,
-                remaining=[s["host"] for s in remaining[_hi:]],
+                remaining=[s["host"] for s in remaining[_hi:]
+                           if not s.get("variant_of")],
                 value_fn=_host_score)
             continue
 
@@ -1899,7 +1900,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     _host_quota -= _demote
                     _alloc = host_budget_mod.reclaim(
                         _alloc, sub["host"], _demote,
-                        remaining=[s["host"] for s in remaining[_hi:]],
+                        remaining=[s["host"] for s in remaining[_hi:]
+                                   if not s.get("variant_of")],
                         value_fn=_host_score)
             _waves_this_host += 1
             if strategist is not None and _waves_this_host <= HUNT_WAVE_CAP:
