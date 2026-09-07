@@ -106,6 +106,22 @@ HUNT_SURFACE_BUDGET_CAP = 64    # a single rich host's surface-driven budget cla
 HUNT_BUDGET_CAP = 4000          # global safety ceiling only — compaction (W3) makes
                                 # each hunt cheap, so the real limiter is ranked
                                 # coverage + no-progress, not a tiny flat cap.
+
+# --- S0 host budget allocation (2026-09-07 spec) -----------------------------
+# The hunt budget is divided per host instead of drained by whichever host is
+# ordered first. MAX_SHARE is a defense against the ranking heuristic itself:
+# better ordering alone only changes WHICH host monopolizes the pool.
+HOST_BUDGET_MAX_SHARE = 0.4      # no host may take more than this share of the pool
+HOST_BUDGET_MIN_PER_HOST = 1     # every in-scope host gets at least one hunt
+# host_value term weights. SENSITIVE > SURFACE is load-bearing: a small host of
+# money/PII endpoints must outrank a large brochure site (the privy.io failure).
+HOST_VALUE_SURFACE_WEIGHT = 1.0
+HOST_VALUE_SENSITIVE_WEIGHT = 2.0
+HOST_VALUE_PRODUCT_WEIGHT = 1.5
+HOST_VALUE_SIGNAL_WEIGHT = 2.0
+REACHABILITY_PROBE_TIMEOUT = 10  # seconds for the one-request host-root probe
+REACHABILITY_PROBE_RETRIES = 1   # never abandon a host on a single network hiccup
+
 HUNT_TIMEOUT = 600
 DS_API_TIMEOUT = 120           # per DeepSeek API request (s); < HUNT_TIMEOUT so the
 MCP_CALL_TIMEOUT = 90          # per MCP tool JSON-RPC read (s); loop deadline stays reachable

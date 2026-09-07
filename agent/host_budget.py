@@ -1,0 +1,168 @@
+"""Per-host hunt budget: what a host is worth, what quota it gets, and what happens
+to the quota it does not spend (S0 design, 2026-09-07).
+
+Pure and deterministic — no LLM, no network, no clock. The orchestrator owns every
+live seam; this module only does arithmetic over state dicts, so it is fully
+offline-testable and `--mock` stays honest.
+
+Motivation: on the 2026-09-02 privy.io run the hunt loop shared one global budget
+across a sequential host loop, so the first-ordered host legally consumed 87% of it
+while the two product hosts got 3 hunts and 0 hunts respectively.
+"""
+from __future__ import annotations
+
+import math
+from urllib.parse import urlparse
+
+from amaterasu.agent.config import (HOST_BUDGET_MAX_SHARE, HOST_BUDGET_MIN_PER_HOST,
+                                    HOST_VALUE_PRODUCT_WEIGHT,
+                                    HOST_VALUE_SENSITIVE_WEIGHT,
+                                    HOST_VALUE_SIGNAL_WEIGHT,
+                                    HOST_VALUE_SURFACE_WEIGHT,
+                                    REACHABILITY_PROBE_RETRIES)
+from amaterasu.agent.endpoint_matrix import is_sensitive
+
+# Path fragments that mark a host as an application rather than a brochure site.
+_PRODUCT_TOKENS = ("/login", "/signin", "/session", "/account", "/dashboard",
+                   "/admin", "/api/", "/oauth", "/auth", "/graphql")
+
+
+def _path_of(item: dict) -> str:
+    """The path of a surface item: its recorded `resource` when present, else the
+    path parsed out of its URL. Never raises on a malformed item."""
+    try:
+        res = str(item.get("resource") or "")
+        if res:
+            return res
+        return urlparse(str(item.get("url") or "")).path or ""
+    except Exception:
+        return ""
+
+
+def _is_product_item(item: dict, path: str) -> bool:
+    if str(item.get("auth_level") or "") == "authed":
+        return True
+    lp = path.lower()
+    return any(tok in lp for tok in _PRODUCT_TOKENS)
+
+
+def host_value(state, *, signal_score: float = 0.0) -> float:
+    """What this host is worth hunting. Deterministic, never raises.
+
+    Volume is log-scaled because 311 surface items are not worth three times 104 —
+    past a point more of the same surface stops buying coverage. Sensitivity and
+    product-ness are weighted above raw volume, and the triage signal confidence
+    (the orchestrator's former sole criterion) is now one term among several.
+    """
+    if not isinstance(state, dict):
+        return 0.0
+    surface = state.get("surface") or []
+    if not isinstance(surface, list):
+        surface = []
+    sensitive = 0
+    product = 0
+    for item in surface:
+        if not isinstance(item, dict):
+            continue
+        path = _path_of(item)
+        if is_sensitive(path):
+            sensitive += 1
+        if _is_product_item(item, path):
+            product += 1
+    try:
+        signal = float(signal_score or 0.0)
+    except (TypeError, ValueError):
+        signal = 0.0
+    return (HOST_VALUE_SURFACE_WEIGHT * math.log1p(len(surface))
+            + HOST_VALUE_SENSITIVE_WEIGHT * math.log1p(sensitive)
+            + HOST_VALUE_PRODUCT_WEIGHT * math.log1p(product)
+            + HOST_VALUE_SIGNAL_WEIGHT * signal)
+
+
+def _ordered(hosts: list[str], vals: dict) -> list[str]:
+    """Highest value first; ties broken by host name so allocation is deterministic
+    regardless of the caller's input order."""
+    return sorted(hosts, key=lambda h: (-vals.get(h, 0.0), h))
+
+
+def allocate(hosts, total: int, *, value_fn, min_per_host: int | None = None,
+             max_share: float | None = None) -> dict:
+    """Split `total` hunts across `hosts`, proportional to value, with a floor and a
+    ceiling. Returns {host: quota}; the sum never exceeds `total`.
+
+    The ceiling is the fix for the shared-budget drain: no host may take more than
+    `max_share` of the pool, so the product hosts stay funded even when the value
+    heuristic ranks them wrong.
+    """
+    min_per_host = HOST_BUDGET_MIN_PER_HOST if min_per_host is None else min_per_host
+    max_share = HOST_BUDGET_MAX_SHARE if max_share is None else max_share
+    hosts = [h for h in (hosts or [])]
+    if not hosts:
+        return {}
+    if total <= 0:
+        return {h: 0 for h in hosts}
+    if len(hosts) == 1:
+        # The ceiling exists to stop one host starving the others. With a single
+        # host there is nobody to starve, and applying it would silently shrink
+        # every single-host run's budget to max_share of itself.
+        return {hosts[0]: total}
+
+    vals = {}
+    for h in hosts:
+        try:
+            vals[h] = max(0.0, float(value_fn(h)))
+        except Exception:
+            vals[h] = 0.0
+    order = _ordered(hosts, vals)
+
+    # Too little budget to floor every host: fund the most valuable ones, one each.
+    if total < len(hosts) * min_per_host:
+        alloc = {h: 0 for h in hosts}
+        for h in order[:total]:
+            alloc[h] = 1
+        return alloc
+
+    alloc = {h: min_per_host for h in hosts}
+    rest = total - min_per_host * len(hosts)
+    ceiling = max(min_per_host, int(total * max_share))
+    pool = sum(vals.values())
+    if rest > 0 and pool > 0:
+        for h in order:
+            share = int(rest * vals[h] / pool)
+            room = max(0, ceiling - alloc[h])
+            alloc[h] += min(share, room)
+    return alloc
+
+
+def reclaim(alloc: dict, host: str, unused: int, *, remaining, value_fn) -> dict:
+    """Return a NEW alloc where `host` gives back `unused` quota, redistributed
+    across `remaining` by value. Total budget is conserved: a host that finished
+    early or was abandoned never burns its share."""
+    out = dict(alloc or {})
+    held = max(0, int(out.get(host, 0)))
+    try:
+        give = max(0, int(unused))
+    except (TypeError, ValueError):
+        give = 0
+    give = min(give, held)
+    out[host] = held - give
+    rest = [h for h in (remaining or []) if h != host]
+    if give <= 0 or not rest:
+        return out
+
+    vals = {}
+    for h in rest:
+        try:
+            vals[h] = max(0.0, float(value_fn(h)))
+        except Exception:
+            vals[h] = 0.0
+    order = _ordered(rest, vals)
+    pool = sum(vals.values())
+    handed = 0
+    for h in order:
+        share = int(give * vals[h] / pool) if pool > 0 else give // len(order)
+        out[h] = out.get(h, 0) + share
+        handed += share
+    if handed < give:   # integer remainder — the most valuable host takes it
+        out[order[0]] = out.get(order[0], 0) + (give - handed)
+    return out
