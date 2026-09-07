@@ -1718,7 +1718,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         _host_quota = _alloc.get(sub["host"], 0)
 
         while hunts < max_hunts and (hunts - _host_spent_start) < _host_quota:
-            wave = worklist.pop_wave(min(HUNT_WAVE_WIDTH, max_hunts - hunts))
+            wave = worklist.pop_wave(min(HUNT_WAVE_WIDTH, max_hunts - hunts,
+                                         _host_quota - (hunts - _host_spent_start)))
             if not wave:
                 break
             # MAIN THREAD: prepare each lead (analyst intel, carry, on_lap, snapshots).
@@ -1890,7 +1891,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         if _unused:
             _alloc = host_budget_mod.reclaim(
                 _alloc, sub["host"], _unused,
-                remaining=[s["host"] for s in remaining[_hi:]],
+                remaining=[s["host"] for s in remaining[_hi:] if not s.get("variant_of")],
                 value_fn=_host_score)
         if strategist is not None and strategist.current_theory is not None:
             remaining[_hi:] = reorder_hosts(
