@@ -1389,6 +1389,31 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             memory_writer=memory_writer, model=heavy,
             ledger=StrategistLedger(len(apex.state["subdomains"])),
             elog=elog, thinking=think("consult"))
+    # S0: the anonymous browser pass runs over EVERY host before scoring and
+    # allocation. It used to run inside the per-host loop, so a host ordered late
+    # only discovered its surface once the budget was already spent (on the
+    # 2026-09-02 privy.io run four hosts were crawled 35 seconds before the phase
+    # ended, and 507 harvested leads were thrown away). Fail-open per host: a
+    # driver that hangs or raises on one host never sinks the pass.
+    if crawl_anon:
+        for _sub in apex.state["subdomains"]:
+            if _sub.get("variant_of"):
+                continue
+            try:
+                _anon_items = _anon_nav_seed(
+                    _sub["host"], apex_dir=apex.dir, in_scope=in_scope,
+                    out_scope=out_scope, provider=provider,
+                    browser_driver=browser_driver)
+            except Exception as _crawl_exc:
+                elog.subsystem("crawl", host=_sub["host"], phase="hunt",
+                               source="anon_nav", leads=0,
+                               error=repr(_crawl_exc)[:200])
+                continue
+            apex.subdomain(_sub["host"]).add_surface(_anon_items)
+            # A browser pass that harvests nothing is the known failure signature
+            # of a hung/misconfigured driver, and it is otherwise silent.
+            elog.subsystem("crawl", host=_sub["host"], phase="hunt",
+                           source="anon_nav", leads=len(_anon_items or []))
     def _host_score(h):
         """One score for both ordering and quota sizing (S0). The triage signal is
         now one term of host_value, not the sole criterion — surface volume and
@@ -1412,16 +1437,6 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             continue   # language variant — the canonical app is hunted instead
         sd = apex.subdomain(sub["host"])
         _waves_this_host = 0
-        if crawl_anon and not sub.get("variant_of"):
-            _anon_items = _anon_nav_seed(
-                sub["host"], apex_dir=apex.dir, in_scope=in_scope,
-                out_scope=out_scope, provider=provider,
-                browser_driver=browser_driver)
-            sd.add_surface(_anon_items)
-            # A browser pass that harvests nothing is the known failure signature
-            # of a hung/misconfigured driver, and it is otherwise silent.
-            elog.subsystem("crawl", host=sub["host"], phase="hunt",
-                           source="anon_nav", leads=len(_anon_items or []))
         elog.note_position(host=sub["host"])   # attribute hunt/analyst/consult llm_calls to this host
         # Hunt worklist precedence:
         #   1. external seed_surface (back-compat) — hunt the given URLs/params as-is
