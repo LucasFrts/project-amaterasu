@@ -26,6 +26,7 @@ from amaterasu.agent import tool_playbook as tool_playbook_mod
 from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import replay as replay_mod
+from amaterasu.agent import host_budget as host_budget_mod
 from amaterasu.agent import session as session_mod
 from amaterasu.agent import impact_validation
 from amaterasu.agent import triage as triage_mod
@@ -1386,9 +1387,18 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             ledger=StrategistLedger(len(apex.state["subdomains"])),
             elog=elog, thinking=think("consult"))
     def _host_score(h):
-        return _host_signal_score(apex.subdomain(h).state.get("fingerprint") or {})
+        """One score for both ordering and quota sizing (S0). The triage signal is
+        now one term of host_value, not the sole criterion — surface volume and
+        sensitivity outrank a strong signal on a brochure host."""
+        sd_state = apex.subdomain(h).state
+        return host_budget_mod.host_value(
+            sd_state,
+            signal_score=_host_signal_score(sd_state.get("fingerprint") or {}))
     remaining = sorted(apex.state["subdomains"], key=lambda s: _host_score(s["host"]),
                        reverse=True)
+    _alloc = host_budget_mod.allocate(
+        [s["host"] for s in remaining if not s.get("variant_of")],
+        max_hunts, value_fn=_host_score)
     _director_budget = director_budget(len(apex.state["subdomains"]))
     _provider_retries: dict = {}   # lead key -> already retried once (provider error)
     _hi = 0
@@ -1704,7 +1714,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # used in the hunt_verdict event's cut_reason field. Single source.
             return no_progress, cut, bool(reasoning.get("surface_reached"))
 
-        while hunts < max_hunts:
+        _host_spent_start = hunts
+        _host_quota = _alloc.get(sub["host"], 0)
+
+        while hunts < max_hunts and (hunts - _host_spent_start) < _host_quota:
             wave = worklist.pop_wave(min(HUNT_WAVE_WIDTH, max_hunts - hunts))
             if not wave:
                 break
@@ -1873,6 +1886,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             if broke:
                 break
         sd.save()
+        _unused = max(0, _host_quota - (hunts - _host_spent_start))
+        if _unused:
+            _alloc = host_budget_mod.reclaim(
+                _alloc, sub["host"], _unused,
+                remaining=[s["host"] for s in remaining[_hi:]],
+                value_fn=_host_score)
         if strategist is not None and strategist.current_theory is not None:
             remaining[_hi:] = reorder_hosts(
                 remaining[_hi:], strategist.current_theory,
