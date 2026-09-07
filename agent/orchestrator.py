@@ -1427,6 +1427,22 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     _alloc = host_budget_mod.allocate(
         [s["host"] for s in remaining if not s.get("variant_of")],
         max_hunts, value_fn=_host_score)
+    for _h, _share in _alloc.items():
+        elog.emit("budget_alloc", host=_h, phase="hunt",
+                  detail={"host": _h, "value": round(_host_score(_h), 3),
+                          "share": _share, "reason": "proportional"})
+
+    def _reclaim_budget(alloc, host, unused, tail):
+        """Return `unused` quota from `host` to the hosts still ahead, and record it.
+        One helper so all reclaim sites (host finished early, host abandoned,
+        streak demotion) report identically."""
+        rest = [s["host"] for s in tail if not s.get("variant_of")]
+        out = host_budget_mod.reclaim(alloc, host, unused, remaining=rest,
+                                      value_fn=_host_score)
+        elog.emit("budget_reclaim", host=host, phase="hunt",
+                  detail={"from_host": host, "amount": unused,
+                          "redistributed_to": rest})
+        return out
     _director_budget = director_budget(len(apex.state["subdomains"]))
     _provider_retries: dict = {}   # lead key -> already retried once (provider error)
     _hi = 0
@@ -1740,14 +1756,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             send_fn=(reachability_send_fn or replay_mod.build_send_fn()))
         if not _probe["reachable"]:
             elog.emit("host_abandoned", host=sub["host"], phase="hunt",
-                      detail={"reason": "unreachable",
+                      detail={"host": sub["host"], "reason": "unreachable",
                               "probe_status": _probe["status"],
                               "unused_budget": _host_quota})
-            _alloc = host_budget_mod.reclaim(
-                _alloc, sub["host"], _host_quota,
-                remaining=[s["host"] for s in remaining[_hi:]
-                           if not s.get("variant_of")],
-                value_fn=_host_score)
+            _alloc = _reclaim_budget(_alloc, sub["host"], _host_quota, remaining[_hi:])
             continue
 
         while hunts < max_hunts and (hunts - _host_spent_start) < _host_quota:
@@ -1913,11 +1925,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 _demote = _left // 2
                 if _demote:
                     _host_quota -= _demote
-                    _alloc = host_budget_mod.reclaim(
-                        _alloc, sub["host"], _demote,
-                        remaining=[s["host"] for s in remaining[_hi:]
-                                   if not s.get("variant_of")],
-                        value_fn=_host_score)
+                    _alloc = _reclaim_budget(_alloc, sub["host"], _demote, remaining[_hi:])
             _waves_this_host += 1
             if strategist is not None and _waves_this_host <= HUNT_WAVE_CAP:
                 _wave_outcomes = wave_outcomes   # built in the merge loop above,
@@ -1931,10 +1939,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         sd.save()
         _unused = max(0, _host_quota - (hunts - _host_spent_start))
         if _unused:
-            _alloc = host_budget_mod.reclaim(
-                _alloc, sub["host"], _unused,
-                remaining=[s["host"] for s in remaining[_hi:] if not s.get("variant_of")],
-                value_fn=_host_score)
+            _alloc = _reclaim_budget(_alloc, sub["host"], _unused, remaining[_hi:])
         if strategist is not None and strategist.current_theory is not None:
             remaining[_hi:] = reorder_hosts(
                 remaining[_hi:], strategist.current_theory,
