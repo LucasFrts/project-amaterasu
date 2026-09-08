@@ -1,6 +1,23 @@
 # amaterasu/agent/tests/test_consult.py
+import pytest
+
 from amaterasu.agent.consult import (is_consult, validate_request,
                                      situation_key, ConsultLedger)
+
+
+@pytest.fixture(autouse=True)
+def _reachable_by_default(monkeypatch):
+    """S0 (Task 3): the hunt loop fires a real GET (host_budget.probe_reachable)
+    before a host's first lead, via replay_mod.build_send_fn() unless the run()
+    call injects reachability_send_fn itself. This file's end-to-end tests run
+    with no egress proxy up, so the real probe would fail-closed and abandon
+    every host before any hunt runs. Default the probe to reachable everywhere;
+    a test that wants to exercise unreachable behavior passes its own
+    reachability_send_fn explicitly and this fixture no longer matters to it."""
+    from amaterasu.agent import replay as replay_mod
+    monkeypatch.setattr(
+        replay_mod, "build_send_fn",
+        lambda *a, **k: (lambda m, u, h, b: {"status": 200, "headers": {}, "body": ""}))
 
 
 def _req(**kw):

@@ -15,6 +15,9 @@ def analyze_run(events: list[dict]) -> dict:
     loop_incidents: list[dict] = []
     phase_fanout: Counter = Counter()
     llm_calls: list[dict] = []
+    budget_alloc: dict[str, int] = {}
+    budget_reclaimed = 0
+    abandoned: list[dict] = []
 
     for ev in events:
         t = ev.get("type")
@@ -35,6 +38,13 @@ def analyze_run(events: list[dict]) -> dict:
             loop_incidents.append(d)
         elif t == "phase_change":
             phase_fanout[d.get("new")] += 1
+        elif t == "budget_alloc":
+            budget_alloc[d.get("host", "—")] = d.get("share") or 0
+        elif t == "budget_reclaim":
+            budget_reclaimed += d.get("amount") or 0
+        elif t == "host_abandoned":
+            abandoned.append({"host": d.get("host", "—"),
+                              "reason": d.get("reason", "—")})
 
     top_calls = sorted(llm_calls,
                        key=lambda e: ((e.get("detail") or {}).get("cost_usd") or 0.0,
@@ -57,6 +67,8 @@ def analyze_run(events: list[dict]) -> dict:
         "top_calls": top_calls,
         "leads_without_verdict": len(closed - verdicted),
         "capped_mid_investigation": capped_mid,
+        "budget": {"alloc": dict(budget_alloc), "reclaimed": budget_reclaimed,
+                   "abandoned": abandoned},
     }
     return out
 

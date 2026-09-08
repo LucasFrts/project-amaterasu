@@ -26,6 +26,7 @@ from amaterasu.agent import tool_playbook as tool_playbook_mod
 from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import replay as replay_mod
+from amaterasu.agent import host_budget as host_budget_mod
 from amaterasu.agent import session as session_mod
 from amaterasu.agent import impact_validation
 from amaterasu.agent import triage as triage_mod
@@ -43,7 +44,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, PHASES, PROOF_REQUIRED,
-                                    UNREACHABLE_SURFACE_CAP,
+                                    UNREACHABLE_SURFACE_CAP, REACHABILITY_PROBE_TIMEOUT,
                                      SKILL_BUDGET_CHARS_DEDICATED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
@@ -748,7 +749,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         memory_writer=None, strategist=None,
         auth_transport: str = "browser", always_on: bool = True,
         recon_strategist_enabled: bool = False,
-        payload_forge: bool = True) -> Apex:
+        payload_forge: bool = True,
+        # reachability_send_fn: injected seam for the S0 host probe. None -> the real
+        # egress-guarded replay.build_send_fn(). Tests and --mock pass a fake.
+        reachability_send_fn=None) -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES]
     if unknown:
@@ -1385,10 +1389,60 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             memory_writer=memory_writer, model=heavy,
             ledger=StrategistLedger(len(apex.state["subdomains"])),
             elog=elog, thinking=think("consult"))
+    # S0: the anonymous browser pass runs over EVERY host before scoring and
+    # allocation. It used to run inside the per-host loop, so a host ordered late
+    # only discovered its surface once the budget was already spent (on the
+    # 2026-09-02 privy.io run four hosts were crawled 35 seconds before the phase
+    # ended, and 507 harvested leads were thrown away). Fail-open per host: a
+    # driver that hangs or raises on one host never sinks the pass.
+    if crawl_anon:
+        for _sub in apex.state["subdomains"]:
+            if _sub.get("variant_of"):
+                continue
+            try:
+                _anon_items = _anon_nav_seed(
+                    _sub["host"], apex_dir=apex.dir, in_scope=in_scope,
+                    out_scope=out_scope, provider=provider,
+                    browser_driver=browser_driver)
+            except Exception as _crawl_exc:
+                elog.subsystem("crawl", host=_sub["host"], phase="hunt",
+                               source="anon_nav", leads=0,
+                               error=repr(_crawl_exc)[:200])
+                continue
+            apex.subdomain(_sub["host"]).add_surface(_anon_items)
+            # A browser pass that harvests nothing is the known failure signature
+            # of a hung/misconfigured driver, and it is otherwise silent.
+            elog.subsystem("crawl", host=_sub["host"], phase="hunt",
+                           source="anon_nav", leads=len(_anon_items or []))
     def _host_score(h):
-        return _host_signal_score(apex.subdomain(h).state.get("fingerprint") or {})
+        """One score for both ordering and quota sizing (S0). The triage signal is
+        now one term of host_value, not the sole criterion — surface volume and
+        sensitivity outrank a strong signal on a brochure host."""
+        sd_state = apex.subdomain(h).state
+        return host_budget_mod.host_value(
+            sd_state,
+            signal_score=_host_signal_score(sd_state.get("fingerprint") or {}))
     remaining = sorted(apex.state["subdomains"], key=lambda s: _host_score(s["host"]),
                        reverse=True)
+    _alloc = host_budget_mod.allocate(
+        [s["host"] for s in remaining if not s.get("variant_of")],
+        max_hunts, value_fn=_host_score)
+    for _h, _share in _alloc.items():
+        elog.emit("budget_alloc", host=_h, phase="hunt",
+                  detail={"host": _h, "value": round(_host_score(_h), 3),
+                          "share": _share, "reason": "proportional"})
+
+    def _reclaim_budget(alloc, host, unused, tail):
+        """Return `unused` quota from `host` to the hosts still ahead, and record it.
+        One helper so all reclaim sites (host finished early, host abandoned,
+        streak demotion) report identically."""
+        rest = [s["host"] for s in tail if not s.get("variant_of")]
+        out = host_budget_mod.reclaim(alloc, host, unused, remaining=rest,
+                                      value_fn=_host_score)
+        elog.emit("budget_reclaim", host=host, phase="hunt",
+                  detail={"from_host": host, "amount": unused,
+                          "redistributed_to": rest})
+        return out
     _director_budget = director_budget(len(apex.state["subdomains"]))
     _provider_retries: dict = {}   # lead key -> already retried once (provider error)
     _hi = 0
@@ -1399,16 +1453,6 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             continue   # language variant — the canonical app is hunted instead
         sd = apex.subdomain(sub["host"])
         _waves_this_host = 0
-        if crawl_anon and not sub.get("variant_of"):
-            _anon_items = _anon_nav_seed(
-                sub["host"], apex_dir=apex.dir, in_scope=in_scope,
-                out_scope=out_scope, provider=provider,
-                browser_driver=browser_driver)
-            sd.add_surface(_anon_items)
-            # A browser pass that harvests nothing is the known failure signature
-            # of a hung/misconfigured driver, and it is otherwise silent.
-            elog.subsystem("crawl", host=sub["host"], phase="hunt",
-                           source="anon_nav", leads=len(_anon_items or []))
         elog.note_position(host=sub["host"])   # attribute hunt/analyst/consult llm_calls to this host
         # Hunt worklist precedence:
         #   1. external seed_surface (back-compat) — hunt the given URLs/params as-is
@@ -1704,8 +1748,36 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # used in the hunt_verdict event's cut_reason field. Single source.
             return no_progress, cut, bool(reasoning.get("surface_reached"))
 
-        while hunts < max_hunts:
-            wave = worklist.pop_wave(min(HUNT_WAVE_WIDTH, max_hunts - hunts))
+        _host_spent_start = hunts
+        _host_quota = _alloc.get(sub["host"], 0)
+
+        # A 0-quota host has nothing to protect: skip the probe entirely rather than
+        # paying up to (retries+1) * REACHABILITY_PROBE_TIMEOUT seconds for nothing.
+        if _host_quota > 0:
+            _probe = host_budget_mod.probe_reachable(
+                _host_seed_url(sub["host"]),
+                send_fn=(reachability_send_fn
+                         or replay_mod.build_send_fn(timeout=REACHABILITY_PROBE_TIMEOUT)))
+            if not _probe["reachable"]:
+                if _probe.get("refused"):
+                    # An egress refusal is evidence about OUR transport, not about the
+                    # host — do NOT abandon the host or reclaim its quota on it. Surface
+                    # it distinctly so a broken egress mesh doesn't masquerade as a dead
+                    # target across the whole run.
+                    elog.emit("probe_inconclusive", host=sub["host"], phase="hunt",
+                              detail={"host": sub["host"], "reason": "egress-refused",
+                                      "refused": _probe["refused"]})
+                else:
+                    elog.emit("host_abandoned", host=sub["host"], phase="hunt",
+                              detail={"host": sub["host"], "reason": "unreachable",
+                                      "probe_status": _probe["status"],
+                                      "unused_budget": _host_quota})
+                    _alloc = _reclaim_budget(_alloc, sub["host"], _host_quota, remaining[_hi:])
+                    continue
+
+        while hunts < max_hunts and (hunts - _host_spent_start) < _host_quota:
+            wave = worklist.pop_wave(min(HUNT_WAVE_WIDTH, max_hunts - hunts,
+                                         _host_quota - (hunts - _host_spent_start)))
             if not wave:
                 break
             # MAIN THREAD: prepare each lead (analyst intel, carry, on_lap, snapshots).
@@ -1862,6 +1934,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 elog.emit("subsystem", host=sub["host"], phase="hunt",
                           detail={"name": "unreachable_streak",
                                   "consecutive": unreachable, "host": sub["host"]})
+                _left = max(0, _host_quota - (hunts - _host_spent_start))
+                _demote = _left // 2
+                if _demote:
+                    _host_quota -= _demote
+                    _alloc = _reclaim_budget(_alloc, sub["host"], _demote, remaining[_hi:])
             _waves_this_host += 1
             if strategist is not None and _waves_this_host <= HUNT_WAVE_CAP:
                 _wave_outcomes = wave_outcomes   # built in the merge loop above,
@@ -1873,6 +1950,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             if broke:
                 break
         sd.save()
+        _unused = max(0, _host_quota - (hunts - _host_spent_start))
+        if _unused:
+            _alloc = _reclaim_budget(_alloc, sub["host"], _unused, remaining[_hi:])
         if strategist is not None and strategist.current_theory is not None:
             remaining[_hi:] = reorder_hosts(
                 remaining[_hi:], strategist.current_theory,
