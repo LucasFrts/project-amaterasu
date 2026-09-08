@@ -1,0 +1,104 @@
+"""browser-use as a capped subprocess sidecar (S1 design, 2026-09-08).
+
+browser-use is the HANDS: it drives the Chrome amaterasu already launched, attaching
+over that Chrome's CDP port. It is never imported into amaterasu's venv — it lives in
+its own, reached only as a subprocess, so its async stack and heavy deps stay out of
+ours and `--mock` stays honest.
+
+The caps are enforced HERE, not trusted to the driver: we count the steps we observe
+and kill the process at the ceiling. A stalled or capped run is a normal outcome that
+hands control back to the operator, never an exception.
+"""
+from __future__ import annotations
+
+import json
+import os
+
+from amaterasu.agent.config import (FLOW_MAX_COST_USD, FLOW_MAX_STEPS, FLOW_MODEL,
+                                    llm_cost_usd)
+
+DRIVER_DIR = os.environ.get("AMATERASU_BROWSER_USE_DIR",
+                            "dependencies/audit-sources/tooling/browser-use")
+_ENTRY = "amaterasu_flow_driver.py"   # the entry script we ship into DRIVER_DIR
+
+
+def sidecar_argv(task: str, *, cdp_port: int, model: str, max_steps: int,
+                 driver_dir: str) -> list[str]:
+    """argv for the browser-use entry script inside its own venv."""
+    return [os.path.join(str(driver_dir), ".venv", "bin", "python"),
+            os.path.join(str(driver_dir), _ENTRY),
+            "--task", str(task),
+            "--cdp-port", str(cdp_port),
+            "--model", str(model),
+            "--max-steps", str(max_steps)]
+
+
+def _default_spawn(argv):
+    import subprocess
+    return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            text=True, bufsize=1)
+
+
+def run_task(task: str, *, cdp_port: int, model: str | None = None,
+             max_steps: int | None = None, max_cost_usd: float | None = None,
+             spawn_fn=None, driver_dir: str | None = None) -> dict:
+    """Drive one flow against the ALREADY-RUNNING Chrome at cdp_port.
+
+    Returns {"status": "completed"|"stalled"|"cap_reached"|"unavailable",
+             "steps": int, "cost_usd": float, "why": str} and NEVER raises into the
+    caller — the recorder's ledger must survive any driver outcome.
+    """
+    model = model or FLOW_MODEL
+    max_steps = FLOW_MAX_STEPS if max_steps is None else max_steps
+    max_cost_usd = FLOW_MAX_COST_USD if max_cost_usd is None else max_cost_usd
+    spawn_fn = spawn_fn or _default_spawn
+    driver_dir = driver_dir or DRIVER_DIR
+
+    argv = sidecar_argv(task, cdp_port=cdp_port, model=model, max_steps=max_steps,
+                        driver_dir=driver_dir)
+    try:
+        proc = spawn_fn(argv)
+    except Exception as exc:
+        return {"status": "unavailable", "steps": 0, "cost_usd": 0.0,
+                "why": f"sidecar could not start: {exc!r}"[:200]}
+
+    steps = 0
+    cost = 0.0
+    status = None
+    why = ""
+    try:
+        for raw in proc.stdout:
+            try:
+                ev = json.loads(raw)
+            except (ValueError, TypeError):
+                continue                      # driver chatter, not our protocol
+            kind = ev.get("event")
+            if kind == "step":
+                steps += 1
+                cost += (llm_cost_usd(model, ev.get("input_tokens") or 0,
+                                      ev.get("output_tokens") or 0) or 0.0)
+                if steps >= max_steps:
+                    status, why = "cap_reached", f"step cap {max_steps} reached"
+                    break
+                if cost >= max_cost_usd:
+                    status, why = "cap_reached", f"cost cap ${max_cost_usd} reached"
+                    break
+            elif kind == "done":
+                status = str(ev.get("status") or "completed")
+                why = str(ev.get("why") or "")
+                break
+    except Exception as exc:                  # a broken pipe is a stall, not a crash
+        status, why = "stalled", f"sidecar stream failed: {exc!r}"[:200]
+
+    if status == "cap_reached":
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    if status is None:
+        status, why = "stalled", "sidecar exited without reporting a result"
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+    return {"status": status, "steps": steps, "cost_usd": round(cost, 6), "why": why}
