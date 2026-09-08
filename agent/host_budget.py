@@ -127,23 +127,38 @@ def allocate(hosts, total: int, *, value_fn, min_per_host: int | None = None,
     ceiling = max(min_per_host, int(total * max_share))
     pool = sum(vals.values())
     if rest > 0:
+        distributed = 0
         if pool > 0:
             for h in order:
                 share = int(rest * vals[h] / pool)
                 room = max(0, ceiling - alloc[h])
-                alloc[h] += min(share, room)
+                give = min(share, room)
+                alloc[h] += give
+                distributed += give
         else:
             # even split when all hosts score 0
             share = rest // len(order)
-            handed = 0
             for h in order:
                 room = max(0, ceiling - alloc[h])
-                to_give = min(share, room)
-                alloc[h] += to_give
-                handed += to_give
-            if handed < rest:  # remainder — the most valuable host takes it
-                room = max(0, ceiling - alloc[order[0]])
-                alloc[order[0]] += min(rest - handed, room)
+                give = min(share, room)
+                alloc[h] += give
+                distributed += give
+        # Second pass: a host's proportional share can exceed the ceiling's room
+        # (a skewed value distribution strands most of `total` against it), so
+        # anything not placed above is NOT dropped — it is offered to hosts still
+        # under their own ceiling, in the same deterministic value order, until
+        # either the leftover is exhausted or every host sits at its ceiling.
+        leftover = rest - distributed
+        if leftover > 0:
+            for h in order:
+                if leftover <= 0:
+                    break
+                room = max(0, ceiling - alloc[h])
+                if room <= 0:
+                    continue
+                give = min(leftover, room)
+                alloc[h] += give
+                leftover -= give
     return alloc
 
 
@@ -185,12 +200,17 @@ def probe_reachable(url: str, *, send_fn, retries: int | None = None) -> dict:
     """Does this host answer at all? One GET of the host root through the caller's
     send_fn (the orchestrator passes replay.build_send_fn, so the fail-closed egress
     leak guard and the ROE header come along). Returns
-    {"reachable": bool, "status": int | str}.
+    {"reachable": bool, "status": int | str, "refused": str | None}.
 
     ANY HTTP status counts as reachable, 401/403 included — a login wall proves the
     host answers. Only a transport failure (timeout, refused connection, egress
     refusal) is unreachable, and only after `retries` further attempts, so one
     network hiccup never abandons a host.
+
+    An egress refusal (send_fn's fail-closed leak guard tripping) is evidence about
+    OUR transport, not about the host — `refused` carries the refusal string so the
+    caller can tell the two apart and NOT treat a broken egress mesh as proof every
+    host in the run is down.
 
     This is the evidence the hunt loop lacked: `unreachable_streak` infers a dead
     host from absent telemetry, which also reads empty for a hunt that cleared an
@@ -199,21 +219,25 @@ def probe_reachable(url: str, *, send_fn, retries: int | None = None) -> dict:
     """
     retries = REACHABILITY_PROBE_RETRIES if retries is None else retries
     last: int | str = 0
+    last_refused: str | None = None
     for _ in range(max(1, int(retries) + 1)):
         try:
             resp = send_fn("GET", url, {}, None) or {}
         except Exception as exc:
             last = type(exc).__name__
+            last_refused = None
             continue
         refused = resp.get("refused")
         if refused:
             last = str(refused)
+            last_refused = str(refused)
             continue
         try:
             status = int(resp.get("status") or 0)
         except (TypeError, ValueError):
             status = 0
         if status > 0:
-            return {"reachable": True, "status": status}
+            return {"reachable": True, "status": status, "refused": None}
         last = status
-    return {"reachable": False, "status": last}
+        last_refused = None
+    return {"reachable": False, "status": last, "refused": last_refused}

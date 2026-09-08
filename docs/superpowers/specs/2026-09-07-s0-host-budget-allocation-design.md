@@ -115,7 +115,12 @@ def allocate(hosts: list[str], total: int, *, min_per_host: int = 1,
     D1 fix: no host may take more than max_share of the pool, so auth/dashboard/api
     receive budget even when the ranking heuristic is wrong — it is a defense
     against the heuristic itself, which better ordering alone cannot provide
-    (better ordering only changes *which* host monopolizes). Leftover is reserve."""
+    (better ordering only changes *which* host monopolizes). A host's proportional
+    share can exceed the room its own ceiling leaves — that excess is not dropped:
+    a second deterministic pass offers it on to hosts still under their own
+    ceiling, in the same value order, until the leftover is placed or every host
+    sits at its ceiling. Only a value distribution skewed enough that every host
+    is already at its ceiling can strand any of `total`."""
 
 def reclaim(alloc: dict[str, int], host: str, unused: int, *,
             remaining: list[str], value_fn) -> dict[str, int]:

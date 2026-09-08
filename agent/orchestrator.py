@@ -44,7 +44,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, PHASES, PROOF_REQUIRED,
-                                    UNREACHABLE_SURFACE_CAP,
+                                    UNREACHABLE_SURFACE_CAP, REACHABILITY_PROBE_TIMEOUT,
                                      SKILL_BUDGET_CHARS_DEDICATED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
@@ -1751,16 +1751,29 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         _host_spent_start = hunts
         _host_quota = _alloc.get(sub["host"], 0)
 
-        _probe = host_budget_mod.probe_reachable(
-            _host_seed_url(sub["host"]),
-            send_fn=(reachability_send_fn or replay_mod.build_send_fn()))
-        if not _probe["reachable"]:
-            elog.emit("host_abandoned", host=sub["host"], phase="hunt",
-                      detail={"host": sub["host"], "reason": "unreachable",
-                              "probe_status": _probe["status"],
-                              "unused_budget": _host_quota})
-            _alloc = _reclaim_budget(_alloc, sub["host"], _host_quota, remaining[_hi:])
-            continue
+        # A 0-quota host has nothing to protect: skip the probe entirely rather than
+        # paying up to (retries+1) * REACHABILITY_PROBE_TIMEOUT seconds for nothing.
+        if _host_quota > 0:
+            _probe = host_budget_mod.probe_reachable(
+                _host_seed_url(sub["host"]),
+                send_fn=(reachability_send_fn
+                         or replay_mod.build_send_fn(timeout=REACHABILITY_PROBE_TIMEOUT)))
+            if not _probe["reachable"]:
+                if _probe.get("refused"):
+                    # An egress refusal is evidence about OUR transport, not about the
+                    # host — do NOT abandon the host or reclaim its quota on it. Surface
+                    # it distinctly so a broken egress mesh doesn't masquerade as a dead
+                    # target across the whole run.
+                    elog.emit("probe_inconclusive", host=sub["host"], phase="hunt",
+                              detail={"host": sub["host"], "reason": "egress-refused",
+                                      "refused": _probe["refused"]})
+                else:
+                    elog.emit("host_abandoned", host=sub["host"], phase="hunt",
+                              detail={"host": sub["host"], "reason": "unreachable",
+                                      "probe_status": _probe["status"],
+                                      "unused_budget": _host_quota})
+                    _alloc = _reclaim_budget(_alloc, sub["host"], _host_quota, remaining[_hi:])
+                    continue
 
         while hunts < max_hunts and (hunts - _host_spent_start) < _host_quota:
             wave = worklist.pop_wave(min(HUNT_WAVE_WIDTH, max_hunts - hunts,

@@ -1,5 +1,5 @@
 from amaterasu.agent import host_budget as hb
-from amaterasu.agent.config import HOST_BUDGET_MAX_SHARE
+from amaterasu.agent.config import HOST_BUDGET_MAX_SHARE, HOST_BUDGET_MIN_PER_HOST
 
 
 def _state(n_items, *, sensitive=0, product=False):
@@ -137,3 +137,31 @@ def test_allocate_spreads_surplus_when_every_host_scores_zero():
     assert sum(alloc.values()) <= 30
     assert all(alloc[h] >= 1 for h in hosts)
     assert max(alloc.values()) - min(alloc.values()) <= 1   # evenly
+
+
+def test_allocate_redistributes_ceiling_overflow_instead_of_stranding_it():
+    """Finding 4: with a heavily skewed value distribution, the whale's
+    proportional share vastly exceeds the room the ceiling leaves it. Before the
+    fix, that excess was simply dropped — most of `total` went unspent. After the
+    fix, it is offered on to the many small hosts still under their own ceiling.
+
+    20 hosts: one worth ~100x each of the other 19. Ceiling is
+    max(min_per_host, int(total*max_share)) — with total=100 and the default
+    max_share, the whale's un-redistributed share alone would strand roughly
+    half of `total`. Assert a concrete lower bound proving redistribution
+    happened, not merely "more than the floor"."""
+    hosts = [f"h{i}" for i in range(20)]
+    def value_fn(h):
+        return 100.0 if h == "h0" else 1.0
+    alloc = hb.allocate(hosts, 100, value_fn=value_fn)
+
+    assert sum(alloc.values()) <= 100
+    assert all(v >= HOST_BUDGET_MIN_PER_HOST for v in alloc.values())
+    ceiling = max(HOST_BUDGET_MIN_PER_HOST, int(100 * HOST_BUDGET_MAX_SHARE))
+    assert all(v <= ceiling for v in alloc.values())
+    # Before the fix, the whale's overflow past the ceiling was dropped outright
+    # and the small hosts only ever got their floor — stranding most of the
+    # budget. After the fix the leftover is handed on, so total spend must clear
+    # a bound well above what the floor-only allocation could reach.
+    assert sum(alloc.values()) >= 80, (
+        f"redistribution left too much of the budget stranded: {alloc}")
