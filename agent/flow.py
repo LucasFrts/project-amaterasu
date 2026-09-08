@@ -27,6 +27,7 @@ from amaterasu.agent import flow_prompts
 from amaterasu.agent import flow_recorder
 from amaterasu.agent import scope_gate as scope_gate_mod
 from amaterasu.agent.config import FLOW_CDP_PORT, FLOW_MAX_COST_USD, FLOW_MAX_STEPS, FLOW_MODEL
+from amaterasu.agent.telemetry import EventLog
 
 
 def record(apex, *, apex_dir, task, name, flow_type, in_patterns, out_patterns,
@@ -41,6 +42,14 @@ def record(apex, *, apex_dir, task, name, flow_type, in_patterns, out_patterns,
     """
     gate = scope_gate_mod.ScopeGate(list(in_patterns), list(out_patterns or []))
     port = FLOW_CDP_PORT
+    events = EventLog(Path(apex_dir))
+    try:
+        events.emit("flow_record_start", detail={"name": name, "task": task,
+                                                  "flow_type": flow_type,
+                                                  "driver": "browser-use",
+                                                  "model": FLOW_MODEL})
+    except Exception as exc:
+        print(f"flow: start-event emit failed ({exc!r}) — recording continues")
     argv = browser_mod.chrome_launch_argv(apex, Path(apex_dir), list(in_patterns),
                                           headless=headless, remote_debug_port=port)
     # Chrome is spawned OUTSIDE the try only because there is nothing yet to kill
@@ -67,6 +76,13 @@ def record(apex, *, apex_dir, task, name, flow_type, in_patterns, out_patterns,
                   "why": f"record failed before completion: {exc!r}"[:200]}
     finally:
         try:
+            if result.get("status") in ("stalled", "unavailable"):
+                events.emit("flow_driver_stall",
+                            detail={"name": name, "steps": result.get("steps", 0),
+                                    "why": result.get("why", "")})
+        except Exception as exc:
+            print(f"flow: stall-event emit failed ({exc!r}) — capture continues")
+        try:
             steps = (flow_recorder.capture_ordered(backend, in_scope_fn=gate.allows)
                      if backend is not None else [])
         except Exception as exc:
@@ -87,6 +103,16 @@ def record(apex, *, apex_dir, task, name, flow_type, in_patterns, out_patterns,
             # important — a disk-full/permission failure here must not skip
             # the kill and leak a Chrome that keeps hitting the target.
             print(f"flow: persist failed ({exc!r}) — Chrome shutdown continues")
+        try:
+            events.emit("flow_record_stop",
+                        detail={"name": name, "driver": "browser-use",
+                                "steps": result.get("steps", 0),
+                                "cost_usd": result.get("cost_usd", 0.0),
+                                "status": result.get("status"),
+                                "steps_recorded": len(steps)})
+        except Exception as exc:
+            # Telemetry must never cost the Chrome kill below.
+            print(f"flow: stop-event emit failed ({exc!r}) — Chrome shutdown continues")
         try:
             proc.kill()
             proc.wait(timeout=5)

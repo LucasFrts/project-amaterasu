@@ -18,6 +18,9 @@ def analyze_run(events: list[dict]) -> dict:
     budget_alloc: dict[str, int] = {}
     budget_reclaimed = 0
     abandoned: list[dict] = []
+    flows_recorded = 0
+    flows_cost = 0.0
+    flows_stalled = 0
 
     for ev in events:
         t = ev.get("type")
@@ -45,6 +48,11 @@ def analyze_run(events: list[dict]) -> dict:
         elif t == "host_abandoned":
             abandoned.append({"host": d.get("host", "—"),
                               "reason": d.get("reason", "—")})
+        elif t == "flow_record_stop":
+            flows_recorded += 1
+            flows_cost += d.get("cost_usd") or 0.0
+            if d.get("status") in ("stalled", "unavailable"):
+                flows_stalled += 1
 
     top_calls = sorted(llm_calls,
                        key=lambda e: ((e.get("detail") or {}).get("cost_usd") or 0.0,
@@ -69,6 +77,8 @@ def analyze_run(events: list[dict]) -> dict:
         "capped_mid_investigation": capped_mid,
         "budget": {"alloc": dict(budget_alloc), "reclaimed": budget_reclaimed,
                    "abandoned": abandoned},
+        "flows": {"recorded": flows_recorded, "cost_usd": flows_cost,
+                  "stalled": flows_stalled},
     }
     return out
 

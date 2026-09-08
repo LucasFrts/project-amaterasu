@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """amaterasu's browser-use entry script — S1 flow capture (2026-09-08).
 
-Runs INSIDE the browser-use venv (dependencies/audit-sources/tooling/browser-use/
-.venv), spawned as a subprocess by `amaterasu.agent.browser_use_sidecar.run_task`.
-It is NEVER imported by the amaterasu package — the only contract between the two
-sides is this script's stdout protocol (one JSON object per line) and argv, both
+This file lives at a TRACKED path (`dependencies/browser-use-driver/`) separate
+from the throwaway `browser-use` pip install it runs against — that venv lives
+under the gitignored, regenerable `dependencies/audit-sources/tooling/browser-use/
+.venv` (vendored/build-time corpora are not tracked; this first-party script is).
+`amaterasu.agent.browser_use_sidecar.sidecar_argv` invokes this script's tracked
+path with that venv's own interpreter (`DRIVER_DIR/.venv/bin/python`), so the two
+paths are independent: re-vendoring or wiping the venv never touches this file.
+It runs as a subprocess of `amaterasu.agent.browser_use_sidecar.run_task` and is
+NEVER imported by the amaterasu package — the only contract between the two sides
+is this script's stdout protocol (one JSON object per line) and argv, both
 enforced by `browser_use_sidecar.sidecar_argv` / `run_task`. amaterasu already
 launched and hardened the Chrome this script attaches to (egress-proxied, WebRTC
 off, persistent per-apex profile, see agent/browser.py:chrome_launch_argv) — this
