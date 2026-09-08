@@ -1,8 +1,8 @@
 # Business-Logic Hunting Program — Umbrella Spec
 
 Date: 2026-09-07
-Status: approved-for-planning (S0 designed; S1–S3 scoped, not yet designed)
-Sub-specs: S0 `2026-09-07-s0-host-budget-allocation-design.md` · S1/S2/S3 TBD
+Status: in progress (S0 MERGED to main 2026-09-08; S1 designed; S2–S3 scoped, not yet designed)
+Sub-specs: S0 `2026-09-07-s0-host-budget-allocation-design.md` (merged) · S1 `2026-09-08-s1-flow-capture-engine-design.md` · S2/S3 TBD
 Supersedes: `2026-07-13-copilot-flow-recorder-design.md` (approved, never planned —
 its operator-driven recorder is absorbed into S1 as the takeover path)
 
@@ -25,8 +25,8 @@ owner both accept.
 
 | | Deliverable | Depends on | Status |
 |---|---|---|---|
-| **S0** | Host budget allocation + reachability probe. Budget reaches the product hosts at all. | — | designed |
-| **S1** | browser-use layer: our Chrome (egress proxy, WebRTC off) + browser-use as the hands + ordered CDP capture → `flow.json`; operator takeover; per-flow step and cost caps; detailed per-flow-type instructions. | S0 | scoped |
+| **S0** | Host budget allocation + reachability probe. Budget reaches the product hosts at all. | — | **merged** (main, 2026-09-08) |
+| **S1** | Flow capture engine: our Chrome (egress proxy, WebRTC off) + browser-use as the hands + ordered CDP capture → `flow.json`; operator takeover; per-flow step and cost caps; per-flow-type instructions. CLI only — dashboard UX deferred to S1b. | S0 | **designed** |
 | **S2** | `auth_hunt` evolved (js_api_miner/matrix surface, raised caps, feature exercise) + new `logic_hunt` phase: deterministic mutation catalog over a recorded flow, driven through `replay.py`. | S1 | scoped |
 | **S3** | Business-logic report: 5 pillars + CWE-840/OWASP comparative table, and a validation gate for the logic class. | S2 | scoped |
 
