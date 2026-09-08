@@ -112,13 +112,13 @@ HARD RULES — these override the task:
 """.strip()
 
 
-def preamble(flow_type) -> str:
+def preamble(flow_type: str | None) -> str:
     """Return the steering preamble for a flow type, falling back to a generic
     one for anything unrecognized. Never raises."""
     return _PREAMBLES.get(flow_type, _GENERIC_PREAMBLE)
 
 
-def build_task(flow_type, task: str, *, target: str) -> str:
+def build_task(flow_type: str | None, task: str, *, target: str) -> str:
     """The driver's full instruction: flow-type preamble, then the operator's
     task, then the hard rules last so they are the most recent text in the
     driver's context."""

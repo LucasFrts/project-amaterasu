@@ -16,7 +16,16 @@ def test_unknown_flow_type_falls_back_to_generic_not_an_error():
     assert isinstance(text, str) and text.strip()
 
 
-@pytest.mark.parametrize("flow_type", ["checkout", "refund", "payout"])
+def test_every_preamble_states_a_stop_condition_and_a_prohibition():
+    """Length and a keyword are not protection. Each preamble must say where to
+    stop AND what not to do — that is what makes it steer rather than describe."""
+    for t in fp.FLOW_TYPES:
+        text = fp.preamble(t).lower()
+        assert any(m in text for m in ("stop", "success is", "without submitting")), t
+        assert "do not" in text or "never" in text, t
+
+
+@pytest.mark.parametrize("flow_type", ["checkout", "coupon", "refund", "payout"])
 def test_money_flows_forbid_completing_the_transaction(flow_type):
     """The recorder cannot un-buy something the driver bought. Every money flow's
     instructions must stop at the confirmation step."""
@@ -37,6 +46,16 @@ def test_build_task_with_no_flow_type_still_carries_the_hard_rules():
     built = fp.build_task(None, "poke around", target="https://shop.test")
     assert fp.HARD_RULES in built
     assert "poke around" in built
+
+
+@pytest.mark.parametrize("flow_type", ["checkout", "nope-not-a-type", None])
+def test_hard_rules_come_after_the_operator_task(flow_type):
+    """The rules must be the LAST thing the driver reads. If the operator's task
+    lands after them, the task outranks them — which is how a driver talks itself
+    into completing a payment."""
+    task = "add a laptop to the cart and reach payment"
+    built = fp.build_task(flow_type, task, target="https://shop.test")
+    assert built.rindex(fp.HARD_RULES) > built.rindex(task)
 
 
 def test_hard_rules_forbid_destructive_and_out_of_target_actions():
