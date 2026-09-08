@@ -13,9 +13,14 @@ from __future__ import annotations
 
 import json
 import os
+import queue
+import threading
 
-from amaterasu.agent.config import (FLOW_MAX_COST_USD, FLOW_MAX_STEPS, FLOW_MODEL,
+from amaterasu.agent.config import (FLOW_MAX_COST_USD, FLOW_MAX_STEPS,
+                                    FLOW_MODEL, FLOW_STEP_TIMEOUT_S,
                                     llm_cost_usd)
+
+_SENTINEL = object()   # pushed by the reader thread on EOF
 
 DRIVER_DIR = os.environ.get("AMATERASU_BROWSER_USE_DIR",
                             "dependencies/audit-sources/tooling/browser-use")
@@ -39,18 +44,40 @@ def _default_spawn(argv):
                             text=True, bufsize=1)
 
 
+def _pump(stdout, q: "queue.Queue"):
+    """Reader thread: forward stdout lines into q, then push a sentinel on EOF.
+
+    Runs as a daemon so a stalled driver can never block interpreter exit — the
+    thread simply leaks if the process it's reading from never terminates.
+    """
+    try:
+        for raw in stdout:
+            q.put(raw)
+    except Exception:
+        pass
+    finally:
+        q.put(_SENTINEL)
+
+
 def run_task(task: str, *, cdp_port: int, model: str | None = None,
              max_steps: int | None = None, max_cost_usd: float | None = None,
-             spawn_fn=None, driver_dir: str | None = None) -> dict:
+             step_timeout: float | None = None, spawn_fn=None,
+             driver_dir: str | None = None) -> dict:
     """Drive one flow against the ALREADY-RUNNING Chrome at cdp_port.
 
     Returns {"status": "completed"|"stalled"|"cap_reached"|"unavailable",
              "steps": int, "cost_usd": float, "why": str} and NEVER raises into the
     caller — the recorder's ledger must survive any driver outcome.
+
+    A per-line deadline (`step_timeout`, defaulting to FLOW_STEP_TIMEOUT_S) guards
+    against a driver that stays alive but stops writing (a hung LLM call, a
+    deadlocked page wait) — a blocking `for raw in proc.stdout` would otherwise
+    never return, and Task 4's `finally` ledger-write depends on this returning.
     """
     model = model or FLOW_MODEL
     max_steps = FLOW_MAX_STEPS if max_steps is None else max_steps
     max_cost_usd = FLOW_MAX_COST_USD if max_cost_usd is None else max_cost_usd
+    step_timeout = FLOW_STEP_TIMEOUT_S if step_timeout is None else step_timeout
     spawn_fn = spawn_fn or _default_spawn
     driver_dir = driver_dir or DRIVER_DIR
 
@@ -62,16 +89,32 @@ def run_task(task: str, *, cdp_port: int, model: str | None = None,
         return {"status": "unavailable", "steps": 0, "cost_usd": 0.0,
                 "why": f"sidecar could not start: {exc!r}"[:200]}
 
+    q: "queue.Queue" = queue.Queue()
+    reader = threading.Thread(target=_pump, args=(proc.stdout, q), daemon=True)
+    reader.start()
+
     steps = 0
     cost = 0.0
     status = None
     why = ""
+    should_kill = False
     try:
-        for raw in proc.stdout:
+        while True:
+            try:
+                raw = q.get(timeout=step_timeout)
+            except queue.Empty:
+                status = "stalled"
+                why = f"no output for {step_timeout}s"
+                should_kill = True
+                break
+            if raw is _SENTINEL:
+                break                          # driver process ended (EOF)
             try:
                 ev = json.loads(raw)
             except (ValueError, TypeError):
                 continue                      # driver chatter, not our protocol
+            if not isinstance(ev, dict):
+                continue                      # valid JSON, but not our event shape
             kind = ev.get("event")
             if kind == "step":
                 steps += 1
@@ -79,9 +122,11 @@ def run_task(task: str, *, cdp_port: int, model: str | None = None,
                                       ev.get("output_tokens") or 0) or 0.0)
                 if steps >= max_steps:
                     status, why = "cap_reached", f"step cap {max_steps} reached"
+                    should_kill = True
                     break
                 if cost >= max_cost_usd:
                     status, why = "cap_reached", f"cost cap ${max_cost_usd} reached"
+                    should_kill = True
                     break
             elif kind == "done":
                 status = str(ev.get("status") or "completed")
@@ -90,7 +135,7 @@ def run_task(task: str, *, cdp_port: int, model: str | None = None,
     except Exception as exc:                  # a broken pipe is a stall, not a crash
         status, why = "stalled", f"sidecar stream failed: {exc!r}"[:200]
 
-    if status == "cap_reached":
+    if should_kill:
         try:
             proc.kill()
         except Exception:

@@ -108,3 +108,37 @@ def test_defaults_come_from_config():
     spawn, _ = _spawn(lines)
     out = bs.run_task("x", cdp_port=9333, spawn_fn=spawn)
     assert out["status"] == "completed"   # no caps passed -> config defaults apply
+
+
+def test_a_silent_driver_is_stalled_not_hung():
+    """A driver that stays alive but stops writing must not hang the caller — Task 4's
+    finally block cannot write the ledger if run_task never returns."""
+    import time
+
+    class _Silent:
+        def __init__(self):
+            self.killed = False
+            self.stdout = self
+        def __iter__(self):
+            yield '{"event":"step","n":1,"input_tokens":10,"output_tokens":1}\n'
+            time.sleep(30)          # alive, but silent — no EOF
+            yield '{"event":"done","status":"completed","why":"never reached"}\n'
+        def kill(self): self.killed = True
+        def wait(self, timeout=None): return 0
+
+    proc = _Silent()
+    out = bs.run_task("x", cdp_port=9333, spawn_fn=lambda argv: proc,
+                      step_timeout=0.5)
+    assert out["status"] == "stalled"
+    assert out["steps"] == 1, "steps observed before the stall must be preserved"
+    assert proc.killed is True
+
+
+def test_non_dict_json_lines_are_ignored_like_any_other_chatter():
+    lines = ["42\n", "null\n", "[1,2,3]\n",
+             '{"event":"step","n":1,"input_tokens":10,"output_tokens":1}\n',
+             '{"event":"done","status":"completed","why":"ok"}\n']
+    spawn, _ = _spawn(lines)
+    out = bs.run_task("x", cdp_port=9333, spawn_fn=spawn)
+    assert out["status"] == "completed"
+    assert out["steps"] == 1
