@@ -100,6 +100,35 @@ def test_chrome_is_always_shut_down_even_when_the_driver_raises(tmp_path):
     assert chrome.killed is True, "a leaked Chrome keeps re-exploiting the target"
 
 
+def test_chrome_is_killed_when_the_backend_cannot_attach(tmp_path):
+    """CDPBackend can fail to attach if Chrome has not opened its port yet. The
+    spawn must already be inside the guarded region, or the Chrome outlives the run
+    and keeps hitting the target."""
+    chrome = _Chrome()
+    def boom(port):
+        raise RuntimeError("cdp not up yet")
+    flow_mod.record(
+        "shop.test", apex_dir=tmp_path, task="t", name="noattach", flow_type=None,
+        in_patterns=["shop.test"], out_patterns=[], chrome_fn=chrome,
+        backend_fn=boom,
+        driver_fn=lambda task, cdp_port: {"status": "completed", "steps": 0,
+                                          "cost_usd": 0.0, "why": ""})
+    assert chrome.killed is True, "Chrome leaked when the backend failed to attach"
+
+
+def test_chrome_is_killed_even_when_persisting_fails(tmp_path, monkeypatch):
+    chrome = _Chrome()
+    monkeypatch.setattr(flow_mod.flow_recorder, "persist_flow",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    flow_mod.record(
+        "shop.test", apex_dir=tmp_path, task="t", name="nopersist", flow_type=None,
+        in_patterns=["shop.test"], out_patterns=[], chrome_fn=chrome,
+        backend_fn=lambda port: _Backend(_rows(1)),
+        driver_fn=lambda task, cdp_port: {"status": "completed", "steps": 1,
+                                          "cost_usd": 0.0, "why": ""})
+    assert chrome.killed is True
+
+
 def test_list_and_show_round_trip(tmp_path):
     flow_mod.record("shop.test", apex_dir=tmp_path, task="t", name="one",
                     flow_type=None, in_patterns=["shop.test"], out_patterns=[],

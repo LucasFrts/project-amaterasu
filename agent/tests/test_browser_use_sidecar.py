@@ -103,6 +103,16 @@ def test_argv_carries_the_cdp_port_task_and_model():
     assert "buy a thing" in joined
 
 
+def test_entry_script_is_tracked_not_vendored():
+    """The entry script path must be independent of the (gitignored, regenerable)
+    venv dir — a re-vendor or wiped venv must never silently drop it."""
+    argv = bs.sidecar_argv("t", cdp_port=9333, model=FLOW_MODEL,
+                           max_steps=FLOW_MAX_STEPS, driver_dir="/tmp/bu")
+    entry = argv[1]
+    assert "audit-sources" not in entry
+    assert entry == bs.DRIVER_ENTRY
+
+
 def test_defaults_come_from_config():
     lines = ['{"event":"done","status":"completed","why":"ok"}\n']
     spawn, _ = _spawn(lines)

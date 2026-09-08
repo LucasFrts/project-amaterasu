@@ -43,10 +43,17 @@ def record(apex, *, apex_dir, task, name, flow_type, in_patterns, out_patterns,
     port = FLOW_CDP_PORT
     argv = browser_mod.chrome_launch_argv(apex, Path(apex_dir), list(in_patterns),
                                           headless=headless, remote_debug_port=port)
+    # Chrome is spawned OUTSIDE the try only because there is nothing yet to kill
+    # if the spawn itself fails. From this line on, EVERYTHING — including
+    # constructing the backend, which can fail to attach if Chrome has not opened
+    # its CDP port yet — must run inside the guarded region below, or a failure
+    # here leaks this Chrome before the `finally` ever runs (the exact orphaned-
+    # browser incident this module exists to prevent).
     proc = chrome_fn(argv)
-    backend = backend_fn(port)
+    backend = None
     result = {"status": "unavailable", "steps": 0, "cost_usd": 0.0, "why": ""}
     try:
+        backend = backend_fn(port)
         raw = driver_fn(
             flow_prompts.build_task(flow_type, task, target=f"https://{apex}"),
             port)
@@ -57,22 +64,29 @@ def record(apex, *, apex_dir, task, name, flow_type, in_patterns, out_patterns,
             result = raw
     except Exception as exc:
         result = {"status": "stalled", "steps": 0, "cost_usd": 0.0,
-                  "why": f"driver raised: {exc!r}"[:200]}
+                  "why": f"record failed before completion: {exc!r}"[:200]}
     finally:
         try:
-            steps = flow_recorder.capture_ordered(backend, in_scope_fn=gate.allows)
+            steps = (flow_recorder.capture_ordered(backend, in_scope_fn=gate.allows)
+                     if backend is not None else [])
         except Exception as exc:
             steps = []
             print(f"flow: capture failed ({exc!r}) — persisting an empty ledger")
-        flow_recorder.persist_flow(
-            apex_dir, name, steps,
-            meta={"task": task, "flow_type": flow_type, "driver": "browser-use",
-                  "model": FLOW_MODEL, "status": result.get("status"),
-                  "steps": result.get("steps", 0),
-                  "cost_usd": result.get("cost_usd", 0.0),
-                  "why": result.get("why", ""),
-                  "caps": {"max_steps": FLOW_MAX_STEPS,
-                           "max_cost_usd": FLOW_MAX_COST_USD}})
+        try:
+            flow_recorder.persist_flow(
+                apex_dir, name, steps,
+                meta={"task": task, "flow_type": flow_type, "driver": "browser-use",
+                      "model": FLOW_MODEL, "status": result.get("status"),
+                      "steps": result.get("steps", 0),
+                      "cost_usd": result.get("cost_usd", 0.0),
+                      "why": result.get("why", ""),
+                      "caps": {"max_steps": FLOW_MAX_STEPS,
+                               "max_cost_usd": FLOW_MAX_COST_USD}})
+        except Exception as exc:
+            # Persisting is important; killing the browser below is more
+            # important — a disk-full/permission failure here must not skip
+            # the kill and leak a Chrome that keeps hitting the target.
+            print(f"flow: persist failed ({exc!r}) — Chrome shutdown continues")
         try:
             proc.kill()
             proc.wait(timeout=5)

@@ -22,16 +22,29 @@ from amaterasu.agent.config import (FLOW_MAX_COST_USD, FLOW_MAX_STEPS,
 
 _SENTINEL = object()   # pushed by the reader thread on EOF
 
+# DRIVER_DIR is the throwaway browser-use venv (gitignored, regenerable pip
+# install) — its interpreter is what actually runs the entry script.
 DRIVER_DIR = os.environ.get("AMATERASU_BROWSER_USE_DIR",
                             "dependencies/audit-sources/tooling/browser-use")
-_ENTRY = "amaterasu_flow_driver.py"   # the entry script we ship into DRIVER_DIR
+# DRIVER_ENTRY is the TRACKED, first-party entry script (a real repo file, not
+# vendored content) — deliberately NOT under DRIVER_DIR/audit-sources, so a
+# re-vendor or a wiped venv can never silently drop it. Overridable for tests
+# that want to point at a fake script.
+DRIVER_ENTRY = os.environ.get(
+    "AMATERASU_BROWSER_USE_DRIVER_ENTRY",
+    "dependencies/browser-use-driver/amaterasu_flow_driver.py")
 
 
 def sidecar_argv(task: str, *, cdp_port: int, model: str, max_steps: int,
-                 driver_dir: str) -> list[str]:
-    """argv for the browser-use entry script inside its own venv."""
+                 driver_dir: str, driver_entry: str | None = None) -> list[str]:
+    """argv for the browser-use entry script, run by the venv's OWN interpreter.
+
+    `driver_dir` locates the throwaway venv (`.venv/bin/python`); `driver_entry`
+    locates the tracked entry script — the two are independent paths on purpose
+    (see DRIVER_DIR / DRIVER_ENTRY above).
+    """
     return [os.path.join(str(driver_dir), ".venv", "bin", "python"),
-            os.path.join(str(driver_dir), _ENTRY),
+            str(driver_entry or DRIVER_ENTRY),
             "--task", str(task),
             "--cdp-port", str(cdp_port),
             "--model", str(model),
@@ -62,7 +75,7 @@ def _pump(stdout, q: "queue.Queue"):
 def run_task(task: str, *, cdp_port: int, model: str | None = None,
              max_steps: int | None = None, max_cost_usd: float | None = None,
              step_timeout: float | None = None, spawn_fn=None,
-             driver_dir: str | None = None) -> dict:
+             driver_dir: str | None = None, driver_entry: str | None = None) -> dict:
     """Drive one flow against the ALREADY-RUNNING Chrome at cdp_port.
 
     Returns {"status": "completed"|"stalled"|"cap_reached"|"unavailable",
@@ -80,9 +93,10 @@ def run_task(task: str, *, cdp_port: int, model: str | None = None,
     step_timeout = FLOW_STEP_TIMEOUT_S if step_timeout is None else step_timeout
     spawn_fn = spawn_fn or _default_spawn
     driver_dir = driver_dir or DRIVER_DIR
+    driver_entry = driver_entry or DRIVER_ENTRY
 
     argv = sidecar_argv(task, cdp_port=cdp_port, model=model, max_steps=max_steps,
-                        driver_dir=driver_dir)
+                        driver_dir=driver_dir, driver_entry=driver_entry)
     try:
         proc = spawn_fn(argv)
     except Exception as exc:
