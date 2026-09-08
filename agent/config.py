@@ -293,6 +293,17 @@ def llm_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float | N
     in_rate, out_rate = price
     return (input_tokens or 0) / 1e6 * in_rate + (output_tokens or 0) / 1e6 * out_rate
 
+# --- S1 flow capture (2026-09-08 spec) ---------------------------------------
+# A recorded flow is an ordered, value-carrying ledger of one business flow
+# (cart -> coupon -> checkout). browser-use spends an LLM call per step, so every
+# flow is bounded twice: by steps and by dollars. Exceeding either STOPS the flow
+# and keeps what was recorded — a truncated flow is still a flow.
+FLOW_MAX_STEPS = 40           # driver steps per flow
+FLOW_MAX_COST_USD = 0.50      # hard spend ceiling per flow
+FLOW_STEP_TIMEOUT_S = 120     # a single driver step that exceeds this is a stall
+FLOW_CDP_PORT = 9333          # CDP port our Chrome opens for the sidecar
+FLOW_MODEL = DS_PRO           # DeepSeek drives browser-use, DOM-only (no vision)
+
 # ── Ollama hybrid provider (CHEAP tier only) ─────────────────────────────────
 # OpenAI-compatible endpoint: https://github.com/ollama/ollama/blob/main/docs/api.md
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
