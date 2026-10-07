@@ -30,18 +30,38 @@ def _app_identity_line(fp: dict) -> str:
     )
 
 
+def _vuln_classes(raw) -> list[str]:
+    """Normalize an entry's vuln_class into a list of usable class names.
+
+    The triage agent sometimes answers with a LIST ("vuln_class": ["sqli","idor"])
+    instead of a string. Fan those out into one entry per class rather than letting
+    an unhashable value reach the dict key and kill the run.
+    """
+    if isinstance(raw, str):
+        vc = raw.strip()
+        return [vc] if vc else []
+    if isinstance(raw, (list, tuple, set)):
+        out = []
+        for item in raw:
+            for vc in _vuln_classes(item):
+                if vc not in out:
+                    out.append(vc)
+        return out
+    return []
+
+
 def merge_suspected(det: list[dict], agent: list[dict]) -> list[dict]:
     """Union by vuln_class; keep the higher-confidence entry; sort desc."""
     by_class: dict[str, dict] = {}
     for s in list(det) + list(agent):
-        if not isinstance(s, dict) or "vuln_class" not in s:
+        if not isinstance(s, dict):
             continue
-        vc = s["vuln_class"]
-        cur = by_class.get(vc)
-        if cur is None or s.get("confidence", 0) > cur.get("confidence", 0):
-            by_class[vc] = {"vuln_class": vc, "signal": s.get("signal", ""),
-                            "confidence": round(float(s.get("confidence", 0)), 2),
-                            "evidence": s.get("evidence", "")}
+        for vc in _vuln_classes(s.get("vuln_class")):
+            cur = by_class.get(vc)
+            if cur is None or s.get("confidence", 0) > cur.get("confidence", 0):
+                by_class[vc] = {"vuln_class": vc, "signal": s.get("signal", ""),
+                                "confidence": round(float(s.get("confidence", 0) or 0), 2),
+                                "evidence": s.get("evidence", "")}
     return sorted(by_class.values(), key=lambda s: s["confidence"], reverse=True)
 
 

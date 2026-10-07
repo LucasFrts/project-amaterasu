@@ -8,8 +8,8 @@ def test_ollama_defaults_when_env_unset(monkeypatch):
     from amaterasu.agent import config
     importlib.reload(config)
     assert config.OLLAMA_BASE_URL == "http://localhost:11434/v1"
-    assert config.OLLAMA_MODEL == "qwen3.5:9b"
-    assert config.OLLAMA_API_TIMEOUT == 45
+    assert config.OLLAMA_MODEL == "qwen3.5:2b"
+    assert config.OLLAMA_API_TIMEOUT == 60
 
 
 def test_ollama_env_overrides(monkeypatch):

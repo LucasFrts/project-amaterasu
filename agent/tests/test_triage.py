@@ -19,6 +19,31 @@ def test_merge_dedups_and_takes_max_confidence():
     assert {s["vuln_class"] for s in merged} == {"ssrf", "idor"}
 
 
+def test_merge_handles_list_valued_vuln_class():
+    """A triage agent that answers with a LIST for vuln_class must not crash the run.
+
+    Live trip.com run 2026-09-02 died at triage with
+    `TypeError: unhashable type: 'list'` — the reply carried
+    {"vuln_class": ["sqli", "idor"], ...} and merge_suspected used it as a dict key.
+    """
+    det = [{"vuln_class": "ssrf", "signal": "tech nginx", "confidence": 0.4, "evidence": ""}]
+    agent = [{"vuln_class": ["sqli", "idor"], "signal": "two classes", "confidence": 0.7,
+              "evidence": "GET /x?id=1"}]
+    merged = merge_suspected(det, agent)
+    classes = {s["vuln_class"] for s in merged}
+    assert classes == {"ssrf", "sqli", "idor"}        # list fanned out, nothing dropped
+    assert all(isinstance(s["vuln_class"], str) for s in merged)
+    sqli = [s for s in merged if s["vuln_class"] == "sqli"][0]
+    assert sqli["confidence"] == 0.7 and sqli["signal"] == "two classes"
+
+
+def test_merge_drops_unusable_vuln_class():
+    merged = merge_suspected([], [{"vuln_class": None, "confidence": 0.9},
+                                  {"vuln_class": [], "confidence": 0.9},
+                                  {"vuln_class": "xss", "confidence": 0.5}])
+    assert [s["vuln_class"] for s in merged] == ["xss"]
+
+
 def test_run_triage_merges_agent_reply():
     fp = {"server": {"tech": ["nginx"], "cve": []}, "client": {}, "js": {}}
     provider = FakeProvider(['t ```json\n[{"vuln_class":"idor","signal":"/api/users/1","confidence":0.7,"evidence":"GET /api/users/2 -> 200"}]\n```'])
