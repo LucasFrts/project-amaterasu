@@ -1,0 +1,1 @@
+{"version":3,"file":"app.bundle.js","sources":["src/config.js"],"sourcesContent":["export const config = { apiKey: \"CANARY_SECRET_AKIAIOSFODNN7EXAMPLE\", base: \"/api/canary-api/v1/\" };\n"],"names":[],"mappings":""}

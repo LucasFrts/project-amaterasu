@@ -1,3 +1,10 @@
+# --- gowitness build stage (github.com/sensepost/gowitness) ---
+# Pinned to 1.26 (not 1.25 like the other build stages): gowitness@latest now
+# requires go >= 1.26.0, discovered live when 1.25 failed the toolchain check.
+FROM golang:1.26-bookworm AS gowitness-build
+ENV CGO_ENABLED=0
+RUN go install github.com/sensepost/gowitness@latest
+
 # --- leaklens build stage (Apache-2.0, github.com/dinosn/leaklens) ---
 # Pure-Go install (no vectorscan/CGO) so it links cleanly and needs no native
 # deps in the final Kali image.
@@ -65,3 +72,41 @@ RUN if [ "$WITH_METASPLOIT" = "true" ]; then \
 RUN apt-get update \
  && apt-get install -y --no-install-recommends iptables \
  && rm -rf /var/lib/apt/lists/*
+
+# --- arsenal health probes: tools that were absent, and the canary fixture ----
+# The trip-focus run (targets/trip-focus/src.trip.com/events.jsonl) proved three
+# capability gaps that `which` could never see:
+#   nuclei    90 runs, 0 bytes, ~10s each  -> templates were never fetched
+#   gowitness 90 runs, exit 127            -> absent from the Kali base image
+#   katana/leaklens  <=37 bytes / "[]"     -> no Chrome or Chromium in the image
+RUN nuclei -update-templates \
+ && go version >/dev/null 2>&1 || true
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      chromium nginx-light \
+ && rm -rf /var/lib/apt/lists/*
+
+# gowitness: same pattern as leaklens/byp4xx above (Go binary, built elsewhere
+# and copied in) -- see the gowitness-build stage added at the top of this file.
+COPY --from=gowitness-build /go/bin/gowitness /usr/local/bin/gowitness
+
+# Container Chromium must never bypass the egress proxy: the host runs no VPN,
+# so a direct browser connection leaks the operator's real IP (the chrome-MCP
+# incident). Wrap the binary so every caller -- katana -headless, leaklens'
+# browser capture, gowitness -- inherits the proxy and WebRTC settings.
+RUN printf '%s\n' '#!/bin/sh' \
+    'exec /usr/bin/chromium --headless=new --no-sandbox --disable-dev-shm-usage \\' \
+    '  --proxy-server=http://haproxy:8888 \\' \
+    '  --webrtc-ip-handling-policy=disable_non_proxied_udp \\' \
+    '  --no-first-run --no-default-browser-check "$@"' \
+    > /usr/local/bin/chrome \
+ && chmod +x /usr/local/bin/chrome \
+ && ln -sf /usr/local/bin/chrome /usr/local/bin/chromium-browser
+
+# Loopback canary fixture: lets a capability probe exercise each tool's whole
+# chain (binary + templates + wordlists + parser) without one packet reaching
+# any target.
+COPY canary/ /opt/canary/
+RUN mv /opt/canary/nginx-canary.conf /etc/nginx/canary.conf \
+ && mv /opt/canary/start-canary.sh /usr/local/bin/start-canary \
+ && chmod +x /usr/local/bin/start-canary

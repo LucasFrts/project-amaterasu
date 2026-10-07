@@ -409,6 +409,13 @@ def probe_tool(tool: dict, *, exec_fn=None, egress: str = "off") -> ToolResult:
     container, env = _probe_container(canary_net, net_class, egress)
     exec_fn = exec_fn or _default_exec
     start = time.monotonic()
+    if canary_net == "local":
+        # Idempotent, best-effort: a dead fixture shows up as the probe's own
+        # failure rather than being masked here.
+        try:
+            exec_fn(["start-canary"], container=container, env={}, timeout=5)
+        except Exception:                    # noqa: BLE001
+            pass
     try:
         exit_code, out, err = exec_fn(argv, container=container, env=env,
                                       timeout=PROBE_TIMEOUT_S)

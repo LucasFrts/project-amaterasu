@@ -1,0 +1,1 @@
+{"activeProfiles":["canary"],"propertySources":[{"name":"systemEnvironment","properties":{"CANARY_FIXTURE":{"value":"true"}}}]}

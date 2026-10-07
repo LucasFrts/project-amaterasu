@@ -1,0 +1,6 @@
+[core]
+	repositoryformatversion = 0
+	bare = false
+[remote "origin"]
+	url = https://example.invalid/canary/fixture.git
+	fetch = +refs/heads/*:refs/remotes/origin/*

@@ -45,16 +45,21 @@ def test_probe_plan_is_none_without_a_canary():
 
 
 def test_local_canary_runs_in_the_main_container_with_no_proxy_env():
-    seen = {}
+    calls = []
 
     def fake_exec(argv, *, container=None, env=None, timeout=None):
-        seen.update(argv=argv, container=container, env=env, timeout=timeout)
+        calls.append({"argv": argv, "container": container, "env": env,
+                      "timeout": timeout})
+        if argv[0] == "start-canary":
+            return 0, "", ""
         return 0, "[exposed-git] http://127.0.0.1:9901/.git/config\n", ""
 
     res = runner.probe_tool(NUCLEI, exec_fn=fake_exec, egress="proxy")
     # Loopback never leaves the host: no tunnel, no proxy env, main container.
-    assert seen["container"] == CONTAINER
-    assert seen["env"] == {}
+    assert calls[0]["argv"] == ["start-canary"]
+    assert calls[-1]["container"] == CONTAINER
+    assert calls[-1]["env"] == {}
+    assert calls[-1]["timeout"] == runner.PROBE_TIMEOUT_S
     assert res.ran is True and res.exit_code == 0
 
 
