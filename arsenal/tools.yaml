@@ -30,6 +30,16 @@ tools:
     when_to_use: "First step on a new apex domain — passively enumerate subdomains from cert transparency, passive DNS, and OSINT sources."
     what_for: "A deduplicated list of live subdomains that expands attack surface and seeds httpx/dnsx probing."
     avoid_when: "Don't run on a single host/URL or an IP — it expects an apex domain; for wide multi-apex scope, batch per apex."
+    health:
+      net_class: third-party-passive
+      degrade_policy: warn
+      required_for: [recon]
+      canary:
+        net: tier
+        cmd: "subfinder -d example.com -silent -timeout 10 -max-time 1"
+        expect: { format: lines }
+      runtime:
+        expect: { format: lines }
 
   - name: assetfinder
     category: recon
@@ -121,6 +131,16 @@ tools:
     when_to_use: "Fingerprint phase: one rich JSON probe per live host — tech, server+version, CDN, response headers, status."
     what_for: "Structured per-host fingerprint feeding triage class-mapping and the analyst RAG query (WAF/CDN/version-aware)."
     avoid_when: "Not a crawler or vuln scanner; pair with katana/linkfinder for endpoints and nuclei for CVEs."
+    health:
+      net_class: proxied
+      degrade_policy: block
+      required_for: [recon, fingerprint]
+      canary:
+        net: local
+        cmd: "httpx -u http://127.0.0.1:9901 -json -silent -title -tech-detect -status-code"
+        expect: { format: json, must_match: "status_code" }
+      runtime:
+        expect: { format: json }
 
   - name: fetch
     category: probe
@@ -166,6 +186,17 @@ tools:
     when_to_use: "On a confirmed in-scope host to find open TCP ports beyond 80/443 (admin panels, dev services, databases)."
     what_for: "Open ports that expose non-web services or forgotten apps — surface that recon-by-domain misses."
     avoid_when: "Active port scanning is noisy — confirm the host is in scope first; don't blanket-scan whole ranges."
+    raw_syn: true
+    health:
+      net_class: tcp-raw
+      degrade_policy: block
+      required_for: [triage]
+      canary:
+        net: tier
+        cmd: "naabu -host localhost -p 9901 -silent"
+        expect: { min_bytes: 1, format: lines }
+      runtime:
+        expect: { format: lines }
 
   - name: nmap
     category: probe
@@ -179,6 +210,17 @@ tools:
     when_to_use: "naabu already found open ports beyond 80/443 on this host — nmap adds service name/product/version on top of naabu's bare port list."
     what_for: "Service/product/version strings that feed CVE matching (agent/cve_match.py) and let gowitness auto-detect which discovered ports are HTTP(S) instead of guessing."
     avoid_when: "No naabu results yet, or the port list is empty — this is not a discovery scanner here, naabu already did that. Never run a blind full-range sweep (-p 0-65535) or -A/NSE scripts here — too noisy/ToS-risky for bug-bounty scope; that tier is confirm-gated separately in agent/tool_playbook.py."
+    raw_syn: true
+    health:
+      net_class: tcp-raw
+      degrade_policy: warn
+      required_for: [triage]
+      canary:
+        net: tier
+        cmd: "nmap -Pn -n -sV -p 9901 localhost"
+        expect: { min_bytes: 50, must_match: "9901", format: lines }
+      runtime:
+        expect: { format: lines }
 
   # ── Crawl: URL / endpoint discovery ─────────────────────────────────────────
   - name: katana
@@ -196,6 +238,19 @@ tools:
     when_to_use: "On a live web host to actively crawl links, forms, and JS-referenced endpoints into a URL map."
     what_for: "A live endpoint/parameter map for the app — feeds arjun, ffuf, dalfox, and nuclei."
     avoid_when: "Crawls the live app (sends requests) — for purely historical URLs use gau instead; respect rate limits on fragile targets."
+    health:
+      net_class: proxied
+      degrade_policy: block
+      required_for: [fingerprint]
+      canary:
+        net: local
+        cmd: "katana -u http://127.0.0.1:9901 -silent -jc -d 2"
+        expect:
+          min_bytes: 1
+          must_match: "canary-api|/api/"
+          format: lines
+      runtime:
+        expect: { format: lines }
 
   - name: gau
     category: crawl
@@ -214,6 +269,16 @@ tools:
     when_to_use: "To pull historical URLs for a domain from Wayback/CommonCrawl/OTX without touching the live target."
     what_for: "Old/forgotten endpoints, params, and files (legacy APIs, debug pages) that current crawling won't reveal."
     avoid_when: "Output is historical and noisy — many URLs are dead; validate liveness with httpx before hunting them."
+    health:
+      net_class: third-party-passive
+      degrade_policy: block
+      required_for: [recon]
+      canary:
+        net: tier
+        cmd: "gau example.com --providers wayback --threads 2"
+        expect: { min_bytes: 50, format: lines }
+      runtime:
+        expect: { min_bytes: 1, format: lines }
 
   - name: waybackurls
     category: crawl
@@ -233,6 +298,7 @@ tools:
     category: fuzz
     engine: kali
     invoke: "ffuf -u {target}/FUZZ -w /root/wordlists/SecLists/Discovery/Web-Content/quickhits.txt -mc 200,301,302,401,403 -t 30 -rate 60 -ac -s"
+    timeout: 300
     target_arg: target
     scope_required: true
     safety: active
@@ -248,6 +314,19 @@ tools:
     # -rate 60 push throughput without going full-blast on the WAF; -ac calibrates out
     # false positives; -s prints matched paths only for the fingerprint parser. For an
     # exhaustive brute use --egress direct (faster ProtonVPN tunnel).
+    health:
+      net_class: proxied
+      degrade_policy: block
+      required_for: [fingerprint]
+      canary:
+        net: local
+        cmd: "ffuf -u http://127.0.0.1:9901/FUZZ -w /root/wordlists/SecLists/Discovery/Web-Content/quickhits.txt -mc 200,301,302,401,403 -t 10 -s"
+        expect:
+          min_bytes: 1
+          must_match: "admin|git|config"
+          format: lines
+      runtime:
+        expect: { format: lines }
 
   - name: gobuster
     category: fuzz
@@ -296,7 +375,7 @@ tools:
     # -c 100/-bulk-size 50: more concurrency so the template set fits the cap.
     # timeout: per-tool exec cap (360s) — overrides the global 180s; nuclei's full
     # critical/high set against one host through the rotating proxy needs longer.
-    invoke: "nuclei -u {target} -severity critical,high -silent -timeout 5 -retries 1 -rate-limit 150 -no-interactsh -c 100 -bulk-size 50"
+    invoke: "nuclei -u {target} -severity critical,high,medium -silent -timeout 5 -retries 1 -rate-limit 150 -no-interactsh -c 100 -bulk-size 50"
     timeout: 360
     target_arg: target
     scope_required: true
@@ -307,6 +386,21 @@ tools:
     when_to_use: "After recon, on a live in-scope host/URL list, to flag known CVEs, default creds, and misconfigs at critical/high severity."
     what_for: "Fast confirmation of known-pattern bugs (exposed panels, CVEs, takeovers) — quick wins before manual hunting."
     avoid_when: "Not for novel or business-logic bugs — templates only catch known patterns; tune severity to avoid info-level noise."
+    health:
+      net_class: proxied
+      degrade_policy: block
+      required_for: [fingerprint, triage]
+      canary:
+        net: local
+        cmd: "nuclei -u http://127.0.0.1:9901 -severity info,low,medium,high,critical -silent -timeout 5 -no-interactsh"
+        expect:
+          min_bytes: 1
+          must_match: "git|config|exposure"
+          format: lines
+      runtime:
+        expect:
+          min_duration_ms: 25000
+          format: lines
 
   # ── XSS ─────────────────────────────────────────────────────────────────────
   - name: dalfox
@@ -595,6 +689,16 @@ tools:
     when_to_use: "On a live in-scope web app: crawl its pages + JS bundles and scan for leaked secrets, recovering and rescanning inline source-map sources (catches secrets minified bundles hide)."
     what_for: "A JSON list of secret matches (rule, value location, validation status) grounded in the live app + its recovered original sources."
     avoid_when: "Not a vuln scanner. Keep --validate and --js-intel-npm-check OFF in scope (they send secrets/third-party traffic). For an endpoint/URL map use katana; for historical URLs use gau."
+    health:
+      net_class: proxied
+      degrade_policy: block
+      required_for: [fingerprint]
+      canary:
+        net: local
+        cmd: "leaklens scan http://127.0.0.1:9901 --crawl --js-intel --format json --output :memory: --no-update-check"
+        expect: { format: json, must_match: "CANARY_SECRET" }
+      runtime:
+        expect: { format: json }
 
   - name: response-differ
     category: utility
@@ -660,6 +764,16 @@ tools:
     when_to_use: "On a validated live host to capture a visual snapshot AND structured status/title/tech data — fast triage of what an app actually looks like across dozens of hosts without opening each one."
     what_for: "A JSON-lines record (response_code, title, screenshot path, technologies) per host, bucketed by status class for triage, plus the screenshot file itself as report evidence."
     avoid_when: "Headless browser navigation still resolves DNS/sends a real request to the target — respect the same scope/egress rules as any other live probe."
+    health:
+      net_class: proxied
+      degrade_policy: block
+      required_for: [fingerprint]
+      canary:
+        net: local
+        cmd: "gowitness scan single --url http://127.0.0.1:9901 --screenshot-path /tmp/canary"
+        expect: { min_bytes: 1, format: lines }
+      runtime:
+        expect: { format: lines }
 
   # ── OSINT / dorking ─────────────────────────────────────────────────────────
   - name: google-dork
