@@ -104,6 +104,7 @@ def scope_check_from_patterns(patterns: list[str]):
 
 
 HOST_EXEC = "__host__"   # sentinel: run the tool directly on the host, not docker exec
+PROBE_TIMEOUT_S = 10     # per-canary cap: ~20 local probes => ~1-2min preflight
 
 
 def _default_exec(parts: list[str], *, container: str = CONTAINER,
@@ -368,9 +369,82 @@ def agent_browser_status(version_fn=None) -> str:
         return "agent-browser: MISSING (npm i -g agent-browser)"
 
 
-def _doctor_lines(*, main_up: bool, scan_up: bool, missing: list, browser: str) -> list[str]:
+def _probe_container(canary_net: str, net_class: str, egress: str) -> tuple[str, dict]:
+    """(container, env) for one canary. Pure — no docker calls.
+
+    local        -> main container, no proxy env: 127.0.0.1:9901 is the fixture
+                    inside that same container, and loopback never leaves the host.
+    tier+tcp-raw -> the Proton scan container: a SYN scan cannot traverse an HTTP
+                    proxy, and the main container is firewalled to haproxy only.
+    tier+3p-pass -> HOST_EXEC: the archive providers (wayback/commoncrawl/crt.sh)
+                    refuse the rotating VPNGate pool, so this path egresses the
+                    operator's REAL IP by explicit decision (see the spec's
+                    accepted risk). Only gau and crt.sh ride it.
+    tier+proxied -> whatever the run's tier already does for that tool.
+    """
+    from amaterasu.arsenal.egress.config import PROXY_URL
+    if canary_net == "local":
+        return CONTAINER, {}
+    if net_class == "tcp-raw":
+        return SCAN_CONTAINER, {}
+    if net_class == "third-party-passive":
+        return HOST_EXEC, {}
+    if egress == "direct":
+        return SCAN_CONTAINER, {}
+    if egress == "proxy":
+        return CONTAINER, {"HTTP_PROXY": PROXY_URL, "HTTPS_PROXY": PROXY_URL,
+                           "ALL_PROXY": PROXY_URL}
+    return CONTAINER, {}
+
+
+def probe_tool(tool: dict, *, exec_fn=None, egress: str = "off") -> ToolResult:
+    """Run one tool's canary. Never raises: an exec failure comes back as a
+    ToolResult with exit 1 and the exception text in stderr, which
+    probe_all turns into a probe_error verdict."""
+    from amaterasu.arsenal.health import probe_plan
+    plan = probe_plan(tool)
+    if plan is None:
+        raise ValueError(f"{tool.get('name')} declares no canary")
+    argv, canary_net, net_class = plan
+    container, env = _probe_container(canary_net, net_class, egress)
+    exec_fn = exec_fn or _default_exec
+    start = time.monotonic()
+    try:
+        exit_code, out, err = exec_fn(argv, container=container, env=env,
+                                      timeout=PROBE_TIMEOUT_S)
+    except Exception as exc:                      # noqa: BLE001 - probe must not crash
+        return ToolResult(tool["name"], None, " ".join(argv), 1,
+                          stderr=f"probe failed: {exc}",
+                          duration_s=round(time.monotonic() - start, 3),
+                          scope_ok=True, ran=False)
+    return ToolResult(tool["name"], None, " ".join(argv), exit_code,
+                      stdout=out, stderr=err,
+                      duration_s=round(time.monotonic() - start, 3),
+                      scope_ok=True, ran=True)
+
+
+def probe_all(tools: list[dict], *, exec_fn=None, egress: str = "off"):
+    """Probe every tool that declares a canary; tools without one are skipped
+    (they are still covered by doctor()'s `which` sweep)."""
+    from amaterasu.arsenal.health import HealthReport, Verdict, check_output, probe_plan
+    verdicts = []
+    for tool in tools or []:
+        if probe_plan(tool) is None:
+            continue
+        res = probe_tool(tool, exec_fn=exec_fn, egress=egress)
+        if not res.ran:
+            verdicts.append(Verdict(tool["name"], False, "probe_error", res.stderr))
+            continue
+        verdicts.append(check_output(tool, res, contract="canary"))
+    return HealthReport(tuple(verdicts))
+
+
+def _doctor_lines(*, main_up: bool, scan_up: bool, missing: list, browser: str,
+                  health_lines: list[str] | None = None) -> list[str]:
     """Pure report builder. `scan_up` is the --egress direct scan container; it is
-    reported so a broken direct tier can't hide behind a healthy mode-off container."""
+    reported so a broken direct tier can't hide behind a healthy mode-off container.
+    `health_lines` is HealthReport.lines() when --probe was requested — a tool can
+    be present (`which` passes) and still incapable (nuclei without templates)."""
     lines = [f"container {CONTAINER}: {'UP' if main_up else 'DOWN'}"]
     if not main_up:
         lines.append("  -> build/run amaterasu-arsenal (see amaterasu/arsenal/docker/)")
@@ -381,30 +455,43 @@ def _doctor_lines(*, main_up: bool, scan_up: bool, missing: list, browser: str) 
                      "(needs a healthy proton-egress)")
     lines.append(f"registry tools missing in container: {missing or 'none'}")
     lines.append(browser)
+    lines.extend(health_lines or [])
     return lines
 
 
-def doctor() -> int:
+def doctor(probe: bool = False) -> int:
     up = ensure_container("off")
+    tools = load_registry()
     missing = []
     if up:
-        for t in load_registry():
+        for t in tools:
             if t.get("engine") in ("kali", "extra"):
                 r = subprocess.run(["docker", "exec", CONTAINER, *doctor_check_cmd(t)],
                                    capture_output=True, text=True)
                 if r.returncode != 0:
                     missing.append(t["name"])
+    health_lines = None
+    report_ok = True
+    if probe and up:
+        report = probe_all(tools, egress=resolve_egress(None))
+        health_lines = report.lines()
+        report_ok = report.ok
     for ln in _doctor_lines(main_up=up, scan_up=_scan_container_running(),
-                            missing=missing, browser=agent_browser_status()):
+                            missing=missing, browser=agent_browser_status(),
+                            health_lines=health_lines):
         print(ln)
-    return 0 if up else 1
+    return 0 if (up and report_ok) else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="amaterasu.arsenal.runner")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
-    sub.add_parser("doctor")
+    dr = sub.add_parser("doctor")
+    dr.add_argument("--probe", action="store_true",
+                    help="run each tool's canary (capability check) instead of only "
+                         "`which` — catches a present-but-incapable tool, e.g. nuclei "
+                         "with no templates or gau blocked by its providers")
     pr = sub.add_parser("run")
     pr.add_argument("tool")
     pr.add_argument("--target", default=None)
@@ -425,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{t['name']:22} {t.get('safety',''):8} {t.get('category','')}")
         return 0
     if a.command == "doctor":
-        return doctor()
+        return doctor(probe=getattr(a, "probe", False))
     if a.command == "run":
         a.egress = resolve_egress(a.egress)
         sc = scope_check_from_patterns(a.allow.split(",")) if a.allow else None

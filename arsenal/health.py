@@ -175,3 +175,22 @@ class HealthReport:
             out.append(f"  {v.tool}: {v.reason} — {v.detail}")
             out.append(f"    -> {fix_hint(v)}")
         return out
+
+
+def probe_plan(tool: dict):
+    """(argv, canary_net, net_class) for a tool's canary, or None if it has none.
+
+    Two orthogonal axes, deliberately: `canary.net` says WHERE the probe's own
+    traffic goes ("local" = the baked-in fixture on 127.0.0.1:9901, "tier" = the
+    tool's real network class), while `net_class` says how the tool's REAL
+    traffic is routed. A local canary proves the whole chain (binary, templates,
+    wordlists, parser) without sending one packet to any target."""
+    import shlex
+    health = (tool or {}).get("health") or {}
+    canary = health.get("canary") or {}
+    cmd = canary.get("cmd")
+    if not cmd:
+        return None
+    return (shlex.split(cmd),
+            canary.get("net") or "local",
+            health.get("net_class") or "proxied")
