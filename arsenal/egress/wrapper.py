@@ -26,6 +26,9 @@ def plan_egress(tool: dict, parts: list[str], mode: str, *,
     if mode not in EGRESS_MODES:
         raise EgressError(f"unknown egress mode {mode!r} (default-deny)")
     raw_syn = bool(tool.get("raw_syn"))
+    # The tool's declared network class (arsenal/tools.yaml `health.net_class`).
+    # Absent = "proxied", the historical behavior.
+    net_class = ((tool.get("health") or {}).get("net_class")) or "proxied"
 
     if mode == "off":
         return EgressPlan(main_container, list(parts), {})
@@ -38,6 +41,25 @@ def plan_egress(tool: dict, parts: list[str], mode: str, *,
         return EgressPlan(SCAN_CONTAINER, list(parts), {})
 
     # mode == "proxy"
+    if net_class == "tcp-raw":
+        # A SYN scan cannot traverse an HTTP proxy, and the main container has
+        # neither DNS nor direct egress — that combination is why naabu failed
+        # with "no valid ipv4 or ipv6 targets" on every attempt. Route it to the
+        # Proton tier (still tunnelled, never the real IP) instead of refusing:
+        # a refusal means no port scan at all, which is the status quo we are
+        # fixing.
+        return EgressPlan(SCAN_CONTAINER, list(parts), {})
+
+    if net_class == "third-party-passive":
+        # Archive/CT sources (wayback, commoncrawl, otx, crt.sh) refuse the
+        # rotating VPNGate pool, so these tools returned zero bytes for the whole
+        # run. They query THIRD PARTIES, never the target. Operator decision:
+        # run them on the host, i.e. the real IP. Documented accepted risk —
+        # the query carries the target domain, so a third party can associate
+        # this IP with research on that target.
+        from amaterasu.arsenal.runner import HOST_EXEC
+        return EgressPlan(HOST_EXEC, list(parts), {})
+
     if raw_syn:
         raise EgressError(
             f"{tool.get('name')} sends raw SYN — cannot traverse the proxy pool; "

@@ -88,3 +88,56 @@ def test_leaklens_proxy_uses_env_not_proxychains():
     assert plan.env.get("HTTPS_PROXY") == PROXY_URL
     assert plan.env.get("ALL_PROXY") == PROXY_URL
     assert plan.container == CONTAINER
+
+
+def test_tcp_raw_net_class_routes_to_the_scan_container_on_the_proxy_tier():
+    # naabu/nmap send raw SYN: an HTTP proxy cannot carry it, and the main
+    # container has no DNS/direct egress (this is why naabu died with
+    # "no valid ipv4 or ipv6 targets" for the whole trip-focus run).
+    from amaterasu.arsenal.config import SCAN_CONTAINER
+    naabu = {"name": "naabu", "invoke": "naabu -host {target} -silent",
+             "raw_syn": True, "health": {"net_class": "tcp-raw"}}
+    plan = plan_egress(naabu, ["naabu", "-host", "x.com"], "proxy",
+                       main_container="amaterasu-arsenal")
+    assert plan.container == SCAN_CONTAINER
+    assert plan.env == {}
+
+
+def test_third_party_passive_net_class_runs_on_the_host():
+    # wayback/commoncrawl/crt.sh refuse the rotating VPNGate pool, and the main
+    # arsenal container is firewalled to haproxy only. Real IP, by decision.
+    from amaterasu.arsenal.runner import HOST_EXEC
+    gau = {"name": "gau", "invoke": "gau {target}",
+           "health": {"net_class": "third-party-passive"}}
+    plan = plan_egress(gau, ["gau", "x.com"], "proxy",
+                       main_container="amaterasu-arsenal")
+    assert plan.container == HOST_EXEC
+    assert plan.env == {}
+
+
+def test_raw_syn_without_a_net_class_still_refuses_on_the_proxy_tier():
+    # Back-compat: a card that declares raw_syn but no health block keeps the
+    # old fail-closed behavior rather than being silently re-routed.
+    legacy = {"name": "masscan", "invoke": "masscan {target}", "raw_syn": True}
+    with pytest.raises(EgressError):
+        plan_egress(legacy, ["masscan", "x.com"], "proxy",
+                    main_container="amaterasu-arsenal")
+
+
+def test_proxied_net_class_is_unchanged():
+    nuclei = {"name": "nuclei", "invoke": "nuclei -u {target}",
+              "health": {"net_class": "proxied"}}
+    plan = plan_egress(nuclei, ["nuclei", "-u", "https://x.com"], "proxy",
+                       main_container="amaterasu-arsenal")
+    assert plan.container == "amaterasu-arsenal"
+    assert plan.env["HTTP_PROXY"]
+
+
+def test_net_class_does_not_override_egress_off():
+    # --egress off is the operator's explicit bare-IP debug mode; run_tool's
+    # bare-IP guard owns that decision, not the planner.
+    gau = {"name": "gau", "invoke": "gau {target}",
+           "health": {"net_class": "third-party-passive"}}
+    plan = plan_egress(gau, ["gau", "x.com"], "off",
+                       main_container="amaterasu-arsenal")
+    assert plan.container == "amaterasu-arsenal"
