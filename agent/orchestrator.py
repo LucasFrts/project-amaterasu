@@ -2160,6 +2160,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--phases", default=None,
                     help="comma list, e.g. recon,fingerprint,triage,hunt,validate,report")
     p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
+    p.add_argument("--allow-degraded", action="store_true",
+                   help="start the run even when a tool the requested phases need "
+                        "failed its health probe. The dead tools are disabled for "
+                        "the whole run and the surface will be thinner — the gate "
+                        "prints exactly what will be missing.")
     p.add_argument("--compact-hunt", action="store_true",
                    help="spend each hunt's turn budget as a chain of short laps with a "
                         "carry-forward summary instead of one long session — bounds the "
@@ -2329,9 +2334,32 @@ def main(argv: list[str] | None = None) -> int:
                 print("orchestrator: arsenal container is DOWN and could not be started. "
                       "Build/run it (see amaterasu/arsenal/docker/) then retry.")
                 return 3
+            # The container being UP says nothing about whether its tools can
+            # produce output (nuclei without templates exits 0 with zero bytes).
+            # Probe capability before spending a run on a blind pipeline.
+            from amaterasu.agent.arsenal_health import (disabled_tools,
+                                                        preflight_arsenal)
+            gate = preflight_arsenal(phases or PHASES, args.egress,
+                                     allow_degraded=getattr(args, "allow_degraded", False))
+            for ln in gate.lines:
+                print(ln)
+            if not gate.ok:
+                return 4
+            dead_tools = disabled_tools(gate)
+            # `elog` (EventLog) is not constructed until run() builds the Apex
+            # dir below; this gate runs before that, so record the probe result
+            # with a standalone EventLog pointed at the same apex dir — run()'s
+            # own EventLog(apex.dir) picks up the existing events.jsonl and
+            # continues its sequence from there (see EventLog.__init__).
+            from amaterasu.agent.telemetry import EventLog
+            EventLog(apex_dir_resolved).subsystem(
+                "arsenal_health", phases=",".join(phases or PHASES),
+                probed=len(gate.report.verdicts), degraded=len(gate.report.degraded),
+                blocked=",".join(v.tool for v in gate.blocked), gate_ok=gate.ok)
         else:
             print("orchestrator: loopback target with egress off — tools run on the "
                   "HOST (HOST_EXEC); arsenal container not required.")
+            dead_tools = set()
 
         bundle = Path(__file__).parent / "mcp" / "amaterasu-mcp.json"
         # For a loopback target with egress off (the eval), the egress proxy fronts a
