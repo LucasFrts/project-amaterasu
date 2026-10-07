@@ -89,11 +89,23 @@ chew on while six of eight discovery tools emit zero bytes.
 
 `gau` and `crt.sh` queries carry the target domain. Leaving from the real IP,
 those third parties — and their logs — can associate the operator's IP with
-research on the target. This is not exposure to the target itself, and these
-are the only two tools on that path. It is nonetheless a departure from the
-otherwise fail-closed egress rule, so it is implemented as an explicit
-`net_class: third-party-passive`, and every run that uses it logs a warning
-naming the tools that egressed bare.
+research on the target. This is not exposure to the target itself. It is
+nonetheless a departure from the otherwise fail-closed egress rule, so it is
+implemented as an explicit `net_class: third-party-passive`, and every run
+that uses it logs a warning naming the tools that egressed bare
+(`arsenal.health.bare_egress_tools`, printed by the orchestrator preflight
+alongside the health gate's own lines).
+
+`subfinder` also carries `net_class: third-party-passive`: its passive
+sources (chaos, virustotal, and friends, configured via
+`~/.config/subfinder/provider-config.yaml`) are the same category of
+third-party archive/intel provider that refuses the rotating VPNGate pool, so
+it rides the same real-IP path as `gau`. Unlike `gau` it is `degrade_policy:
+warn`, not `block` — its sources are key-gated, and a keyless run legitimately
+comes back with little/no output, which is not the same failure as a source
+actively refusing the pool. Three tools are on this path today, not two; the
+runtime disclosure above (not a narrower risk acceptance) is what gives the
+operator visibility into exactly which ones on any given run.
 
 ## 4. Architecture
 

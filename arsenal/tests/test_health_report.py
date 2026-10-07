@@ -1,7 +1,7 @@
 """required_tools decides WHAT can abort a run; HealthReport decides what the
 operator reads when it does."""
-from amaterasu.arsenal.health import (HealthReport, Verdict, fix_hint,
-                                      required_tools)
+from amaterasu.arsenal.health import (HealthReport, Verdict, bare_egress_tools,
+                                      fix_hint, required_tools)
 
 NUCLEI = {"name": "nuclei", "invoke": "nuclei -u {target}",
           "health": {"degrade_policy": "block",
@@ -61,3 +61,24 @@ def test_lines_name_the_tool_reason_and_fix():
     report = HealthReport((Verdict("gowitness", False, "binary_missing", "exit 127"),))
     text = "\n".join(report.lines())
     assert "gowitness" in text and "binary_missing" in text and "exit 127" in text
+
+
+GAU_TP = {"name": "gau", "invoke": "gau {target}",
+          "health": {"net_class": "third-party-passive", "degrade_policy": "block",
+                     "required_for": ["recon"]}}
+SUBFINDER_TP = {"name": "subfinder", "invoke": "subfinder -d {target}",
+                "health": {"net_class": "third-party-passive", "degrade_policy": "warn",
+                           "required_for": ["recon"]}}
+
+
+def test_bare_egress_tools_names_third_party_passive_tools():
+    assert bare_egress_tools([GAU_TP, SUBFINDER_TP, NUCLEI, ARJUN]) == {"gau", "subfinder"}
+
+
+def test_bare_egress_tools_ignores_other_net_classes():
+    assert bare_egress_tools([NUCLEI, ARJUN]) == set()
+
+
+def test_bare_egress_tools_empty_input_is_empty():
+    assert bare_egress_tools([]) == set()
+    assert bare_egress_tools(None) == set()

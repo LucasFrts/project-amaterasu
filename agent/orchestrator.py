@@ -557,6 +557,21 @@ def _tool_evidence_text(*, tool, target, command, exit_code, ran, scope_ok,
     )
 
 
+def _bare_egress_warning(tools: list[dict]) -> str | None:
+    """The spec-mandated (§3 accepted-risk) one-line disclosure naming every
+    tool that egresses on the operator's REAL IP regardless of --egress tier
+    (third-party-passive sources refuse the rotating VPNGate pool). None when
+    no such tool is in the registry. Pure — `tools` is an already-loaded
+    registry list."""
+    from amaterasu.arsenal.health import bare_egress_tools
+    bare = sorted(bare_egress_tools(tools))
+    if not bare:
+        return None
+    return (f"arsenal: {len(bare)} tool(s) egress on the REAL IP regardless of "
+           "--egress tier (third-party sources refuse the VPN pool): "
+           f"{', '.join(bare)}")
+
+
 def _instrument_runner(runner_fn, elog, evidence_dir: Path, *,
                        registry=None, disabled=None):
     """Wrap a (tool, target, extra_args=())->ToolResult callable so every call lands on the
@@ -587,7 +602,21 @@ def _instrument_runner(runner_fn, elog, evidence_dir: Path, *,
 
     def wrapped(tool, target, extra_args=()):
         if tool in dead:
-            return _skipped(tool, target)
+            res = _skipped(tool, target)
+            # Emit the SAME tool_run shape a real execution gets (exit 123,
+            # ran=False) so cost_report.health_section's "executions saved"
+            # count — which matches on exactly this — is counted from a real
+            # event instead of never firing at all (the skip used to return
+            # before any emit() call, so the pipeline never produced the
+            # record the consumer expects).
+            elog.emit("tool_run", host=_host_of(target),
+                      phase=elog._current_phase,
+                      detail={"tool": tool, "target": target, "command": "",
+                              "exit": res.exit_code, "ran": res.ran,
+                              "scope_ok": res.scope_ok, "duration_ms": 0,
+                              "summary": "", "stderr_summary": res.stderr[:200],
+                              "stdout_bytes": 0, "result_ref": None})
+            return res
         # extra_args must be forwarded, not swallowed: run() wraps the runner
         # before any phase sees it, so dropping it here would make every
         # extra_args-using dispatcher (nmap -oX, gowitness --write-jsonl) raise
@@ -2381,10 +2410,19 @@ def main(argv: list[str] | None = None) -> int:
             # Probe capability before spending a run on a blind pipeline.
             from amaterasu.agent.arsenal_health import (disabled_tools,
                                                         preflight_arsenal)
+            from amaterasu.arsenal.registry import load_registry as _load_registry
             gate = preflight_arsenal(phases or PHASES, args.egress,
                                      allow_degraded=getattr(args, "allow_degraded", False))
             for ln in gate.lines:
                 print(ln)
+            # Spec-mandated disclosure (§3 accepted-risk): third-party-passive
+            # tools (gau, subfinder's passive sources, ...) egress on the
+            # operator's REAL IP no matter what --egress tier was asked for,
+            # because their providers refuse the rotating VPNGate pool. Name
+            # them once, every run, so the operator can't miss it.
+            bare_warning = _bare_egress_warning(_load_registry())
+            if bare_warning:
+                print(bare_warning)
             if not gate.ok:
                 return 4
             dead_tools = disabled_tools(gate)

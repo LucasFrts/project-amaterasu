@@ -78,6 +78,16 @@ def test_a_degraded_tool_is_not_run_again(tmp_path):
     assert res.ran is False and res.exit_code == 123
     # ...and the alarm is not re-emitted for every skip.
     assert len([e for e in elog.events if e["type"] == "tool_degraded"]) == 1
+    # Each skip DOES emit a real tool_run event (exit=123, ran=False) — this is
+    # what cost_report.health_section's "executions saved" count matches on;
+    # without it, the real pipeline never produces the record the consumer
+    # expects (see test_cost_report_health.test_counts_executions_saved_by_disabling,
+    # which otherwise only proves the counting logic against a hand-built record).
+    skip_runs = [e for e in elog.events
+                 if e["type"] == "tool_run" and e["detail"].get("exit") == 123
+                 and e["detail"].get("ran") is False]
+    assert len(skip_runs) == 3          # the b/c/d.trip.com calls
+    assert all(e["detail"]["tool"] == "nuclei" for e in skip_runs)
 
 
 def test_a_preflight_disabled_tool_never_runs_at_all(tmp_path):

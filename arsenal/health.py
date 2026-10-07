@@ -149,6 +149,22 @@ def required_tools(tools: list[dict], phases) -> set[str]:
     return out
 
 
+def bare_egress_tools(tools: list[dict]) -> set[str]:
+    """Names of every tool that egresses on the REAL IP regardless of the
+    run's --egress tier.
+
+    `net_class: third-party-passive` (gau, crt.sh, subfinder's passive
+    sources) routes to HOST_EXEC on every tier — see
+    `arsenal/egress/wrapper.py::plan_egress` — because those providers refuse
+    the rotating VPNGate pool. The spec (§3 accepted-risk) requires every such
+    run to log a warning naming the tools; this is the pure lookup that
+    warning is built from. Pure: no I/O, just reading each tool's declared
+    `health.net_class`."""
+    return {t["name"] for t in tools or []
+            if ((t or {}).get("health") or {}).get("net_class")
+            == "third-party-passive"}
+
+
 @dataclass(frozen=True)
 class HealthReport:
     verdicts: tuple

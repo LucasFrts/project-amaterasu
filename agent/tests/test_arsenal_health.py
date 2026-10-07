@@ -77,3 +77,27 @@ def test_no_phases_means_nothing_to_block():
                              probe_fn=_report(Verdict("gau", False, "empty_output")))
     assert gate.ok is True
     assert disabled_tools(gate) == {"gau"}
+
+
+def test_bare_egress_warning_names_the_tools():
+    # Finding 2: the spec (§3 accepted-risk) requires every run on the
+    # third-party-passive path to log a warning naming the tools involved.
+    from amaterasu.agent.orchestrator import _bare_egress_warning
+    line = _bare_egress_warning(REGISTRY)
+    assert line is not None
+    assert "gau" in line and "REAL IP" in line
+
+
+def test_bare_egress_warning_is_none_when_nothing_rides_that_path():
+    from amaterasu.agent.orchestrator import _bare_egress_warning
+    assert _bare_egress_warning([NUCLEI]) is None
+
+
+def test_bare_egress_warning_against_the_real_registry_names_gau_and_subfinder():
+    # End-to-end wiring check: the actual arsenal/tools.yaml registry today has
+    # exactly gau (block) and subfinder (warn) on the third-party-passive path.
+    from amaterasu.agent.orchestrator import _bare_egress_warning
+    from amaterasu.arsenal.registry import load_registry
+    line = _bare_egress_warning(load_registry())
+    assert line is not None
+    assert "gau" in line and "subfinder" in line
