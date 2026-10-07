@@ -1,0 +1,11 @@
+{
+  "name": "dsh-tool-amaterasu",
+  "version": "0.1.0",
+  "description": "Scope-gated amaterasu bug-bounty tools (capabilities, RAG, skills, railed arsenal, pipeline run + status/cost/steer) over the DeepSeek Harness CLI path.",
+  "type": "module",
+  "main": "lib/index.js",
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-tools": "*"
+  }
+}
