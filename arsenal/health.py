@@ -102,3 +102,76 @@ def check_output(tool: dict, result, *, contract: str = "runtime") -> Verdict:
         return Verdict(name, False, "bad_format", f"no match for /{must}/ in output")
 
     return Verdict(name, True)
+
+
+# --- what can abort a run, and what the operator reads when it does ----------
+
+FIX_HINTS = {
+    "binary_missing": "install it in arsenal/docker/Dockerfile and rebuild "
+                      "(docker compose -f arsenal/docker/docker-compose.yml build)",
+    "timeout": "raise the tool's `timeout:` in arsenal/tools.yaml, or narrow its "
+               "wordlist/scope so it finishes inside the cap",
+    "empty_output": "the binary runs but produces nothing — check its data files "
+                    "(wordlists, templates) and whether its network tier reaches "
+                    "its sources (gau/crt.sh need net_class third-party-passive)",
+    "bad_format": "the tool answered, but not in the shape the contract expects — "
+                  "check for a missing runtime dep (leaklens/katana need chromium "
+                  "in the container) before changing the contract",
+    "impossible_speed": "returned far too fast to have done the work — for nuclei "
+                        "this is absent templates: run `nuclei -update-templates` "
+                        "in the image build",
+    "probe_error": "the probe itself failed — check the container is up and the "
+                   "egress tier for this tool's net_class is reachable",
+}
+
+
+def fix_hint(verdict: Verdict) -> str:
+    """One actionable sentence for a degraded verdict; empty string for ok."""
+    if verdict.ok:
+        return ""
+    return FIX_HINTS.get(verdict.reason or "", "no hint registered for this reason")
+
+
+def required_tools(tools: list[dict], phases) -> set[str]:
+    """Tool names whose health BLOCKS a run over `phases`.
+
+    A tool's own `health.required_for` is authoritative. A tool with no health
+    block can never block: there is nothing to check. Its absence is still
+    reported by the `which` sweep in runner.doctor()."""
+    want = {str(p).strip() for p in (phases or []) if str(p).strip()}
+    out: set[str] = set()
+    for tool in tools or []:
+        health = (tool or {}).get("health") or {}
+        if (health.get("degrade_policy") or "warn") != "block":
+            continue
+        if want & {str(p) for p in health.get("required_for") or []}:
+            out.add(tool["name"])
+    return out
+
+
+@dataclass(frozen=True)
+class HealthReport:
+    verdicts: tuple
+
+    @property
+    def degraded(self) -> tuple:
+        return tuple(v for v in self.verdicts if v.degraded)
+
+    @property
+    def ok(self) -> bool:
+        return not self.degraded
+
+    def blocking(self, required: set) -> tuple:
+        """Degraded verdicts for tools the requested phases actually need."""
+        return tuple(v for v in self.degraded if v.tool in (required or set()))
+
+    def lines(self) -> list[str]:
+        """Pure report builder, same contract as runner._doctor_lines."""
+        if self.ok:
+            return [f"arsenal health: all {len(self.verdicts)} probed tools OK"]
+        out = [f"arsenal health: {len(self.degraded)}/{len(self.verdicts)} "
+               "probed tools DEGRADED"]
+        for v in self.degraded:
+            out.append(f"  {v.tool}: {v.reason} — {v.detail}")
+            out.append(f"    -> {fix_hint(v)}")
+        return out
