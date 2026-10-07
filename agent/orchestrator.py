@@ -557,19 +557,37 @@ def _tool_evidence_text(*, tool, target, command, exit_code, ran, scope_ok,
     )
 
 
-def _instrument_runner(runner_fn, elog, evidence_dir: Path):
+def _instrument_runner(runner_fn, elog, evidence_dir: Path, *,
+                       registry=None, disabled=None):
     """Wrap a (tool, target, extra_args=())->ToolResult callable so every call lands on the
     timeline as a tool_run event. Every run — including ones that exit non-zero
     or produce no stdout — writes a full evidence/tool_<n>.txt (command + exit +
     both streams); the event keeps 200-char stdout/stderr summaries + a relative
     result_ref. The file is named by a lock-guarded counter (not the event id) so
     concurrent fingerprint-pool calls can't collide, and result_ref is computed
-    BEFORE the emit so it is part of the persisted record."""
+    BEFORE the emit so it is part of the persisted record.
+
+    Also the runtime half of the health gate: a result that violates its tool's
+    `runtime` contract emits one tool_degraded event and the tool is skipped for
+    the rest of the run. Without this, trip-focus retried four dead tools 322
+    times for nothing. `registry`/`disabled` are optional — omitted, the wrapper
+    behaves exactly as before."""
+    from amaterasu.arsenal.health import check_output
     evidence_dir = Path(evidence_dir)
     counter = {"n": 0}
     lock = threading.Lock()
+    cards = {t["name"]: t for t in (registry or [])}
+    dead = disabled if disabled is not None else set()
+
+    def _skipped(tool, target):
+        from amaterasu.arsenal.runner import ToolResult
+        return ToolResult(tool, target, "", 123,
+                          stderr="skipped: tool degraded earlier in this run",
+                          scope_ok=True, ran=False)
 
     def wrapped(tool, target, extra_args=()):
+        if tool in dead:
+            return _skipped(tool, target)
         # extra_args must be forwarded, not swallowed: run() wraps the runner
         # before any phase sees it, so dropping it here would make every
         # extra_args-using dispatcher (nmap -oX, gowitness --write-jsonl) raise
@@ -612,6 +630,20 @@ def _instrument_runner(runner_fn, elog, evidence_dir: Path):
         }
         elog.emit("tool_run", host=_host_of(tgt),
                   phase=elog._current_phase, detail=detail)
+
+        card = cards.get(tool)
+        if card:
+            verdict = check_output(card, res, contract="runtime")
+            if verdict.degraded:
+                with lock:
+                    first = tool not in dead
+                    dead.add(tool)
+                if first:
+                    elog.emit("tool_degraded", host=_host_of(tgt),
+                              phase=elog._current_phase,
+                              detail={"tool": tool, "reason": verdict.reason,
+                                      "detail": verdict.detail,
+                                      "disabled_for_run": True})
         return res
 
     return wrapped
@@ -750,6 +782,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         auth_transport: str = "browser", always_on: bool = True,
         recon_strategist_enabled: bool = False,
         payload_forge: bool = True,
+        # dead_tools: the SAME set object main()'s preflight arsenal-health gate
+        # (Task 6) built from `disabled_tools(gate)`. Shared by reference with
+        # _instrument_runner's runtime gate so a preflight-disabled tool and a
+        # runtime-disabled tool both land in one source of truth. None (tests,
+        # --mock, and any caller that never ran the preflight gate) -> a fresh
+        # empty set, behavior-identical to before this gate existed.
+        dead_tools: set | None = None,
         # reachability_send_fn: injected seam for the S0 host probe. None -> the real
         # egress-guarded replay.build_send_fn(). Tests and --mock pass a fake.
         reachability_send_fn=None) -> Apex:
@@ -790,7 +829,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         _, memory_writer = build_run_memory(apex.dir, run_ctx.run_id)
     from amaterasu.agent.memory.drain import EventDrain
     mem_drain = EventDrain(memory_writer, apex.dir / "events.jsonl")
-    runner_fn = _instrument_runner(runner_fn, elog, apex.dir / "evidence")
+    from amaterasu.arsenal.registry import load_registry
+    runner_fn = _instrument_runner(runner_fn, elog, apex.dir / "evidence",
+                                   registry=load_registry(), disabled=dead_tools)
     # The run's own record of how it was configured. eval/health_report.py needs
     # it to tell "the operator disabled this subsystem" from "this subsystem
     # broke": without the flags, every optional subsystem reads as dead.
@@ -2317,6 +2358,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.mock:
         from amaterasu.agent.provider import FakeProvider
         provider, runner_fn, query_fn = FakeProvider([]), (lambda t, x: _Empty()), (lambda t: [])
+        dead_tools = set()
     else:
         from amaterasu.agent.preflight import PreflightAbort, preflight
         from amaterasu.agent.provider import DEFAULT_ALLOWED
@@ -2423,7 +2465,8 @@ def main(argv: list[str] | None = None) -> int:
                    browser_driver=args.browser_driver,
                    memory_writer=NullMemoryWriter() if args.mock else None,
                    recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)),
-                   payload_forge=(args.payload_forge == "on"))
+                   payload_forge=(args.payload_forge == "on"),
+                   dead_tools=dead_tools)
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)
