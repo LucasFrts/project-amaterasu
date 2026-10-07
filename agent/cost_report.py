@@ -83,7 +83,44 @@ def analyze_run(events: list[dict]) -> dict:
     return out
 
 
-def _format(report: dict) -> str:
+def health_section(records: list[dict]) -> list[str]:
+    """Which tools went blind, why, and what the disable saved.
+
+    A run whose discovery tools produce nothing still bills full price — the
+    trip-focus run spent $5.59 over 7.4h with six of eight dead. This section
+    makes that visible in the post-mortem instead of only in the raw events."""
+    degraded, skipped, gate = {}, 0, None
+    for rec in records or []:
+        rtype = rec.get("type")
+        detail = rec.get("detail") or {}
+        if rtype == "tool_degraded":
+            degraded.setdefault(detail.get("tool"), detail)
+        elif rtype == "subsystem" and detail.get("name") == "arsenal_health":
+            gate = detail
+        elif rtype == "tool_run" and detail.get("exit") == 123 \
+                and not detail.get("ran", True):
+            skipped += 1
+
+    if not degraded and not gate:
+        return ["tool health: no degraded tools"]
+
+    lines = []
+    if gate:
+        lines.append(f"preflight health gate: probed={gate.get('probed')} "
+                     f"degraded={gate.get('degraded')} "
+                     f"blocked={gate.get('blocked') or 'none'} "
+                     f"gate_ok={gate.get('gate_ok')}")
+    if degraded:
+        lines.append(f"tool health: {len(degraded)} tool(s) degraded mid-run")
+        for tool, detail in degraded.items():
+            lines.append(f"  {tool}: {detail.get('reason')} — {detail.get('detail')}")
+        lines.append(f"  {skipped} execution(s) skipped after the tools were disabled")
+    elif not degraded:
+        lines.append("tool health: no degraded tools")
+    return lines
+
+
+def _format(report: dict, records: list[dict] | None = None) -> str:
     lines = ["== cost by phase =="]
     for ph, v in sorted(report["cost_by_phase"].items(), key=lambda kv: kv[1]["cost_usd"], reverse=True):
         lines.append(f"  {ph:14} ${v['cost_usd']:.4f}  in={v['input_tokens']} out={v['output_tokens']} calls={v['calls']}")
@@ -98,6 +135,8 @@ def _format(report: dict) -> str:
     lines.append(f"== capped mid-investigation: {len(report['capped_mid_investigation'])} ==")
     for lk in report["capped_mid_investigation"]:
         lines.append(f"  {lk}")
+    if records:
+        lines.extend(health_section(records))
     return "\n".join(lines)
 
 
@@ -109,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
         print("usage: python3 -m amaterasu.agent.cost_report <apex>")
         return 2
     events = parse_events(Path(TARGETS_DIR) / argv[0] / "events.jsonl")
-    print(_format(analyze_run(events)))
+    print(_format(analyze_run(events), events))
     return 0
 
 
