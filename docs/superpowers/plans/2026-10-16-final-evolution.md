@@ -1,0 +1,154 @@
+# Final Evolution (SP-B + SP-D + SP-C) — implementation plan
+
+Design: `docs/superpowers/specs/2026-10-16-final-evolution-design.md`
+
+Three independent task families (different files, no shared state) — safe
+to implement in parallel. Each follows TDD: write the failing test first,
+confirm it fails for the right reason, implement, confirm green.
+
+---
+
+## Family 1 — SP-B surface depth (2 tasks)
+
+### Task 1.1: Bundle SCA (library/version fingerprinting)
+
+**Files:**
+- Modify: `agent/js_api_miner.py` (add `mine_library_versions(bundle_text) -> dict[str, str]`)
+- Modify: `agent/orchestrator.py` (wire the new fn's output into `fp["server"]["versions"]["js_libs"]` at the same call sites that already call `mine_bundles`/`catalog_to_surface` — `orchestrator.py:996-1017` fingerprint loop and `_js_catalog_seed_surface` at `:2488-2491`)
+- Create/modify: `agent/tests/test_js_api_miner.py` (new test cases)
+
+**Steps:**
+1. Write failing tests: fixture bundle strings containing known version-signature patterns for jQuery (`jQuery v1.2.3`/`/*! jQuery v1.2.3`), Angular (`angular.version = {full: "1.2.3"}`), Lodash (`/**\n * @license\n * Lodash <4.17.21>`), Moment (`moment.version="2.29.1"` style) — assert `mine_library_versions` returns `{"jquery": "1.2.3", ...}`. Add a negative test: a bundle with no recognizable signature returns `{}`.
+2. Run — confirm fails (function doesn't exist yet).
+3. Implement `mine_library_versions` as a small regex table (5-8 common libraries is enough — this is deliberately narrow, not a full `retire.js` port). Pure function, no I/O.
+4. Wire into orchestrator: at both existing `js_api_miner` call sites, after calling the existing endpoint-mining functions on the same bundle text, also call `mine_library_versions` and merge results into `fp["server"]["versions"]["js_libs"]` (new sub-key; don't touch existing `versions` entries from nmap/wappalyzer).
+5. Add an orchestrator-level test asserting a fixture target with a known-library bundle ends up with `fp["server"]["versions"]["js_libs"]` populated after the fingerprint phase.
+6. Run `python3 -m pytest agent/tests/test_js_api_miner.py agent/tests/test_orchestrator.py -q` — green.
+
+### Task 1.2: Port/version intel → `endpoint_matrix`
+
+**Files:**
+- Modify: `agent/endpoint_matrix.py` (`endpoint_vuln_classes` signature + logic)
+- Modify: `agent/tests/test_endpoint_matrix.py` (or wherever its tests live — locate via `grep -rn endpoint_vuln_classes agent/tests/`)
+
+**Steps:**
+1. Write failing test: call `endpoint_vuln_classes(..., host_tech=None)` and assert output is byte-identical to today's (no `host_tech` param passed = no behavior change) — this is the regression guard, write it FIRST.
+2. Write failing test: call with `host_tech={"tech": ["nginx"], "versions": {"nginx": "1.18.0"}}` for an endpoint with no path-based class, and assert a tech-conditioned class now appears (pick one concrete rule to start: a known-CVE-bearing nginx/apache/openssl version bump the tier, OR a bare high port with no HTTP service classed as a distinct "exposed-service" class).
+3. Run — confirm both fail appropriately (first for wrong reason = bug in test, second because the param doesn't exist).
+4. Implement: add `host_tech: dict | None = None` param to `endpoint_vuln_classes()`. When present, append tech-conditioned classes on top of existing URL-shape classes — additive only, never remove an existing class.
+5. Find the caller(s) (`grep -rn "endpoint_vuln_classes(" agent/`) and thread the host's `fp["server"]["tech"]`/`versions` through at the one or two call sites inside the fingerprint/triage phase where both the endpoint and the host's `fp` are already in scope.
+6. Run the full `agent/tests/test_endpoint_matrix.py` suite — green, including the byte-identical regression test.
+
+---
+
+## Family 2 — SP-D hunter precision (3 tasks)
+
+### Task 2.1: Evidence floor ("hollow promotion" fix)
+
+**Files:**
+- Modify: `agent/orchestrator.py` (`_lead_outcome`, ~line 400-418, and wherever the hunt reply contract/schema is defined — likely near `agent/dispatch.py` or the hunt persona's expected-reply parsing)
+- Modify: `agent/tests/test_orchestrator.py`
+
+**Steps:**
+1. Write failing test: construct a `data` dict with `cands_after > cands_before` but `surface_reached` absent/False, call `_lead_outcome(...)`, assert the result is NOT `("confirmed", "candidate_promoted")` — it should fall through to whatever `no_progress`/`no_candidate` path applies today.
+2. Write a companion test: same `cands_after > cands_before` WITH `surface_reached=True` still returns `("confirmed", "candidate_promoted")` — the positive case must keep working.
+3. Run both — first should currently FAIL (today's code promotes regardless), second should currently PASS.
+4. Implement: change the promotion branch to `if cands_after > cands_before and data.get("surface_reached"): return ("confirmed", "candidate_promoted")`.
+5. Confirm the hunt persona's reply contract actually sets `surface_reached` — grep the hunt prompt/parsing code for this field; if it doesn't exist yet in the reply schema, add it (the SP-A §1 numbers already name this exact concept as a measured metric, so the data almost certainly already exists somewhere in the reply — likely needs threading from wherever it's computed into the `data` dict passed to `_lead_outcome`, not inventing a new concept).
+6. Run `python3 -m pytest agent/tests/test_orchestrator.py -q` — green.
+7. **Acceptance** (manual, not CI): rerun a known previously-hollow-promoting scenario (or a `--mock` fixture reproducing the SP-A §1 pattern) and confirm promoted-without-surface-reached count is now 0.
+
+### Task 2.2: Vuln-class taxonomy drift telemetry
+
+**Files:**
+- Modify: `agent/vuln_catalog.py` (`normalize_vuln_class`)
+- Modify: `agent/tests/test_vuln_catalog.py`
+
+**Steps:**
+1. Write failing test: call `normalize_vuln_class("totally_unknown_class")`, assert the RETURN VALUE is unchanged (still passes through — this is the regression guard for the deliberate design decision in §2/§4.2 of the design doc), but ALSO assert a `vuln_class_unrecognized` event was logged (inject a fake event-log sink, assert it was called with the raw token + caller context).
+2. Run — confirm fails (no logging exists yet).
+3. Implement: add the one-line logging call inside `normalize_vuln_class` when the result falls outside `CANONICAL_CLASSES`, using whatever event-log mechanism `agent/` already uses elsewhere (grep for `elog.subsystem` or similar — the SP-A work added telemetry patterns like this, e.g. `msf_match` subsystem logging mentioned in the Group C audit).
+4. Run `python3 -m pytest agent/tests/test_vuln_catalog.py -q` — green.
+5. Optional: add a one-line summary in `agent/cost_report.py`'s output (count of `vuln_class_unrecognized` events in a run) — check if `cost_report.py` already has a pattern for surfacing named-subsystem counts (it does, per the Group C audit's mention of `msf_match` tracking) and follow it.
+
+### Task 2.3: CVE-analyst / senior-consult budget coordination
+
+**Files:**
+- Modify: `agent/orchestrator.py` (the `cve_analyst` phase dispatch around line 1376, and `ConsultLedger` construction around line 1435)
+- Modify: `agent/tests/test_consult.py` (or wherever `ConsultLedger`/`consult_budget` is tested)
+
+**Steps:**
+1. Write failing test: construct `ConsultLedger` (or call `consult_budget`) with a `cve_analyst_hosts` parameter > 0, assert the resulting budget is lower than calling it with `cve_analyst_hosts=0` for the same `live_hosts`, floored at the existing `max(1, ...)`.
+2. Run — confirm fails (param doesn't exist).
+3. Implement: add an optional `cve_analyst_hosts: int = 0` param to `consult_budget()` in `agent/config.py`, e.g. `max(1, ceil(live_hosts / 5) - floor(cve_analyst_hosts / 10))`. Thread it through `ConsultLedger.__init__`.
+4. In `orchestrator.py`, after the `cve_analyst` phase completes (around line 1376), count hosts where `run_cve_analyst` actually ran (non-empty `candidates` or `fp_products` — check the exact condition at `cve_analyst.py:46`), and pass that count into the `ConsultLedger` construction at line 1435.
+5. Run `python3 -m pytest agent/tests/test_consult.py agent/tests/test_orchestrator.py -q` — green.
+
+---
+
+## Family 3 — SP-C: Strix commanded-exploit phase
+
+This is the largest, riskiest family — do it last, and treat the egress-
+bridging sub-task as its own checkpoint before any live Strix invocation.
+
+### Task 3.1: Registry entry + scope-gated dispatch skeleton
+
+**Files:**
+- Modify: `arsenal/tools.yaml` (new `strix` entry, `engine: container-agent`, `safety: exploit`, `requires_confirmation: true`)
+- Modify: `arsenal/runner.py` (recognize the new `engine` kind; dispatch as a bounded subprocess rather than the existing `docker exec` shell-command path — `strix` runs as its own top-level process that itself talks to Docker, not something exec'd inside the Kali arsenal container)
+- Create: `agent/tests/test_strix_dispatch.py`
+
+**Steps:**
+1. Write failing test: registry loads the new `strix` tool card; assert `requires_confirmation: true`, `safety: exploit`, and that calling the runner without `--confirm` refuses it (exit 126, same pattern as sqlmap/msfconsole today — follow `arsenal/tests/test_registry.py`'s existing confirm-gate assertions for those two as the template).
+2. Run — confirm fails (card doesn't exist).
+3. Add the registry card. Mirror msfconsole's `when_to_use`/`what_for`/`avoid_when` fields; `invoke` is a template string with `{target}`, `{instruction_file}` placeholders following `strix --target {target} --non-interactive --instruction-file {instruction_file}`.
+4. In `runner.py`, add the `engine: container-agent` branch: validated target goes through `scope_check()` exactly like every other `scope_required: true` tool (no new code needed here IF the existing scope-gate call is engine-agnostic — verify this, don't assume) before the subprocess is ever invoked. Target-type restriction (§5.2.2 of the design): reject (or normalize away) any target value that looks like a local path rather than a URL/domain/API-spec string — add a small guard.
+5. Run the new test file — green.
+
+### Task 3.2: Egress bridging (checkpoint — do not skip)
+
+**Files:**
+- Modify: `arsenal/runner.py` (how the `strix` subprocess's environment/Docker network is constructed)
+- Modify: `docs/egress-bringup.md` (document the new leak-test step for Strix)
+
+**Steps:**
+1. Determine the concrete bridging mechanism: either (a) pass `HTTP_PROXY`/`HTTPS_PROXY` env vars pointing at the existing haproxy mesh into Strix's own sandbox container invocation (check if Strix's CLI/sandbox honors standard proxy env vars — the research pass didn't confirm this; verify against Strix's actual Docker image/docs before implementing), or (b) attach Strix's sandbox container to the same Docker network as `amaterasu-arsenal`/`proton-egress` post-hoc via `docker network connect`.
+2. Implement whichever is confirmed to work.
+3. **Mandatory manual leak test** before this task is considered done: same pattern as `docs/egress-bringup.md` §4 — run Strix against a canary target, confirm from a parallel terminal (`docker exec` / host-side monitoring) that its outbound traffic rides the egress mesh IP, not the bare host IP. This is the same class of bug already shipped twice (Burp, chrome-devtools-mcp) — do not skip this verification step for a third tool.
+4. Append a §5 to `docs/egress-bringup.md` documenting the Strix-specific leak test for future reruns.
+
+### Task 3.3: Output → scope-audit → validate.py wiring
+
+**Files:**
+- Create: `agent/strix_integration.py` (parses `strix_runs/<run-name>/` output into amaterasu's candidate/finding shape)
+- Modify: `agent/orchestrator.py` (new `strix_exploit` phase token in `PHASES`, dispatched after `validate`)
+- Create: `agent/tests/test_strix_integration.py`
+
+**Steps:**
+1. Write failing test: given a fixture `strix_runs/<run>/` directory (or its JSON/markdown report shape — check Strix's actual output format before fixturing it, per Task 3.1's verification step), `strix_integration.parse_findings()` returns candidate dicts in amaterasu's existing finding shape (same shape `validate.py` already consumes — check its input contract).
+2. Run — confirm fails.
+3. Implement the parser (pure function, no I/O beyond reading the fixture path).
+4. Write a second failing test: `strix_integration.run()` (or wherever the phase's top-level function lives) calls `scope_gate.scope_audit()` on every parsed candidate's touched hosts BEFORE calling `validate.py`'s gate — assert an out-of-scope candidate is dropped and never reaches validate. Implement.
+5. Add `strix_exploit` to `config.py`'s `PHASES` list, opt-in only (not in the default `--phases` set — must be explicitly named), dispatched after `validate` in `orchestrator.py`'s phase machine.
+6. Add a wall-clock timeout around the Strix subprocess invocation (Task 3.1's dispatch code) — reuse whatever timeout pattern amaterasu's own hunt phases already use for bounding a stuck call.
+7. Run `python3 -m pytest agent/tests/test_strix_integration.py agent/tests/test_orchestrator.py -q` — green.
+
+### Task 3.4: Acceptance (manual, not CI)
+
+Per the design doc §7: one live, `--confirm`-gated `strix_exploit` run against
+a single deliberately-vulnerable **staging** target (never a real program),
+with the Task 3.2 leak test re-confirmed immediately before the run. Record
+the result (findings produced, whether any leaked outside the egress mesh,
+wall-clock time) in a dated `## Measured result` section appended to the
+design spec, same convention as SP-A's own acceptance task.
+
+---
+
+## Suggested execution order
+
+Families 1 and 2 have no dependency on each other or on Family 3 — implement
+in parallel. Family 3 should start only after Families 1-2 are green (not a
+hard technical dependency, just keeps review surface manageable), and Task
+3.2 (egress bridging) is a hard gate before Task 3.3/3.4 — do not parse or
+promote any Strix output, let alone run it against a real target, before
+the leak test passes.
