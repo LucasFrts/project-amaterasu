@@ -105,17 +105,52 @@ bridging sub-task as its own checkpoint before any live Strix invocation.
 4. In `runner.py`, add the `engine: container-agent` branch: validated target goes through `scope_check()` exactly like every other `scope_required: true` tool (no new code needed here IF the existing scope-gate call is engine-agnostic — verify this, don't assume) before the subprocess is ever invoked. Target-type restriction (§5.2.2 of the design): reject (or normalize away) any target value that looks like a local path rather than a URL/domain/API-spec string — add a small guard.
 5. Run the new test file — green.
 
-### Task 3.2: Egress bridging (checkpoint — do not skip)
+### Task 3.2: Egress bridging (checkpoint — do not skip) — STATUS: BLOCKED, real leak confirmed
 
-**Files:**
-- Modify: `arsenal/runner.py` (how the `strix` subprocess's environment/Docker network is constructed)
-- Modify: `docs/egress-bringup.md` (document the new leak-test step for Strix)
+**2026-10-17 finding** (see `arsenal/tools.yaml`'s `strix` entry comment for
+the full writeup): both halves of the originally-proposed mechanism DO
+exist and DO work individually —
 
-**Steps:**
-1. Determine the concrete bridging mechanism: either (a) pass `HTTP_PROXY`/`HTTPS_PROXY` env vars pointing at the existing haproxy mesh into Strix's own sandbox container invocation (check if Strix's CLI/sandbox honors standard proxy env vars — the research pass didn't confirm this; verify against Strix's actual Docker image/docs before implementing), or (b) attach Strix's sandbox container to the same Docker network as `amaterasu-arsenal`/`proton-egress` post-hoc via `docker network connect`.
-2. Implement whichever is confirmed to work.
-3. **Mandatory manual leak test** before this task is considered done: same pattern as `docs/egress-bringup.md` §4 — run Strix against a canary target, confirm from a parallel terminal (`docker exec` / host-side monitoring) that its outbound traffic rides the egress mesh IP, not the bare host IP. This is the same class of bug already shipped twice (Burp, chrome-devtools-mcp) — do not skip this verification step for a third tool.
-4. Append a §5 to `docs/egress-bringup.md` documenting the Strix-specific leak test for future reruns.
+- `STRIX_DOCKER_SANDBOX_NETWORK=docker_default` genuinely attaches the
+  sandbox container to amaterasu's egress mesh network (confirmed: the
+  sandbox landed at the expected IP on `docker_default`).
+- Caido genuinely supports upstream HTTP-proxy chaining via its own
+  GraphQL API (`createUpstreamProxyHttp(input: {connection: {host, port,
+  isTLS}, ...})`) — confirmed by live schema introspection and by actually
+  calling the mutation successfully against `amaterasu-haproxy:8888`.
+
+But a live outbound request from inside the sandbox through that chain
+did NOT consistently reach the VPNGate pool: one attempt returned the
+REAL HOST IP (`186.226.126.11`) — a genuine leak — and an identical repeat
+attempt minutes later returned haproxy's own internal container IP
+(`172.22.0.6`, a malformed/non-proxied response), from the exact same
+command. Env-var-based proxying into this sandbox is unreliable at best,
+leaks at worst — the same root cause already fixed twice before for Burp
+and chrome-devtools-mcp (an app-level proxy setting is not an enforced
+control).
+
+**Next step, NOT started**: apply the same fix pattern already proven for
+`amaterasu-arsenal` itself — a firewall-level seal (`iptables` with
+`OUTPUT DROP` default, explicit allows for loopback/established/DNS/
+haproxy only) applied to the strix sandbox container after Strix creates
+it, rather than relying on env vars. Open question, unconfirmed: does the
+sandbox container Strix creates have `NET_ADMIN` (required to run
+`iptables` inside it)? If not, this needs either (a) patching Strix's own
+`docker_client.py` container-create call (a fork/patch of a third-party
+tool — heavier commitment), or (b) sealing from the HOST/docker-network
+level instead (e.g. a `docker network` with egress restricted by the
+host's own iptables rules targeting the sandbox's container IP, applied
+dynamically since the IP isn't known until the container starts).
+
+**Mandatory manual leak test, still required before Task 3.3/3.4**: same
+pattern as `docs/egress-bringup.md` §4, repeated multiple times (not
+once — this round's flakiness means a single passing test is not
+sufficient evidence) until the result is consistently a VPNGate pool IP,
+never the real host IP and never a malformed response.
+
+Do not append the planned §5 to `docs/egress-bringup.md` until this
+actually passes reliably — document the leak-test METHOD there once it
+does, not a method that "sometimes" works.
 
 ### Task 3.3: Output → scope-audit → validate.py wiring
 

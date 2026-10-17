@@ -836,18 +836,28 @@ tools:
     safety: exploit
     output: lines
     requires_confirmation: true
-    # UNRESOLVED (do not run against a real target until solved — see Task 3.2
-    # of docs/superpowers/plans/2026-10-16-final-evolution.md): strix's sandbox
-    # drives its own Caido proxy internally and has NO confirmed native upstream-
-    # proxy-chaining mechanism (verified by reading strix/runtime/caido_bootstrap.py
-    # — Caido starts as a baked-in sidecar, no upstream-proxy config surfaced to
-    # Strix's own Python wiring). STRIX_DOCKER_SANDBOX_NETWORK (confirmed present
-    # in strix/runtime/docker_client.py) can attach the sandbox container to
-    # amaterasu's egress docker network (docker_default) by name, but that alone
-    # does not make CAIDO itself route through haproxy — it only makes the
-    # network reachable. This needs a live experiment against Caido's own
-    # GraphQL/settings API once a real sandbox is up, same leak-test discipline
-    # already applied twice before (Burp, chrome-devtools-mcp).
+    # CONFIRMED REAL IP LEAK (2026-10-17) — DO NOT RUN AGAINST A REAL TARGET.
+    # Caido DOES support upstream HTTP-proxy chaining (GraphQL
+    # createUpstreamProxyHttp/connection{host,port,isTLS}, confirmed via live
+    # introspection) and the sandbox DOES attach to amaterasu's egress docker
+    # network via STRIX_DOCKER_SANDBOX_NETWORK (confirmed: sandbox landed on
+    # docker_default at the expected IP). But wiring both up live and testing
+    # an actual outbound request from inside the sandbox produced the REAL
+    # HOST IP (186.226.126.11) on one attempt and haproxy's own internal IP
+    # (172.22.0.6, a malformed/non-proxied response) on another, from the
+    # IDENTICAL setup/command run minutes apart — env-var-based proxying
+    # (HTTP_PROXY/HTTPS_PROXY) into this sandbox is unreliable at best and
+    # leaks the bare real IP at worst. This is the exact same class of bug
+    # already fixed TWICE before (Burp, chrome-devtools-mcp egress IP leaks)
+    # for the exact same reason: an app-level proxy env var is not an
+    # enforced control. The fix is almost certainly the same one applied to
+    # amaterasu-arsenal itself — a firewall-level seal (iptables OUTPUT DROP,
+    # allow only loopback/established/DNS/haproxy) applied to the strix
+    # sandbox container after it starts, not reliance on env vars alone —
+    # but that needs NET_ADMIN capability inside a container Strix itself
+    # creates (not one amaterasu's own compose file controls), unconfirmed
+    # whether that's grantable without patching Strix's own container-create
+    # call. Real further work, not yet started.
     host_env_passthrough: ["STRIX_LLM", "LLM_API_KEY", "STRIX_DOCKER_SANDBOX_NETWORK"]
     when_to_use: "On an already-triaged, high-confidence, in-scope candidate the hunt/validate phases flagged — commanded against a narrow target, never loose on raw scope."
     what_for: "A full autonomous exploit-automation pass (its own Caido proxy + browser + Python sandbox + SAST/DAST) for impact confirmation beyond amaterasu's own hunt loop."
