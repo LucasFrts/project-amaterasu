@@ -829,8 +829,10 @@ tools:
     # strix manages its OWN docker sandbox; this is a host-side CLI invocation,
     # never docker-exec'd into the Kali arsenal container. --non-interactive for
     # headless/CI use; --max-budget is strix's own LLM-spend cap (no amaterasu
-    # token-level lever exists for its internal loop otherwise).
-    invoke: "strix --target {target} --non-interactive --instruction-file {resource} --max-budget 5"
+    # token-level lever exists for its internal loop otherwise). build_command
+    # only substitutes {target} (not {resource}) — a caller with real
+    # instructions appends "--instruction-file <path>" via extra_args.
+    invoke: "strix --target {target} --non-interactive --max-budget 5"
     target_arg: target
     scope_required: true
     safety: exploit

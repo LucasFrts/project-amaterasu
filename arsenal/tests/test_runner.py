@@ -180,3 +180,66 @@ def test_off_egress_blocked_against_in_scope_target_without_allow_bare():
     assert res.ran is False
     assert res.exit_code == 126
     assert "bare" in res.stderr.lower()
+
+
+def test_run_container_agent_configures_bridge_before_waiting_on_the_tool(monkeypatch):
+    import amaterasu.arsenal.strix_bridge as bridge
+    from amaterasu.arsenal.runner import run_container_agent
+
+    calls = []
+    monkeypatch.setattr(bridge, "ensure_internal_network", lambda: calls.append("ensure"))
+    monkeypatch.setattr(bridge, "known_network_members", lambda: (calls.append("known"), set())[1])
+    monkeypatch.setattr(bridge, "wait_for_sandbox_container",
+                        lambda known_containers, timeout_s: (calls.append("wait"), "sandbox_x")[1])
+    monkeypatch.setattr(bridge, "configure_caido_upstream", lambda c: calls.append(("configure", c)))
+
+    class _FakeProc:
+        returncode = 0
+
+        def communicate(self):
+            calls.append("communicate")
+            return "ok\n", ""
+
+        def kill(self):
+            calls.append("kill")
+
+        def wait(self, timeout=None):
+            pass
+
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **k: _FakeProc())
+
+    exit_code, out, err = run_container_agent(["strix", "--target", "https://x.com"])
+    assert exit_code == 0
+    assert out == "ok\n"
+    assert calls == ["ensure", "known", "wait", ("configure", "sandbox_x"), "communicate"]
+
+
+def test_run_container_agent_aborts_before_waiting_on_the_tool_if_bridge_fails(monkeypatch):
+    import amaterasu.arsenal.strix_bridge as bridge
+    from amaterasu.arsenal.runner import run_container_agent
+
+    monkeypatch.setattr(bridge, "ensure_internal_network", lambda: None)
+    monkeypatch.setattr(bridge, "known_network_members", lambda: set())
+
+    def raise_timeout(*, known_containers, timeout_s):
+        raise bridge.StrixBridgeError("no new container appeared")
+
+    monkeypatch.setattr(bridge, "wait_for_sandbox_container", raise_timeout)
+    killed = []
+
+    class _FakeProc:
+        def kill(self):
+            killed.append(True)
+
+        def wait(self, timeout=None):
+            pass
+
+        def communicate(self):
+            raise AssertionError("must not wait on the tool if the bridge never came up")
+
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **k: _FakeProc())
+
+    exit_code, out, err = run_container_agent(["strix", "--target", "https://x.com"])
+    assert exit_code != 0
+    assert killed == [True]
+    assert "egress bridge failed" in err

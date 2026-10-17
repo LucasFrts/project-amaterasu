@@ -280,6 +280,15 @@ def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
                     for name in passthrough if name in os.environ})
 
     start = time.monotonic()
+    if tool.get("engine") == "container-agent":
+        # strix (SP-C): the egress bridge is mandatory, not optional — a bare
+        # subprocess.run here would be the exact app-level-proxy-only path
+        # already confirmed to leak (project_strix_egress_ip_leak.md). See
+        # arsenal/strix_bridge.py's module docstring for the full writeup.
+        exit_code, out, err = run_container_agent(plan.argv, env=env)
+        return ToolResult(tool_name, target, cmd_str, exit_code, stdout=out, stderr=err,
+                          duration_s=round(time.monotonic() - start, 3),
+                          scope_ok=True, ran=True)
     # Per-tool timeout override (tools.yaml `timeout:`), passed only when set so
     # exec_fn fakes without a timeout kwarg stay compatible. Slow scanners (nuclei)
     # get a longer cap than the global default.
@@ -289,6 +298,38 @@ def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
     return ToolResult(tool_name, target, cmd_str, exit_code, stdout=out, stderr=err,
                       duration_s=round(time.monotonic() - start, 3),
                       scope_ok=True, ran=True)
+
+
+def run_container_agent(argv: list[str], *, env: dict | None = None,
+                        bridge_timeout_s: float = 60.0) -> tuple[int, str, str]:
+    """Run a container-agent tool (strix) with the mandatory egress bridge:
+    ensure the internal network, launch the tool, wait for its sandbox
+    container, configure Caido's upstream proxy through haproxy, then wait
+    for the tool to finish. Never falls through to a direct/unbridged run —
+    any bridge-setup failure aborts BEFORE the tool's subprocess is even
+    started, since the alternative is the confirmed leak path."""
+    from amaterasu.arsenal.strix_bridge import (StrixBridgeError,
+                                                configure_caido_upstream,
+                                                ensure_internal_network,
+                                                known_network_members,
+                                                wait_for_sandbox_container,
+                                                STRIX_INTERNAL_NETWORK)
+    ensure_internal_network()
+    known = known_network_members()
+    full_env = {**os.environ, **(env or {}),
+               "STRIX_DOCKER_SANDBOX_NETWORK": STRIX_INTERNAL_NETWORK}
+    proc = subprocess.Popen(argv, env=full_env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        sandbox = wait_for_sandbox_container(known_containers=known,
+                                             timeout_s=bridge_timeout_s)
+        configure_caido_upstream(sandbox)
+    except StrixBridgeError as exc:
+        proc.kill()
+        proc.wait(timeout=10)
+        return 1, "", f"strix egress bridge failed, aborted before any real traffic: {exc}"
+    out, err = proc.communicate()
+    return proc.returncode, out, err
 
 
 # --- container lifecycle + CLI ---
