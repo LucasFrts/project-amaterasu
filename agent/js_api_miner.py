@@ -116,6 +116,33 @@ def infer_params(method: str, path: str) -> list[str]:
     return params
 
 
+# bundle SCA: a small, versioned table of well-known library version-signature
+# regexes (the same handful retire.js tracks) — deliberately narrow, not a full
+# port. Each regex's first capture group is the semver-ish version string.
+_LIB_VERSION_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
+    ("jquery", re.compile(r"""jQuery\s+v(\d+\.\d+\.\d+)""")),
+    ("angular", re.compile(r"""angular\.version\s*=\s*\{[^}]*?full:\s*["'](\d+\.\d+\.\d+)["']""")),
+    ("lodash", re.compile(r"""Lodash\s*<(\d+\.\d+\.\d+)>""")),
+    ("moment", re.compile(r"""moment\.version\s*=\s*["'](\d+\.\d+\.\d+)["']""")),
+    ("react", re.compile(r"""React\s+v(\d+\.\d+\.\d+)""")),
+    ("vue", re.compile(r"""Vue\.version\s*=\s*['"](\d+\.\d+\.\d+)['"]""")),
+)
+
+
+def mine_library_versions(bundle_text: str) -> dict[str, str]:
+    """Bundle SCA: match a bundle's text against a small table of well-known
+    JS library version-signature regexes (jQuery, Angular, Lodash, Moment,
+    React, Vue). Returns `{library: version}` for every match; a bundle with
+    no recognizable signature returns `{}`. Pure, no I/O."""
+    out: dict[str, str] = {}
+    text = bundle_text or ""
+    for name, pattern in _LIB_VERSION_PATTERNS:
+        m = pattern.search(text)
+        if m:
+            out[name] = m.group(1)
+    return out
+
+
 def discover_api_hosts(js_text: str) -> set[str]:
     """Hosts that serve an API in this bundle — any absolute URL whose path starts
     with `/api`. Surfaces separate backends (e.g. ext.stripchat.com) the SPA
@@ -163,7 +190,9 @@ def build_catalog(js_texts: Iterable[str]) -> list[dict]:
 
 def mine_bundles(bundle_urls: list[str], *, body_fn) -> dict:
     """Fetch each bundle (`body_fn(url)->js text`, over egress) and mine it.
-    Fail-open per bundle. Returns `{catalog, hosts, scanned, failed}`."""
+    Fail-open per bundle. Returns `{catalog, hosts, scanned, failed, js_libs}` —
+    `js_libs` is the bundle-SCA library/version map aggregated across every
+    fetched bundle (`mine_library_versions`), first-match-wins per library."""
     texts: list[str] = []
     hosts: set[str] = set()
     scanned = failed = 0
@@ -176,11 +205,16 @@ def mine_bundles(bundle_urls: list[str], *, body_fn) -> dict:
         scanned += 1
         texts.append(txt)
         hosts |= discover_api_hosts(txt)
+    js_libs: dict[str, str] = {}
+    for txt in texts:
+        for name, version in mine_library_versions(txt).items():
+            js_libs.setdefault(name, version)
     return {
         "catalog": build_catalog(texts),
         "hosts": sorted(hosts),
         "scanned": scanned,
         "failed": failed,
+        "js_libs": js_libs,
     }
 
 

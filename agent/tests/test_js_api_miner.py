@@ -132,6 +132,20 @@ def test_mine_bundles_uses_injected_body_fn_and_is_fail_open():
     assert res["scanned"] == 1 and res["failed"] == 1
 
 
+def test_mine_bundles_aggregates_js_libs_across_bundles():
+    bodies = {
+        "https://cdn/a.js": "/*! jQuery v1.2.3 */",
+        "https://cdn/b.js": 'moment.version="2.29.1";',
+    }
+    res = M.mine_bundles(list(bodies), body_fn=lambda u: bodies[u])
+    assert res["js_libs"] == {"jquery": "1.2.3", "moment": "2.29.1"}
+
+
+def test_mine_bundles_js_libs_empty_when_no_signatures():
+    res = M.mine_bundles(["https://cdn/x.js"], body_fn=lambda u: "function f(){}")
+    assert res["js_libs"] == {}
+
+
 # ── catalog_to_surface (catalog -> hunt surface items) ────────────────────────
 
 def test_catalog_to_surface_builds_blackboard_items():
@@ -253,3 +267,57 @@ def test_catalog_to_surface_paramless_generic_still_seeds_one_lead():
     surf = catalog_to_surface(catalog, "x.test")
     assert len(surf) == 1
     assert surf[0]["vuln_class"] == "generic"
+
+
+# ── mine_library_versions (bundle SCA, Task 1.1) ──────────────────────────────
+
+def test_mine_library_versions_jquery_banner_comment():
+    js = "/*! jQuery v1.2.3 | (c) OpenJS Foundation */\n(function(){})();"
+    assert M.mine_library_versions(js) == {"jquery": "1.2.3"}
+
+
+def test_mine_library_versions_jquery_plain():
+    js = "jQuery v3.6.0 - some bundle text around it"
+    assert M.mine_library_versions(js) == {"jquery": "3.6.0"}
+
+
+def test_mine_library_versions_angular():
+    js = 'var x = {}; angular.version = {full: "1.2.3", major: 1};'
+    assert M.mine_library_versions(js) == {"angular": "1.2.3"}
+
+
+def test_mine_library_versions_lodash():
+    js = "/**\n * @license\n * Lodash <4.17.21> (c) 2012-2023 ...\n */"
+    assert M.mine_library_versions(js) == {"lodash": "4.17.21"}
+
+
+def test_mine_library_versions_moment():
+    js = 'hiddenValue;moment.version="2.29.1";more code'
+    assert M.mine_library_versions(js) == {"moment": "2.29.1"}
+
+
+def test_mine_library_versions_react():
+    js = ' * React v18.3.1\n * Copyright (c) Meta Platforms, Inc.'
+    assert M.mine_library_versions(js) == {"react": "18.3.1"}
+
+
+def test_mine_library_versions_vue():
+    js = "Vue.version = '3.4.21';"
+    assert M.mine_library_versions(js) == {"vue": "3.4.21"}
+
+
+def test_mine_library_versions_multiple_in_one_bundle():
+    js = ("/*! jQuery v1.2.3 */\n"
+          "Vue.version = '3.4.21';\n"
+          'moment.version="2.29.1";')
+    assert M.mine_library_versions(js) == {
+        "jquery": "1.2.3", "vue": "3.4.21", "moment": "2.29.1"}
+
+
+def test_mine_library_versions_no_signature_returns_empty():
+    assert M.mine_library_versions("function foo(){ return 1 + 1; }") == {}
+
+
+def test_mine_library_versions_empty_text():
+    assert M.mine_library_versions("") == {}
+    assert M.mine_library_versions(None) == {}

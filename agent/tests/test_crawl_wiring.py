@@ -58,10 +58,11 @@ def test_js_catalog_seed_surface_seeds_and_persists(tmp_path):
         "https://t.com/": '<script src="/main.js"></script>',
         "https://t.com/main.js": 'e.post(`/users/${t}/payouts/settings`)',
     }
-    seed = _js_catalog_seed_surface("t.com", apex_dir=tmp_path, fetch_fn=_fake_fetch(bodies))
+    seed, libs = _js_catalog_seed_surface("t.com", apex_dir=tmp_path, fetch_fn=_fake_fetch(bodies))
     assert seed and seed[0]["source"] == "js_api_miner"
     assert seed[0]["vuln_class"] == "business-logic" and seed[0]["impact_tier"] == 1
     assert seed[0]["url"] == "https://t.com/users/{id}/payouts/settings"
+    assert libs == {}
     # catalog persisted under recon/ for the report + later runs
     saved = json.loads((tmp_path / "recon" / "api_catalog.json").read_text())
     assert {"method": "POST", "path": "/users/{id}/payouts/settings",
@@ -71,12 +72,14 @@ def test_js_catalog_seed_surface_seeds_and_persists(tmp_path):
 def test_js_catalog_seed_surface_failopen(tmp_path):
     def boom(url, timeout=30):
         raise RuntimeError("egress down")
-    assert _js_catalog_seed_surface("t.com", apex_dir=tmp_path, fetch_fn=boom) is None
+    assert _js_catalog_seed_surface("t.com", apex_dir=tmp_path, fetch_fn=boom) == (None, {})
 
 
 def test_js_catalog_seed_surface_empty_catalog_is_none(tmp_path):
     bodies = {"https://t.com/": "<html>no scripts</html>"}
-    assert _js_catalog_seed_surface("t.com", apex_dir=tmp_path, fetch_fn=_fake_fetch(bodies)) is None
+    seed, libs = _js_catalog_seed_surface("t.com", apex_dir=tmp_path, fetch_fn=_fake_fetch(bodies))
+    assert seed is None
+    assert libs == {}
 
 
 def test_js_catalog_seed_surface_honors_target_base(tmp_path, monkeypatch):
@@ -87,6 +90,16 @@ def test_js_catalog_seed_surface_honors_target_base(tmp_path, monkeypatch):
         "http://localhost:3000/": '<script src="/main.js"></script>',
         "http://localhost:3000/main.js": 'e.get(`/rest/products/${id}/reviews`)',
     }
-    seed = _js_catalog_seed_surface("localhost", apex_dir=tmp_path, fetch_fn=_fake_fetch(bodies))
+    seed, libs = _js_catalog_seed_surface("localhost", apex_dir=tmp_path, fetch_fn=_fake_fetch(bodies))
     assert seed and seed[0]["source"] == "js_api_miner"
     assert seed[0]["url"] == "http://localhost:3000/rest/products/{id}/reviews"
+
+
+def test_js_catalog_seed_surface_returns_js_libs(tmp_path):
+    bodies = {
+        "https://t.com/": '<script src="/main.js"></script>',
+        "https://t.com/main.js": '/*! jQuery v1.2.3 */\ne.get(`/api/ping`)',
+    }
+    seed, libs = _js_catalog_seed_surface("t.com", apex_dir=tmp_path,
+                                          fetch_fn=_fake_fetch(bodies))
+    assert libs == {"jquery": "1.2.3"}

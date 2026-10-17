@@ -153,3 +153,63 @@ def test_classic_search_rule_still_present():
     ep = {"method": "GET", "path": "/rest/products/search", "params": ["q"]}
     got = _classes(ep)
     assert ("xss", "q") in got and ("sqli", "q") in got
+
+
+# ── host_tech: port/version intel enrichment (Task 1.2) ───────────────────────
+
+# Full matrix of endpoints used by the existing tests, called WITHOUT host_tech,
+# to lock in byte-identical output before any host_tech rule is added. This is
+# the regression guard every existing caller of endpoint_vuln_classes depends on.
+_REGRESSION_ENDPOINTS = [
+    {"method": "GET", "path": "/rest/products/search", "params": ["q"]},
+    {"method": "GET", "path": "/api/users/{id}", "params": []},
+    {"method": "POST", "path": "/api/wallet/withdraw", "params": [], "sensitive": True},
+    {"method": "GET", "path": "/go", "params": ["redirect"]},
+    {"method": "GET", "path": "/render", "params": ["template"]},
+    {"method": "POST", "path": "/rest/user/login", "params": []},
+    {"method": "GET", "path": "/api/ping", "params": []},
+    {"method": "GET", "path": "/main.js", "params": [], "resource": "script"},
+    {"method": "POST", "path": "/rest/user/login",
+     "params": ["q", "redirect", "template"], "sensitive": True},
+]
+
+
+def test_no_host_tech_passed_is_byte_identical_to_today():
+    """REGRESSION GUARD: endpoint_vuln_classes(ep) with no host_tech arg must
+    behave exactly as it did before host_tech existed. This protects every
+    existing caller (crawl.py, recon_dispatch.py, js_api_miner.py, copilot.py)."""
+    for ep in _REGRESSION_ENDPOINTS:
+        assert endpoint_vuln_classes(ep) == endpoint_vuln_classes(ep, host_tech=None)
+
+
+def test_host_tech_none_matches_pre_host_tech_snapshot():
+    # Explicit snapshot of today's behavior for one representative endpoint —
+    # catches any accidental behavior change even if host_tech=None short-circuits.
+    ep = {"method": "GET", "path": "/api/ping", "params": []}
+    assert endpoint_vuln_classes(ep) == [("generic", "", 3, 0)]
+    assert endpoint_vuln_classes(ep, host_tech=None) == [("generic", "", 3, 0)]
+
+
+def test_vulnerable_nginx_version_adds_tech_conditioned_class():
+    # A bare endpoint with no path-based class, but the host is running a known
+    # CVE-bearing nginx build -> a tech-conditioned class now appears on top.
+    ep = {"method": "GET", "path": "/api/ping", "params": []}
+    host_tech = {"tech": ["nginx"], "versions": {"nginx": "1.18.0"}}
+    got = {(c, p) for c, p, _t, _r in endpoint_vuln_classes(ep, host_tech=host_tech)}
+    assert ("supply-chain", "") in got
+
+
+def test_non_vulnerable_nginx_version_adds_nothing():
+    ep = {"method": "GET", "path": "/api/ping", "params": []}
+    host_tech = {"tech": ["nginx"], "versions": {"nginx": "1.25.3"}}
+    assert endpoint_vuln_classes(ep, host_tech=host_tech) == [("generic", "", 3, 0)]
+
+
+def test_host_tech_never_removes_an_existing_class():
+    # additive only: an endpoint that already matches URL-shape rules keeps them
+    # all when a (non-matching) host_tech is also passed.
+    ep = {"method": "GET", "path": "/rest/products/search", "params": ["q"]}
+    without = _classes(ep)
+    with_tech = {(c, p) for c, p, _t, _r in
+                 endpoint_vuln_classes(ep, host_tech={"tech": [], "versions": {}})}
+    assert without <= with_tech

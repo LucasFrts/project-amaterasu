@@ -16,6 +16,16 @@ def test_fingerprint_endpoint_surface_empty_when_no_endpoints():
     assert _fingerprint_endpoint_surface({"js": {"endpoints": []}}, "h.test") == []
 
 
+def test_fingerprint_endpoint_surface_threads_host_tech_into_matrix():
+    # Task 1.2 step 5: the host's fp["server"] (tech/versions) flows into the
+    # matrix at this call site -> a tech-conditioned class can appear even on a
+    # bare endpoint with no path-based class.
+    fp = {"server": {"tech": ["nginx"], "versions": {"nginx": "1.18.0"}},
+          "js": {"endpoints": ["https://h.test/api/ping"]}}
+    surf = _fingerprint_endpoint_surface(fp, "h.test")
+    assert any(s["vuln_class"] == "supply-chain" for s in surf)
+
+
 def test_credential_like_secret_seeds_a_surface_lead():
     secs = [{"rule": "internal-api-base", "url": "https://h.test/config.js",
              "value": "https://internal-api.h.test/v1"}]
@@ -40,15 +50,23 @@ def test_credential_surface_skips_plain_key_str_line_no_endpoint_hint():
 
 def test_sourcemap_mining_yields_endpoints():
     body = 'foo.get(base+"/rest/adminonly")'   # a path the minified bundle hid
-    surf = _sourcemap_surface(["https://h.test/main.js.map"], "h.test",
-                              base_url="https://h.test", fetch_fn=lambda u: body)
+    surf, libs = _sourcemap_surface(["https://h.test/main.js.map"], "h.test",
+                                    base_url="https://h.test", fetch_fn=lambda u: body)
     paths = {s["resource"] for s in surf}
     assert "/rest/adminonly" in paths
     assert all(s["source"] == "sourcemap" for s in surf)
+    assert libs == {}
 
 
 def test_sourcemap_mining_failopen():
     def boom(u):
         raise RuntimeError("no fetch")
     assert _sourcemap_surface(["https://h.test/x.map"], "h.test",
-                              base_url="https://h.test", fetch_fn=boom) == []
+                              base_url="https://h.test", fetch_fn=boom) == ([], {})
+
+
+def test_sourcemap_mining_yields_js_libs():
+    body = '/*! jQuery v1.2.3 */\nfoo.get(base+"/rest/adminonly")'
+    surf, libs = _sourcemap_surface(["https://h.test/main.js.map"], "h.test",
+                                    base_url="https://h.test", fetch_fn=lambda u: body)
+    assert libs == {"jquery": "1.2.3"}

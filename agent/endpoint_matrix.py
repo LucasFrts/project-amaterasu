@@ -46,6 +46,41 @@ _DISCLOSURE_PATHS = (".git", ".env", ".svn", ".ds_store", "package.json", "compo
 # hunt-deserialization endpoint signals (Java remoting/JMX consoles):
 _DESERIAL_PATHS = ("/remoting/", "/invoker/", "/jmx-console/", "/wls-wsat/")
 
+# Port/version intel (Task 1.2, design §3.2): a small, illustrative ceiling table —
+# `version < ceiling` is treated as a known-CVE-bearing build — NOT a full CVE
+# database (that's `cve_match.py`'s job against fp["server"]["tech"]/versions
+# already; this is the narrow endpoint-matrix-facing slice of the same data).
+_VULNERABLE_VERSION_CEILING: dict[str, tuple[int, int, int]] = {
+    "nginx": (1, 21, 0),
+    "apache": (2, 4, 49),
+    "openssl": (3, 0, 7),
+}
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def _version_tuple(v: str) -> tuple[int, int, int] | None:
+    m = _VERSION_RE.search(v or "")
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _host_tech_classes(host_tech: dict | None) -> list[tuple[str, str, int, int]]:
+    """Tech-conditioned classes from the host's fingerprint
+    (`fp["server"]["tech"]`/`versions`, threaded in by the caller) — additive on
+    top of the per-endpoint URL-shape rules in `_raw_classes`. Starter rule: a
+    known-CVE-bearing nginx/apache/openssl build bumps `supply-chain` to tier-1
+    on every endpoint of that host (an outdated server component is a
+    host-level risk, not tied to one path)."""
+    if not host_tech:
+        return []
+    versions = host_tech.get("versions") or {}
+    for tech, ceiling in _VULNERABLE_VERSION_CEILING.items():
+        v = _version_tuple(versions.get(tech, ""))
+        if v is not None and v < ceiling:
+            return [("supply-chain", "", 1, 3)]
+    return []
+
 # Every vuln_class _raw_classes can emit (excluding the "generic" floor). The
 # reachability test reads this; keep it in sync when adding an endpoint rule.
 EMITTED_CLASSES = frozenset({
@@ -166,12 +201,19 @@ def _raw_classes(ep: dict) -> list[tuple[str, str, int, int]]:
     return [(normalize_vuln_class(cls), sub, tier, rank) for (cls, sub, tier, rank) in out]
 
 
-def endpoint_vuln_classes(ep: dict) -> list[tuple[str, str, int, int]]:
+def endpoint_vuln_classes(
+        ep: dict, host_tech: dict | None = None) -> list[tuple[str, str, int, int]]:
     """The capped, skill-filtered, deduped, best-first list of (class, param, tier,
     rank) for one endpoint. Never empty — an endpoint matching no rule (or only
-    unknown classes) falls back to a single generic lead (back-compat)."""
+    unknown classes) falls back to a single generic lead (back-compat).
+
+    `host_tech` (optional, default None): the host's `fp["server"]["tech"]`/
+    `versions` (nmap/wappalyzer-sourced). When omitted, behavior is byte-identical
+    to before this parameter existed. When present, tech-conditioned classes
+    (`_host_tech_classes`) are appended ADDITIVELY on top of the URL-shape
+    classes — never removing one `_raw_classes` already produced."""
     best: dict[tuple[str, str], tuple[str, str, int, int]] = {}
-    for cls, param, tier, rank in _raw_classes(ep):
+    for cls, param, tier, rank in _raw_classes(ep) + _host_tech_classes(host_tech):
         if cls != "generic" and not skill_dir_for(cls):
             continue
         k = (cls, param)
