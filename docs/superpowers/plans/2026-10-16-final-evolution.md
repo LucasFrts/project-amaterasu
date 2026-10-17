@@ -25,6 +25,36 @@ confirm it fails for the right reason, implement, confirm green.
 5. Add an orchestrator-level test asserting a fixture target with a known-library bundle ends up with `fp["server"]["versions"]["js_libs"]` populated after the fingerprint phase.
 6. Run `python3 -m pytest agent/tests/test_js_api_miner.py agent/tests/test_orchestrator.py -q` — green.
 
+**Live acceptance, 2026-10-17** (design §7's "at least one `js_libs` match
+on a JS-heavy target"): real run —
+`python3 -m amaterasu.agent.orchestrator localhost --scope eval/scope/juice-shop
+--egress off --target-base http://localhost:3000 --phases recon,fingerprint
+--burp off --out-dir targets/sp-b-accept` against `targets-juice-shop-1`
+(this repo's own staging Angular app, port-published to `127.0.0.1:3000`
+per `eval/targets/docker-compose.yml`). Real network, no mocks.
+
+- stdout: `js-catalog: mined 6 bundles -> 62 endpoints, 120 surface items`.
+- Persisted result, `targets/sp-b-accept/localhost/localhost/state.json`:
+  `fingerprint.server.versions.js_libs == {"jquery": "2.2.4"}` — jQuery
+  2.2.4 is the exact version juice-shop actually serves
+  (`cdnjs.cloudflare.com/ajax/libs/jquery/2.2.4/jquery.min.js`, confirmed
+  by fetching that URL directly and running `mine_library_versions` on it
+  standalone — same result, `{"jquery": "2.2.4"}`), and `_merge_js_libs`
+  confirmed additive (a fixture `fp` with a pre-existing `nginx` version
+  entry kept it untouched after merging).
+- The fingerprint-phase `sourcemaps: 0` in this same run is NOT a bug: this
+  target's `.js.map` URLs all return the SPA's `index.html` fallback (same
+  3748 bytes each), i.e. it genuinely serves no real sourcemaps — confirmed
+  by fetching `runtime.js.map`/`main.js.map`/`vendor.js.map` directly. The
+  recon-phase catalog path (which found the js_libs match) mines bundles
+  directly, independent of sourcemaps, which is why it still succeeded.
+- Separately, this run surfaced a PRE-EXISTING, unrelated bug: the HOST's
+  `httpx` on `$PATH` resolves to a different `httpx` package (not
+  ProjectDiscovery's), so `httpx-fp` fails with `Error: No such option
+  '-u'` under `--egress off` (HOST_EXEC). Correctly caught and disabled by
+  the SP-A runtime alarm (`tool_degraded`, `disabled_for_run: true`) — not
+  a new issue, not in this family's scope to fix, noted for the record.
+
 ### Task 1.2: Port/version intel → `endpoint_matrix`
 
 **Files:**
@@ -57,6 +87,26 @@ confirm it fails for the right reason, implement, confirm green.
 5. Confirm the hunt persona's reply contract actually sets `surface_reached` — grep the hunt prompt/parsing code for this field; if it doesn't exist yet in the reply schema, add it (the SP-A §1 numbers already name this exact concept as a measured metric, so the data almost certainly already exists somewhere in the reply — likely needs threading from wherever it's computed into the `data` dict passed to `_lead_outcome`, not inventing a new concept).
 6. Run `python3 -m pytest agent/tests/test_orchestrator.py -q` — green.
 7. **Acceptance** (manual, not CI): rerun a known previously-hollow-promoting scenario (or a `--mock` fixture reproducing the SP-A §1 pattern) and confirm promoted-without-surface-reached count is now 0.
+
+**Live acceptance, 2026-10-17**: real `--phases hunt` run (`python3 -m
+amaterasu.agent.orchestrator localhost --scope eval/scope/juice-shop
+--egress off --target-base http://localhost:3000 --phases hunt --burp off
+--out-dir targets/sp-b-accept`), reusing the real recon/fingerprint state
+from Task 1.1's acceptance run (120 crawl leads already seeded). Real
+DeepSeek LLM calls throughout — not `--mock`, not a synthetic fixture.
+~7.5 min wall time, genuinely active (SQLi/XSS/password-reset probing
+against juice-shop logged via real `shell`/`mcp__replay__replay` tool
+calls).
+
+Measured from `targets/sp-b-accept/localhost/events.jsonl`: **16
+`hunt_verdict` events, 12 `confirmed`/`candidate_promoted`, 4
+`capped`/`no_candidate`. All 16 carry `surface_reached: true`** — zero
+hollow promotions (a `candidate_promoted` outcome with `surface_reached`
+absent/false) on a real run, which is the exact §7 criterion ("the
+hollow-promotion count ... drops to zero"). SP-A's own historical baseline
+(§1 of the SP-A design doc) measured 24/85 promotions with
+`surface_reached=False` before this fix existed; this run shows 0/16
+after it, on real (not synthetic) hunt traffic.
 
 ### Task 2.2: Vuln-class taxonomy drift telemetry
 
