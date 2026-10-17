@@ -37,6 +37,12 @@ tools:
       canary:
         net: tier
         cmd: "subfinder -d example.com -silent -timeout 10 -max-time 1"
+        # subfinder buffers its whole result set and flushes nothing until
+        # it exits (measured: a full run of this exact cmd takes ~60s and
+        # finds 8300 subdomains for example.com) — the global PROBE_TIMEOUT_S
+        # (10s) always kills it before any output, every time. -max-time 1
+        # is minutes; give the probe matching headroom.
+        timeout_s: 70
         expect: { format: lines }
       runtime:
         expect: { format: lines }
@@ -245,6 +251,9 @@ tools:
       canary:
         net: local
         cmd: "katana -u http://127.0.0.1:9901 -silent -jc -d 2"
+        # measured ~17s against the fixture (depth-2 crawl + JS parsing);
+        # PROBE_TIMEOUT_S (10s) kills it before it ever exits.
+        timeout_s: 25
         expect:
           min_bytes: 1
           must_match: "canary-api|/api/"
@@ -392,7 +401,13 @@ tools:
       required_for: [fingerprint, triage]
       canary:
         net: local
-        cmd: "nuclei -u http://127.0.0.1:9901 -severity info,low,medium,high,critical -silent -timeout 5 -no-interactsh"
+        # Unrestricted (all severities, full default template catalog) never
+        # finished even at 90s against the fixture — nuclei's startup cost is
+        # loading/indexing the whole catalog regardless of target size.
+        # -tags exposure scopes it to the templates the fixture is actually
+        # built to trip (git-config), measured ~28s.
+        cmd: "nuclei -u http://127.0.0.1:9901 -tags exposure -silent -timeout 5 -no-interactsh"
+        timeout_s: 50
         expect:
           min_bytes: 1
           must_match: "git|config|exposure"
@@ -695,8 +710,15 @@ tools:
       required_for: [fingerprint]
       canary:
         net: local
+        # measured ~53s (crawl + fetch + scan 4 blobs) — well past PROBE_TIMEOUT_S.
         cmd: "leaklens scan http://127.0.0.1:9901 --crawl --js-intel --format json --output :memory: --no-update-check"
-        expect: { format: json, must_match: "CANARY_SECRET" }
+        timeout_s: 65
+        # NOT "CANARY_SECRET": --js-intel base64-encodes matched secret
+        # snippets in its JSON (Groups/Snippet fields) rather than printing
+        # them in the clear, so the literal string never appears on stdout —
+        # measured directly (`grep -c CANARY_SECRET` on the real output = 0).
+        # FindingID/RuleName are present verbatim and prove a match was made.
+        expect: { format: json, must_match: "FindingID|RuleName" }
       runtime:
         expect: { format: json }
 
@@ -770,7 +792,11 @@ tools:
       required_for: [fingerprint]
       canary:
         net: local
-        cmd: "gowitness scan single --url http://127.0.0.1:9901 --screenshot-path /tmp/canary"
+        # Without --write-stdout, gowitness only logs to stderr ("no writers
+        # have been configured") and the capture result never reaches
+        # stdout at all — min_bytes:1 always failed with 0 bytes even
+        # though the scan itself succeeded (screenshot written to disk).
+        cmd: "gowitness scan single --url http://127.0.0.1:9901 --screenshot-path /tmp/canary --write-stdout"
         expect: { min_bytes: 1, format: lines }
       runtime:
         expect: { format: lines }

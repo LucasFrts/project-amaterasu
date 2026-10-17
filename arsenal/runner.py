@@ -384,7 +384,16 @@ def _probe_container(canary_net: str, net_class: str, egress: str) -> tuple[str,
     """
     from amaterasu.arsenal.egress.config import PROXY_URL
     if canary_net == "local":
-        return CONTAINER, {}
+        # The container bakes HTTP_PROXY/HTTPS_PROXY as always-on default env
+        # (so every OTHER tool rides the proxy without extra wiring). A plain
+        # `{}` here does NOT clear that — docker exec inherits the container's
+        # default env regardless — so a proxy-aware client (nuclei, katana,
+        # gowitness's headless Chrome) tries to route a 127.0.0.1 request
+        # through haproxy -> the VPNGate relay, which can't reach back into
+        # the container's own loopback, and hangs until the probe cap kills
+        # it. Explicit empty values are the only way to actually unset them.
+        return CONTAINER, {"HTTP_PROXY": "", "HTTPS_PROXY": "", "ALL_PROXY": "",
+                           "http_proxy": "", "https_proxy": "", "all_proxy": ""}
     if net_class == "tcp-raw":
         return SCAN_CONTAINER, {}
     if net_class == "third-party-passive":
@@ -416,9 +425,18 @@ def probe_tool(tool: dict, *, exec_fn=None, egress: str = "off") -> ToolResult:
             exec_fn(["start-canary"], container=container, env={}, timeout=5)
         except Exception:                    # noqa: BLE001
             pass
+    # Per-canary override: PROBE_TIMEOUT_S fits a local-fixture round trip, but
+    # a third-party-passive canary (subfinder/gau) hits REAL archive sources
+    # (crt.sh, wayback) over HOST_EXEC and can legitimately take tens of
+    # seconds; subfinder in particular buffers its whole result set and
+    # flushes nothing until it exits, so killing it early always yields 0
+    # bytes. Declaring a larger budget on just that canary is cheaper than
+    # inflating the cap (and thus every run's preflight) for all ~20 tools.
+    timeout_s = ((tool.get("health") or {}).get("canary") or {}).get(
+        "timeout_s", PROBE_TIMEOUT_S)
     try:
         exit_code, out, err = exec_fn(argv, container=container, env=env,
-                                      timeout=PROBE_TIMEOUT_S)
+                                      timeout=timeout_s)
     except Exception as exc:                      # noqa: BLE001 - probe must not crash
         return ToolResult(tool["name"], None, " ".join(argv), 1,
                           stderr=f"probe failed: {exc}",

@@ -58,7 +58,15 @@ def test_local_canary_runs_in_the_main_container_with_no_proxy_env():
     # Loopback never leaves the host: no tunnel, no proxy env, main container.
     assert calls[0]["argv"] == ["start-canary"]
     assert calls[-1]["container"] == CONTAINER
-    assert calls[-1]["env"] == {}
+    # Explicit empty values, not {}: the container bakes HTTP_PROXY/HTTPS_PROXY
+    # as always-on default env, so a plain {} would NOT actually unset them —
+    # docker exec inherits the container's default env regardless of what
+    # python passes. Only an explicit "" override clears it (measured: without
+    # this, nuclei/katana/gowitness try to route a 127.0.0.1 request through
+    # haproxy -> the VPNGate relay, which can't reach back into the
+    # container's own loopback, and hang until the probe cap kills them).
+    assert calls[-1]["env"] == {"HTTP_PROXY": "", "HTTPS_PROXY": "", "ALL_PROXY": "",
+                                "http_proxy": "", "https_proxy": "", "all_proxy": ""}
     assert calls[-1]["timeout"] == runner.PROBE_TIMEOUT_S
     assert res.ran is True and res.exit_code == 0
 
