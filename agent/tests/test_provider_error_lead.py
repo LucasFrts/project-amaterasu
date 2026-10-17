@@ -25,8 +25,14 @@ def test_a_real_but_empty_handed_hunt_is_still_no_progress():
 
 
 def test_a_promoted_candidate_wins_over_every_other_signal():
+    # Family 2 / Task 2.1 (SP-D): promotion now also requires surface_reached
+    # evidence (a candidate-count delta alone is a "hollow promotion" — see
+    # test_lead_outcome_does_not_promote_without_surface_reached). With that
+    # evidence present, the promoted-candidate branch still wins over every
+    # other signal (no_progress spin count, no reply at all), which is what
+    # this test guards.
     out, cut = _lead_outcome({}, True, cands_after=1, cands_before=0,
-                             no_progress=3, had_reply=False)
+                             no_progress=3, had_reply=False, surface_reached=True)
     assert (out, cut) == ("confirmed", "candidate_promoted")
 
 

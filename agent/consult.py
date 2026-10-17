@@ -44,8 +44,8 @@ class ConsultLedger:
     """Per-run opus budget + per-lead cap + advice cache."""
 
     def __init__(self, live_hosts: int, *, per_lead: int = CONSULT_PER_LEAD,
-                 cache_path: Path | None = None):
-        self.remaining = consult_budget(live_hosts)
+                 cache_path: Path | None = None, cve_analyst_hosts: int = 0):
+        self.remaining = consult_budget(live_hosts, cve_analyst_hosts)
         self._per_lead = per_lead
         self._lead_counts: dict[str, int] = {}
         self._cache_path = Path(cache_path) if cache_path else None

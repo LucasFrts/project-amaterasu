@@ -76,12 +76,26 @@ def _canonical_set() -> "frozenset[str]":
     return _CANONICAL_CLASSES
 
 
-def normalize_vuln_class(vc: str) -> str:
+def normalize_vuln_class(vc: str, *, elog=None, caller: str | None = None) -> str:
     """Canonical class token. Collapses known long-form/alias spellings into the
     single form used by the emit rules (EMITTED_CLASSES) and CATALOG; unknown
-    tokens pass through lower-cased and stripped. Idempotent."""
+    tokens pass through lower-cased and stripped. Idempotent.
+
+    This pass-through is a DELIBERATE design decision — guessing at an unknown
+    token would silently merge genuinely distinct findings (see
+    finding_gate.py's canonical_finding_class docstring for the same tradeoff).
+    `elog` is purely additive visibility into how often that drift happens: when
+    given (any object with a `.subsystem(name, **counters)` method — the same
+    telemetry sink used elsewhere in agent/, e.g. the `msf_match`/`off_lead`
+    subsystem events), a token outside CANONICAL_CLASSES logs one
+    `vuln_class_unrecognized` event naming the raw token and the caller that saw
+    it. No `elog` (the default) means no telemetry and zero behavior change."""
     t = (vc or "").strip().lower()
-    return _CANON_ALIASES.get(t, t)
+    canon = _CANON_ALIASES.get(t, t)
+    if elog is not None and canon not in _canonical_set():
+        elog.subsystem("vuln_class_unrecognized", raw=t, canonical=canon,
+                       caller=caller or "")
+    return canon
 
 
 def __getattr__(name):  # module-level lazy attr for CANONICAL_CLASSES

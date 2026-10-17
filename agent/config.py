@@ -466,9 +466,16 @@ def impact_weight(vuln_class) -> float:
     return 0.0
 
 
-def consult_budget(live_hosts: int) -> int:
-    """Proportional opus consult budget per run: max(1, ceil(hosts / 5))."""
-    return max(1, math.ceil((live_hosts or 0) / 5))
+def consult_budget(live_hosts: int, cve_analyst_hosts: int = 0) -> int:
+    """Proportional opus consult budget per run: max(1, ceil(hosts / 5)).
+
+    `cve_analyst_hosts` — hosts where `run_cve_analyst` actually ran (non-empty
+    `candidates` or `fp_products`) — proportionally reduces the budget: a host
+    the cheaper cve_analyst phase already triaged needs the senior consult
+    less often. Floored at the same max(1, ...) as the base budget."""
+    base = math.ceil((live_hosts or 0) / 5)
+    reduction = math.floor((cve_analyst_hosts or 0) / 10)
+    return max(1, base - reduction)
 
 
 # --- Strategist (reasoning loop, spec §3) ------------------------------------

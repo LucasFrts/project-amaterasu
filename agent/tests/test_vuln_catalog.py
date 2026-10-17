@@ -1,5 +1,5 @@
 from amaterasu.agent.vuln_catalog import (
-    CATALOG, always_on_classes, always_on_leads,
+    CATALOG, always_on_classes, always_on_leads, normalize_vuln_class,
 )
 from amaterasu.agent.personas import skill_dir_for
 
@@ -28,3 +28,41 @@ def test_catalog_tiers_are_valid():
     valid = {"always-on", "tech-conditional", "endpoint-conditional", "kb-proposed"}
     for cls, meta in CATALOG.items():
         assert meta["tier"] in valid
+
+
+# ---------------------------------------------------------------------------
+# Family 2 / Task 2.2 (SP-D): taxonomy-drift telemetry. The pass-through
+# behavior for an unrecognized token is a DELIBERATE design decision (see
+# finding_gate.py:57-64 and this module's own docstring) and must NOT change —
+# only visibility into how often it happens is being added, additively.
+# ---------------------------------------------------------------------------
+
+class _FakeElog:
+    def __init__(self):
+        self.calls = []
+
+    def subsystem(self, name, **counters):
+        self.calls.append((name, counters))
+
+
+def test_normalize_vuln_class_unknown_token_passes_through_unchanged():
+    # The documented design decision: no behavior change to the return value.
+    assert normalize_vuln_class("totally_unknown_class") == "totally_unknown_class"
+
+
+def test_normalize_vuln_class_logs_unrecognized_token_when_elog_given():
+    fake = _FakeElog()
+    result = normalize_vuln_class("totally_unknown_class", elog=fake, caller="test_caller")
+    assert result == "totally_unknown_class"  # unchanged, per the design decision above
+    assert len(fake.calls) == 1
+    name, counters = fake.calls[0]
+    assert name == "vuln_class_unrecognized"
+    assert counters.get("raw") == "totally_unknown_class"
+    assert counters.get("caller") == "test_caller"
+
+
+def test_normalize_vuln_class_does_not_log_known_token():
+    fake = _FakeElog()
+    result = normalize_vuln_class("sqli", elog=fake, caller="test_caller")
+    assert result == "sqli"
+    assert fake.calls == []

@@ -398,12 +398,27 @@ PROVIDER_ERROR = "provider_error"
 
 
 def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress,
-                  had_reply: bool = True):
+                  had_reply: bool = True, surface_reached: bool | None = None):
     """Deterministic terminal classification of a closed lead → (outcome, cut_reason).
     W2 later refines 'killed'/'continue'; W1 only needs a faithful baseline that
-    reproduces today's behavior (capped leads that produced no candidate)."""
+    reproduces today's behavior (capped leads that produced no candidate).
+
+    A candidate-count delta alone is NOT enough to promote: SP-A §1 measured 24
+    promotions out of 85 leads that never reached the surface (a 404 guess, a
+    dead endpoint) — budget wasted downstream in validate/consult even though
+    the 7-Q gate correctly kills the resulting false positives. Promotion also
+    requires `surface_reached` evidence. The caller passes the deterministic
+    signal explicitly (`surface_reached=`) when it has one (real activity the
+    orchestrator observed this lead — see `_verdict_reasoning`); absent that,
+    fall back to reading it off `data` itself for direct/unit-test callers."""
     if cands_after > cands_before:
-        return ("confirmed", "candidate_promoted")
+        reached = (surface_reached if surface_reached is not None
+                   else bool(isinstance(data, dict) and data.get("surface_reached")))
+        if reached:
+            return ("confirmed", "candidate_promoted")
+        # Falls through to the no_progress/no_candidate capped classification
+        # below — hollow promotion, not a correctness issue (the 7-Q gate would
+        # have caught it anyway), but a budget-waste one worth not triggering.
     if isinstance(data, dict) and data.get("status") == "continue":
         return ("continue", "agent_continue")
     if isinstance(data, dict) and data.get("status") == "killed":
@@ -1001,9 +1016,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                     loopback_host_egress as _lb, target_url as _turl)
                                 _base = _turl(host).rstrip("/")
                                 _fetch = _jm._direct_get if _lb(_base) else _jm._proxy_get
-                                sm_surf = _sourcemap_surface(maps, host, base_url=_base, fetch_fn=_fetch)
+                                sm_surf, sm_libs = _sourcemap_surface(
+                                    maps, host, base_url=_base, fetch_fn=_fetch)
                                 if sm_surf:
                                     sd.add_surface(sm_surf)
+                                if sm_libs:
+                                    _merge_js_libs(fp, sm_libs)
+                                    sd.set_fingerprint(fp)
                                 elog.subsystem("js_api_miner", host=host,
                                                phase="fingerprint",
                                                sourcemaps=len(maps), leads=len(sm_surf or []))
@@ -1350,6 +1369,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
     # cve_analyst: tool-enabled confirmation of the deterministic CVE candidates +
     # the tool playbook -> definitive CVEs (confirmed ones seed the hunt).
+    # Task 2.3 (SP-D): hosts cve_analyst actually ran on (non-empty candidates/
+    # fp_products — the same condition that skips the phase below) proportionally
+    # shrink the senior-consult budget below, via ConsultLedger(cve_analyst_hosts=).
+    _cve_analyst_hosts_ran = 0
     if "cve_analyst" in phases:
         _set_phase("cve_analyst")
         for sub in apex.state["subdomains"]:
@@ -1368,6 +1391,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 sd.state["definitive_cves"] = []
                 sd.save()      # persist the checkpoint so resume skips this host
                 continue
+            _cve_analyst_hosts_ran += 1
             playbook = tool_playbook_mod.format_playbook(
                 tool_playbook_mod.recommend_tools(fp))
             analyst_model = pick("cve_analyst") if model else MODEL_MID
@@ -1433,7 +1457,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     pending = PendingLeads()
     analyst_cache: dict[tuple, list] = {}
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
-                                       cache_path=apex.dir / "consult-cache.json")
+                                       cache_path=apex.dir / "consult-cache.json",
+                                       cve_analyst_hosts=_cve_analyst_hosts_ran)
     forge_ledger = (pf.ForgeLedger(len(apex.state["subdomains"]),
                                    cache_path=apex.dir / "payload-cache.json")
                     if payload_forge else None)
@@ -1797,11 +1822,18 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 no_progress, raw=bool(hres.get("raw")),
                 cand_gain=cand_gain, pivots=accepted, probed=probed)
             # --- one terminal verdict per closed lead (W1) ---
+            # Same deterministic surface_reached signal _verdict_reasoning derives
+            # below (LLM self-report OR a fresh probe OR a concrete observed
+            # response) — reused here, not reinvented, to gate promotion (Task 2.1).
+            _obs = [str(r)[:120] for r in responses if str(r or "").strip()]
+            _surface_reached_now = (bool((verdict or {}).get("surface_reached", False))
+                                     or bool(probed) or bool(_obs))
             outcome, cut = _lead_outcome(data, made_progress,
                                          cands_after=len(sd.state.get("candidates", [])),
                                          cands_before=cands_before,
                                          no_progress=no_progress,
-                                         had_reply=bool(hres.get("raw")))
+                                         had_reply=bool(hres.get("raw")),
+                                         surface_reached=_surface_reached_now)
             reasoning = _verdict_reasoning(verdict or {}, hres or {}, why_stopped=cut,
                                            probed=probed, responses=responses)
             elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
@@ -2476,6 +2508,7 @@ def main(argv: list[str] | None = None) -> int:
 
     eff_egress = "off" if args.mock else args.egress
     crawl_seed = None
+    js_libs_seed: dict[str, str] = {}
     if getattr(args, "crawl", False) and not args.mock:
         crawl_seed = _crawl_seed_surface(args.apex, in_scope=in_scope, out_scope=out_scope,
                                          apex_dir=apex_dir_resolved, provider=provider, sess=sess,
@@ -2487,7 +2520,7 @@ def main(argv: list[str] | None = None) -> int:
     # mined directly (the eval + any local target now get their full REST surface).
     from amaterasu.agent.targeturl import loopback_host_egress as _loopback
     if getattr(args, "js_mine", True) and not args.mock and (eff_egress != "off" or _loopback()):
-        js_seed = _js_catalog_seed_surface(args.apex, apex_dir=apex_dir_resolved)
+        js_seed, js_libs_seed = _js_catalog_seed_surface(args.apex, apex_dir=apex_dir_resolved)
         if js_seed:
             crawl_seed = (crawl_seed or []) + js_seed
     try:
@@ -2505,6 +2538,11 @@ def main(argv: list[str] | None = None) -> int:
                    recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)),
                    payload_forge=(args.payload_forge == "on"),
                    dead_tools=dead_tools)
+        if js_libs_seed:
+            sd = apex.subdomain(args.apex)
+            fp = sd.state.get("fingerprint") or {}
+            _merge_js_libs(fp, js_libs_seed)
+            sd.set_fingerprint(fp)
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)
@@ -2757,10 +2795,11 @@ def _fingerprint_endpoint_surface(fp: dict, host: str) -> list[dict]:
     ranked, class-tagged hunt surface through the shared matrix — the third surface
     source. Deduped against crawl/js-catalog by the Worklist key at add_surface."""
     out: list[dict] = []
+    host_tech = fp.get("server")
     for u in (fp.get("js", {}) or {}).get("endpoints", []) or []:
         try:
             ep = url_to_endpoint(u)
-            for cls, param, tier, rank in endpoint_vuln_classes(ep):
+            for cls, param, tier, rank in endpoint_vuln_classes(ep, host_tech=host_tech):
                 out.append({"url": u, "host": host, "param": param,
                             "vuln_class": cls, "impact_tier": tier, "rank_boost": rank,
                             "method": "GET", "resource": ep.get("path", ""),
@@ -2800,12 +2839,28 @@ def _credential_surface(secrets: list, host: str) -> list[dict]:
     return out
 
 
-def _sourcemap_surface(maps, host, *, base_url, fetch_fn) -> list[dict]:
+def _merge_js_libs(fp: dict, js_libs: dict) -> None:
+    """Merge bundle-SCA library/version matches (`js_api_miner.mine_library_versions`,
+    aggregated via `mine_bundles`) into `fp["server"]["versions"]["js_libs"]` in
+    place. Additive only — never touches an existing `versions` entry from
+    nmap/wappalyzer, and never overwrites a library already recorded there."""
+    if not js_libs:
+        return
+    versions = fp.setdefault("server", {}).setdefault("versions", {})
+    existing = versions.setdefault("js_libs", {})
+    for name, version in js_libs.items():
+        existing.setdefault(name, version)
+
+
+def _sourcemap_surface(maps, host, *, base_url, fetch_fn) -> tuple[list[dict], dict[str, str]]:
     """Mine in-scope `.map` bodies with the js miner (a source map inlines the
     un-minified source, whose call-sites `mine_endpoints` parses) -> ranked surface
-    via the matrix. Fail-open per map. Deduped against the bundle catalog downstream."""
+    via the matrix, plus any bundle-SCA library/version matches in the same bodies
+    (`mine_library_versions`, via `mine_bundles`'s `js_libs`). Fail-open per map.
+    Surface is deduped against the bundle catalog downstream."""
     from amaterasu.agent import js_api_miner as jm
     out: list[dict] = []
+    libs: dict[str, str] = {}
     for mp in maps or []:
         try:
             res = jm.mine_bundles([mp], body_fn=fetch_fn)
@@ -2813,9 +2868,11 @@ def _sourcemap_surface(maps, host, *, base_url, fetch_fn) -> list[dict]:
                 it["case"] = "recon-endpoint"
                 it["source"] = "sourcemap"
                 out.append(it)
+            for name, version in (res.get("js_libs") or {}).items():
+                libs.setdefault(name, version)
         except Exception:
             continue
-    return out
+    return out, libs
 
 
 def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] | None,
@@ -2852,13 +2909,17 @@ def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] 
     return seed or None
 
 
-def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None, base_url=None) -> list[dict] | None:
+def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None,
+                             base_url=None) -> tuple[list[dict] | None, dict[str, str]]:
     """Recon surface-expansion: mine the API catalog straight from the site's JS
     bundles — the endpoint templates the SPA compiles in but may never call while
-    we watch — and seed them into the hunt worklist, ranked money/PII-first. Fetches
-    the page + bundles over the egress proxy (host has NO VPN). Writes
+    we watch — and seed them into the hunt worklist, ranked money/PII-first. Also
+    returns any bundle-SCA library/version matches found in the same bundles
+    (`js_api_miner.mine_library_versions`, aggregated via `mine_bundles`'s
+    `js_libs`) for the caller to merge into the host's fingerprint. Fetches the
+    page + bundles over the egress proxy (host has NO VPN). Writes
     recon/api_catalog.json for the report + later runs. Fail-open: any fetch/parse
-    error returns None so the hunt still runs on the fingerprint surface."""
+    error returns (None, {}) so the hunt still runs on the fingerprint surface."""
     import json as _json
     from amaterasu.agent import js_api_miner as jm
     from amaterasu.agent.targeturl import loopback_host_egress, target_url
@@ -2876,7 +2937,7 @@ def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None, base_url=Non
         res = jm.mine_site(html, base, body_fn=fetch)
     except Exception as exc:
         print(f"js-catalog: mining {apex_host} failed ({exc!r}); fingerprint surface only")
-        return None
+        return None, {}
     try:
         recon_dir = Path(apex_dir) / "recon"
         recon_dir.mkdir(parents=True, exist_ok=True)
@@ -2887,7 +2948,7 @@ def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None, base_url=Non
     print(f"js-catalog: mined {res.get('scanned', 0)} bundles -> "
           f"{len(res.get('catalog', []))} endpoints, {len(surface)} surface items, "
           f"api hosts: {', '.join(res.get('hosts', [])) or '(none)'}")
-    return surface or None
+    return surface or None, (res.get("js_libs") or {})
 
 
 def _anon_nav_seed(host, *, apex_dir, in_scope, out_scope, provider,

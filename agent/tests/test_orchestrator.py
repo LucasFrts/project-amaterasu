@@ -919,6 +919,35 @@ def test_egress_up_runs_fingerprint_normally(tmp_path):
     assert sd.state.get("fingerprint_failed") is not True
 
 
+def test_fingerprint_phase_mines_js_libs_from_sourcemaps(tmp_path, monkeypatch):
+    """Task 1.1 step 5: a host whose fingerprint surfaces a sourcemap containing
+    a known library version-signature ends up with
+    fp["server"]["versions"]["js_libs"] populated after the fingerprint phase."""
+    from amaterasu.agent import js_api_miner as jm_mod
+    from amaterasu.agent.blackboard import Apex
+
+    monkeypatch.setattr(jm_mod, "_proxy_get", lambda u, timeout=30: "/*! jQuery v1.2.3 */")
+
+    seeded = Apex(tmp_path / "t.com")
+    seeded.add_subdomain("api.t.com", True, [], "core")
+
+    def runner_fn(tool, target):
+        if tool == "httpx-fp":
+            return _Res(json.dumps({"status_code": 200, "tech": []}))
+        if tool == "katana":
+            return _Res("https://api.t.com/main.js.map\n")
+        return _Res("")
+
+    provider = FakeProvider([])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               phases=["fingerprint"], max_hunts=0, egress="proxy",
+               vpn_check_fn=lambda: True)
+
+    sd = apex.subdomain("api.t.com")
+    assert sd.state["fingerprint"]["server"]["versions"]["js_libs"] == {"jquery": "1.2.3"}
+
+
 # ---------------------------------------------------------------------------
 # _read_context tests (Task 4)
 # ---------------------------------------------------------------------------
@@ -1331,6 +1360,30 @@ def test_lead_outcome_no_progress_unchanged():
     outcome, cut = _lead_outcome({}, made_progress=False,
                                  cands_after=0, cands_before=0, no_progress=True)
     assert (outcome, cut) == ("capped", "no_progress")
+
+
+# ---------------------------------------------------------------------------
+# Family 2 / Task 2.1 (SP-D): a candidate-count delta alone must NOT promote —
+# the hunt never reached the surface, so this is a hollow promotion (SP-A §1:
+# 85/130 leads surface_reached=False, 24 promoted anyway). Promotion requires
+# BOTH the count delta AND surface_reached evidence.
+# ---------------------------------------------------------------------------
+
+def test_lead_outcome_does_not_promote_without_surface_reached():
+    from amaterasu.agent.orchestrator import _lead_outcome
+
+    outcome, cut = _lead_outcome({"surface_reached": False}, made_progress=True,
+                                 cands_after=1, cands_before=0, no_progress=False)
+    assert outcome != "confirmed"
+    assert cut != "candidate_promoted"
+
+
+def test_lead_outcome_promotes_when_surface_reached():
+    from amaterasu.agent.orchestrator import _lead_outcome
+
+    outcome, cut = _lead_outcome({"surface_reached": True}, made_progress=True,
+                                 cands_after=1, cands_before=0, no_progress=False)
+    assert (outcome, cut) == ("confirmed", "candidate_promoted")
 
 
 # ---------------------------------------------------------------------------

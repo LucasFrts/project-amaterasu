@@ -74,6 +74,35 @@ def test_ledger_cache_roundtrip():
 
 
 # ---------------------------------------------------------------------------
+# Family 2 / Task 2.3 (SP-D): cve_analyst / senior-consult budget coordination.
+# Hosts cve_analyst already actually ran on (real local-CVE candidates/
+# fingerprinted products) proportionally shrink the senior-consult budget,
+# floored at the existing max(1, ...).
+# ---------------------------------------------------------------------------
+
+def test_consult_budget_shrinks_with_cve_analyst_hosts():
+    from amaterasu.agent.config import consult_budget
+
+    base = consult_budget(100)
+    reduced = consult_budget(100, cve_analyst_hosts=50)
+    assert reduced < base
+    assert reduced >= 1   # existing max(1, ...) floor preserved
+
+
+def test_consult_budget_defaults_unchanged_without_cve_analyst_hosts():
+    from amaterasu.agent.config import consult_budget
+
+    assert consult_budget(100, cve_analyst_hosts=0) == consult_budget(100)
+
+
+def test_ledger_budget_shrinks_with_cve_analyst_hosts():
+    led_plain = ConsultLedger(live_hosts=100)
+    led_reduced = ConsultLedger(live_hosts=100, cve_analyst_hosts=50)
+    assert led_reduced.remaining < led_plain.remaining
+    assert led_reduced.remaining >= 1
+
+
+# ---------------------------------------------------------------------------
 # Task 5: consult events from the senior layer (end-to-end through run())
 # ---------------------------------------------------------------------------
 
