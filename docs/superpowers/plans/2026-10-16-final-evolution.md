@@ -190,14 +190,40 @@ does, not a method that "sometimes" works.
 6. Add a wall-clock timeout around the Strix subprocess invocation (Task 3.1's dispatch code) — reuse whatever timeout pattern amaterasu's own hunt phases already use for bounding a stuck call.
 7. Run `python3 -m pytest agent/tests/test_strix_integration.py agent/tests/test_orchestrator.py -q` — green.
 
-### Task 3.4: Acceptance (manual, not CI)
+### Task 3.4: Acceptance (manual, not CI) — STATUS: DONE, 2026-10-17
 
-Per the design doc §7: one live, `--confirm`-gated `strix_exploit` run against
-a single deliberately-vulnerable **staging** target (never a real program),
-with the Task 3.2 leak test re-confirmed immediately before the run. Record
-the result (findings produced, whether any leaked outside the egress mesh,
-wall-clock time) in a dated `## Measured result` section appended to the
-design spec, same convention as SP-A's own acceptance task.
+**Run**: `run_tool('strix', 'http://juice-shop:3000', confirm=True,
+egress='proxy', extra_args=['--max-turns', '60'])` against
+`targets-juice-shop-1` — this repo's own deliberately-vulnerable staging
+app (already present for `eval/`, not a real program), reachable only
+after connecting it to `strix-egress-internal` alongside `amaterasu-haproxy`.
+
+**Leak test, re-confirmed immediately before the run, against the actual
+sandbox container for this run (not a separate smoke test)**:
+- Bypass attempt (proxy env explicitly unset): `[Errno -3] Temporary
+  failure in name resolution` — blocked, no IP.
+- Legit path (Caido's configured upstream, unset again by this run):
+  `219.100.37.239` — a VPNGate pool IP, never the real host IP.
+
+**Result**: 18 findings — 4 CRITICAL, 6 HIGH, 8 MEDIUM. Wall time ~26 min
+(1538s), cost $0.6726 (DeepSeek, well inside `--max-budget 5`). Juice
+Shop's own challenge tracker independently confirmed real exploitation
+mid-run (`info: Solved 2-star weakPasswordChallenge`), not just an LLM's
+self-report. Headline finding: "JWT forgery to administrator via HS256
+public-key confusion and alg:none acceptance" (critical) — a real,
+specific, exploitable auth bypass, not a generic/speculative finding.
+
+**Task 3.3 wiring, verified against this REAL output** (not a synthetic
+fixture): `ingest_strix_run('strix_runs/juice-shop-3000_a3a7', sd, scope)`
+→ `{'total': 18, 'promoted': 18, 'out_of_scope': 0, 'skipped': 0}`. All 18
+severities ingested matched the reported 4C/6H/8M breakdown exactly. The
+real `vulnerabilities.json` schema matched the one inferred from strix's
+`create_vulnerability_report` tool source with zero field surprises.
+
+SP-C is now fully closed: Task 3.1 (registry+dispatch), 3.2 (egress
+bridge, real fix after the initial leak), 3.3 (hypothesis ingestion), 3.4
+(this acceptance run) all done and verified against real strix output,
+not mocks alone.
 
 ---
 
