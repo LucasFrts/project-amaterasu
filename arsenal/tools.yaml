@@ -6,9 +6,13 @@
 # avoid_when = the precondition / when NOT to fire.
 #
 # Engines:
-#   kali       — binary on PATH in the Kali base image
-#   extra      — binary added by the overlay image (XSStrike, Metasploit)
-#   cbb-script — orchestrator from amaterasu/dependencies, run via bash/python3
+#   kali            — binary on PATH in the Kali base image
+#   extra           — binary added by the overlay image (XSStrike, Metasploit)
+#   cbb-script      — orchestrator from amaterasu/dependencies, run via bash/python3
+#   container-agent — a whole independent agent in its OWN Docker sandbox (Strix),
+#                     invoked as a host-side CLI that manages its own container —
+#                     never docker-exec'd INSIDE the Kali arsenal container. See
+#                     SP-C in docs/superpowers/specs/2026-10-16-final-evolution-design.md.
 #
 # Safety: passive (no traffic-altering probes) | active (sends probes) | exploit (can break things)
 # {target} is substituted at invoke time; {resource}/{...} are filled by the runner.
@@ -817,3 +821,34 @@ tools:
     when_to_use: "Early recon, once the apex is known — run once per program, not per subdomain."
     what_for: "Publicly indexed candidate URLs (exposed panels, docs, backup files, login pages) a live crawl won't surface, via Google Custom Search over a curated dork-query catalog."
     avoid_when: "GOOGLE_CSE_API_KEY/GOOGLE_CSE_ID absent in .env (the script skips itself, logs once, never crashes), or the daily Custom Search free-tier budget (100 queries) for this run is already spent."
+
+  # ── Exploit automation (SP-C) ────────────────────────────────────────────────
+  - name: strix
+    category: exploit
+    engine: container-agent
+    # strix manages its OWN docker sandbox; this is a host-side CLI invocation,
+    # never docker-exec'd into the Kali arsenal container. --non-interactive for
+    # headless/CI use; --max-budget is strix's own LLM-spend cap (no amaterasu
+    # token-level lever exists for its internal loop otherwise).
+    invoke: "strix --target {target} --non-interactive --instruction-file {resource} --max-budget 5"
+    target_arg: target
+    scope_required: true
+    safety: exploit
+    output: lines
+    requires_confirmation: true
+    # UNRESOLVED (do not run against a real target until solved — see Task 3.2
+    # of docs/superpowers/plans/2026-10-16-final-evolution.md): strix's sandbox
+    # drives its own Caido proxy internally and has NO confirmed native upstream-
+    # proxy-chaining mechanism (verified by reading strix/runtime/caido_bootstrap.py
+    # — Caido starts as a baked-in sidecar, no upstream-proxy config surfaced to
+    # Strix's own Python wiring). STRIX_DOCKER_SANDBOX_NETWORK (confirmed present
+    # in strix/runtime/docker_client.py) can attach the sandbox container to
+    # amaterasu's egress docker network (docker_default) by name, but that alone
+    # does not make CAIDO itself route through haproxy — it only makes the
+    # network reachable. This needs a live experiment against Caido's own
+    # GraphQL/settings API once a real sandbox is up, same leak-test discipline
+    # already applied twice before (Burp, chrome-devtools-mcp).
+    host_env_passthrough: ["STRIX_LLM", "LLM_API_KEY", "STRIX_DOCKER_SANDBOX_NETWORK"]
+    when_to_use: "On an already-triaged, high-confidence, in-scope candidate the hunt/validate phases flagged — commanded against a narrow target, never loose on raw scope."
+    what_for: "A full autonomous exploit-automation pass (its own Caido proxy + browser + Python sandbox + SAST/DAST) for impact confirmation beyond amaterasu's own hunt loop."
+    avoid_when: "Never a local-directory target (disables its writable-filesystem auto-fix capability entirely — URL/domain/API-spec targets only); never without --confirm; never until the egress-bridging leak test (Task 3.2) actually passes — see UNRESOLVED above."

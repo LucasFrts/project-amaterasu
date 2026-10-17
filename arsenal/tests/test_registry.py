@@ -165,3 +165,31 @@ def test_msf_check_registered_confirm_gated_and_verb_locked():
     assert "exploit" not in t["invoke"].lower()
     assert "{target}" in t["invoke"]        # module path is passed as the target arg
     assert validate_registry(tools) == []
+
+
+def test_strix_registered_container_agent_confirm_gated():
+    from amaterasu.arsenal.registry import load_registry, index_by_name, validate_registry
+    tools = load_registry()
+    idx = index_by_name(tools)
+    assert "strix" in idx
+    t = idx["strix"]
+    assert t["engine"] == "container-agent"
+    assert t["safety"] == "exploit"
+    assert t["requires_confirmation"] is True
+    assert t["scope_required"] is True
+    assert "{target}" in t["invoke"]
+    assert "--non-interactive" in t["invoke"]
+    assert "--max-budget" in t["invoke"]  # no token-level lever exists otherwise
+    assert validate_registry(tools) == []
+
+
+def test_strix_refused_without_confirm():
+    from amaterasu.arsenal.runner import run_tool
+
+    def fake_scope_check(target, scope_file):
+        return True
+
+    res = run_tool("strix", "https://staging.example.com",
+                   scope_check=fake_scope_check, confirm=False)
+    assert res.exit_code == 125
+    assert res.ran is False

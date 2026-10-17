@@ -141,3 +141,21 @@ def test_net_class_does_not_override_egress_off():
     plan = plan_egress(gau, ["gau", "x.com"], "off",
                        main_container="amaterasu-arsenal")
     assert plan.container == "amaterasu-arsenal"
+
+
+def test_container_agent_engine_routes_to_host_exec():
+    # strix (SP-C) manages its OWN docker sandbox as a host-side CLI process —
+    # it must never be docker-exec'd INSIDE the Kali arsenal container (that
+    # container has no `strix` binary and no docker-in-docker setup). This
+    # holds for every egress mode, since the routing decision here is about
+    # WHERE amaterasu's own subprocess call lands, not strix's own sandbox
+    # egress (a separate, still-open concern — see arsenal/tools.yaml's strix
+    # entry).
+    from amaterasu.arsenal.runner import HOST_EXEC
+    strix = {"name": "strix", "engine": "container-agent",
+             "invoke": "strix --target {target}"}
+    for mode in ("off", "proxy", "direct"):
+        plan = plan_egress(strix, ["strix", "--target", "https://x.com"], mode,
+                           main_container="amaterasu-arsenal")
+        assert plan.container == HOST_EXEC, f"mode={mode}"
+    assert plan.argv == ["strix", "--target", "https://x.com"]

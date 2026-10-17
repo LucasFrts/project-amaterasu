@@ -25,6 +25,15 @@ def plan_egress(tool: dict, parts: list[str], mode: str, *,
                 main_container: str) -> EgressPlan:
     if mode not in EGRESS_MODES:
         raise EgressError(f"unknown egress mode {mode!r} (default-deny)")
+    # A container-agent tool (strix, SP-C) manages its OWN docker sandbox as a
+    # host-side CLI process — docker-exec'ing it INSIDE the Kali arsenal
+    # container would be a category error (no `strix` binary there, no
+    # docker-in-docker). This is about where amaterasu's own subprocess call
+    # for the tool lands, independent of --egress mode; the sandbox's OWN
+    # egress is a separate, still-open concern (see arsenal/tools.yaml).
+    if tool.get("engine") == "container-agent":
+        from amaterasu.arsenal.runner import HOST_EXEC
+        return EgressPlan(HOST_EXEC, list(parts), {})
     raw_syn = bool(tool.get("raw_syn"))
     # The tool's declared network class (arsenal/tools.yaml `health.net_class`).
     # Absent = "proxied", the historical behavior.
