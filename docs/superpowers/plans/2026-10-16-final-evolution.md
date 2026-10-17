@@ -285,3 +285,25 @@ hard technical dependency, just keeps review surface manageable), and Task
 3.2 (egress bridging) is a hard gate before Task 3.3/3.4 — do not parse or
 promote any Strix output, let alone run it against a real target, before
 the leak test passes.
+
+---
+
+## Final whole-suite verification, 2026-10-17
+
+A single, complete, un-split run of the full `agent/tests` suite —
+`python3 -m pytest agent/tests --timeout=150 -q` — against the final state
+of every commit in this plan:
+
+```
+1676 passed, 1 warning in 444.62s (0:07:24)
+```
+
+Zero failures, zero timeouts. This supersedes two earlier, misleading
+partial results from the same session: a `--timeout=10` sweep that
+reported "18 failed, 1658 passed" (those 18 were legitimately slow
+integration tests, confirmed by re-running them alone with a 120s timeout
+— all 18 passed), and an even earlier finding (now corrected in project
+memory, `project_consult_orchestrator_test_hang.md`) that mistook several
+tests' real-but-finite network/LLM latency for an infinite hang, based on
+probing with only an 8-20s timeout. Both were timeout-length artifacts of
+the *test runner*, not defects in the code this plan shipped.
