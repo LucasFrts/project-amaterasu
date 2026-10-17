@@ -1676,3 +1676,25 @@ def test_make_provider_ollama_returns_ollamaprovider_wrapping_deepseek():
         "ollama", in_scope=["api.t.com"], mcp_config=None, allowed_tools=None)
     assert isinstance(provider, OllamaProvider)
     assert isinstance(provider._deepseek, DeepSeekProvider)
+
+
+def test_strix_exploit_is_a_valid_opt_in_phase_not_in_the_default_set():
+    from amaterasu.agent.config import OPTIONAL_PHASES, PHASES
+    assert "strix_exploit" in OPTIONAL_PHASES
+    assert "strix_exploit" not in PHASES
+
+
+def test_strix_exploit_skips_cleanly_with_no_triaged_candidate(tmp_path):
+    from amaterasu.agent.orchestrator import run
+    from amaterasu.agent.provider import FakeProvider
+
+    provider = FakeProvider([])
+    apex = run("t.com", in_scope=["*.t.com"], base=tmp_path,
+               provider=provider, runner_fn=lambda tool, target: _Res(""),
+               query_fn=lambda text: [], phases=["strix_exploit"])
+
+    events_path = apex.dir / "events.jsonl"
+    records = [json.loads(l) for l in events_path.read_text().splitlines()]
+    types = [r["type"] for r in records]
+    assert "strix_exploit_skipped" in types
+    assert "strix_exploit_done" not in types  # never actually invoked strix

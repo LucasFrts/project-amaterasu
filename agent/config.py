@@ -51,6 +51,12 @@ SKILL_BUDGET_CHARS = 6000          # cap inline skill text to bound prompt size
 SKILL_BUDGET_CHARS_DEDICATED = 18000   # a single-class (dedicated) agent gets its one
                                        # skill nearly whole, section-prioritized (Spec 5)
 PHASES = ["recon", "fingerprint", "triage", "cve_analyst", "hunt", "auth_hunt", "validate", "report"]
+# Valid --phases tokens that are NEVER part of the "no --phases given" default
+# expansion (`phases or PHASES`) — opt-in only, must be named explicitly.
+# strix_exploit (SP-C): commands strix against already-triaged candidates,
+# between auth_hunt and validate so its own hypotheses still get the same
+# validate-phase re-check as every native one, in the same run.
+OPTIONAL_PHASES = ["strix_exploit"]
 SPECIALIZED_PER_HOST = 8        # Top-N suspected classes hunted per host (Spec 3:
                                 # 3->8; the breadth quota rotates them, so a wider
                                 # per-host class set no longer dogpiles tier-1).

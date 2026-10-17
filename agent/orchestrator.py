@@ -43,7 +43,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      CRAWL_UNAUTH_MAX_PAGES, IMPACT_CLASSES, LEAD_ATTEMPT_CAP,
                                      MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
-                                     NO_PROGRESS_CAP, PHASES, PROOF_REQUIRED,
+                                     NO_PROGRESS_CAP, OPTIONAL_PHASES, PHASES, PROOF_REQUIRED,
                                     UNREACHABLE_SURFACE_CAP, REACHABILITY_PROBE_TIMEOUT,
                                      SKILL_BUDGET_CHARS_DEDICATED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
@@ -837,12 +837,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # egress-guarded replay.build_send_fn(). Tests and --mock pass a fake.
         reachability_send_fn=None) -> Apex:
     phases = phases or PHASES
-    unknown = [p for p in phases if p not in PHASES]
+    unknown = [p for p in phases if p not in PHASES and p not in OPTIONAL_PHASES]
     if unknown:
         raise SystemExit(
             f"--phases has unknown phase name(s) {unknown!r} — valid phases are "
-            f"{PHASES!r}. A typo here silently no-ops that stage (e.g. a missing "
-            f"'report' means no report.md is ever written).")
+            f"{PHASES!r} plus the opt-in {OPTIONAL_PHASES!r}. A typo here silently "
+            f"no-ops that stage (e.g. a missing 'report' means no report.md is "
+            f"ever written).")
     if vpn_check_fn is None:
         from amaterasu.agent.egress_guard import build_vpn_check_fn
         vpn_check_fn = build_vpn_check_fn(egress)
@@ -2135,6 +2136,39 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         finally:
             if hasattr(capture_factory, "close_all"):
                 capture_factory.close_all()
+
+    # strix_exploit (SP-C, OPTIONAL_PHASES — opt-in, must be named explicitly
+    # in --phases, never dispatched by default): commands strix against the
+    # apex, ONLY once this run already has at least one candidate/hypothesis
+    # for it (never loose on raw scope — see the design doc's SP-C §5.1).
+    # Its own findings become hypotheses only (agent/strix_integration.py),
+    # scope-audited, never auto-confirmed — amaterasu never trusts strix's
+    # own "fully-verified" claim directly.
+    if "strix_exploit" in phases:
+        _set_phase("strix_exploit")
+        _already_triaged = bool(apex.state.get("confirmed")) or any(
+            apex.subdomain(h).state.get("hypotheses") or apex.subdomain(h).state.get("candidates")
+            for h in apex.state.get("subdomains", []))
+        if not _already_triaged:
+            elog.emit("strix_exploit_skipped", phase="strix_exploit",
+                      detail={"reason": "no_triaged_candidate_yet"})
+        else:
+            from amaterasu.arsenal.runner import run_tool as _run_strix_tool
+            from amaterasu.agent.strix_integration import ingest_strix_run
+            from amaterasu.agent.targeturl import target_url
+            _strix_target = target_url(apex_host)
+            _strix_res = _run_strix_tool(
+                "strix", _strix_target, confirm=True, egress="proxy",
+                scope_check=lambda t, sf: gate.allows(t))
+            elog.emit("strix_exploit_done", phase="strix_exploit",
+                      detail={"exit_code": _strix_res.exit_code, "ran": _strix_res.ran})
+            if _strix_res.ran:
+                import re as _re
+                _m = _re.search(r"Output\s+(\S*strix_runs\S*)", _strix_res.stdout or "")
+                if _m:
+                    _sd = apex.subdomain(apex_host)
+                    _counts = ingest_strix_run(_m.group(1), _sd, gate)
+                    elog.emit("strix_exploit_ingested", phase="strix_exploit", detail=_counts)
 
     if strategist is not None:
         strategist.distill(confirmed_count=len(apex.state.get("confirmed", [])),
