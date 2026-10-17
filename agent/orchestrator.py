@@ -29,6 +29,7 @@ from amaterasu.agent import replay as replay_mod
 from amaterasu.agent import host_budget as host_budget_mod
 from amaterasu.agent import session as session_mod
 from amaterasu.agent import impact_validation
+from amaterasu.agent import xss_probe
 from amaterasu.agent import triage as triage_mod
 from amaterasu.agent import evidence as evidence_mod
 from amaterasu.agent.vector_feeder import propose_classes
@@ -211,27 +212,41 @@ def _hunt_body(item: dict, *, carry: str | None = None,
             "the senior specialist for help.")
 
 
-def _validate_body(cand: dict, impact: dict | None = None) -> str:
+def _validate_body(cand: dict, impact: dict | None = None,
+                   xss_evidence: dict | None = None) -> str:
     base = (f"Validate this candidate against the 7-Question Gate: {cand}. "
             "Re-test flaky signals. Return JSON "
             '{"confirmed": bool, "severity": str, "poc": str}.')
-    if not isinstance(impact, dict):
-        return base
-    ids = impact.get("identities_used") or {}
-    top = impact.get("top")
-    if top:
-        verdict_line = (f"verdict: {top.get('vuln_class')} "
-                        f"confidence={top.get('confidence')} — {top.get('why')}")
-    else:
-        verdict_line = "verdict: no unauthorized access observed (own/cross/unauth diff empty)"
-    block = (
-        "\nDETERMINISTIC REPLAY (authorization diff — ground truth, not a guess):\n"
-        f"  identities: owner={ids.get('owner')}, cross={ids.get('other')}\n"
-        f"  {verdict_line}\n"
-        f"  theory impact_bet: {impact.get('bet_claim','')}\n"
-        "Confirm ONLY if this deterministic evidence supports it; an empty/null diff "
-        "is grounds to REJECT the claim.")
-    return base + block
+    block = ""
+    if isinstance(impact, dict):
+        ids = impact.get("identities_used") or {}
+        top = impact.get("top")
+        if top:
+            verdict_line = (f"verdict: {top.get('vuln_class')} "
+                            f"confidence={top.get('confidence')} — {top.get('why')}")
+        else:
+            verdict_line = "verdict: no unauthorized access observed (own/cross/unauth diff empty)"
+        block += (
+            "\nDETERMINISTIC REPLAY (authorization diff — ground truth, not a guess):\n"
+            f"  identities: owner={ids.get('owner')}, cross={ids.get('other')}\n"
+            f"  {verdict_line}\n"
+            f"  theory impact_bet: {impact.get('bet_claim','')}\n"
+            "Confirm ONLY if this deterministic evidence supports it; an empty/null diff "
+            "is grounds to REJECT the claim.")
+    if isinstance(xss_evidence, dict):
+        if xss_evidence.get("reflected"):
+            xss_line = f"verdict: marker reflected UNESCAPED at {xss_evidence.get('probe_url')}"
+        elif xss_evidence.get("escaped"):
+            xss_line = "verdict: marker reflected but HTML-escaped — not vulnerable to this probe"
+        else:
+            xss_line = "verdict: marker never came back — probe param may be wrong, or it's sanitized/dropped"
+        block += (
+            "\nDETERMINISTIC REFLECTION PROBE (ground truth, not a guess):\n"
+            f"  {xss_line}\n"
+            "Confirm ONLY if the marker reflected unescaped (or you have your own "
+            "independent proof of actual script execution); a non-reflecting or "
+            "escaped probe is grounds to REJECT the claim.")
+    return base + block if block else base
 
 
 def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
@@ -272,8 +287,26 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                               "confidence": (impact.get("top") or {}).get("confidence"),
                               "identities": impact.get("identities_used"),
                               "refused": impact.get("refused")})
-    vres = run_agent("validate", _validate_body(cand, impact=impact), in_scope,
-                     provider=provider, model=pick("validate"), thinking=think("validate"))
+    xss_evidence = None
+    # Same attributable-skip pattern as impact_validation above — a silent skip
+    # here previously had no way to distinguish "no XSS candidate arrived" from
+    # "the probe is broken", which is exactly how impact_validation stayed dark
+    # across two measured runs before it got this same telemetry.
+    _xss_skip = xss_probe.skip_reason(cand, send_fn=replay_send_fn)
+    elog.subsystem("xss_probe", host=sub["host"], phase="validate",
+                   vuln_class=str(cand.get("vuln_class") or "")[:80],
+                   ran=_xss_skip is None, skipped=_xss_skip or "")
+    if _xss_skip is None:
+        xss_evidence = xss_probe.xss_check(cand, scope_gate=gate, send_fn=replay_send_fn)
+        if xss_evidence is not None:
+            elog.emit("xss_probe_check", host=sub["host"], phase="validate", parent=parent,
+                      detail={"reflected": xss_evidence.get("reflected"),
+                              "escaped": xss_evidence.get("escaped"),
+                              "probe_url": xss_evidence.get("probe_url")})
+    vres = run_agent("validate",
+                     _validate_body(cand, impact=impact, xss_evidence=xss_evidence),
+                     in_scope, provider=provider, model=pick("validate"),
+                     thinking=think("validate"))
     vdata = vres["data"] if isinstance(vres["data"], dict) else {}
     vdecision = elog.emit("decision", host=sub["host"], phase="validate", parent=parent,
                           detail={"action": "validate",
