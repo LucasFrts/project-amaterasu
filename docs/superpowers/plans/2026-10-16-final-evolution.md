@@ -105,7 +105,29 @@ bridging sub-task as its own checkpoint before any live Strix invocation.
 4. In `runner.py`, add the `engine: container-agent` branch: validated target goes through `scope_check()` exactly like every other `scope_required: true` tool (no new code needed here IF the existing scope-gate call is engine-agnostic — verify this, don't assume) before the subprocess is ever invoked. Target-type restriction (§5.2.2 of the design): reject (or normalize away) any target value that looks like a local path rather than a URL/domain/API-spec string — add a small guard.
 5. Run the new test file — green.
 
-### Task 3.2: Egress bridging (checkpoint — do not skip) — STATUS: BLOCKED, real leak confirmed
+### Task 3.2: Egress bridging (checkpoint — do not skip) — STATUS: DONE, 2026-10-17
+
+**Fixed.** `STRIX_DOCKER_SANDBOX_NETWORK=docker_default` was the wrong
+network choice — it has a normal gateway route to the internet, so a leak
+is always one misconfiguration away. The actual fix (`arsenal/strix_bridge.py`,
+committed): a DEDICATED `--internal` docker network
+(`strix-egress-internal`) that has NO route to the internet at all,
+enforced by the docker network driver itself — a bare bypass attempt gets
+"Network is unreachable", never an IP, even if every other step below is
+skipped or misconfigured. `amaterasu-haproxy` joins that same network
+(giving the sandbox a path THROUGH it, never around it), and Caido's own
+`createUpstreamProxyHttp` GraphQL mutation chains the sandbox's traffic
+through `amaterasu-haproxy:8888`.
+
+Verified repeatable: 3/3 consistent VPNGate pool IPs (`219.100.37.x`)
+manually, then confirmed again through the real `run_tool('strix', ...)`
+→ `run_container_agent()` code path end-to-end (exit 0, $0.0275, zero
+bridge errors) — not just manual docker commands.
+
+Below is the original (now superseded) BLOCKED finding, kept for the
+record of what was tried first and why it didn't hold:
+
+~~### Task 3.2: Egress bridging (checkpoint — do not skip) — STATUS: BLOCKED, real leak confirmed~~
 
 **2026-10-17 finding** (see `arsenal/tools.yaml`'s `strix` entry comment for
 the full writeup): both halves of the originally-proposed mechanism DO
