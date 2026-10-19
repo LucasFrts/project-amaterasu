@@ -1,0 +1,37 @@
+"""Payload registry + marker substitution for battery templates.
+
+A template's `send` either carries an inline `payload` or a `payload_ref` into
+`PAYLOADS`. Both support `{{marker}}` / `{{rand_marker}}` placeholders, replaced
+at resolve time by a per-scenario unique marker (`secrets.token_hex`, supplied by
+the executor). Payloads here are read-only probes; destructiveness is enforced
+downstream by `payload_gate`, never by this module.
+"""
+
+from __future__ import annotations
+
+from .schema import Send
+
+# Keyed `<class>/<name>`. Seeded minimally; the seed library (Tasks 8-13) adds to
+# this table as templates are authored.
+PAYLOADS: dict[str, str] = {
+    # reflects a unique marker surrounded by the dangerous chars an XSS context
+    # oracle checks for survival (< > " ' /).
+    "xss/reflect-unique-marker": "'\"></x{{marker}}>",
+}
+
+
+def _substitute(text: str, marker: str) -> str:
+    return text.replace("{{rand_marker}}", marker).replace("{{marker}}", marker)
+
+
+def resolve(send: Send, *, marker: str) -> str:
+    """Return the concrete payload for a Send, markers substituted.
+
+    Prefers an inline `send.payload`; else looks up `send.payload_ref` in
+    `PAYLOADS` (raises KeyError on an unknown ref).
+    """
+    if send.payload is not None:
+        return _substitute(send.payload, marker)
+    if send.payload_ref is None:
+        raise KeyError("send has neither payload nor payload_ref")
+    return _substitute(PAYLOADS[send.payload_ref], marker)
