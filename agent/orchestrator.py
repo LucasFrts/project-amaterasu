@@ -2128,6 +2128,22 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     return {c: {"endpoints": crawl_mod.instances_to_endpoints(
                         crawl_mod.load_instances(apex.dir, c))} for c in contexts}
 
+                # confirm=True + burst_fn: the cross-account replay sweep otherwise
+                # silently skips every non-idempotent (POST/PUT/DELETE/PATCH) captured
+                # instance (replay()'s own destructive gate needs confirm=True) and
+                # never fires a race burst (sweep() only bursts when both confirm=True
+                # AND a burst_fn are given) — both were always unset here, so IDOR/BAC
+                # on state-changing endpoints and race-condition detection were dead
+                # capability (2026-10-18 audit). Only ever touches AuthContexts the
+                # operator registered (own test accounts), never a captured victim's
+                # live session, so this is self-test traffic, not third-party risk.
+                def _burst_fn(inst):
+                    return replay_mod.burst(inst, identity=None, scope_gate=gate,
+                                            send_fn=send_fn, confirm=True)
+
+                def _sweep_fn(*a, **kw):
+                    return replay_mod.sweep(*a, **kw, confirm=True, burst_fn=_burst_fn)
+
                 auth_budget = compute_auth_hunt_budget(max_hunts, len(live_ctxs))
                 a_hunts = 0
                 for sub in apex.state["subdomains"]:
@@ -2140,7 +2156,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         authed = auth_hunt_mod.build_authed_surface(
                             sub["host"], apex_dir=apex.dir, scope_gate=gate,
                             send_fn=send_fn, live_ctxs=live_ctxs,
-                            capture_fn=_capture_fn, sweep_fn=replay_mod.sweep)
+                            capture_fn=_capture_fn, sweep_fn=_sweep_fn)
                     except Exception as exc:  # fail-open: assembly never sinks the phase
                         print(f"auth_hunt {sub['host']}: assembly failed ({exc!r}); skipped")
                         authed = []
