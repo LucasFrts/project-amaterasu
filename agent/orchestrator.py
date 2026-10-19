@@ -2672,7 +2672,7 @@ def main(argv: list[str] | None = None) -> int:
                         "DISPROVE it with one benign in-scope check. Return ONLY JSON "
                         '{"real": true|false, "why": "<one line>"}.\n'
                         + json.dumps(cand, default=str)[:1500])
-                r = run_agent("validate", body, _scope, provider=_prov, model=MODEL_MID,
+                r = run_agent("verifier", body, _scope, provider=_prov, model=MODEL_MID,
                               max_turns=VALIDATE_MAX_TURNS, vuln_class=cand.get("vuln_class"))
                 return r["data"] if isinstance(r.get("data"), dict) else {"real": None, "why": ""}
             return _vf
