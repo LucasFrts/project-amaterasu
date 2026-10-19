@@ -401,10 +401,11 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
         # senior dispatch switches — the continued hunt below stays on `provider`.
         _sp = senior_provider or provider
         _sm = senior_model if senior_provider else heavy
+        from amaterasu.agent.config import SENIOR_TIMEOUT
         sres = run_agent("senior", senior_body,
                          in_scope, provider=_sp, model=_sm,
                          vuln_class=item.get("vuln_class"),
-                         thinking=think("consult"))
+                         thinking=think("consult"), timeout=SENIOR_TIMEOUT)
         advice = sres["data"] if isinstance(sres["data"], dict) else {}
         ledger.record(key)
         ledger.cache_put(req, advice)

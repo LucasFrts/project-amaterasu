@@ -35,6 +35,9 @@ def test_senior_gate_uses_injected_provider_and_model(tmp_path):
     # senior backend got exactly the senior call, tagged with the opus model
     assert len(senior_provider.calls) == 1
     assert senior_provider.models == ["opus-5-5"]
+    # the senior call is bounded by its own wall (SENIOR_TIMEOUT), not the default
+    from amaterasu.agent.config import SENIOR_TIMEOUT
+    assert senior_provider.last_kwargs["timeout"] == SENIOR_TIMEOUT
     # the continued hunt ran on the default provider, never the senior backend
     assert len(main_provider.calls) == 1
     assert "opus-5-5" not in main_provider.models

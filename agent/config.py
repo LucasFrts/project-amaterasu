@@ -133,6 +133,10 @@ REACHABILITY_PROBE_TIMEOUT = 10  # seconds for the one-request host-root probe
 REACHABILITY_PROBE_RETRIES = 1   # never abandon a host on a single network hiccup
 
 HUNT_TIMEOUT = 600
+SENIOR_TIMEOUT = 300           # senior-consult dispatch wall (s). The senior call runs
+                               # on the MAIN thread, OUTSIDE the 780s wave-watchdog, so it
+                               # gets its own bound (< HUNT_TIMEOUT) so a hung Opus/senior
+                               # subprocess can't stall the whole run. (design §11c Q4)
 DS_API_TIMEOUT = 120           # per DeepSeek API request (s); < HUNT_TIMEOUT so the
 MCP_CALL_TIMEOUT = 90          # per MCP tool JSON-RPC read (s); loop deadline stays reachable
 MCP_CALL_RETRIES = 2           # bounded retries for a slow/transient MCP tool call
