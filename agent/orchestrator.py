@@ -956,6 +956,27 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None, cap: int = 
     return ran
 
 
+def _battery_signals_to_surface(sd) -> list[dict]:
+    """Turn the battery's weak-tier signals into warm hunt leads on the surface.
+
+    add_surface dedups by (url, param, vuln_class), so a signal that duplicates
+    an already-mined endpoint is dropped. The hunt's existing worklist ranking
+    then picks these warm leads (carrying their originating oracle) above cold
+    root guesses — the fix for the invented-API / surface_reached=False waste.
+    """
+    signals = (sd.state.get("battery") or {}).get("signals") or []
+    items = []
+    for s in signals:
+        if not s.get("url"):
+            continue
+        items.append({"url": s["url"], "param": s.get("param", ""),
+                      "vuln_class": s.get("vuln_class", ""),
+                      "source": "battery-signal", "oracle_type": s.get("oracle_type")})
+    if items:
+        sd.add_surface(items)
+    return items
+
+
 def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = None,
         base: Path = TARGETS_DIR, provider, runner_fn, query_fn,
         seed_surface: list[dict] | None = None, model: str | None = None,
