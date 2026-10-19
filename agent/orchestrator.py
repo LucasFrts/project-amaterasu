@@ -836,7 +836,8 @@ def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
     behavior-identical), a worker-local counter for width>1 (no shared-state read)."""
     _vc = item.get("vuln_class")
     from amaterasu.agent import routing_gate
-    _dedicated = routing_gate.resolve(_vc).specialist  # class -> specialist skill (gate)
+    _route = routing_gate.resolve(_vc)          # class -> specialist skill + persona (gate)
+    _dedicated = _route.specialist
     return run_hunt(
         lambda carry, _r=resumed: _hunt_body(
             item, carry=(carry if carry is not None else _r),
@@ -846,7 +847,7 @@ def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
         in_scope, provider=provider, model=model, max_turns=max_turns,
         lap_turns=HUNT_LAP_MAX_TURNS, compaction=compaction,
         vuln_class=_vc, on_lap=on_lap, thinking=thinking,
-        dedicated=_dedicated,
+        dedicated=_dedicated, role=_route.persona,
         skill_budget=(SKILL_BUDGET_CHARS_DEDICATED if _dedicated else None))
 
 

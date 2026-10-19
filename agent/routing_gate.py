@@ -15,6 +15,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+# Classes whose COGNITIVE JOB + TOOLCHAIN differ enough to warrant a distinct
+# persona (not just a different skill). Everything else = the generic "hunt"
+# pentester with its class skill injected. Kept deliberately small (§4: persona
+# axis is expensive; specialization lives in the skill axis).
+_CLASS_PERSONA = {
+    "business-logic": "logic_hunt",   # browser-flow toolchain
+}
+
+
 @dataclass(frozen=True)
 class Route:
     persona: str
@@ -30,4 +39,5 @@ def resolve(vuln_class: str | None) -> Route:
     raw = (vuln_class or "").strip()
     norm = personas.normalize_vuln_class(raw.lower()) if raw else ""
     skill = personas.skill_dir_for(raw) if raw else None
-    return Route(persona="hunt", skill=skill, specialist=skill is not None, vuln_class=norm)
+    persona = _CLASS_PERSONA.get(norm, "hunt")
+    return Route(persona=persona, skill=skill, specialist=skill is not None, vuln_class=norm)

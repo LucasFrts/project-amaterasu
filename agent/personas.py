@@ -218,7 +218,7 @@ def build_context(role: str, vuln_class=None, *, dedicated: bool = False,
 
     inline: list[str] = []
     name_only: list[str] = []
-    if role in ("hunt", "auth_hunt"):
+    if role in ("hunt", "auth_hunt", "logic_hunt"):
         sd = skill_dir_for(_first_mappable(vuln_class))
         if sd:
             inline.append(sd)
@@ -231,7 +231,7 @@ def build_context(role: str, vuln_class=None, *, dedicated: bool = False,
 
     ded_budget = skill_budget or SKILL_BUDGET_CHARS_DEDICATED
     for name in inline:
-        if dedicated and role in ("hunt", "auth_hunt"):
+        if dedicated and role in ("hunt", "auth_hunt", "logic_hunt"):
             txt = load_skill_sections(name, budget=ded_budget)
         else:
             txt = load_skill(name, budget=skill_budget)
@@ -241,7 +241,7 @@ def build_context(role: str, vuln_class=None, *, dedicated: bool = False,
         parts.append("# SKILLS TO PULL via rag_search: " + ", ".join(name_only)
                      + "\nRecon the surface, identify the likely vuln class, then pull "
                        "the matching skill with rag_search before probing.")
-    if role in ("hunt", "auth_hunt") and vuln_class:
+    if role in ("hunt", "auth_hunt", "logic_hunt") and vuln_class:
         from amaterasu.agent import tool_playbook as _tp
         pb = _tp.render_playbooks(_first_mappable(vuln_class))
         if pb:
