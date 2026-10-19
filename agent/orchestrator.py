@@ -57,6 +57,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      director_budget, hunt_max_turns,
                                      model_for, thinking_for, triage_model_for)
 from amaterasu.agent.dispatch import run_agent
+from amaterasu.agent.fallback_provider import FallbackProvider
 from amaterasu.agent.hunt_runner import run_hunt
 from amaterasu.agent.personas import skill_dir_for
 from amaterasu.agent.memory.run_context import RunContext
@@ -1205,6 +1206,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     elog.start_heartbeat()
     if hasattr(provider, "event_log") and provider.event_log is None:
         provider.event_log = elog
+    # The opus/fallback senior provider is constructed separately and never got
+    # the main wiring — without this its loud fallback (provider_health) is silent.
+    if senior_provider is not None and getattr(senior_provider, "event_log", None) is None:
+        senior_provider.event_log = elog
 
     def _set_phase(phase: str) -> None:
         old = apex.state.get("phase")
@@ -2123,7 +2128,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 _set_phase("validate")
                 promoted = _validate_candidate(
                     cand, sub=sub, parent=rid, in_scope=in_scope, gate=gate,
-                    provider=provider, pick=pick, think=think, elog=elog, sd=sd,
+                    provider=(senior_provider or provider), pick=pick, think=think, elog=elog, sd=sd,
                     strategist=strategist, identities=_iv_ids, replay_send_fn=_iv_send_fn)
                 if not promoted and _is_impact(cand.get("vuln_class")):
                     # Safety net: an impact-class candidate the validator rejected earns
@@ -2173,7 +2178,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                 sd.add_candidate(rc)
                                 _validate_candidate(
                                     rc, sub=sub, parent=None, in_scope=in_scope, gate=gate,
-                                    provider=provider, pick=pick, think=think, elog=elog,
+                                    provider=(senior_provider or provider), pick=pick, think=think, elog=elog,
                                     sd=sd, strategist=strategist, identities=_iv_ids,
                                     replay_send_fn=_iv_send_fn)
             # Enqueue pivots from the hunt reply and from probe response signals.
@@ -2650,7 +2655,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             _shot_txt = f"\n\nScreenshots on disk (visual evidence): {shots}" if shots else ""
             rres = run_agent("report",
                              f"Write a report for: {apex.state['confirmed']}{_shot_txt}",
-                             in_scope, provider=provider, model=pick("report"),
+                             in_scope, provider=(senior_provider or provider), model=pick("report"),
                              thinking=think("report"))
             # When the LLM report is unavailable (empty / usage limit / error), fall
             # back to a deterministic report built from the confirmed findings — never
@@ -2713,6 +2718,20 @@ def _make_provider(name: str, *, in_scope, mcp_config, allowed_tools):
     raise ValueError(f"unknown provider '{name}' (have: deepseek, claude-code, hybrid, ollama)")
 
 
+def _build_senior_provider(args, *, provider, in_scope, mcp_config, allowed_tools):
+    """Build the opus-primary / deepseek-fallback wrapper used for the three
+    low-volume judgment phases (senior consult, report, validate). None under
+    --mock or --senior-provider none (then those phases fall to `provider` + their
+    per-phase model). The fallback is the main `provider`, served at MODEL_MID
+    (deepseek-v4-pro) when opus returns empty."""
+    if args.mock or args.senior_provider == "none":
+        return None
+    primary = _make_provider(args.senior_provider, in_scope=in_scope,
+                             mcp_config=mcp_config, allowed_tools=allowed_tools)
+    return FallbackProvider(primary, provider, primary_model=args.senior_model,
+                            fallback_model=MODEL_MID)
+
+
 def _build_runner_fn(run_tool_fn, *, scope_check, exec_fn, egress: str,
                      allow_bare: bool = False, auth: dict | None = None):
     """The `(tool, target, extra_args=()) -> ToolResult` callable the
@@ -2746,11 +2765,13 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="override: force one model on every phase. Unset = per-phase policy.")
     p.add_argument("--provider", default="deepseek",
                    choices=["deepseek", "claude-code", "hybrid", "ollama"])
-    p.add_argument("--senior-provider", default="none",
+    p.add_argument("--senior-provider", default="claude-code",
                    choices=["none", "claude-code"],
-                   help="Lever 1: route ONLY the senior-consult gate to a distinct "
-                        "backend (Opus via claude-code). 'none' = senior stays on the "
-                        "default provider's heavy tier. Bounded by the consult budget.")
+                   help="Route the low-volume judgment phases (senior consult, report, "
+                        "validate) to a distinct backend (Opus via claude-code), with "
+                        "immediate DeepSeek fallback. Default-on: opus when claude -p is "
+                        "available, else falls back. 'none' = stay on the default "
+                        "provider's tiers (DeepSeek-only / headless runs).")
     p.add_argument("--senior-model", default="claude-opus-5-5",
                    help="model id for --senior-provider (default Opus 5.5).")
     p.add_argument("--verify", default="off", choices=["off", "on"],
@@ -3014,10 +3035,8 @@ def main(argv: list[str] | None = None) -> int:
     # Lever 1: optional distinct backend for the senior gate only (Opus). Built
     # from the same inputs as the main provider; stays None under --mock and when
     # --senior-provider none (default). bundle/allowed exist in the non-mock branch.
-    senior_provider = None
-    if not args.mock and args.senior_provider != "none":
-        senior_provider = _make_provider(args.senior_provider, in_scope=in_scope,
-                                         mcp_config=bundle, allowed_tools=allowed)
+    senior_provider = _build_senior_provider(args, provider=provider, in_scope=in_scope,
+                                              mcp_config=bundle, allowed_tools=allowed)
 
     # S2 thin-skills: card-replaces-fat-inject is read via env by personas.build_context
     # (avoids threading a flag through run()->run_hunt->run_agent->build_context).

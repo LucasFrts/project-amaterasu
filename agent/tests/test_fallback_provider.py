@@ -49,6 +49,22 @@ def test_fallback_limithit_does_not_escape():
     assert p.complete("x", model="m") == ""   # never raises
 
 
+def test_both_down_raise_emits_loud_alarm():
+    elog = _Elog()
+    prim, fb = _P(result=""), _P(exc=RuntimeError("LimitHit fatal 402"))
+    p = FallbackProvider(prim, fb, primary_model="o", fallback_model="d", event_log=elog)
+    assert p.complete("x", model="m") == ""   # graceful: lets deterministic degrade take over
+    assert any(s["name"] == "provider_health" and s.get("both_down") for s in elog.subs)
+
+
+def test_both_down_empty_fallback_emits_loud_alarm():
+    elog = _Elog()
+    prim, fb = _P(result=""), _P(result="   ")   # both empty
+    p = FallbackProvider(prim, fb, primary_model="o", fallback_model="d", event_log=elog)
+    assert p.complete("x", model="m").strip() == ""
+    assert any(s["name"] == "provider_health" and s.get("both_down") for s in elog.subs)
+
+
 def test_event_log_setter_propagates():
     prim, fb = _P(), _P()
     p = FallbackProvider(prim, fb, primary_model="o", fallback_model="d")

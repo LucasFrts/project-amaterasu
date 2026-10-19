@@ -55,6 +55,21 @@ class FallbackProvider:
         except Exception:
             pass
 
+    def _emit_both_down(self, reason: str) -> None:
+        """Loudest signal: primary AND fallback both failed (e.g. opus empty +
+        a zero-balance DeepSeek raising a fatal LimitHit). We still return "" so
+        the caller's existing deterministic degrade (e.g. the deterministic
+        report builder) takes over rather than crashing the run — but this must
+        never be silent."""
+        try:
+            log = self._event_log
+            if log is not None:
+                log.subsystem("provider_health", both_down=True, reason=reason,
+                              primary_model=self._primary_model,
+                              fallback_model=self._fallback_model)
+        except Exception:
+            pass
+
     def complete(self, prompt: str, *, model: str | None = None, max_turns: int = 40,
                  timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
         reason = "empty"
@@ -68,11 +83,15 @@ class FallbackProvider:
             reason = "exception"
         self._emit_fallback(reason)
         try:
-            return self._fallback.complete(prompt, model=self._fallback_model,
-                                           max_turns=max_turns, timeout=timeout,
-                                           tools_on=tools_on, thinking=thinking)
-        except Exception:
+            out = self._fallback.complete(prompt, model=self._fallback_model,
+                                          max_turns=max_turns, timeout=timeout,
+                                          tools_on=tools_on, thinking=thinking)
+        except Exception as exc:
+            self._emit_both_down(repr(exc)[:120])
             return ""
+        if not (out and out.strip()):
+            self._emit_both_down("fallback_empty")
+        return out
 
     def close(self):
         for child in (self._primary, self._fallback):
