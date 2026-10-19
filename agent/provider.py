@@ -51,7 +51,7 @@ DEFAULT_ALLOWED = ["Bash(curl:*)", "Bash(python3:*)", "Bash(jq:*)",
                    "mcp__arsenal__arsenal_cspt_finder",
                    "mcp__arsenal__arsenal_ffuf", "mcp__arsenal__arsenal_katana",
                    "mcp__arsenal__arsenal_arjun", "mcp__arsenal__arsenal_linkfinder",
-                   "mcp__arsenal__arsenal_sqlmap",
+                   "mcp__arsenal__arsenal_sqlmap", "mcp__arsenal__arsenal_msf_check",
                    # Group B — CVE-lookup MCP: fallback+enrichment only,
                    # never a substitute for the deterministic match_cves() path.
                    "mcp__cve__triage_cve", "mcp__cve__search_cves",

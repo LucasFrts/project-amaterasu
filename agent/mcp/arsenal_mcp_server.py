@@ -99,6 +99,14 @@ EXPOSED: dict[str, dict] = {
     "linkfinder":        {"description": "Extract endpoints from a specific JS file the agent found.", "aggressive": False, "safe_args": [], "deny_flags": []},
     # aggressive: exploit-class. On by default, railed. `justification` REQUIRED.
     "sqlmap":            {"description": "Confirm/exploit SQLi on a specific injectable param. Aggressive: pass a `justification` (why this lead needs it). Runs enumeration-safe (--batch --level=1 --risk=1); only flags on the enumeration-safe allowlist are permitted (default-deny) — no row-dump, no arbitrary SQL/OS/file/eval.", "aggressive": True, "safe_args": _SQLMAP_SAFE, "deny_flags": _SQLMAP_DENY, "allow_flags": _SQLMAP_ALLOW},
+    # msf-check runs ONLY `use <module>; check; exit` (no free-form args — the
+    # invocation is fixed in arsenal/tools.yaml) — metasploit's own non-destructive
+    # verification mode, never fires the exploit payload. Safe to default-on.
+    # Full msfconsole (payload execution) is deliberately ABSENT from this table —
+    # arbitrary exploit modules can crash a live service; that stays a manual,
+    # human-run call (`arsenal/runner.py run msfconsole --confirm`), not
+    # something the hunt agent dispatches on its own.
+    "msf-check":         {"description": "Non-destructive verification of a specific metasploit-cataloged module against ONE target (`use <module>; check; exit`) — confirms a msf_match.py 'safe-verify' candidate WITHOUT firing its exploit payload. Pass `target` as `module_path|target_url` style per msf_match.py's candidate.", "aggressive": True, "safe_args": [], "deny_flags": []},
 }
 
 

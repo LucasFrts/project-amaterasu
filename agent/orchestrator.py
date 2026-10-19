@@ -2171,8 +2171,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             if hasattr(capture_factory, "close_all"):
                 capture_factory.close_all()
 
-    # strix_exploit (SP-C, OPTIONAL_PHASES — opt-in, must be named explicitly
-    # in --phases, never dispatched by default): commands strix against the
+    # strix_exploit (SP-C): default phase (2026-10-18) — commands strix against the
     # apex, ONLY once this run already has at least one candidate/hypothesis
     # for it (never loose on raw scope — see the design doc's SP-C §5.1).
     # Its own findings become hypotheses only (agent/strix_integration.py),
@@ -2181,8 +2180,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     if "strix_exploit" in phases:
         _set_phase("strix_exploit")
         _already_triaged = bool(apex.state.get("confirmed")) or any(
-            apex.subdomain(h).state.get("hypotheses") or apex.subdomain(h).state.get("candidates")
-            for h in apex.state.get("subdomains", []))
+            apex.subdomain(s["host"]).state.get("hypotheses")
+            or apex.subdomain(s["host"]).state.get("candidates")
+            for s in apex.state.get("subdomains", []))
         if not _already_triaged:
             elog.emit("strix_exploit_skipped", phase="strix_exploit",
                       detail={"reason": "no_triaged_candidate_yet"})

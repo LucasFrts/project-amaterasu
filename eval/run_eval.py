@@ -160,7 +160,8 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
         _seed_auth_contexts(workdir)
         argv = [sys.executable, "-m", "amaterasu.agent.orchestrator", "localhost",
                 "--scope", str(scope_file), "--egress", "off",
-                "--phases", "recon,fingerprint,triage,hunt,auth_hunt,validate,report",
+                "--phases",
+                "recon,fingerprint,triage,cve_analyst,hunt,auth_hunt,strix_exploit,validate,report",
                 "--auth-transport", "raw",
                 "--burp", "off",
                 "--target-base", "http://localhost:3000",

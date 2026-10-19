@@ -1678,10 +1678,9 @@ def test_make_provider_ollama_returns_ollamaprovider_wrapping_deepseek():
     assert isinstance(provider._deepseek, DeepSeekProvider)
 
 
-def test_strix_exploit_is_a_valid_opt_in_phase_not_in_the_default_set():
-    from amaterasu.agent.config import OPTIONAL_PHASES, PHASES
-    assert "strix_exploit" in OPTIONAL_PHASES
-    assert "strix_exploit" not in PHASES
+def test_strix_exploit_is_a_default_phase():
+    from amaterasu.agent.config import PHASES
+    assert "strix_exploit" in PHASES
 
 
 def test_strix_exploit_skips_cleanly_with_no_triaged_candidate(tmp_path):

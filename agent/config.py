@@ -50,13 +50,17 @@ SKILLS_DIR = _PKG / "arsenal" / "skills"
 SKILL_BUDGET_CHARS = 6000          # cap inline skill text to bound prompt size
 SKILL_BUDGET_CHARS_DEDICATED = 18000   # a single-class (dedicated) agent gets its one
                                        # skill nearly whole, section-prioritized (Spec 5)
-PHASES = ["recon", "fingerprint", "triage", "cve_analyst", "hunt", "auth_hunt", "validate", "report"]
-# Valid --phases tokens that are NEVER part of the "no --phases given" default
-# expansion (`phases or PHASES`) — opt-in only, must be named explicitly.
-# strix_exploit (SP-C): commands strix against already-triaged candidates,
-# between auth_hunt and validate so its own hypotheses still get the same
-# validate-phase re-check as every native one, in the same run.
-OPTIONAL_PHASES = ["strix_exploit"]
+PHASES = ["recon", "fingerprint", "triage", "cve_analyst", "hunt", "auth_hunt",
+          "strix_exploit", "validate", "report"]
+# strix_exploit (SP-C): commands strix against already-triaged candidates, between
+# auth_hunt and validate so its own hypotheses still get the same validate-phase
+# re-check as every native one, in the same run. Default-on (2026-10-18): it only
+# fires once a candidate/hypothesis already exists (never loose on raw scope), and
+# its findings are ingested as scope-audited hypotheses, never auto-confirmed — the
+# existing safety net (agent/strix_integration.py) made it safe to stop gating.
+# Kept as a list (not folded into PHASES membership checks) so a future genuinely
+# opt-in phase has somewhere to go without re-threading the validation below.
+OPTIONAL_PHASES: list[str] = []
 SPECIALIZED_PER_HOST = 8        # Top-N suspected classes hunted per host (Spec 3:
                                 # 3->8; the breadth quota rotates them, so a wider
                                 # per-host class set no longer dogpiles tier-1).
