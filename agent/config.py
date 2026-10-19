@@ -20,7 +20,7 @@ def load_env(path: Path = ENV_FILE) -> None:
     try:
         text = path.read_text()
     except OSError:
-        return
+        text = ""
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -32,6 +32,13 @@ def load_env(path: Path = ENV_FILE) -> None:
         val = val.strip().strip('"').strip("'")
         if key and key not in os.environ:
             os.environ[key] = val
+    # Strix drives its own LLM (litellm-style STRIX_LLM + LLM_API_KEY). Auto-derive
+    # them from the DeepSeek key so strix's AI runs with zero extra operator setup;
+    # explicit values (shell or .env) are never overridden. Runs even with no .env.
+    _ds = os.environ.get("DEEPSEEK_API_KEY")
+    if _ds:
+        os.environ.setdefault("STRIX_LLM", "deepseek/deepseek-v4-pro")
+        os.environ.setdefault("LLM_API_KEY", _ds)
 
 TARGETS_DIR = _PKG / "targets"
 
