@@ -283,8 +283,24 @@ class HybridProvider(_OllamaCaller):
 
 
 class OllamaProvider(_OllamaCaller):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._singlemodel_logged = False
+
     def complete(self, prompt: str, *, model: str, max_turns: int = 40,
                 timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
+        # Full-local serves its one fixed model regardless of the per-phase policy
+        # model (config has a single OLLAMA_MODEL). That is intended, but log it
+        # ONCE the first time a phase asks for a different id, so the ignored
+        # routing is explicit in the trace, not a silent swallow.
+        if (model != self._ollama_model and not self._singlemodel_logged
+                and self._event_log is not None):
+            try:
+                self._event_log.subsystem("provider_local_singlemodel",
+                                          requested=model, served=self._ollama_model)
+            except Exception:
+                pass
+            self._singlemodel_logged = True
         # No tier check, no try/except: every call goes to Ollama, and any
         # failure (connection error, timeout, empty/whitespace result) is a
         # real exception raised to the caller — this provider exists to
