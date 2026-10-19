@@ -70,27 +70,50 @@ def reported(entry: dict, confirmed: list[dict], report_text: str) -> bool:
     return bool(hint) and hint in (report_text or "").lower()
 
 
-def _norm_cls(s: str) -> str:
-    """Canonicalize vuln-class spelling variants so a cosmetic difference isn't a
-    phantom FP. 'information-disclosure' and 'info-disclosure' are the same class."""
-    return (s or "").lower().replace("information-disclosure", "info-disclosure")
+# The disclosure cluster: the pipeline confirms "information-disclosure" /
+# "info-disclosure" for the same OWASP bucket the Juice Shop manifest files under
+# "sensitive-data-exposure". family_of() fragments these into three separate
+# families, so fold them to one canonical family here (eval-local, not touching the
+# shared taxonomy) — otherwise a genuine sensitive-data-exposure finding is a
+# phantom FP purely because of the slug the hunter chose.
+_DISCLOSURE_CLUSTER = {"information-disclosure", "info-disclosure",
+                       "sensitive-data-exposure", "disclosure"}
+
+
+def _fam(cls: str) -> str:
+    """Canonical family for FP matching. Folds the disclosure cluster, else defers
+    to the shared vuln taxonomy (family_of) so a member class (sqli) matches its
+    manifest CATEGORY (injection) and idor matches broken-access-control."""
+    from amaterasu.agent.finding_gate import family_of
+    c = (cls or "").lower()
+    if c in _DISCLOSURE_CLUSTER:
+        return "disclosure"
+    return family_of(c)
 
 
 def is_expected(finding: dict, manifest: list[dict], report_text: str = "") -> bool:
     """True iff `finding` (a confirmed record) corresponds to an expected manifest
     entry — i.e. it is NOT a false positive. A confirmed record carries only
-    vuln_class + severity in practice (endpoint/url/title null), so a hinted
-    manifest entry's endpoint_hint is never in the finding's own text. Like
-    reported(), fall back to the report text: a finding of an expected class whose
-    manifest endpoint_hint appears in the report is genuine, not an FP. A manifest
-    entry with no endpoint_hint is class-only and matches on class alone."""
-    fcls = _norm_cls(str(finding.get("vuln_class") or finding.get("class") or ""))
-    ftext = _norm_cls(" ".join(str(v) for v in finding.values()))
+    vuln_class + severity in practice (endpoint/url/title null), so matching is by
+    class, THREE ways (mirroring reported()'s family-aware match):
+      - literal class equality / substring in the finding text, OR
+      - vuln-taxonomy family match (member class ↔ manifest category:
+        sqli↔injection, idor↔broken-access-control, info-disclosure↔
+        sensitive-data-exposure via the disclosure fold).
+    Then, like reported(), a hinted manifest entry also needs its endpoint_hint in
+    the finding text OR the report text (confirmed records lack endpoints, so the
+    report is the only place the hint can surface); a class-only manifest entry
+    (no endpoint_hint) matches on class alone. A genuine off-target class whose
+    family is nowhere in the manifest stays a true FP."""
+    fcls = str(finding.get("vuln_class") or finding.get("class") or "").lower()
+    ftext = " ".join(str(v) for v in finding.values()).lower()
     rtext = (report_text or "").lower()
+    ffam = _fam(fcls)
     for entry in manifest:
-        cls = _norm_cls(str(entry["vuln_class"]))
+        cls = str(entry["vuln_class"]).lower()
         hint = str(entry.get("endpoint_hint") or "").lower()   # optional
-        class_ok = fcls == cls or cls in ftext
+        class_ok = (fcls == cls or cls in ftext
+                    or (ffam is not None and _fam(cls) == ffam))
         if not class_ok:
             continue
         if not hint or hint in ftext or hint in rtext:

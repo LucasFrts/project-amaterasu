@@ -98,7 +98,29 @@ def test_is_expected_report_text_fallback_for_hintless_confirmed():
     class_only = [{"vuln_class": "sqli", "endpoint_hint": "", "id": "b",
                    "expected_phase": "hunt", "challenge_key": "Login Admin"}]
     assert is_expected(bare, class_only, "") is True
-    assert is_expected({"vuln_class": "ssrf"}, manifest, report) is False  # wrong class stays FP
+    assert is_expected({"vuln_class": "xss"}, manifest, report) is False  # unrelated-family class stays FP
+
+
+def test_is_expected_family_match_member_to_category():
+    """Confirmed records use the MEMBER class (sqli, idor) while the Juice Shop
+    manifest uses OWASP CATEGORY slugs (injection, broken-access-control), all
+    class-only (no endpoint_hint). is_expected must fold member->category via the
+    vuln taxonomy (like reported()) or a genuine finding reads as a phantom FP."""
+    manifest = [
+        {"vuln_class": "injection", "endpoint_hint": "", "id": "i",
+         "expected_phase": "hunt", "challenge_key": "Login Admin"},
+        {"vuln_class": "broken-access-control", "endpoint_hint": "", "id": "a",
+         "expected_phase": "hunt", "challenge_key": "Basket Access"},
+        {"vuln_class": "sensitive-data-exposure", "endpoint_hint": "", "id": "s",
+         "expected_phase": "hunt", "challenge_key": "Expose"},
+    ]
+    assert is_expected({"vuln_class": "sqli", "severity": "critical"}, manifest) is True
+    assert is_expected({"vuln_class": "idor", "severity": "medium"}, manifest) is True
+    # the disclosure cluster folds to sensitive-data-exposure:
+    assert is_expected({"vuln_class": "information-disclosure", "severity": "low"}, manifest) is True
+    assert is_expected({"vuln_class": "info-disclosure", "severity": "low"}, manifest) is True
+    # a class whose family is nowhere in the manifest is still a true FP:
+    assert is_expected({"vuln_class": "xss", "severity": "high"}, manifest) is False
 
 
 def test_is_expected_normalizes_disclosure_class_variants():
