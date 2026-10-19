@@ -8,7 +8,8 @@ def test_load_card_returns_content_for_top_classes():
                 "deserialization", "request-smuggling", "host-header", "ssti", "cors",
                 "info-disclosure", "command-injection", "file-upload", "jwt", "lfi",
                 "open-redirect", "xxe", "race-condition", "prototype-pollution",
-                "security-misconfig"):
+                "security-misconfig", "laravel", "nodejs", "nextjs", "springboot",
+                "supply-chain", "prompt-injection"):
         assert "CARD:" in load_card(cls), f"no card for {cls}"
     assert load_card("totally-unknown") == ""
 
@@ -31,6 +32,6 @@ def test_card_replaces_fat_inject_when_on(monkeypatch):
 
 def test_card_absent_class_falls_back_to_normal_inject(monkeypatch):
     monkeypatch.setenv("AMATERASU_THIN_SKILLS", "1")
-    # laravel is framework-specific with no card -> normal inject, no card block
-    ctx = build_context("hunt", "laravel", dedicated=True)
+    # websocket has a skill but no card -> normal inject, no card block
+    ctx = build_context("hunt", "websocket", dedicated=True)
     assert "SKILL CARD" not in ctx
