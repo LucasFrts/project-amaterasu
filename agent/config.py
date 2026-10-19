@@ -380,6 +380,11 @@ OLLAMA_NUM_PREDICT = int(os.environ.get("OLLAMA_NUM_PREDICT", "4096"))
 # prompt + generation together — run_loop force-harvests instead of sending
 # another turn that risks silent truncation.
 OLLAMA_CTX_SAFETY_MARGIN = 4096
+# HybridProvider raises a loud provider_health alarm after this many consecutive
+# cheap-tier calls fall back from a dead local model to DeepSeek — so a silently
+# OOM'd/absent Ollama (every call billed to DeepSeek) is visible in a live run,
+# not just in the eval health report.
+LOCAL_DEAD_CONSECUTIVE_CAP = 3
 
 # Back-compat aliases (existing imports of MODEL_* keep working; values now DeepSeek).
 MODEL_CHEAP = DS_FLASH

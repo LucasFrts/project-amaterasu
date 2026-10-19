@@ -25,9 +25,9 @@ import time
 import urllib.request
 from types import SimpleNamespace
 
-from amaterasu.agent.config import (MODEL_CHEAP, OLLAMA_API_TIMEOUT,
-                                    OLLAMA_CTX_SAFETY_MARGIN, OLLAMA_NUM_CTX,
-                                    OLLAMA_NUM_PREDICT, llm_cost_usd)
+from amaterasu.agent.config import (LOCAL_DEAD_CONSECUTIVE_CAP, MODEL_CHEAP,
+                                    OLLAMA_API_TIMEOUT, OLLAMA_CTX_SAFETY_MARGIN,
+                                    OLLAMA_NUM_CTX, OLLAMA_NUM_PREDICT, llm_cost_usd)
 from amaterasu.agent.deepseek.agent_loop import run_loop
 
 
@@ -223,6 +223,25 @@ class _OllamaCaller:
 
 
 class HybridProvider(_OllamaCaller):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Consecutive cheap-tier calls that fell back from a dead local model.
+        self._local_dead_streak = 0
+        self._local_health_warned = False
+
+    def _emit_provider_health(self) -> None:
+        """Loud, run-visible alarm that the local tier is dead and every cheap
+        call is silently billing DeepSeek. Swallowed like _record — telemetry
+        must never break a hunt."""
+        try:
+            log = self._event_log
+            if log is not None:
+                log.subsystem("provider_health", local_dead=True,
+                              consecutive=self._local_dead_streak,
+                              model=self._ollama_model)
+        except Exception:
+            pass
+
     def _record(self, served: str, reason: str) -> None:
         """Make the silent fallback measurable. Without this counter a hybrid run
         with a dead/absent Ollama is indistinguishable in the trace from one the
@@ -245,11 +264,19 @@ class HybridProvider(_OllamaCaller):
                                              timeout=timeout)
                 if text and text.strip():
                     self._record("ollama", "ok")
+                    self._local_dead_streak = 0        # local is alive again
+                    self._local_health_warned = False
                     return text
                 reason = "empty"
             except Exception:
                 reason = "exception"   # any failure -> DeepSeek, no retry
         self._record("deepseek", reason)
+        if reason in ("empty", "exception"):   # a cheap-tier local failure, not a tier skip
+            self._local_dead_streak += 1
+            if (self._local_dead_streak >= LOCAL_DEAD_CONSECUTIVE_CAP
+                    and not self._local_health_warned):
+                self._emit_provider_health()
+                self._local_health_warned = True
         return self._deepseek.complete(prompt, model=model, max_turns=max_turns,
                                        timeout=timeout, tools_on=tools_on,
                                        thinking=thinking)
