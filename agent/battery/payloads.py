@@ -28,6 +28,8 @@ PAYLOADS: dict[str, str] = {
     # --- ssti ---
     "ssti/polyglot": "{{7*7}}${7*7}#{7*7}<%= 7*7 %>*{7*7}",
     "ssti/engine-jinja": "{{7*'7'}}",
+    # --- lfi ---
+    "lfi/etc-passwd": "../../../../../../../../etc/passwd",
 }
 
 

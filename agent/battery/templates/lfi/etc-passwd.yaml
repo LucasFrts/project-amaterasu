@@ -1,0 +1,15 @@
+id: lfi-etc-passwd
+vuln_class: lfi
+impact_tier: high
+match:
+  tech_sig: ["*"]
+  param_profile: [file, path, doc, template, page, include, filename, dir, load, view]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: lfi/etc-passwd
+oracle:
+  type: signature
+  expect: "root:x:0:0"
+tier: strong
+safety: read-only

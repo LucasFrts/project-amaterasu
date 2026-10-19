@@ -1,0 +1,14 @@
+id: disclosure-git-config
+vuln_class: info-disclosure
+impact_tier: high
+match:
+  tech_sig: ["*"]
+  path_profile: ["/.git/config"]
+send:
+  method: GET
+  inject_at: path
+oracle:
+  type: signature
+  expect: "[core]"
+tier: strong
+safety: read-only
