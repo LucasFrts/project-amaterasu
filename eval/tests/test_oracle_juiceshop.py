@@ -81,6 +81,43 @@ def test_is_expected_flags_unknown_finding_as_fp():
     assert is_expected({"vuln_class": "ssrf", "endpoint": "/weird"}, manifest) is False
 
 
+def test_is_expected_report_text_fallback_for_hintless_confirmed():
+    """Real confirmed records carry only vuln_class+severity (endpoint/url/title
+    null), so a hinted manifest entry's endpoint_hint is never in the finding text
+    — the finding was wrongly scored a false positive. Like reported(), is_expected
+    must fall back to the report text: a confirmed finding of an expected class whose
+    manifest endpoint_hint appears in the report is NOT a false positive."""
+    manifest = [{"vuln_class": "sqli", "endpoint_hint": "/rest/user/login", "id": "a",
+                 "expected_phase": "hunt", "challenge_key": "Login Admin"}]
+    bare = {"vuln_class": "sqli", "severity": "critical"}  # null endpoint/url/title
+    report = "SQLi at /rest/user/login bypasses auth."
+    assert is_expected(bare, manifest, report) is True          # report-text fallback hits
+    # No endpoint evidence anywhere (hinted entry, empty report) stays conservative FP:
+    assert is_expected(bare, manifest, "") is False
+    # A class-only manifest entry (no endpoint_hint) matches on class alone:
+    class_only = [{"vuln_class": "sqli", "endpoint_hint": "", "id": "b",
+                   "expected_phase": "hunt", "challenge_key": "Login Admin"}]
+    assert is_expected(bare, class_only, "") is True
+    assert is_expected({"vuln_class": "ssrf"}, manifest, report) is False  # wrong class stays FP
+
+
+def test_is_expected_normalizes_disclosure_class_variants():
+    """info-disclosure vs information-disclosure must not be a false FP."""
+    manifest = [{"vuln_class": "information-disclosure", "endpoint_hint": "", "id": "d",
+                 "expected_phase": "hunt", "challenge_key": "X"}]
+    assert is_expected({"vuln_class": "info-disclosure", "severity": "low"}, manifest, "") is True
+
+
+def test_score_run_false_positives_uses_report_text():
+    manifest = [{"id": "a", "vuln_class": "sqli", "endpoint_hint": "/rest/user/login",
+                 "expected_phase": "hunt", "challenge_key": "Login Admin"}]
+    state = {"suspected": [], "candidates": [],
+             "confirmed": [{"vuln_class": "sqli", "severity": "critical"}]}
+    report = "Confirmed SQLi at /rest/user/login."
+    res = score_run(manifest, state, [], [{"name": "Login Admin", "solved": True}], report)
+    assert res["false_positives"] == 0   # the genuine finding is no longer a phantom FP
+
+
 def test_score_run_entries_carry_vuln_class():
     manifest = [{"id": "a", "vuln_class": "xss", "expected_phase": "hunt",
                  "challenge_key": "DOM XSS"}]

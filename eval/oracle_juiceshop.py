@@ -70,11 +70,30 @@ def reported(entry: dict, confirmed: list[dict], report_text: str) -> bool:
     return bool(hint) and hint in (report_text or "").lower()
 
 
-def is_expected(finding: dict, manifest: list[dict]) -> bool:
+def _norm_cls(s: str) -> str:
+    """Canonicalize vuln-class spelling variants so a cosmetic difference isn't a
+    phantom FP. 'information-disclosure' and 'info-disclosure' are the same class."""
+    return (s or "").lower().replace("information-disclosure", "info-disclosure")
+
+
+def is_expected(finding: dict, manifest: list[dict], report_text: str = "") -> bool:
+    """True iff `finding` (a confirmed record) corresponds to an expected manifest
+    entry — i.e. it is NOT a false positive. A confirmed record carries only
+    vuln_class + severity in practice (endpoint/url/title null), so a hinted
+    manifest entry's endpoint_hint is never in the finding's own text. Like
+    reported(), fall back to the report text: a finding of an expected class whose
+    manifest endpoint_hint appears in the report is genuine, not an FP. A manifest
+    entry with no endpoint_hint is class-only and matches on class alone."""
+    fcls = _norm_cls(str(finding.get("vuln_class") or finding.get("class") or ""))
+    ftext = _norm_cls(" ".join(str(v) for v in finding.values()))
+    rtext = (report_text or "").lower()
     for entry in manifest:
-        cls = str(entry["vuln_class"]).lower()
+        cls = _norm_cls(str(entry["vuln_class"]))
         hint = str(entry.get("endpoint_hint") or "").lower()   # optional
-        if _finding_matches(finding, cls, hint):
+        class_ok = fcls == cls or cls in ftext
+        if not class_ok:
+            continue
+        if not hint or hint in ftext or hint in rtext:
             return True
     return False
 
@@ -99,7 +118,8 @@ def score_run(manifest, state, events, challenges, report_text) -> dict:
                  else "detect" if reached_detect else "none")
         entries.append({"id": entry["id"], "vuln_class": entry.get("vuln_class"),
                         "stage": stage, "points": pts, "impact": exp})
-    fps = sum(1 for f in state.get("confirmed", []) or [] if not is_expected(f, manifest))
+    fps = sum(1 for f in state.get("confirmed", []) or []
+              if not is_expected(f, manifest, report_text))
     total = sum(e["points"] for e in entries)
     max_points = 6 * len(manifest)
     impact_rate = (sum(1 for e in entries if e["impact"]) / len(entries)) if entries else 0.0
