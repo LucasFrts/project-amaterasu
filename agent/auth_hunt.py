@@ -50,6 +50,35 @@ def _dedup(items: list[dict]) -> list[dict]:
     return out
 
 
+def authed_fallback_items(surface, probe_memory) -> list[dict]:
+    """The authed-hunt fallback worklist for a target that never populated
+    `surface` (a no-crawl / bare host:port run). Sources BOTH the discovered
+    surface AND the endpoints the unauth hunt actually touched (probe_memory),
+    so a surfaceless host still gets a non-empty authed worklist to re-probe under
+    each live context. Deduped on (url, param, vuln_class); rows without a url, or
+    probe_memory's empty mirror rows, are dropped."""
+    out: list[dict] = []
+    seen = set()
+
+    def _add(url, param, vcls):
+        if not url:
+            return
+        key = (url, param or "", vcls or "")
+        if key in seen:
+            return
+        seen.add(key)
+        out.append({"url": url, "param": param or "", "vuln_class": vcls or ""})
+
+    for it in surface or []:
+        _add(it.get("url"), it.get("param"), it.get("vuln_class"))
+    for m in probe_memory or []:
+        # probe_memory carries a populated row plus an empty mirror row per probe;
+        # keep only rows that name a real class (the signal-bearing one).
+        if m.get("vuln_class"):
+            _add(m.get("url"), m.get("param"), m.get("vuln_class"))
+    return out
+
+
 def build_authed_surface(host, *, apex_dir, scope_gate, send_fn, live_ctxs,
                          capture_fn, sweep_fn, fallback_surface=None,
                          elog=None) -> list[dict]:
@@ -85,6 +114,14 @@ def build_authed_surface(host, *, apex_dir, scope_gate, send_fn, live_ctxs,
             elog.emit("subsystem", phase="auth_hunt",
                       detail={"name": "authed_surface_fallback", "reason": "no_capture",
                               "seeded": len(fallback_surface), "contexts": len(live_ctxs)})
+    elif not captured and live_ctxs and elog is not None:
+        # Live contexts + budget but capture AND fallback both empty => zero authed
+        # hunts will run. Emit so this can't masquerade as a clean authed pass (the
+        # Elastic hunts:0-with-live-contexts false-clean). Pairs with the
+        # auth_untested end-of-run warning.
+        elog.emit("subsystem", phase="auth_hunt",
+                  detail={"name": "authed_surface_fallback", "reason": "empty_surface",
+                          "seeded": 0, "contexts": len(live_ctxs)})
     for owner, other in sweep_pairs(live_ctxs):
         cases = sweep_fn(apex_dir, owner_ctx=owner, other_ctx=other,
                          scope_gate=scope_gate, send_fn=send_fn) or []

@@ -51,3 +51,36 @@ def test_no_fallback_surface_stays_empty():
         "h.test", apex_dir="/t", scope_gate=None, send_fn=None, live_ctxs=["userA"],
         capture_fn=_no_capture, sweep_fn=_no_sweep, fallback_surface=None)
     assert items == []  # nothing to seed, no crash
+
+
+def test_authed_fallback_items_reconstructs_from_probe_memory():
+    """A no-crawl run leaves state['surface'] empty, but probe_memory holds the
+    endpoints the unauth hunt actually touched. The authed fallback must source
+    from both so a surfaceless host:port target still gets an authed worklist."""
+    surface = [{"url": "https://h/api/a", "param": "id", "vuln_class": "idor"}]
+    probe_memory = [
+        {"url": "https://h/rest/admin/cfg", "param": "", "vuln_class": "auth-bypass",
+         "observed": "200 full config"},
+        {"url": "https://h/rest/admin/cfg", "param": "", "vuln_class": "", "observed": ""},  # dup/empty
+        {"url": "", "param": "", "vuln_class": "x", "observed": ""},                          # no url
+    ]
+    items = auth_hunt.authed_fallback_items(surface, probe_memory)
+    urls = {it["url"] for it in items}
+    assert "https://h/api/a" in urls          # surface item kept
+    assert "https://h/rest/admin/cfg" in urls  # reconstructed from probe_memory
+    assert sum(1 for it in items if it["url"] == "https://h/rest/admin/cfg") == 1  # deduped
+    assert all(it.get("url") for it in items)  # empty-url row dropped
+
+
+def test_build_authed_surface_emits_event_when_both_empty_with_live_ctxs():
+    """The silent 0-hunt case: live contexts + budget but capture AND fallback both
+    empty. Must emit authed_surface_fallback{reason:empty_surface} so a 0-authed-hunt
+    run can't read as a clean authed pass (the Elastic hunts:0-with-2-live-contexts bug)."""
+    e = _E()
+    items = auth_hunt.build_authed_surface(
+        "h.test", apex_dir="/t", scope_gate=None, send_fn=None, live_ctxs=["a", "b"],
+        capture_fn=_no_capture, sweep_fn=_no_sweep, fallback_surface=[], elog=e)
+    assert items == []
+    assert any(t == "subsystem" and d.get("name") == "authed_surface_fallback"
+               and d.get("reason") == "empty_surface" and d.get("seeded") == 0
+               and d.get("contexts") == 2 for t, d in e.ev)
