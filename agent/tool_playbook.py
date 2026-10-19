@@ -58,6 +58,12 @@ VULN_CLASS_TOOLS: dict[str, list[str]] = {
     "rce": ["nuclei"], "open-redirect": ["nuclei"], "graphql": ["nuclei"],
     "auth-bypass": ["byp4xx", "jwt_tool"], "ato": ["jwt_tool"],
     "info-disclosure": ["katana", "linkfinder"],
+    # human-run only (no MCP exposure — see arsenal_mcp_server.py's EXPOSED
+    # comment + CLAUDE.md Safety section): these surface as a playbook
+    # suggestion in the hunt prompt, never as something the agent itself can
+    # dispatch. Each playbook's INVOKE section says so explicitly.
+    "file-upload": ["fuxploider", "multipart-mutator"],
+    "race-condition": ["h1-race"],
 }
 
 # Tokens that must NEVER appear in a profile/override (DoS / over-aggressive).
@@ -165,7 +171,9 @@ def format_playbook(recs: list[dict]) -> str:
 REQUIRED_SECTIONS = ("WHEN", "INVOKE", "READ", "CONFIRM", "PITFALLS", "SOURCES")
 IN_SCOPE_TOOLS = frozenset({
     "dalfox", "xsstrike", "sqlmap", "jwt_tool", "byp4xx", "arjun",
-    "ffuf", "katana", "linkfinder", "nuclei", "chrome"})
+    "ffuf", "katana", "linkfinder", "nuclei", "chrome",
+    # human-run only — see the VULN_CLASS_TOOLS comment above.
+    "fuxploider", "multipart-mutator", "h1-race"})
 CLIENT_SIDE_CLASSES = frozenset({"xss", "dom-xss", "csrf"})
 # section render priority when trimming to char_budget (keep the actionable head)
 _SECTION_PRIORITY = ("WHEN", "INVOKE", "CONFIRM", "READ", "PITFALLS", "SOURCES")
