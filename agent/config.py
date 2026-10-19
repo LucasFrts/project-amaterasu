@@ -262,6 +262,17 @@ HUNT_LAP_MAX_TURNS = 10           # turns per lap when compaction is on
 # host on it would abandon a rich worklist mid-coverage.
 UNREACHABLE_SURFACE_CAP = 6
 
+# Per-lead reachability probe (a POSITIVE signal, the fix the UNREACHABLE_SURFACE_CAP
+# comment above asks for — "a reachability probe per lead, not an inference from absent
+# telemetry"). Before a hunt LLM is spent on a lead with a concrete path, one GET
+# decides worth: a 404/410 (LEAD_ABSENT_STATUSES) is an absent/invented path (the
+# /api/front/v1/ guess that left 39% of the 2026-10-17 hunts at surface_reached=False)
+# -> skip the hunt; any other status -> the endpoint exists, hunt it; a transport/egress
+# failure is inconclusive -> hunt anyway (never skip a lead for OUR transport). Unlike
+# the host-root probe this is path-level, so 404 means "gone", not "host up".
+HUNT_LEAD_PROBE = True
+LEAD_ABSENT_STATUSES = frozenset({404, 410})
+
 HUNT_LEAD_LAP_CAP = 10            # hard ceiling on laps a single promising lead may
                                   # earn via 'continue' (Spec 3: 6->10). Laps only
                                   # extend WHILE the lead keeps promoting candidates

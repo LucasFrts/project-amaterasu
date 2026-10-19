@@ -46,6 +46,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, OPTIONAL_PHASES, PHASES, PROOF_REQUIRED,
                                     UNREACHABLE_SURFACE_CAP, REACHABILITY_PROBE_TIMEOUT,
+                                     HUNT_LEAD_PROBE,
                                      SKILL_BUDGET_CHARS_DEDICATED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
@@ -1887,6 +1888,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
         _host_spent_start = hunts
         _host_quota = _alloc.get(sub["host"], 0)
+        # #1 per-lead reachability: cache one probe verdict per concrete URL so a
+        # repeated lead (or the same endpoint across waves) is never re-probed.
+        _lead_probe_cache: dict[str, dict] = {}
 
         # A 0-quota host has nothing to protect: skip the probe entirely rather than
         # paying up to (retries+1) * REACHABILITY_PROBE_TIMEOUT seconds for nothing.
@@ -1927,6 +1931,31 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 key = worklist.key(lead)
                 if sd.is_tested(key) or "hunt" not in phases:
                     continue
+                # #1 per-lead reachability gate: before spending a hunt LLM on a lead
+                # with a concrete path, one GET decides whether the endpoint exists. A
+                # 404/410 is an invented/dead path (the /api/front/v1/ guess behind 39%
+                # surface_reached=False) -> skip the hunt and reclaim the budget for a
+                # real lead. Any other status -> exists, hunt it. A transport/egress
+                # failure is inconclusive -> hunt anyway (host-root reachability was
+                # already proven above; we never skip a lead on OUR transport). The root
+                # URL itself is not re-probed (the host probe already cleared it).
+                _lurl = item.get("url") or ""
+                if (HUNT_LEAD_PROBE and _lurl
+                        and urlparse(_lurl).path.strip("/")):
+                    _pr = _lead_probe_cache.get(_lurl)
+                    if _pr is None:
+                        _pr = host_budget_mod.probe_lead_reachable(
+                            _lurl,
+                            send_fn=(reachability_send_fn
+                                     or replay_mod.build_send_fn(
+                                         timeout=REACHABILITY_PROBE_TIMEOUT)))
+                        _lead_probe_cache[_lurl] = _pr
+                    if not _pr["worth"]:
+                        elog.emit("lead_unreachable", host=sub["host"], phase="hunt",
+                                  detail={"url": _lurl, "status": _pr["status"],
+                                          "vuln_class": item.get("vuln_class", "")})
+                        sd.mark_tested(key)
+                        continue
                 # analyst (deterministic RAG) is now a sub-step of hunt — it runs only
                 # when we actually hunt, and with real tech from the fingerprint so the
                 # query is specific instead of empty.
