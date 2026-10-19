@@ -4,7 +4,8 @@ from amaterasu.agent.personas import build_context, load_card
 
 def test_load_card_returns_content_for_top_classes():
     for cls in ("xss", "business-logic", "idor", "auth-bypass", "sqli",
-                "ssrf", "account-takeover"):
+                "ssrf", "account-takeover", "csrf", "nosqli", "rce",
+                "deserialization", "request-smuggling", "host-header", "ssti", "cors"):
         assert "CARD:" in load_card(cls), f"no card for {cls}"
     assert load_card("totally-unknown") == ""
 
