@@ -880,7 +880,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # Lever 1 (senior-as-Opus): optional distinct backend + model id used ONLY
         # at the senior-consult gate. None -> the default provider + heavy tier
         # (back-compat). Bounded by the same ConsultLedger budget + cache.
-        senior_provider=None, senior_model: str | None = None) -> Apex:
+        senior_provider=None, senior_model: str | None = None,
+        # Lever 2 (adversarial verify): injected per-candidate verify fn. None -> off
+        # (back-compat). Advises only — annotates cand["verify"]; the 7-Q/finding gate
+        # still owns promote. Tests inject a fake; main() builds the real agent fn.
+        verify_fn=None) -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES and p not in OPTIONAL_PHASES]
     if unknown:
@@ -1821,6 +1825,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                           detail={"vuln_class": cand.get("vuln_class"), "confirmed": False})
                 if "validate" not in phases:
                     continue
+                # Lever 2: adversarial re-test BEFORE validate. Advises only —
+                # annotates cand["verify"]; the gate below still owns promote.
+                if verify_fn is not None:
+                    from amaterasu.agent.verify import verify_candidates
+                    verify_candidates([cand], verify_fn=verify_fn)
+                    elog.emit("verify", host=sub["host"], phase="validate",
+                              detail={"vuln_class": cand.get("vuln_class"),
+                                      "real": (cand.get("verify") or {}).get("real")})
                 _set_phase("validate")
                 promoted = _validate_candidate(
                     cand, sub=sub, parent=rid, in_scope=in_scope, gate=gate,
@@ -2389,6 +2401,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         "default provider's heavy tier. Bounded by the consult budget.")
     p.add_argument("--senior-model", default="claude-opus-5-5",
                    help="model id for --senior-provider (default Opus 5.5).")
+    p.add_argument("--verify", default="off", choices=["off", "on"],
+                   help="Lever 2: adversarially re-test each candidate before validate "
+                        "(advises only; the gate still owns promote). Default off.")
     p.add_argument("--phases", default=None,
                     help="comma list, e.g. recon,fingerprint,triage,hunt,validate,report")
     p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
@@ -2644,6 +2659,24 @@ def main(argv: list[str] | None = None) -> int:
         senior_provider = _make_provider(args.senior_provider, in_scope=in_scope,
                                          mcp_config=bundle, allowed_tools=allowed)
 
+    # Lever 2: build the adversarial verify fn when --verify on (non-mock). A short
+    # validate-tier dispatch that tries to DISPROVE the candidate; advises only.
+    verify_fn = None
+    if getattr(args, "verify", "off") == "on" and not args.mock:
+        def _make_verify_fn(_prov, _scope):
+            from amaterasu.agent.config import MODEL_MID, VALIDATE_MAX_TURNS
+
+            def _vf(cand):
+                body = ("Adversarially re-test this candidate finding. Actively try to "
+                        "DISPROVE it with one benign in-scope check. Return ONLY JSON "
+                        '{"real": true|false, "why": "<one line>"}.\n'
+                        + json.dumps(cand, default=str)[:1500])
+                r = run_agent("validate", body, _scope, provider=_prov, model=MODEL_MID,
+                              max_turns=VALIDATE_MAX_TURNS, vuln_class=cand.get("vuln_class"))
+                return r["data"] if isinstance(r.get("data"), dict) else {"real": None, "why": ""}
+            return _vf
+        verify_fn = _make_verify_fn(provider, in_scope)
+
     eff_egress = "off" if args.mock else args.egress
     crawl_seed = None
     js_libs_seed: dict[str, str] = {}
@@ -2676,7 +2709,8 @@ def main(argv: list[str] | None = None) -> int:
                    recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)),
                    payload_forge=(args.payload_forge == "on"),
                    dead_tools=dead_tools,
-                   senior_provider=senior_provider, senior_model=args.senior_model)
+                   senior_provider=senior_provider, senior_model=args.senior_model,
+                   verify_fn=verify_fn)
         if js_libs_seed:
             sd = apex.subdomain(args.apex)
             fp = sd.state.get("fingerprint") or {}
