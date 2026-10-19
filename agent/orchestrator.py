@@ -2128,7 +2128,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 _set_phase("validate")
                 promoted = _validate_candidate(
                     cand, sub=sub, parent=rid, in_scope=in_scope, gate=gate,
-                    provider=(senior_provider or provider), pick=pick, think=think, elog=elog, sd=sd,
+                    provider=_judgment_provider(senior_provider, provider), pick=pick, think=think, elog=elog, sd=sd,
                     strategist=strategist, identities=_iv_ids, replay_send_fn=_iv_send_fn)
                 if not promoted and _is_impact(cand.get("vuln_class")):
                     # Safety net: an impact-class candidate the validator rejected earns
@@ -2178,7 +2178,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                 sd.add_candidate(rc)
                                 _validate_candidate(
                                     rc, sub=sub, parent=None, in_scope=in_scope, gate=gate,
-                                    provider=(senior_provider or provider), pick=pick, think=think, elog=elog,
+                                    provider=_judgment_provider(senior_provider, provider), pick=pick, think=think, elog=elog,
                                     sd=sd, strategist=strategist, identities=_iv_ids,
                                     replay_send_fn=_iv_send_fn)
             # Enqueue pivots from the hunt reply and from probe response signals.
@@ -2661,7 +2661,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             _shot_txt = f"\n\nScreenshots on disk (visual evidence): {shots}" if shots else ""
             rres = run_agent("report",
                              f"Write a report for: {apex.state['confirmed']}{_shot_txt}",
-                             in_scope, provider=(senior_provider or provider), model=pick("report"),
+                             in_scope, provider=_judgment_provider(senior_provider, provider), model=pick("report"),
                              thinking=think("report"))
             # When the LLM report is unavailable (empty / usage limit / error), fall
             # back to a deterministic report built from the confirmed findings — never
@@ -2738,11 +2738,27 @@ def _build_senior_provider(args, *, provider, in_scope, mcp_config, allowed_tool
                             fallback_model=MODEL_MID)
 
 
+def _judgment_provider(senior_provider, provider):
+    """Provider for the low-volume judgment phases (senior consult, report,
+    validate): the opus-fallback wrapper when built, else the main provider.
+    A named decision so a revert that drops opus routing is visible + tested."""
+    return senior_provider or provider
+
+
 def _strix_egress_or_skip(target):
     """Gate the strix_exploit auto-phase until the iptables egress seal lands:
     run ONLY against a loopback/eval target (no external host to leak the real
-    IP to), and on the DIRECT egress — the proxy path to localhost:PORT hits the
-    known loopback-proxy hang. Returns "direct" when runnable, else None (skip)."""
+    IP to); a real target returns None -> the phase skips it. THIS is the safety
+    guarantee and it is enforced.
+
+    NOTE: the returned "direct" is currently INERT for strix — the container-agent
+    path (arsenal/egress/wrapper.py plan_egress) routes HOST_EXEC and strix's own
+    sandbox egress is set unconditionally by strix_bridge (Caido -> haproxy), so
+    the egress value never reaches it. So strix on a loopback target still proxies
+    localhost through haproxy and will likely hang -> be killed at STRIX_RUN_TIMEOUT
+    (safe, but not productive). Making strix actually RUN on the eval target needs a
+    bridge de-proxy carve-out for loopback (mirror the chrome de-proxy) — deferred to
+    the strix-enablement follow-up alongside the iptables seal."""
     from amaterasu.arsenal.runner import _is_loopback_target
     return "direct" if _is_loopback_target(target) else None
 

@@ -40,6 +40,15 @@ def test_senior_provider_none_is_none():
     assert sp is None
 
 
+def test_judgment_provider_prefers_senior_else_main():
+    # The named decision the validate/report/senior call sites use — guards
+    # against a silent revert to the bare main provider (which would drop opus
+    # routing while still passing the suite).
+    s, p = object(), object()
+    assert orchestrator._judgment_provider(s, p) is s
+    assert orchestrator._judgment_provider(None, p) is p
+
+
 def test_senior_provider_mock_is_none():
     sp = orchestrator._build_senior_provider(_args(mock=True), provider=_FakeProv(),
                                              in_scope=["x"], mcp_config=None, allowed_tools=[])
