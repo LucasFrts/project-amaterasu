@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -46,6 +47,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, OPTIONAL_PHASES, PHASES, PROOF_REQUIRED,
                                     UNREACHABLE_SURFACE_CAP, REACHABILITY_PROBE_TIMEOUT,
+                                     HUNT_LEAD_PROBE, HUNT_TOKEN_MAX_AGE_S,
                                      SKILL_BUDGET_CHARS_DEDICATED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
@@ -171,6 +173,11 @@ def _hunt_body(item: dict, *, carry: str | None = None,
             "Send requests with whatever HTTP tool is available: mcp__burp if "
             "present, otherwise mcp__replay__replay (pass a raw-string body) or a "
             "shell `curl -i` — and read the full response. "
+            "A 403/406 whose body or headers name a WAF/edge product (Cloudflare, "
+            "Akamai, envoy, Incapsula, Imperva, Sucuri, AWS WAF, etc.) was blocked "
+            "at the edge, not by the app — it is NOT evidence the endpoint exists "
+            "or that this vuln class applies; keep probing for a real app response "
+            "before reporting a finding or surface_reached. "
             "RETURN THE MOMENT YOU HAVE ONE CONFIRMED PoC. As soon as a single "
             "request demonstrates the bug (SQLi returns extra rows or a schema, IDOR "
             "returns another user's data, XSS reflects your payload unescaped, an "
@@ -540,10 +547,11 @@ def _verdict_reasoning(verdict: dict, hres: dict, *, why_stopped: str,
     own report wins when present; the deterministic signal is the fallback."""
     v = verdict or {}
     obs = [str(r)[:120] for r in (responses or []) if str(r or "").strip()]
+    real_obs = [o for o in obs if not evidence_mod.is_waf_block_response(o)]
     llm_payloads = list(v.get("payloads_tried") or [])
     return {
         "payloads_tried": llm_payloads or obs,
-        "surface_reached": bool(v.get("surface_reached", False)) or bool(probed) or bool(obs),
+        "surface_reached": bool(v.get("surface_reached", False)) or bool(probed) or bool(real_obs),
         "why_no_candidate": str(v.get("kill_reason") or v.get("reason") or ""),
         "why_stopped": why_stopped,
     }
@@ -1915,8 +1923,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # below (LLM self-report OR a fresh probe OR a concrete observed
             # response) — reused here, not reinvented, to gate promotion (Task 2.1).
             _obs = [str(r)[:120] for r in responses if str(r or "").strip()]
+            _real_obs = [o for o in _obs if not evidence_mod.is_waf_block_response(o)]
             _surface_reached_now = (bool((verdict or {}).get("surface_reached", False))
-                                     or bool(probed) or bool(_obs))
+                                     or bool(probed) or bool(_real_obs))
             outcome, cut = _lead_outcome(data, made_progress,
                                          cands_after=len(sd.state.get("candidates", [])),
                                          cands_before=cands_before,
@@ -1941,6 +1950,23 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
         _host_spent_start = hunts
         _host_quota = _alloc.get(sub["host"], 0)
+        # #1 per-lead reachability: cache one probe verdict per concrete URL so a
+        # repeated lead (or the same endpoint across waves) is never re-probed.
+        _lead_probe_cache: dict[str, dict] = {}
+        # #2 token reuse: resolve this host's effective session from the token store.
+        # A cached record fresher than HUNT_TOKEN_MAX_AGE_S wins (reused across waves,
+        # hosts and resumed leads without re-authenticating); on a miss the run's static
+        # session seeds the store so later leads reuse the same record. No live probe —
+        # the freshness window is the staleness canary. Falls back to the static session
+        # (or None) so an unauthenticated run is byte-unchanged.
+        _identity = (session or {}).get("name") or "default"
+        _host_session = session
+        _cached_tok = session_mod.get_token(apex.dir, sub["host"], _identity,
+                                             max_age_s=HUNT_TOKEN_MAX_AGE_S)
+        if _cached_tok is not None:
+            _host_session = _cached_tok
+        elif session:
+            session_mod.put_token(apex.dir, sub["host"], _identity, session)
 
         # A 0-quota host has nothing to protect: skip the probe entirely rather than
         # paying up to (retries+1) * REACHABILITY_PROBE_TIMEOUT seconds for nothing.
@@ -1981,6 +2007,31 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 key = worklist.key(lead)
                 if sd.is_tested(key) or "hunt" not in phases:
                     continue
+                # #1 per-lead reachability gate: before spending a hunt LLM on a lead
+                # with a concrete path, one GET decides whether the endpoint exists. A
+                # 404/410 is an invented/dead path (the /api/front/v1/ guess behind 39%
+                # surface_reached=False) -> skip the hunt and reclaim the budget for a
+                # real lead. Any other status -> exists, hunt it. A transport/egress
+                # failure is inconclusive -> hunt anyway (host-root reachability was
+                # already proven above; we never skip a lead on OUR transport). The root
+                # URL itself is not re-probed (the host probe already cleared it).
+                _lurl = item.get("url") or ""
+                if (HUNT_LEAD_PROBE and _lurl
+                        and urlparse(_lurl).path.strip("/")):
+                    _pr = _lead_probe_cache.get(_lurl)
+                    if _pr is None:
+                        _pr = host_budget_mod.probe_lead_reachable(
+                            _lurl,
+                            send_fn=(reachability_send_fn
+                                     or replay_mod.build_send_fn(
+                                         timeout=REACHABILITY_PROBE_TIMEOUT)))
+                        _lead_probe_cache[_lurl] = _pr
+                    if not _pr["worth"]:
+                        elog.emit("lead_unreachable", host=sub["host"], phase="hunt",
+                                  detail={"url": _lurl, "status": _pr["status"],
+                                          "vuln_class": item.get("vuln_class", "")})
+                        sd.mark_tested(key)
+                        continue
                 # analyst (deterministic RAG) is now a sub-step of hunt — it runs only
                 # when we actually hunt, and with real tech from the fingerprint so the
                 # query is specific instead of empty.
@@ -2074,7 +2125,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             def _run_one(p, _b=_briefing):
                 return _hunt_one_lead(
                     p["item"], on_lap=p["on_lap"], resumed=p["resumed"],
-                    host_mem=p["host_mem"], session=session, briefing=_b,
+                    host_mem=p["host_mem"], session=_host_session, briefing=_b,
                     in_scope=in_scope, provider=provider, model=p["model"],
                     max_turns=p["max_turns"], thinking=p["thinking"],
                     compaction=compaction, scenarios=p.get("scenarios"),
@@ -2196,6 +2247,22 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     return {c: {"endpoints": crawl_mod.instances_to_endpoints(
                         crawl_mod.load_instances(apex.dir, c))} for c in contexts}
 
+                # confirm=True + burst_fn: the cross-account replay sweep otherwise
+                # silently skips every non-idempotent (POST/PUT/DELETE/PATCH) captured
+                # instance (replay()'s own destructive gate needs confirm=True) and
+                # never fires a race burst (sweep() only bursts when both confirm=True
+                # AND a burst_fn are given) — both were always unset here, so IDOR/BAC
+                # on state-changing endpoints and race-condition detection were dead
+                # capability (2026-10-18 audit). Only ever touches AuthContexts the
+                # operator registered (own test accounts), never a captured victim's
+                # live session, so this is self-test traffic, not third-party risk.
+                def _burst_fn(inst):
+                    return replay_mod.burst(inst, identity=None, scope_gate=gate,
+                                            send_fn=send_fn, confirm=True)
+
+                def _sweep_fn(*a, **kw):
+                    return replay_mod.sweep(*a, **kw, confirm=True, burst_fn=_burst_fn)
+
                 auth_budget = compute_auth_hunt_budget(max_hunts, len(live_ctxs))
                 a_hunts = 0
                 for sub in apex.state["subdomains"]:
@@ -2208,7 +2275,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         authed = auth_hunt_mod.build_authed_surface(
                             sub["host"], apex_dir=apex.dir, scope_gate=gate,
                             send_fn=send_fn, live_ctxs=live_ctxs,
-                            capture_fn=_capture_fn, sweep_fn=replay_mod.sweep)
+                            capture_fn=_capture_fn, sweep_fn=_sweep_fn)
                     except Exception as exc:  # fail-open: assembly never sinks the phase
                         print(f"auth_hunt {sub['host']}: assembly failed ({exc!r}); skipped")
                         authed = []
@@ -2691,9 +2758,10 @@ def main(argv: list[str] | None = None) -> int:
     crawl_seed = None
     js_libs_seed: dict[str, str] = {}
     if getattr(args, "crawl", False) and not args.mock:
-        crawl_seed = _crawl_seed_surface(args.apex, in_scope=in_scope, out_scope=out_scope,
-                                         apex_dir=apex_dir_resolved, provider=provider, sess=sess,
-                                         browser_driver=args.browser_driver)
+        crawl_seed = _crawl_seed_surface_bounded(
+            args.apex, in_scope=in_scope, out_scope=out_scope,
+            apex_dir=apex_dir_resolved, provider=provider, sess=sess,
+            browser_driver=args.browser_driver)
     # JS-bundle API-catalog mining (default-on): fetch the site's bundles, mine the
     # endpoint templates, seed them money/PII-first. Off with --no-js-mine or under
     # --mock. Skipped when egress is off (no bare-IP fetch) EXCEPT for a loopback
@@ -3090,6 +3158,41 @@ def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] 
     print(f"--crawl: harvested {len(result.get('endpoints', []))} endpoints, "
           f"{len(seed)} surface items, {len(secrets)} bundle secrets from {apex}")
     return seed or None
+
+
+def _crawl_seed_surface_bounded(apex: str, *, in_scope: list[str], out_scope: list[str] | None,
+                                apex_dir: Path, provider, sess,
+                                browser_driver: str = "agent-browser",
+                                timeout: float | None = None,
+                                fn=None) -> list[dict] | None:
+    """Hard outer wall-clock bound around _crawl_seed_surface (2026-10-18 audit):
+    its own try/except only catches a RAISED error, but a hung browser launch/CDP
+    attach (observed: a futex wait at 0% CPU, no exception) blocks BEFORE any
+    phase/watchdog exists to catch it — a confirmed full-run hang, not a
+    hypothetical one, since this runs in main() ahead of the phase machine.
+    Same fail-open contract on timeout as the except branch inside
+    _crawl_seed_surface: returns None so the hunt proceeds on the fingerprint
+    surface only. The worker thread is abandoned on timeout (no wait on
+    shutdown) rather than joined, so a genuinely stuck call can still delay
+    process exit (a ThreadPoolExecutor worker is not killable from outside in
+    Python) — the same accepted limitation replay.py's burst() executor already
+    lives with — but it no longer blocks the ORCHESTRATOR'S OWN progress."""
+    from amaterasu.agent.config import CRAWL_TIMEOUT_S
+    fn = fn or _crawl_seed_surface
+    budget = timeout if timeout is not None else CRAWL_TIMEOUT_S * 2
+    ex = ThreadPoolExecutor(max_workers=1)
+    try:
+        fut = ex.submit(fn, apex, in_scope=in_scope, out_scope=out_scope,
+                        apex_dir=apex_dir, provider=provider, sess=sess,
+                        browser_driver=browser_driver)
+        try:
+            return fut.result(timeout=budget)
+        except FuturesTimeoutError:
+            print(f"--crawl: browser crawl exceeded {budget}s wall-clock "
+                  "(hung launch/attach); hunting the fingerprint surface only")
+            return None
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
 
 def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None,

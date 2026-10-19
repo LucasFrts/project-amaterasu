@@ -94,15 +94,20 @@ Built in layers (`B → B2 → C → A1 → A2 → A3 → A4`):
 ### The hunt pipeline (the heart of `agent/`)
 
 ```
-scope ─▶ recon ─▶ fingerprint ─▶ rank ─▶ triage ─▶ cve_analyst ─▶ hunt ─▶ auth_hunt ─▶ validate ─▶ report
- code    code     deterministic  code   LLM+code   LLM           LLM      LLM+code    LLM+code    LLM
- gate                                                                                 (7-Q gate)
+scope ─▶ recon ─▶ fingerprint ─▶ rank ─▶ triage ─▶ cve_analyst ─▶ hunt ─▶ auth_hunt ─▶ strix_exploit ─▶ validate ─▶ report
+ code    code     deterministic  code   LLM+code   LLM           LLM      LLM+code    LLM (opt tool)   LLM+code    LLM
+ gate                                                                                                  (7-Q gate)
         └── reasoning overlay: Strategist + two-tier memory recall brief the hunter;
             impact validation injects authz-replay EVIDENCE into the 7-Q gate ──────────────┘
 ```
 Canonical phase tokens (`config.py:PHASES`): `recon, fingerprint, triage, cve_analyst,
-hunt, auth_hunt, validate, report`. (`rank` is an internal deterministic step, not a
-`--phases` token.)
+hunt, auth_hunt, strix_exploit, validate, report`. (`rank` is an internal deterministic
+step, not a `--phases` token.) All default-on as of 2026-10-18 — `strix_exploit` used to
+be an opt-in-only token (`OPTIONAL_PHASES`); it's now a default phase because its own
+gating (only fires once a candidate/hypothesis exists, never loose on raw scope; its
+findings land as scope-audited hypotheses, never auto-confirmed) was already enough of a
+safety net. `OPTIONAL_PHASES` is now an empty list, kept only as a landing spot for a
+future phase that genuinely needs to stay opt-in.
 
 - `orchestrator.py` — the phase machine + CLI. **All external deps are
   injectable** (provider, blackboard, scope) — this is why `--mock` works and
@@ -183,6 +188,48 @@ unavoidable. Keep external deps injectable so `--mock` and tests stay honest.
 Aggressive/exploit tools (sqlmap, metasploit) additionally require explicit
 `--confirm`. Findings without a demonstrable, in-scope PoC are never reported.
 
+**The MCP arsenal table is the real gate on what the hunt agent can fire, not
+the `arsenal/tools.yaml` catalog's own `requires_confirmation` flag.**
+`agent/mcp/arsenal_mcp_server.py`'s `EXPOSED` dict is a curated allowlist — a
+tool not in it is simply unreachable from the hunt loop, regardless of what the
+catalog says. `"aggressive": True` in that table adds a justification + audit
+requirement but still auto-passes `confirm=True` (same as sqlmap) — it is only
+safe for a tool whose arg-policy allowlist constrains it to read-only
+enumeration (sqlmap, msf-check). A tool that performs a real write or a
+flood/fuzz (`fuxploider`, `multipart-mutator`, `h1-race`, `zero-day-fuzzer`) is
+deliberately left OUT of `EXPOSED` even though its catalog entry says
+`requires_confirmation: false` — the catalog flag answers "does the runner
+need `--confirm`", not "is this safe to let an autonomous agent fire
+unsupervised", and conflating the two would open a writes/DoS hole the ROE
+explicitly forbids. Those stay catalog-only, run by a human via
+`arsenal/runner.py run <tool> --confirm` — same tier as `msfconsole` (full
+exploit-payload execution), which is also deliberately absent from `EXPOSED`.
+Before adding a new tool to `EXPOSED`, check its `avoid_when`/`what_for` text
+in `tools.yaml` for "writes", "state change", "flood", or "DoS" language, not
+just its `requires_confirmation` flag.
+
+Those 4 human-run tools aren't just silently absent, though — they're
+discoverable: `agent/playbooks/{fuxploider,multipart-mutator,h1-race,
+zero-day-fuzzer}.md` document when/why to reach for each one and that its
+`INVOKE` is `arsenal/runner.py run <tool> --confirm`, run by a human, never
+self-dispatched. `fuxploider`/`multipart-mutator` are wired into
+`tool_playbook.py`'s `VULN_CLASS_TOOLS["file-upload"]` and `h1-race` into
+`["race-condition"]`, so their playbook text (suggestion only, never a tool
+schema) surfaces in the hunt prompt on a matching lead — the agent reads "a
+human should run X" as a next step, it cannot call X itself.
+`zero-day-fuzzer` is class-agnostic (a last resort after every targeted
+scanner comes up empty) so it stays documentation-only, not wired into any
+one class's playbook list.
+
+**Known dead capability (flagged 2026-10-18, not yet wired):**
+`agent/replay.py`'s `burst()`/`cross_burst()`/`_race_verdict()` are a fully
+in-process, scope/egress-gated race-condition primitive — tested, but never
+called from `auth_hunt.py` or `orchestrator.py`. This is the right-shaped fix
+for race-condition coverage (deterministic, no external tool, no separate
+confirm step needed for a bounded read burst) and should be wired before
+reaching for `h1-race` as the default; it just hasn't been threaded into the
+hunt loop yet.
+
 ## Layout Notes
 
 - `agent/`, `rag/`, `arsenal/`, `plugin/` — the four code packages, each with its
@@ -200,7 +247,10 @@ Aggressive/exploit tools (sqlmap, metasploit) additionally require explicit
 - `knowledge-base/`, `rag/index`, `arsenal/manifest` — bulky generated corpora;
   gitignored and rebuildable, not edited by hand.
 - `agent/mcp/amaterasu-mcp.json` — MCP server registry: `rag`, `hackerone`,
-  `burp` (needs `BURP_MCP_JAR`), `caido`, `memory`, `replay`, `cve`.
+  `burp` (needs `BURP_MCP_JAR`), `arsenal` (the curated tool table — see Safety
+  above), `replay`, `memory`, `capabilities`, `cve`, `chrome`. (`caido` is wired
+  as a bridge inside `arsenal/strix_bridge.py`, not as its own top-level MCP
+  server entry here.)
 - `dashboard/` — serves the derived graph (`/graph`, built by `agent/graph.py` from
   `events.jsonl`) and accepts steering directives (`directives.jsonl`, drained at the
   hunt boundary, scope-gated). `agent/cost_report.py` summarizes a run's cost/tool/loop

@@ -91,6 +91,18 @@ def _body(host: str, fp: dict, det: list[dict], sector: dict | None = None,
         "job, not triage's."
     )
     lines.append(
+        # Observed repeatedly in production (trip.com, 2026-09-02): a 403 from an
+        # edge WAF (Cloudflare/Akamai/envoy/Incapsula/Imperva/etc. named in the
+        # body or headers) was reported as "path present/exists" — the request
+        # never reached the app at all. A real app-level 403/401 (no WAF
+        # signature) IS valid evidence; only the edge-block case is not.
+        "A 403/406 whose body or headers name a WAF/edge product (Cloudflare, "
+        "Akamai, envoy, Incapsula, Imperva, Sucuri, AWS WAF, etc.) means the "
+        "request was blocked at the EDGE, not by the app — never report that "
+        "path as present/existing, and never cite it as evidence a vuln class "
+        "applies there."
+    )
+    lines.append(
         "Probe lightly (read-only, via Burp), then return the suspected classes "
         "as the JSON array described in your persona."
     )

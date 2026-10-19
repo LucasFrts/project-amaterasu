@@ -92,6 +92,13 @@ EXPOSED: dict[str, dict] = {
     "response-differ":   {"description": "Compare a baseline vs a payload response (status/len/time/similarity) — deterministic diff proof.", "aggressive": False, "safe_args": [], "deny_flags": []},
     "sspp-probe":        {"description": "Probe for server-side prototype pollution (status-510/behavioral tell) on ONE endpoint.", "aggressive": False, "safe_args": [], "deny_flags": []},
     "cspt-finder":       {"description": "Find client-side path-traversal reflection on ONE url.", "aggressive": False, "safe_args": [], "deny_flags": []},
+    # confirm-a-lead (non-aggressive): cataloged in arsenal/tools.yaml but had no
+    # MCP exposure at all — telemetry-verified ZERO calls across every past run,
+    # a dead capability, not a deliberate opt-out. Read-mostly, requires_confirmation
+    # is false in the catalog for all three.
+    "h1-idor-scanner":   {"description": "Test an authenticated, ID-bearing endpoint for IDOR/BOLA by replaying it across user contexts. Needs a second account's session for the cross-account check.", "aggressive": False, "safe_args": [], "deny_flags": []},
+    "h1-oauth-tester":   {"description": "Test an OAuth/OIDC login flow for redirect_uri validation, state/CSRF, and token leakage.", "aggressive": False, "safe_args": [], "deny_flags": []},
+    "origin-ip-unmask":  {"description": "Find a target's true origin IP behind a CDN/WAF via crt.sh + passive DNS + favicon-hash correlation. Passive only — verify any candidate with curl --resolve before claiming exposure.", "aggressive": False, "safe_args": [], "deny_flags": []},
     # expand-a-lead
     "ffuf":              {"description": "Content/endpoint discovery on a promising path (NOT bulk recon — one lead).", "aggressive": False, "safe_args": [], "deny_flags": []},
     "katana":            {"description": "Crawl ONE app to enumerate endpoints/params for a lead.", "aggressive": False, "safe_args": [], "deny_flags": []},
@@ -107,6 +114,17 @@ EXPOSED: dict[str, dict] = {
     # human-run call (`arsenal/runner.py run msfconsole --confirm`), not
     # something the hunt agent dispatches on its own.
     "msf-check":         {"description": "Non-destructive verification of a specific metasploit-cataloged module against ONE target (`use <module>; check; exit`) — confirms a msf_match.py 'safe-verify' candidate WITHOUT firing its exploit payload. Pass `target` as `module_path|target_url` style per msf_match.py's candidate.", "aggressive": True, "safe_args": [], "deny_flags": []},
+    # h1-race, fuxploider, multipart-mutator, zero-day-fuzzer are DELIBERATELY
+    # ABSENT, same as msfconsole: arsenal/tools.yaml marks requires_confirmation
+    # false for all four, but that catalog flag is wrong for this table's purpose
+    # — each one performs a real write or a flood/fuzz against the live target
+    # (file-upload writes, concurrent state-changing request bursts, high-volume
+    # fuzzing), which is exactly the "no writes/deletes/spam/DoS" ROE line in
+    # CLAUDE.md's Safety section. "aggressive": True here only adds a
+    # justification+audit requirement, it does NOT block the call (_confirm_allowed
+    # auto-passes confirm=True for aggressive tools) — so putting these in this
+    # table would let the hunt agent fire them unsupervised. They stay
+    # catalog-only, run by a human via `arsenal/runner.py run <tool> --confirm`.
 }
 
 

@@ -127,8 +127,8 @@ def test_non_high_value_class_served_once_in_coverage(monkeypatch):
     monkeypatch.setattr(config, "HIGH_VALUE_CLASSES", frozenset({"xss"}))
     monkeypatch.setattr(config, "COVERAGE_SLOTS_HIGH_VALUE", 3)
     leads = [
-        Lead(priority=-1.0, url="http://h/1", host="h", vuln_class="csrf", case="seed"),
-        Lead(priority=-2.0, url="http://h/2", host="h", vuln_class="csrf", case="seed"),
+        Lead(priority=-1.0, url="http://h/c1", host="h", vuln_class="csrf", case="seed"),
+        Lead(priority=-2.0, url="http://h/c2", host="h", vuln_class="csrf", case="seed"),
         Lead(priority=-3.0, url="http://h/x?q=1", host="h", param="q",
              vuln_class="xss", case="seed"),
     ]

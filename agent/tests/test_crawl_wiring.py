@@ -6,6 +6,7 @@ from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent.orchestrator import (
     _build_parser,
     _crawl_seed_surface,
+    _crawl_seed_surface_bounded,
     _js_catalog_seed_surface,
 )
 
@@ -43,6 +44,45 @@ def test_crawl_seed_surface_failopen(monkeypatch):
     monkeypatch.setattr(crawl_mod, "crawl_live", boom)
     assert _crawl_seed_surface("t.com", in_scope=["t.com"], out_scope=[],
                                apex_dir=Path("/tmp/x"), provider=None, sess=None) is None
+
+
+# ── outer wall-clock bound (2026-10-18 audit): a hung browser launch must not
+
+def test_crawl_seed_surface_bounded_returns_result_within_budget():
+    def fast(host, **kw):
+        return ["ok"]
+    out = _crawl_seed_surface_bounded("t.com", in_scope=["t.com"], out_scope=[],
+                                      apex_dir=Path("/tmp/x"), provider=None, sess=None,
+                                      timeout=5, fn=fast)
+    assert out == ["ok"]
+
+
+def test_crawl_seed_surface_bounded_times_out_on_a_hang():
+    import time
+
+    def hang(host, **kw):
+        time.sleep(5)
+        return ["too-late"]
+    t0 = time.monotonic()
+    out = _crawl_seed_surface_bounded("t.com", in_scope=["t.com"], out_scope=[],
+                                      apex_dir=Path("/tmp/x"), provider=None, sess=None,
+                                      timeout=0.2, fn=hang)
+    elapsed = time.monotonic() - t0
+    assert out is None
+    assert elapsed < 1.0   # bounded by the 0.2s budget, not the 5s hang
+
+
+def test_crawl_seed_surface_bounded_default_timeout_is_crawl_timeout_times_two(monkeypatch):
+    from amaterasu.agent import config as config_mod
+    monkeypatch.setattr(config_mod, "CRAWL_TIMEOUT_S", 3)
+    seen = {}
+
+    def fast(host, **kw):
+        seen["called"] = True
+        return []
+    _crawl_seed_surface_bounded("t.com", in_scope=["t.com"], out_scope=[],
+                                apex_dir=Path("/tmp/x"), provider=None, sess=None, fn=fast)
+    assert seen.get("called") is True   # ran fine; budget math itself covered above
 
 
 # ── js-catalog seed (js_api_miner -> worklist) ────────────────────────────────

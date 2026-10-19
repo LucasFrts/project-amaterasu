@@ -14,6 +14,36 @@ from amaterasu.agent import config
 from amaterasu.agent.vuln_catalog import normalize_vuln_class
 
 
+_UUID_RE = _re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_HEXBLOB_RE = _re.compile(r"^[0-9a-fA-F]{12,}$")
+
+
+def _collapse_segment(seg: str) -> str:
+    """One path segment -> ':id' when it is a volatile identifier (all-digits, a UUID,
+    or a long hex blob/hash). Leaves named segments like 'v1'/'users' intact, so
+    distinct resources and API versions never collapse together."""
+    if not seg:
+        return seg
+    if seg.isdigit() or _UUID_RE.match(seg) or _HEXBLOB_RE.match(seg):
+        return ":id"
+    return seg
+
+
+def _cluster_normalize(url: str, param: str, vuln_class: str) -> str:
+    """Endpoint-TEMPLATE x class fingerprint for near-duplicate dedup: host + path with
+    volatile segments collapsed + sorted query param NAMES (values dropped) + the
+    lead's injection param + the canonical vuln class. Two leads with this same
+    fingerprint are one bug surface and need only one representative hunt."""
+    try:
+        p = _urlsplit(url)
+    except Exception:
+        return f"{url}|{param}|{vuln_class}"   # fail-open: never drop on a parse error
+    path = "/".join(_collapse_segment(s) for s in p.path.split("/"))
+    names = ",".join(sorted(_parse_qs(p.query).keys()))
+    return f"{p.netloc}{path}?{names}|{param}|{normalize_vuln_class(vuln_class)}"
+
+
 def _looks_like_url(url: str) -> bool:
     """A real endpoint has no whitespace and parses to http(s)://<netloc>. Tool
     help-text / usage lines ("ffuf -u URL", "-oJ out.json", "Usage: ...") that a
@@ -66,9 +96,13 @@ class Worklist:
 
     def __init__(self, seeds: list[Lead], *, is_tested: Callable[[str], bool],
                  in_scope: Callable[[str], bool], diversity: bool = True,
-                 canonicalize: Callable[[str], str] | None = None):
+                 canonicalize: Callable[[str], str] | None = None,
+                 cluster: bool | None = None):
         self._is_tested = is_tested
         self._in_scope = in_scope
+        # #4: collapse near-duplicate leads (endpoint TEMPLATE x class) to one hunt.
+        self._cluster = config.HUNT_LEAD_CLUSTER if cluster is None else cluster
+        self._clusters: set[str] = set()
         # Optional deterministic URL correction applied to EVERY lead on the way in
         # (see agent/api_version.py): the hunter invents API versions the target
         # does not serve, and an uncorrected guess costs a whole hunt to 404. Runs
@@ -114,6 +148,15 @@ class Worklist:
         k = self.key(lead)
         if k in self._queued or self._is_tested(k):
             return False
+        if self._cluster:
+            # Drop a near-duplicate of a lead already queued this run: same endpoint
+            # template x class x injection param is one bug surface (the first-seen
+            # lead is the representative hunt). Exact-key dedup above still persists
+            # across runs via is_tested; this is the in-run breadth collapse.
+            ck = _cluster_normalize(lead.url, lead.param, lead.vuln_class)
+            if ck in self._clusters:
+                return False
+            self._clusters.add(ck)
         self._queued.add(k)
         heapq.heappush(self._heap, lead)
         return True

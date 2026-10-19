@@ -19,6 +19,7 @@ from amaterasu.agent.config import (HOST_BUDGET_MAX_SHARE, HOST_BUDGET_MIN_PER_H
                                     HOST_VALUE_SENSITIVE_WEIGHT,
                                     HOST_VALUE_SIGNAL_WEIGHT,
                                     HOST_VALUE_SURFACE_WEIGHT,
+                                    LEAD_ABSENT_STATUSES,
                                     REACHABILITY_PROBE_RETRIES)
 from amaterasu.agent.endpoint_matrix import is_sensitive
 
@@ -241,3 +242,55 @@ def probe_reachable(url: str, *, send_fn, retries: int | None = None) -> dict:
         last = status
         last_refused = None
     return {"reachable": False, "status": last, "refused": last_refused}
+
+
+def probe_lead_reachable(url: str, *, send_fn, retries: int | None = None,
+                         absent_statuses=LEAD_ABSENT_STATUSES) -> dict:
+    """Is a SPECIFIC endpoint worth spending a hunt LLM on? One GET through the
+    caller's send_fn (same fail-closed egress guard + ROE header as probe_reachable).
+
+    Unlike probe_reachable (host-root: ANY status = up, because a login wall proves the
+    host answers), a lead probe is path-level: a 404/410 (`absent_statuses`) means the
+    endpoint does not exist — an invented/hallucinated path, the documented
+    `/api/front/v1/` failure mode that burned 39% of hunts on surface_reached=False —
+    so `worth` is False and the hunt is skipped. ANY other HTTP status (200/301/401/403/
+    405/5xx) proves the endpoint is present and worth hunting.
+
+    A transport failure or an egress refusal is evidence about OUR transport, not the
+    endpoint — it is INCONCLUSIVE: `worth` stays True (never skip a real lead because
+    our own request failed) and `inconclusive` is set so the caller can tell it apart.
+    An authoritative HTTP status short-circuits the retries (one 404 is believed); the
+    retries exist only to ride out a transient transport hiccup.
+
+    Returns {"worth": bool, "status": int | str, "refused": str | None,
+             "inconclusive": bool}.
+    """
+    retries = REACHABILITY_PROBE_RETRIES if retries is None else retries
+    last: int | str = 0
+    last_refused: str | None = None
+    for _ in range(max(1, int(retries) + 1)):
+        try:
+            resp = send_fn("GET", url, {}, None) or {}
+        except Exception as exc:
+            last = type(exc).__name__
+            last_refused = None
+            continue
+        refused = resp.get("refused")
+        if refused:
+            last = str(refused)
+            last_refused = str(refused)
+            continue
+        try:
+            status = int(resp.get("status") or 0)
+        except (TypeError, ValueError):
+            status = 0
+        if status > 0:
+            # An authoritative HTTP status (incl. 404/410) answers the question now.
+            return {"worth": status not in absent_statuses, "status": status,
+                    "refused": None, "inconclusive": False}
+        last = status
+        last_refused = None
+    # No positive HTTP status after the retries: a transport-level failure/refusal —
+    # inconclusive, so hunt the lead anyway rather than skip it on our own fault.
+    return {"worth": True, "status": last, "refused": last_refused,
+            "inconclusive": True}
