@@ -28,8 +28,9 @@ It runs two ways from the same asset set:
 - **Autonomous CLI** — `python3 -m amaterasu.agent.orchestrator <apex> --scope <dir>`
 - **Interactive Claude Code plugin** — `./install.sh`, then `/amaterasu-hunt`
 
-The provider default is **DeepSeek** (cheap); the engine is LLM-decoupled, so any
-backend (DeepSeek, Claude, OpenAI, local) is a one-class swap.
+The provider default is **hybrid** (local ollama CHEAP tier → DeepSeek bulk/fallback
+→ Opus senior); the engine is LLM-decoupled, so any backend (DeepSeek, Claude, OpenAI,
+local) is a one-class swap.
 
 ---
 
@@ -89,7 +90,8 @@ where it left off. Burp is the agents' request/response lens throughout
 
 ### Model selection (cost-optimized)
 
-Provider default is **DeepSeek**. A per-phase map picks a tier:
+Provider default is **hybrid** (ollama CHEAP tier → DeepSeek → Opus senior; an absent
+or unstable local tier degrades to DeepSeek). A per-phase map picks a tier:
 
 | Tier | DeepSeek id | Used for |
 |---|---|---|
