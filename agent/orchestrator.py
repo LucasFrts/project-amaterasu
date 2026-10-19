@@ -990,6 +990,53 @@ def _battery_signals_to_surface(sd) -> list[dict]:
     return items
 
 
+_BATTERY_AUTHZ_CLASSES = {"idor", "broken-access-control", "bola",
+                          "access-control", "authorization"}
+
+
+def _battery_capped_skip(vuln_class: str, capped: set) -> bool:
+    """A lead whose class the battery already confirmed on this host is not worth a
+    fresh LLM hunt — skip it so the budget goes to unproven surface."""
+    from amaterasu.agent.vuln_catalog import normalize_vuln_class
+    return bool(capped) and normalize_vuln_class(vuln_class or "") in capped
+
+
+def _battery_bridge(sd, *, validate_fn, identities=None, **vkw) -> dict:
+    """The hunt's opening brief: read the battery result BEFORE the hunt dispatches.
+
+    Promotes weak signals to warm leads, feeds strong staged candidates to the
+    7-Q gate (carrying battery evidence; the gate still promotes), and records
+    the classes it confirmed so the hunt depth-caps them instead of re-proving.
+    Authz-class candidates are left to the session-aware impact_validation /
+    auth_hunt path when no identities exist yet.
+    """
+    from amaterasu.agent.vuln_catalog import normalize_vuln_class
+    brief = sd.state.get("battery") or {}
+    staged = brief.get("staged_candidates") or []
+    signals_promoted = len(_battery_signals_to_surface(sd))
+    validated = 0
+    confirmed = 0
+    capped: list[str] = []
+    for cand in staged:
+        cls = normalize_vuln_class(cand.get("vuln_class", ""))
+        if cls in _BATTERY_AUTHZ_CLASSES and not identities:
+            continue  # needs a session — auth_hunt/impact_validation owns authz
+        validated += 1
+        ok = validate_fn(cand, sd=sd, identities=identities,
+                         battery_evidence=cand.get("battery_evidence"), **vkw)
+        if ok:
+            confirmed += 1
+            if cls not in capped:
+                capped.append(cls)
+    if capped:
+        brief = dict(brief)
+        brief["depth_capped_classes"] = sorted(
+            set((brief.get("depth_capped_classes") or []) + capped))
+        sd.set_battery(brief)
+    return {"validated": validated, "confirmed": confirmed,
+            "depth_capped_classes": capped, "signals_promoted": signals_promoted}
+
+
 def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = None,
         base: Path = TARGETS_DIR, provider, runner_fn, query_fn,
         seed_surface: list[dict] | None = None, model: str | None = None,
@@ -1844,6 +1891,24 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 _iv_ids.append(_c)
         _iv_send_fn = replay_mod.build_send_fn() if _iv_ids else None
 
+        # Hunt-analysis bridge: the hunt reads the battery brief BEFORE it
+        # dispatches. Warm signals are already on the surface (seed_leads above);
+        # here strong staged candidates go to the 7-Q gate (carrying battery
+        # evidence) and confirmed classes are depth-capped so the LLM budget
+        # goes to unproven surface instead of re-proving what code already proved.
+        _battery_capped: set = set()
+        if battery and sd.state.get("battery"):
+            _bridge = _battery_bridge(
+                sd, validate_fn=_validate_candidate, identities=_iv_ids,
+                sub=sub, parent=None, in_scope=in_scope, gate=gate, provider=provider,
+                pick=pick, think=think, elog=elog, strategist=strategist,
+                replay_send_fn=_iv_send_fn)
+            _battery_capped = set(_bridge["depth_capped_classes"])
+            elog.subsystem("battery_bridge", host=sub["host"], phase="hunt",
+                           validated=_bridge["validated"], confirmed=_bridge["confirmed"],
+                           depth_capped=len(_bridge["depth_capped_classes"]),
+                           signals_promoted=_bridge["signals_promoted"])
+
         no_progress = 0   # consecutive no-progress hunt counter (reset per host)
         unreachable = 0   # consecutive hunts whose surface was never reached (per host)
         # pentest-playbook "3-attempt rule": per-surface (host + vuln_class)
@@ -2106,6 +2171,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                .get("title", "")}
                 key = worklist.key(lead)
                 if sd.is_tested(key) or "hunt" not in phases:
+                    continue
+                if _battery_capped_skip(lead.vuln_class, _battery_capped):
+                    elog.emit("lead_skipped", host=sub["host"], phase="hunt",
+                              detail={"lead_key": key, "reason": "battery_confirmed",
+                                      "vuln_class": normalize_vuln_class(lead.vuln_class or "")})
+                    sd.mark_tested(key)
                     continue
                 # #1 per-lead reachability gate: before spending a hunt LLM on a lead
                 # with a concrete path, one GET decides whether the endpoint exists. A
