@@ -78,12 +78,24 @@ def to_scenarios(matched: list[tuple[Template, dict]], *, base_url: str,
     """
     out: list[Scenario] = []
     for t, ep in matched:
-        marker = marker_fn()
+        # A templated marker ("{{rand_marker}}") gets a fresh random canary; a
+        # literal marker (an attacker Origin/Host/URL) is used verbatim so the
+        # payload and the oracle agree on the same value.
+        tmpl_marker = t.oracle.marker
+        if tmpl_marker and "{{" in tmpl_marker:
+            marker = marker_fn()
+            spec_marker = marker
+        elif tmpl_marker:
+            marker = tmpl_marker
+            spec_marker = tmpl_marker
+        else:
+            marker = marker_fn()  # available for payload {{marker}} substitution
+            spec_marker = None
         url = ep.get("url") or urljoin(base_url.rstrip("/") + "/", (ep.get("path") or "/").lstrip("/"))
         param = ep.get("bound_param") or (t.match.param_profile[0] if t.match.param_profile else None)
         spec = OracleSpec(type=oracle_mod.normalize_type(t.oracle.type),
                           expect=t.oracle.expect,
-                          marker=(marker if t.oracle.marker else None),
+                          marker=spec_marker,
                           confirm=t.oracle.confirm)
         try:
             base_payload = payloads_mod.resolve(t.send, marker=marker)
@@ -97,7 +109,7 @@ def to_scenarios(matched: list[tuple[Template, dict]], *, base_url: str,
                 method=t.send.method, url=url, inject_at=t.send.inject_at,
                 oracle=spec, param=param, payload=text, encodings=enc,
                 content_type=t.send.content_type, header_name=t.send.header_name,
-                marker=(marker if t.oracle.marker else None), source="library",
+                marker=spec_marker, source="library",
             ))
     return out
 

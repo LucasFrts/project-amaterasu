@@ -30,6 +30,10 @@ PAYLOADS: dict[str, str] = {
     "ssti/engine-jinja": "{{7*'7'}}",
     # --- lfi ---
     "lfi/etc-passwd": "../../../../../../../../etc/passwd",
+    # --- open-redirect / cors / host-header ---
+    "open-redirect/evil": "https://evil.example/",
+    "cors/evil-origin": "https://evil.example",
+    "host-header/evil": "evil-xfh.example",
 }
 
 

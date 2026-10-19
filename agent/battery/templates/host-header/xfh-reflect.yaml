@@ -1,0 +1,20 @@
+# X-Forwarded-Host (NOT Host): a header value, not a request destination, so the
+# scope gate does not drop it — the request still goes to the in-scope target over
+# egress. Detects host-header-injection reflection (cache-poisoning / reset-link
+# precursor) without sending traffic to an out-of-scope host.
+id: host-header-xfh-reflect
+vuln_class: host-header-injection
+impact_tier: medium
+match:
+  tech_sig: ["*"]
+send:
+  method: GET
+  inject_at: header
+  header_name: X-Forwarded-Host
+  payload_ref: host-header/evil
+oracle:
+  type: header
+  expect: host-reflected
+  marker: "evil-xfh.example"
+tier: weak
+safety: read-only
