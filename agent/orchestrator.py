@@ -971,6 +971,11 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None, cap: int = 
             continue
         ran += 1
         if elog:
+            for row in brief.get("results", []):
+                elog.emit("battery_oracle", host=sub["host"], phase="battery",
+                          detail={"vuln_class": row.get("vuln_class"), "tier": row.get("tier"),
+                                  "otype": row.get("otype"), "url": row.get("url"),
+                                  "refused": row.get("refused")})
             elog.subsystem("battery", host=sub["host"], phase="battery",
                            confirmed=len(brief["confirmed_classes"]),
                            signals=len(brief["signals"]),
