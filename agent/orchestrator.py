@@ -2521,6 +2521,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 elog.emit("auth_hunt_skipped", phase="auth_hunt",
                           detail={"registered": len(ctx_names), "live": 0,
                                   "transport": transport})
+                # Flag it so the END-OF-RUN summary can't read as a false "clean":
+                # the entire AUTHENTICATED surface (IDOR / privesc / saved-objects /
+                # authed XSS) went UNTESTED for lack of a session. Silent-skip here
+                # made a hardened-target run look vuln-free when it only covered anon.
+                apex.state["auth_untested"] = True
+                apex.save()
             else:
                 def _capture_fn(host, *, contexts):
                     crawl_mod.capture_contexts(
@@ -3083,6 +3089,12 @@ def main(argv: list[str] | None = None) -> int:
             fp = sd.state.get("fingerprint") or {}
             _merge_js_libs(fp, js_libs_seed)
             sd.set_fingerprint(fp)
+        if apex.state.get("auth_untested"):
+            print("⚠ auth_hunt SKIPPED (no live session): the AUTHENTICATED surface "
+                  "(IDOR / privesc / saved-objects / authed XSS) was NOT tested — a "
+                  "0-finding / 'clean' result here covers ONLY the anonymous surface. "
+                  "Seed a session (--session / CDP capture of a logged-in user) and "
+                  "re-run so auth_hunt engages.")
         print(f"phase={apex.state['phase']} confirmed={len(apex.state['confirmed'])} "
               f"-> {apex.dir}")
         notice = _pending_internal_notice(apex)
@@ -3152,6 +3164,9 @@ def compute_status(apex: Apex) -> dict:
         "cap_gaps": cap_gaps,
         "internal_pending": internal_pending,
         "unvalidated_candidates": max(unvalidated, 0),
+        # True when auth_hunt ran but found no live session: a 0-finding result
+        # covers ONLY the anonymous surface — the authenticated surface is UNTESTED.
+        "auth_untested": bool(apex.state.get("auth_untested")),
     }
 
 
