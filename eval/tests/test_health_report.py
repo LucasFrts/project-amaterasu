@@ -66,6 +66,28 @@ def test_finding_gate_needs_a_candidate_at_the_gate():
     assert grade(reached)["finding_gate"]["status"] == "DEAD"
 
 
+def test_cve_analyst_skipped_when_no_cve_candidates():
+    # cve_match fires on every run and emits cves=0 when the fingerprint matched
+    # no known-CVE tech. cve_analyst then correctly has nothing to confirm, so
+    # its silence is expected, not a defect. (Regression: it read DEAD on every
+    # zero-CVE target, e.g. juice-shop localhost.)
+    evs = [_sub("fingerprint", products=3), _sub("cve_match", cves=0)]
+    assert grade(evs)["cve_analyst"]["status"] == "SKIPPED"
+
+
+def test_cve_analyst_dead_when_candidates_but_silent():
+    # cve_match produced real candidates -> cve_analyst MUST confirm/triage them.
+    # Silence here is the genuine "silently broken" case the alarm exists for.
+    evs = [_sub("fingerprint", products=3), _sub("cve_match", cves=2)]
+    assert grade(evs)["cve_analyst"]["status"] == "DEAD"
+
+
+def test_cve_analyst_fired_when_emitted():
+    evs = [_sub("fingerprint", products=3), _sub("cve_match", cves=2),
+           _sub("cve_analyst", confirmed=1)]
+    assert grade(evs)["cve_analyst"]["status"] == "FIRED"
+
+
 def test_capabilities_is_not_wired_by_design():
     # capabilities_mcp_server is deliberately absent from provider.DEFAULT_ALLOWED.
     # Grading it DEAD would cry wolf on every single run.

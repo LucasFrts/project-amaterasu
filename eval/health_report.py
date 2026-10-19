@@ -81,6 +81,14 @@ def _entered_phase(p: str) -> Callable[[dict], bool]:
     return _m
 
 
+def _cve_candidates_found(ev: dict) -> bool:
+    """cve_analyst only has work when cve_match produced at least one CVE
+    candidate. cve_match fires on every run (it emits cves=0 when the fingerprint
+    matched no known-CVE tech), so requiring the upstream phase alone cries wolf
+    on every target with no matching tech. The real input is a candidate."""
+    return _named("cve_match")(ev) and (ev.get("detail") or {}).get("cves", 0) > 0
+
+
 def _validated_candidate(ev: dict) -> bool:
     """A candidate reached the 7-Q gate — the only condition under which the
     finding gate has anything to canonicalize or dedupe."""
@@ -124,7 +132,8 @@ SPECS: tuple[Spec, ...] = (
          requires="fingerprint"),
     Spec("cve_analyst", _named("cve_analyst"),
          "Group B: tool-enabled CVE confirmation (cve MCP + RAG fallback)",
-         requires="fingerprint", enabled=_phase("cve_analyst")),
+         requires="cve_match", requires_event=_cve_candidates_found,
+         enabled=_phase("cve_analyst")),
     Spec("policy_gate", _any(_named("policy_gate"), _types("policy_deny")),
          "ROE-derived tool/category deny gate",
          enabled=_phase("triage"), requires_event=_entered_phase("triage")),
