@@ -46,7 +46,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, OPTIONAL_PHASES, PHASES, PROOF_REQUIRED,
                                     UNREACHABLE_SURFACE_CAP, REACHABILITY_PROBE_TIMEOUT,
-                                     HUNT_LEAD_PROBE,
+                                     HUNT_LEAD_PROBE, HUNT_TOKEN_MAX_AGE_S,
                                      SKILL_BUDGET_CHARS_DEDICATED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
@@ -1891,6 +1891,20 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # #1 per-lead reachability: cache one probe verdict per concrete URL so a
         # repeated lead (or the same endpoint across waves) is never re-probed.
         _lead_probe_cache: dict[str, dict] = {}
+        # #2 token reuse: resolve this host's effective session from the token store.
+        # A cached record fresher than HUNT_TOKEN_MAX_AGE_S wins (reused across waves,
+        # hosts and resumed leads without re-authenticating); on a miss the run's static
+        # session seeds the store so later leads reuse the same record. No live probe —
+        # the freshness window is the staleness canary. Falls back to the static session
+        # (or None) so an unauthenticated run is byte-unchanged.
+        _identity = (session or {}).get("name") or "default"
+        _host_session = session
+        _cached_tok = session_mod.get_token(apex.dir, sub["host"], _identity,
+                                             max_age_s=HUNT_TOKEN_MAX_AGE_S)
+        if _cached_tok is not None:
+            _host_session = _cached_tok
+        elif session:
+            session_mod.put_token(apex.dir, sub["host"], _identity, session)
 
         # A 0-quota host has nothing to protect: skip the probe entirely rather than
         # paying up to (retries+1) * REACHABILITY_PROBE_TIMEOUT seconds for nothing.
@@ -2035,7 +2049,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             def _run_one(p, _b=_briefing):
                 return _hunt_one_lead(
                     p["item"], on_lap=p["on_lap"], resumed=p["resumed"],
-                    host_mem=p["host_mem"], session=session, briefing=_b,
+                    host_mem=p["host_mem"], session=_host_session, briefing=_b,
                     in_scope=in_scope, provider=provider, model=p["model"],
                     max_turns=p["max_turns"], thinking=p["thinking"],
                     compaction=compaction, scenarios=p.get("scenarios"),

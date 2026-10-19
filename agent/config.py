@@ -282,6 +282,14 @@ LEAD_ABSENT_STATUSES = frozenset({404, 410})
 # the exact-URL dedup applies.
 HUNT_LEAD_CLUSTER = True
 
+# #2 token reuse: a hunt reuses a cached auth token (agent.session token store) instead
+# of re-authenticating — the 2026-10-17 run spent ~18% of its shells (121 curls) on
+# re-login. At hunt dispatch the effective session is resolved from the store (a cached
+# record fresher than this window wins); on a miss the run's static session seeds the
+# store, so every wave/host/resumed lead reuses one record. Freshness window doubles as
+# a no-live-probe staleness canary (get_token max_age_s).
+HUNT_TOKEN_MAX_AGE_S = 900       # 15 min — reuse a cached token within this age
+
 HUNT_LEAD_LAP_CAP = 10            # hard ceiling on laps a single promising lead may
                                   # earn via 'continue' (Spec 3: 6->10). Laps only
                                   # extend WHILE the lead keeps promoting candidates
