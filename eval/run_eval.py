@@ -196,11 +196,15 @@ def _http_json(url: str):
         return json.loads(r.read().decode())
 
 
-def main(argv=None) -> int:
+def _build_argparser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("target", choices=["juice-shop"])
     ap.add_argument("--sha", default="unknown")
-    ap.add_argument("--provider", default=None)
+    # The orchestrator's global --provider default is `hybrid`; the benchmark pins
+    # `deepseek` so the impact-rate stays comparable across SHAs. An arm opts into
+    # hybrid explicitly with --provider hybrid.
+    ap.add_argument("--provider", default="deepseek",
+                    choices=["deepseek", "claude-code", "hybrid", "ollama"])
     ap.add_argument("--payload-forge", default="on", choices=["on", "off"])
     ap.add_argument("--crawl", action="store_true",
                     help="deep browser crawl seed surface (ablation arm)")
@@ -212,7 +216,11 @@ def main(argv=None) -> int:
                     help="S4 lever1 route the senior consult to Opus (ablation arm)")
     ap.add_argument("--thin-skills", default="off", choices=["off", "on"],
                     help="S2 inject thin agent-cards + RAG instead of full skills (ablation arm)")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None) -> int:
+    args = _build_argparser().parse_args(argv)
 
     scope_file = _HERE / "scope" / "juice-shop"
     source_clone = _HERE / "targets" / "juice-shop"
