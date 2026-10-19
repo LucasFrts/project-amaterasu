@@ -50,13 +50,14 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      HUNT_LEAD_PROBE, HUNT_TOKEN_MAX_AGE_S,
                                      SKILL_BUDGET_CHARS_DEDICATED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
-                                     TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
+                                     TRIAGE_PRO_HOST_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
                                      VALIDATE_MAX_TURNS,
                                      HUNT_LAP_MAX_TURNS, HUNT_WAVE_WIDTH, HUNT_WAVE_CAP,
                                      HUNT_WAVE_WALL_S,
                                      director_budget, hunt_max_turns,
                                      model_for, thinking_for, triage_model_for)
 from amaterasu.agent.dispatch import run_agent
+from amaterasu.agent.fallback_provider import FallbackProvider
 from amaterasu.agent.hunt_runner import run_hunt
 from amaterasu.agent.personas import skill_dir_for
 from amaterasu.agent.memory.run_context import RunContext
@@ -1205,6 +1206,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     elog.start_heartbeat()
     if hasattr(provider, "event_log") and provider.event_log is None:
         provider.event_log = elog
+    # The opus/fallback senior provider is constructed separately and never got
+    # the main wiring — without this its loud fallback (provider_health) is silent.
+    if senior_provider is not None and getattr(senior_provider, "event_log", None) is None:
+        senior_provider.event_log = elog
 
     def _set_phase(phase: str) -> None:
         old = apex.state.get("phase")
@@ -1363,8 +1368,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                               f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
 
     # triage: deterministic signals + fast analyst agent -> suspected classes.
-    # On runs with many hosts, only the top TRIAGE_SONNET_CAP by deterministic
-    # signal confidence get the sonnet agent; the rest get haiku, so triage
+    # On runs with many hosts, only the top TRIAGE_PRO_HOST_CAP by deterministic
+    # signal confidence get the pro tier; the rest get the flash tier, so triage
     # can't burn the whole phase budget on a wide-scope program.
     if "triage" in phases:
         _set_phase("triage")
@@ -1453,7 +1458,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             return _host_signal_score(apex.subdomain(sub["host"]).state.get("fingerprint", {}))
 
         ranked = sorted(eligible, key=_triage_score, reverse=True)
-        sonnet_hosts = {s["host"] for s in ranked[:TRIAGE_SONNET_CAP]}
+        pro_hosts = {s["host"] for s in ranked[:TRIAGE_PRO_HOST_CAP]}
 
         def _merge_screenshots(sd, screenshots) -> int:
             """Extend sd.state['screenshots'] with only the records not already
@@ -1530,7 +1535,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                     "visual_signal": visual_signal_summary(
                                         sd.state.get("screenshots", []), sub["host"])})
             batch_score = max((_triage_score(sub) for sub in chunk), default=0)
-            in_top = any(item["host"] in sonnet_hosts for item in batch_items)
+            in_top = any(item["host"] in pro_hosts for item in batch_items)
             batch_model = triage_model_for(signal_score=batch_score, in_top=in_top, override=model)
             # batch_model is the per-phase POLICY pick (a DeepSeek model id, always —
             # triage_model_for/config.py has no ollama awareness). OllamaProvider
@@ -2123,7 +2128,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 _set_phase("validate")
                 promoted = _validate_candidate(
                     cand, sub=sub, parent=rid, in_scope=in_scope, gate=gate,
-                    provider=provider, pick=pick, think=think, elog=elog, sd=sd,
+                    provider=_judgment_provider(senior_provider, provider), pick=pick, think=think, elog=elog, sd=sd,
                     strategist=strategist, identities=_iv_ids, replay_send_fn=_iv_send_fn)
                 if not promoted and _is_impact(cand.get("vuln_class")):
                     # Safety net: an impact-class candidate the validator rejected earns
@@ -2173,7 +2178,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                 sd.add_candidate(rc)
                                 _validate_candidate(
                                     rc, sub=sub, parent=None, in_scope=in_scope, gate=gate,
-                                    provider=provider, pick=pick, think=think, elog=elog,
+                                    provider=_judgment_provider(senior_provider, provider), pick=pick, think=think, elog=elog,
                                     sd=sd, strategist=strategist, identities=_iv_ids,
                                     replay_send_fn=_iv_send_fn)
             # Enqueue pivots from the hunt reply and from probe response signals.
@@ -2618,18 +2623,24 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             from amaterasu.agent.strix_integration import ingest_strix_run
             from amaterasu.agent.targeturl import target_url
             _strix_target = target_url(apex_host)
-            _strix_res = _run_strix_tool(
-                "strix", _strix_target, confirm=True, egress="proxy",
-                scope_check=lambda t, sf: gate.allows(t))
-            elog.emit("strix_exploit_done", phase="strix_exploit",
-                      detail={"exit_code": _strix_res.exit_code, "ran": _strix_res.ran})
-            if _strix_res.ran:
-                import re as _re
-                _m = _re.search(r"Output\s+(\S*strix_runs\S*)", _strix_res.stdout or "")
-                if _m:
-                    _sd = apex.subdomain(apex_host)
-                    _counts = ingest_strix_run(_m.group(1), _sd, gate)
-                    elog.emit("strix_exploit_ingested", phase="strix_exploit", detail=_counts)
+            _strix_egress = _strix_egress_or_skip(_strix_target)
+            if _strix_egress is None:
+                # Real target + the egress leak is not yet sealed -> never auto-run.
+                elog.emit("strix_exploit_skipped", phase="strix_exploit",
+                          detail={"reason": "real_target_unsealed", "target": _strix_target})
+            else:
+                _strix_res = _run_strix_tool(
+                    "strix", _strix_target, confirm=True, egress=_strix_egress,
+                    scope_check=lambda t, sf: gate.allows(t))
+                elog.emit("strix_exploit_done", phase="strix_exploit",
+                          detail={"exit_code": _strix_res.exit_code, "ran": _strix_res.ran})
+                if _strix_res.ran:
+                    import re as _re
+                    _m = _re.search(r"Output\s+(\S*strix_runs\S*)", _strix_res.stdout or "")
+                    if _m:
+                        _sd = apex.subdomain(apex_host)
+                        _counts = ingest_strix_run(_m.group(1), _sd, gate)
+                        elog.emit("strix_exploit_ingested", phase="strix_exploit", detail=_counts)
 
     if strategist is not None:
         strategist.distill(confirmed_count=len(apex.state.get("confirmed", [])),
@@ -2658,7 +2669,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             _shot_txt = f"\n\nScreenshots on disk (visual evidence): {shots}" if shots else ""
             rres = run_agent("report",
                              f"Write a report for: {apex.state['confirmed']}{_shot_txt}",
-                             in_scope, provider=provider, model=pick("report"),
+                             in_scope, provider=_judgment_provider(senior_provider, provider), model=pick("report"),
                              thinking=think("report"))
             # When the LLM report is unavailable (empty / usage limit / error), fall
             # back to a deterministic report built from the confirmed findings — never
@@ -2721,6 +2732,45 @@ def _make_provider(name: str, *, in_scope, mcp_config, allowed_tools):
     raise ValueError(f"unknown provider '{name}' (have: deepseek, claude-code, hybrid, ollama)")
 
 
+def _build_senior_provider(args, *, provider, in_scope, mcp_config, allowed_tools):
+    """Build the opus-primary / deepseek-fallback wrapper used for the three
+    low-volume judgment phases (senior consult, report, validate). None under
+    --mock or --senior-provider none (then those phases fall to `provider` + their
+    per-phase model). The fallback is the main `provider`, served at MODEL_MID
+    (deepseek-v4-pro) when opus returns empty."""
+    if args.mock or args.senior_provider == "none":
+        return None
+    primary = _make_provider(args.senior_provider, in_scope=in_scope,
+                             mcp_config=mcp_config, allowed_tools=allowed_tools)
+    return FallbackProvider(primary, provider, primary_model=args.senior_model,
+                            fallback_model=MODEL_MID)
+
+
+def _judgment_provider(senior_provider, provider):
+    """Provider for the low-volume judgment phases (senior consult, report,
+    validate): the opus-fallback wrapper when built, else the main provider.
+    A named decision so a revert that drops opus routing is visible + tested."""
+    return senior_provider or provider
+
+
+def _strix_egress_or_skip(target):
+    """Gate the strix_exploit auto-phase until the iptables egress seal lands:
+    run ONLY against a loopback/eval target (no external host to leak the real
+    IP to); a real target returns None -> the phase skips it. THIS is the safety
+    guarantee and it is enforced.
+
+    NOTE: the returned "direct" is currently INERT for strix — the container-agent
+    path (arsenal/egress/wrapper.py plan_egress) routes HOST_EXEC and strix's own
+    sandbox egress is set unconditionally by strix_bridge (Caido -> haproxy), so
+    the egress value never reaches it. So strix on a loopback target still proxies
+    localhost through haproxy and will likely hang -> be killed at STRIX_RUN_TIMEOUT
+    (safe, but not productive). Making strix actually RUN on the eval target needs a
+    bridge de-proxy carve-out for loopback (mirror the chrome de-proxy) — deferred to
+    the strix-enablement follow-up alongside the iptables seal."""
+    from amaterasu.arsenal.runner import _is_loopback_target
+    return "direct" if _is_loopback_target(target) else None
+
+
 def _build_runner_fn(run_tool_fn, *, scope_check, exec_fn, egress: str,
                      allow_bare: bool = False, auth: dict | None = None):
     """The `(tool, target, extra_args=()) -> ToolResult` callable the
@@ -2754,11 +2804,13 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="override: force one model on every phase. Unset = per-phase policy.")
     p.add_argument("--provider", default="deepseek",
                    choices=["deepseek", "claude-code", "hybrid", "ollama"])
-    p.add_argument("--senior-provider", default="none",
+    p.add_argument("--senior-provider", default="claude-code",
                    choices=["none", "claude-code"],
-                   help="Lever 1: route ONLY the senior-consult gate to a distinct "
-                        "backend (Opus via claude-code). 'none' = senior stays on the "
-                        "default provider's heavy tier. Bounded by the consult budget.")
+                   help="Route the low-volume judgment phases (senior consult, report, "
+                        "validate) to a distinct backend (Opus via claude-code), with "
+                        "immediate DeepSeek fallback. Default-on: opus when claude -p is "
+                        "available, else falls back. 'none' = stay on the default "
+                        "provider's tiers (DeepSeek-only / headless runs).")
     p.add_argument("--senior-model", default="claude-opus-5-5",
                    help="model id for --senior-provider (default Opus 5.5).")
     p.add_argument("--verify", default="off", choices=["off", "on"],
@@ -3019,13 +3071,15 @@ def main(argv: list[str] | None = None) -> int:
                                      auth=sess)
         query_fn = lambda text: rag_query(text, embedder=emb, store=store)
 
-    # Lever 1: optional distinct backend for the senior gate only (Opus). Built
-    # from the same inputs as the main provider; stays None under --mock and when
-    # --senior-provider none (default). bundle/allowed exist in the non-mock branch.
+    # Opus tiering: the senior consult + report + validate phases run on a distinct
+    # backend (Opus via claude-code) with immediate DeepSeek fallback. Built from the
+    # same inputs as the main provider; stays None under --mock and --senior-provider
+    # none. The guard keeps bundle/allowed (defined only in the non-mock branch) from
+    # being referenced when they don't exist.
     senior_provider = None
     if not args.mock and args.senior_provider != "none":
-        senior_provider = _make_provider(args.senior_provider, in_scope=in_scope,
-                                         mcp_config=bundle, allowed_tools=allowed)
+        senior_provider = _build_senior_provider(args, provider=provider, in_scope=in_scope,
+                                                  mcp_config=bundle, allowed_tools=allowed)
 
     # S2 thin-skills: card-replaces-fat-inject is read via env by personas.build_context
     # (avoids threading a flag through run()->run_hunt->run_agent->build_context).

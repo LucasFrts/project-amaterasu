@@ -300,8 +300,24 @@ def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
                       scope_ok=True, ran=True)
 
 
+def _communicate_bounded(proc, timeout_s: float) -> tuple[int, str, str]:
+    """Wait for a Popen with a wall-clock bound. On timeout, kill it and return
+    exit code 124 with a killed-message, so a stuck strix never hangs the run."""
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.communicate()
+        except Exception:
+            pass
+        return 124, "", f"strix exceeded run timeout {timeout_s}s, killed"
+    return proc.returncode, out, err
+
+
 def run_container_agent(argv: list[str], *, env: dict | None = None,
-                        bridge_timeout_s: float = 60.0) -> tuple[int, str, str]:
+                        bridge_timeout_s: float = 60.0,
+                        run_timeout_s: float | None = None) -> tuple[int, str, str]:
     """Run a container-agent tool (strix) with the mandatory egress bridge:
     ensure the internal network, launch the tool, wait for its sandbox
     container, configure Caido's upstream proxy through haproxy, then wait
@@ -314,6 +330,9 @@ def run_container_agent(argv: list[str], *, env: dict | None = None,
                                                 known_network_members,
                                                 wait_for_sandbox_container,
                                                 STRIX_INTERNAL_NETWORK)
+    if run_timeout_s is None:
+        from amaterasu.agent.config import STRIX_RUN_TIMEOUT
+        run_timeout_s = STRIX_RUN_TIMEOUT
     ensure_internal_network()
     known = known_network_members()
     full_env = {**os.environ, **(env or {}),
@@ -328,8 +347,7 @@ def run_container_agent(argv: list[str], *, env: dict | None = None,
         proc.kill()
         proc.wait(timeout=10)
         return 1, "", f"strix egress bridge failed, aborted before any real traffic: {exc}"
-    out, err = proc.communicate()
-    return proc.returncode, out, err
+    return _communicate_bounded(proc, run_timeout_s)
 
 
 # --- container lifecycle + CLI ---

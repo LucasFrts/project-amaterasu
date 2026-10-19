@@ -1,0 +1,102 @@
+"""A provider wrapper: try an opus primary, fall back to DeepSeek on failure.
+
+Routes the three low-volume judgment phases (senior consult, report, validate)
+to Claude opus while keeping DeepSeek as the universal fallback. The primary
+(`claude -p` via ClaudeCodeProvider) returns "" on any failure — timeout,
+is_error, usage-limit — rather than raising, so an empty/whitespace result is
+the fallback trigger. The DeepSeek fallback can raise LimitHit, so its call is
+guarded too: complete() never raises past the fallback.
+
+The per-call `model=` is deliberately IGNORED: the call sites pass inconsistent
+ids (senior passes an opus id, validate/report pass DeepSeek ids), so the wrapper
+uses its own construction-time `primary_model` (opus) and `fallback_model`
+(DeepSeek) and only the *provider object* is swapped at the call sites.
+"""
+from __future__ import annotations
+
+
+class FallbackProvider:
+    def __init__(self, primary, fallback, *, primary_model: str,
+                 fallback_model: str, event_log=None):
+        self._primary = primary
+        self._fallback = fallback
+        self._primary_model = primary_model
+        self._fallback_model = fallback_model
+        self._event_log = event_log
+        self._propagate_event_log()
+
+    @property
+    def event_log(self):
+        return self._event_log
+
+    @event_log.setter
+    def event_log(self, value):
+        self._event_log = value
+        self._propagate_event_log()
+
+    def _propagate_event_log(self):
+        for child in (self._primary, self._fallback):
+            try:
+                if hasattr(child, "event_log"):
+                    child.event_log = self._event_log
+            except Exception:
+                pass
+
+    def _emit_fallback(self, reason: str) -> None:
+        """Loud signal that the opus primary failed and DeepSeek served instead —
+        so a Claude outage billing every judgment call to DeepSeek is visible,
+        not silent. Telemetry must never break a run."""
+        try:
+            log = self._event_log
+            if log is not None:
+                log.subsystem("provider_health", primary_failed=True, reason=reason,
+                              primary_model=self._primary_model,
+                              fallback_model=self._fallback_model)
+        except Exception:
+            pass
+
+    def _emit_both_down(self, reason: str) -> None:
+        """Loudest signal: primary AND fallback both failed (e.g. opus empty +
+        a zero-balance DeepSeek raising a fatal LimitHit). We still return "" so
+        the caller's existing deterministic degrade (e.g. the deterministic
+        report builder) takes over rather than crashing the run — but this must
+        never be silent."""
+        try:
+            log = self._event_log
+            if log is not None:
+                log.subsystem("provider_health", both_down=True, reason=reason,
+                              primary_model=self._primary_model,
+                              fallback_model=self._fallback_model)
+        except Exception:
+            pass
+
+    def complete(self, prompt: str, *, model: str | None = None, max_turns: int = 40,
+                 timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
+        reason = "empty"
+        try:
+            out = self._primary.complete(prompt, model=self._primary_model,
+                                         max_turns=max_turns, timeout=timeout,
+                                         tools_on=tools_on, thinking=thinking)
+            if out and out.strip():
+                return out
+        except Exception:
+            reason = "exception"
+        self._emit_fallback(reason)
+        try:
+            out = self._fallback.complete(prompt, model=self._fallback_model,
+                                          max_turns=max_turns, timeout=timeout,
+                                          tools_on=tools_on, thinking=thinking)
+        except Exception as exc:
+            self._emit_both_down(repr(exc)[:120])
+            return ""
+        if not (out and out.strip()):
+            self._emit_both_down("fallback_empty")
+        return out
+
+    def close(self):
+        for child in (self._primary, self._fallback):
+            try:
+                if hasattr(child, "close"):
+                    child.close()
+            except Exception:
+                pass

@@ -20,7 +20,7 @@ def load_env(path: Path = ENV_FILE) -> None:
     try:
         text = path.read_text()
     except OSError:
-        return
+        text = ""
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -32,6 +32,13 @@ def load_env(path: Path = ENV_FILE) -> None:
         val = val.strip().strip('"').strip("'")
         if key and key not in os.environ:
             os.environ[key] = val
+    # Strix drives its own LLM (litellm-style STRIX_LLM + LLM_API_KEY). Auto-derive
+    # them from the DeepSeek key so strix's AI runs with zero extra operator setup;
+    # explicit values (shell or .env) are never overridden. Runs even with no .env.
+    _ds = os.environ.get("DEEPSEEK_API_KEY")
+    if _ds:
+        os.environ.setdefault("STRIX_LLM", "deepseek/deepseek-v4-pro")
+        os.environ.setdefault("LLM_API_KEY", _ds)
 
 TARGETS_DIR = _PKG / "targets"
 
@@ -137,6 +144,9 @@ SENIOR_TIMEOUT = 300           # senior-consult dispatch wall (s). The senior ca
                                # on the MAIN thread, OUTSIDE the 780s wave-watchdog, so it
                                # gets its own bound (< HUNT_TIMEOUT) so a hung Opus/senior
                                # subprocess can't stall the whole run. (design §11c Q4)
+STRIX_RUN_TIMEOUT = 900        # strix container-agent wall (s). strix drives its own LLM
+                               # loop in a subprocess with no watchdog of ours; without this
+                               # a mis/unconfigured strix (no key, stuck model) hangs the run.
 DS_API_TIMEOUT = 120           # per DeepSeek API request (s); < HUNT_TIMEOUT so the
 MCP_CALL_TIMEOUT = 90          # per MCP tool JSON-RPC read (s); loop deadline stays reachable
 MCP_CALL_RETRIES = 2           # bounded retries for a slow/transient MCP tool call
@@ -407,7 +417,7 @@ DEFAULT_PROVIDER = "deepseek"
 PHASE_MODELS  = {"triage": MODEL_CHEAP, "cve_analyst": MODEL_MID,
                  "validate": MODEL_MID, "report": MODEL_CHEAP,
                  "payload_smith": MODEL_MID}
-TRIAGE_SONNET_CAP = 10           # triage: at most the top-N hosts by deterministic-
+TRIAGE_PRO_HOST_CAP = 10         # triage: at most the top-N hosts by deterministic-
                                   # signal confidence are *eligible* for the pro tier
 TRIAGE_PRO_SIGNAL_CUT = 0.5      # …and only if their signal actually clears this bar.
                                   # Default tier is cheap: a small program must not run
