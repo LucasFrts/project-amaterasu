@@ -2615,18 +2615,24 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             from amaterasu.agent.strix_integration import ingest_strix_run
             from amaterasu.agent.targeturl import target_url
             _strix_target = target_url(apex_host)
-            _strix_res = _run_strix_tool(
-                "strix", _strix_target, confirm=True, egress="proxy",
-                scope_check=lambda t, sf: gate.allows(t))
-            elog.emit("strix_exploit_done", phase="strix_exploit",
-                      detail={"exit_code": _strix_res.exit_code, "ran": _strix_res.ran})
-            if _strix_res.ran:
-                import re as _re
-                _m = _re.search(r"Output\s+(\S*strix_runs\S*)", _strix_res.stdout or "")
-                if _m:
-                    _sd = apex.subdomain(apex_host)
-                    _counts = ingest_strix_run(_m.group(1), _sd, gate)
-                    elog.emit("strix_exploit_ingested", phase="strix_exploit", detail=_counts)
+            _strix_egress = _strix_egress_or_skip(_strix_target)
+            if _strix_egress is None:
+                # Real target + the egress leak is not yet sealed -> never auto-run.
+                elog.emit("strix_exploit_skipped", phase="strix_exploit",
+                          detail={"reason": "real_target_unsealed", "target": _strix_target})
+            else:
+                _strix_res = _run_strix_tool(
+                    "strix", _strix_target, confirm=True, egress=_strix_egress,
+                    scope_check=lambda t, sf: gate.allows(t))
+                elog.emit("strix_exploit_done", phase="strix_exploit",
+                          detail={"exit_code": _strix_res.exit_code, "ran": _strix_res.ran})
+                if _strix_res.ran:
+                    import re as _re
+                    _m = _re.search(r"Output\s+(\S*strix_runs\S*)", _strix_res.stdout or "")
+                    if _m:
+                        _sd = apex.subdomain(apex_host)
+                        _counts = ingest_strix_run(_m.group(1), _sd, gate)
+                        elog.emit("strix_exploit_ingested", phase="strix_exploit", detail=_counts)
 
     if strategist is not None:
         strategist.distill(confirmed_count=len(apex.state.get("confirmed", [])),
@@ -2730,6 +2736,15 @@ def _build_senior_provider(args, *, provider, in_scope, mcp_config, allowed_tool
                              mcp_config=mcp_config, allowed_tools=allowed_tools)
     return FallbackProvider(primary, provider, primary_model=args.senior_model,
                             fallback_model=MODEL_MID)
+
+
+def _strix_egress_or_skip(target):
+    """Gate the strix_exploit auto-phase until the iptables egress seal lands:
+    run ONLY against a loopback/eval target (no external host to leak the real
+    IP to), and on the DIRECT egress — the proxy path to localhost:PORT hits the
+    known loopback-proxy hang. Returns "direct" when runnable, else None (skip)."""
+    from amaterasu.arsenal.runner import _is_loopback_target
+    return "direct" if _is_loopback_target(target) else None
 
 
 def _build_runner_fn(run_tool_fn, *, scope_check, exec_fn, egress: str,
