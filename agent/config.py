@@ -50,8 +50,8 @@ SKILLS_DIR = _PKG / "arsenal" / "skills"
 SKILL_BUDGET_CHARS = 6000          # cap inline skill text to bound prompt size
 SKILL_BUDGET_CHARS_DEDICATED = 18000   # a single-class (dedicated) agent gets its one
                                        # skill nearly whole, section-prioritized (Spec 5)
-PHASES = ["recon", "fingerprint", "triage", "cve_analyst", "hunt", "auth_hunt",
-          "strix_exploit", "validate", "report"]
+PHASES = ["recon", "fingerprint", "triage", "battery", "cve_analyst", "hunt",
+          "auth_hunt", "strix_exploit", "validate", "report"]
 # strix_exploit (SP-C): commands strix against already-triaged candidates, between
 # auth_hunt and validate so its own hypotheses still get the same validate-phase
 # re-check as every native one, in the same run. Default-on (2026-10-18): it only

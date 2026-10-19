@@ -851,6 +851,111 @@ def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
         skill_budget=(SKILL_BUDGET_CHARS_DEDICATED if _dedicated else None))
 
 
+def _battery_result_row(r: dict) -> dict:
+    """JSON-serializable projection of a BatteryResult (OracleResult is a dataclass)."""
+    o = r.get("oracle")
+    return {"vuln_class": r.get("vuln_class"), "tier": r.get("tier"),
+            "otype": getattr(o, "otype", None), "refused": r.get("refused"),
+            "url": (r.get("request") or {}).get("url"),
+            "evidence": getattr(o, "evidence", {})}
+
+
+def _battery_brief(results: list[dict]) -> dict:
+    """Classify battery results into the brief the hunt reads before dispatch.
+
+    strong -> a staged candidate (+ confirmed class); weak -> a warm signal lead;
+    a class that ran with neither -> cleared (so the hunt does not dogpile it).
+    The 7-Q gate still owns promotion — nothing here lands in `confirmed`.
+    """
+    confirmed: list[str] = []
+    signals: list[dict] = []
+    staged: list[dict] = []
+    ran: set[str] = set()
+    for r in results:
+        cls = r.get("vuln_class")
+        ran.add(cls)
+        o = r.get("oracle")
+        url = (r.get("request") or {}).get("url")
+        if r.get("tier") == "strong":
+            if cls not in confirmed:
+                confirmed.append(cls)
+            staged.append({
+                "vuln_class": cls, "url": url, "source": "battery",
+                "oracle_type": getattr(o, "otype", None),
+                "battery_evidence": {"tier": "strong", "otype": getattr(o, "otype", None),
+                                     "evidence": getattr(o, "evidence", {}), "url": url},
+            })
+        elif r.get("tier") == "weak":
+            signals.append({
+                "url": url, "param": "", "vuln_class": cls,
+                "source": "battery-signal", "oracle_type": getattr(o, "otype", None),
+            })
+    signaled = {s["vuln_class"] for s in signals}
+    cleared = sorted(ran - set(confirmed) - signaled)
+    return {"confirmed_classes": sorted(set(confirmed)), "signals": signals,
+            "cleared_classes": cleared, "staged_candidates": staged,
+            "results": [_battery_result_row(r) for r in results]}
+
+
+def _battery_endpoints(sd, base_url: str) -> list[dict]:
+    """Endpoint dicts for the battery: mined surface URLs + a root fallback."""
+    from amaterasu.agent import endpoint_matrix
+    eps: list[dict] = []
+    seen: set[str] = set()
+    for s in sd.state.get("surface", []) or []:
+        u = s.get("url")
+        if not u or u in seen:
+            continue
+        seen.add(u)
+        try:
+            eps.append(endpoint_matrix.url_to_endpoint(u, s.get("method", "GET")))
+        except Exception:
+            continue
+    if not eps:
+        eps.append({"method": "GET", "path": "/", "params": [], "url": base_url})
+    return eps
+
+
+def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn, cap: int = 24) -> dict:
+    """Seed-only (zero-LLM) deterministic battery for one host; writes + returns the brief."""
+    from amaterasu.agent.battery.assemble import assemble
+    from amaterasu.agent.battery.executor import run as battery_run
+    fp = sd.state.get("fingerprint", {}) or {}
+    suspected = [s.get("vuln_class") for s in sd.state.get("suspected", []) if s.get("vuln_class")]
+    endpoints = _battery_endpoints(sd, base_url)
+    scenarios = assemble(host=base_url, fingerprint=fp, endpoints=endpoints,
+                         suspected=suspected, in_scope=in_scope, forge_ctx=None, cap=cap)
+    results = battery_run(scenarios, send_fn=send_fn, in_scope=in_scope)
+    brief = _battery_brief(results)
+    sd.set_battery(brief)
+    return brief
+
+
+def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None, cap: int = 24) -> int:
+    """Run the battery on every subdomain (idempotent: skips an already-battered host)."""
+    ran = 0
+    for sub in apex.state.get("subdomains", []):
+        sd = apex.subdomain(sub["host"])
+        if sd.state.get("battery"):
+            continue  # resume / re-entry: keep the prior brief, no duplicates
+        base_url = _host_seed_url(sub["host"])
+        try:
+            brief = _run_battery(sd, base_url=base_url, in_scope=in_scope, send_fn=send_fn, cap=cap)
+        except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
+            if elog:
+                elog.emit("battery_error", host=sub["host"], phase="battery",
+                          detail={"error": repr(exc)})
+            continue
+        ran += 1
+        if elog:
+            elog.subsystem("battery", host=sub["host"], phase="battery",
+                           confirmed=len(brief["confirmed_classes"]),
+                           signals=len(brief["signals"]),
+                           cleared=len(brief["cleared_classes"]),
+                           staged=len(brief["staged_candidates"]))
+    return ran
+
+
 def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = None,
         base: Path = TARGETS_DIR, provider, runner_fn, query_fn,
         seed_surface: list[dict] | None = None, model: str | None = None,
@@ -868,6 +973,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         auth_transport: str = "browser", always_on: bool = True,
         recon_strategist_enabled: bool = False,
         payload_forge: bool = True,
+        # battery: the deterministic pre-hunt exploit battery (seed-only/zero-LLM
+        # by default). battery_send_fn mirrors reachability_send_fn — injected
+        # seam so --mock/tests run it offline; None -> the real egress send_fn.
+        battery: bool = True,
+        battery_send_fn=None,
         # dead_tools: the SAME set object main()'s preflight arsenal-health gate
         # (Task 6) built from `disabled_tools(gate)`. Shared by reference with
         # _instrument_runner's runtime gate so a preflight-disabled tool and a
@@ -1409,6 +1519,16 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                   "suspected_count": len(suspected)})
                 print(f"triage {sub['host']}: model={actual_model} suspected="
                       f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
+
+    # battery: deterministic, seed-only (zero-LLM) exploit battery. Runs AFTER
+    # triage (so it has fingerprint + suspected) and BEFORE cve_analyst/hunt, so
+    # its brief (confirmed / warm signals / cleared classes + staged candidates)
+    # is what the hunt reads before it dispatches — not a side channel.
+    if "battery" in phases and battery:
+        _set_phase("battery")
+        bsend = battery_send_fn or replay_mod.build_send_fn()
+        n_battery = _battery_phase(apex, in_scope=in_scope, send_fn=bsend, elog=elog)
+        print(f"battery: ran on {n_battery} host(s)")
 
     # cve_analyst: tool-enabled confirmation of the deterministic CVE candidates +
     # the tool playbook -> definitive CVEs (confirmed ones seed the hunt).
@@ -2467,6 +2587,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--payload-forge", default="on", choices=["on", "off"],
                    help="forge encoded, oracle-carrying payload scenarios for "
                         "payload-dependent classes before each hunt (default on)")
+    p.add_argument("--battery", default="on", choices=["on", "off"],
+                   help="deterministic seed-only exploit battery pre-hunt: sends "
+                        "ready attack scenarios, confirms via code oracles, briefs "
+                        "the hunt (default on)")
     return p
 
 
@@ -2673,6 +2797,7 @@ def main(argv: list[str] | None = None) -> int:
                    memory_writer=NullMemoryWriter() if args.mock else None,
                    recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)),
                    payload_forge=(args.payload_forge == "on"),
+                   battery=(getattr(args, "battery", "on") == "on"),
                    dead_tools=dead_tools)
         if js_libs_seed:
             sd = apex.subdomain(args.apex)
