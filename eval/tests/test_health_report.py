@@ -184,3 +184,23 @@ def test_off_lead_still_shows_up_when_it_fires():
                _sub("off_lead", assigned="rce", returned="sqli")])
     assert g["off_lead"]["status"] == "FIRED"
     assert g["off_lead"]["count"] == 1
+
+
+def test_seed_surface_marks_producers_reached():
+    # SPA run: static fingerprint endpoints/sourcemaps are 0; the surface was
+    # mined by the catalog seed and logged as crawl/source=seed_surface. The
+    # producers ran, just under the crawl name — they must read FIRED, not the
+    # misleading SKIPPED "never reached".
+    events = [_start(),
+              _sub("fingerprint", products=1, endpoints=0, sourcemaps=0),
+              _sub("crawl", source="seed_surface", leads=120)]
+    g = grade(events)
+    assert g["js_api_miner"]["status"] == "FIRED"
+    assert g["endpoint_matrix"]["status"] == "FIRED"
+
+
+def test_no_surface_still_skipped():
+    # No seed_surface, no static endpoints/sourcemaps -> genuinely not reached.
+    g = grade([_start(), _sub("fingerprint", products=1, endpoints=0, sourcemaps=0)])
+    assert g["js_api_miner"]["status"] == "SKIPPED"
+    assert g["endpoint_matrix"]["status"] == "SKIPPED"

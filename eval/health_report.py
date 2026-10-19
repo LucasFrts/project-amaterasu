@@ -26,6 +26,15 @@ def _named(name: str) -> Callable[[dict], bool]:
     return _m
 
 
+def _seed_surface_reached(ev: dict) -> bool:
+    """js_api_miner/endpoint_matrix do their SPA work via the pre-run catalog
+    seed, whose output surfaces as crawl/source=seed_surface (their functional
+    result logged under the crawl name). Credit that event to the producers so
+    an SPA run reads FIRED, not the misleading "never reached"."""
+    d = ev.get("detail") or {}
+    return _named("crawl")(ev) and d.get("source") == "seed_surface" and d.get("leads", 0) > 0
+
+
 def _types(*types: str) -> Callable[[dict], bool]:
     """Match subsystems that predate the `subsystem` grammar and emit their own
     event types. Reading those directly avoids a pointless rewrite of working
@@ -128,12 +137,14 @@ SPECS: tuple[Spec, ...] = (
     Spec("triage", _types("triage_batch"),
          "batched analyst -> suspected vuln classes",
          requires="fingerprint", enabled=_phase("triage")),
-    Spec("js_api_miner", _named("js_api_miner"),
+    Spec("js_api_miner",
+         lambda ev: _named("js_api_miner")(ev) or _seed_surface_reached(ev),
          "sourcemap/JS-bundle API mining -> hunt surface",
          requires="fingerprint",
          requires_event=lambda ev: (_named("fingerprint")(ev)
                                     and (ev.get("detail") or {}).get("sourcemaps", 0) > 0)),
-    Spec("endpoint_matrix", _named("endpoint_matrix"),
+    Spec("endpoint_matrix",
+         lambda ev: _named("endpoint_matrix")(ev) or _seed_surface_reached(ev),
          "shared endpoint -> vuln-class classifier feeding every surface producer",
          requires="fingerprint",
          requires_event=lambda ev: (_named("fingerprint")(ev)
