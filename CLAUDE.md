@@ -45,9 +45,11 @@ python3 -m pytest agent/tests/test_consult.py -k consult_budget  # single test
 # autonomous hunt — from the PARENT dir (import root):
 python3 -m amaterasu.agent.orchestrator <apex> --scope <program-dir> \
     [--phases recon,fingerprint,triage,hunt] [--burp auto|require|off] [--mock] [--model X]
-# Provider: DeepSeek is the default (cheap). Put the key in .env (gitignored):
+# Provider: the default is `hybrid` (ollama CHEAP tier -> DeepSeek bulk/fallback ->
+# Opus senior). DeepSeek is still required (fallback + non-CHEAP phases). Put the key
+# in .env (gitignored):
 #   cp .env.example .env   # then edit DEEPSEEK_API_KEY=sk-...
-# Force the old claude path with --provider claude-code.
+# --provider deepseek = DeepSeek-only; --provider claude-code = legacy Claude path.
 
 # RAG / arsenal
 python3 -m amaterasu.rag.build query "blind ssrf to file read" --source arsenal --k 8
@@ -151,8 +153,13 @@ future phase that genuinely needs to stay opt-in.
 
 ### Per-phase model selection (cost-optimized, in `config.py`)
 
-Provider default is **DeepSeek** (cheap). The per-phase map picks a tier; the
-back-compat `MODEL_*` names now resolve to DeepSeek ids:
+Provider default is **hybrid** — the CHEAP tier runs on local ollama (mechanical
+steps), everything else on DeepSeek, and the senior/report/validate phases on Opus
+(via `--senior-provider`, default-on). An absent or unstable ollama degrades to
+DeepSeek automatically (HybridProvider latches the local tier off after
+`LOCAL_DEAD_CONSECUTIVE_CAP` consecutive failures and stays on DeepSeek for the rest
+of the run). `--provider deepseek` pins DeepSeek-only. The per-phase map picks a tier;
+the back-compat `MODEL_*` names now resolve to DeepSeek ids:
 - `MODEL_CHEAP` → `DS_FLASH` (triage, report, no-signal/low-confidence hunt)
 - `MODEL_MID` → `DS_PRO` (cve_analyst, hunt on real leads, validate)
 - `MODEL_HEAVY` → `DS_PRO` (same id as PRO, run with thinking at max) — used only

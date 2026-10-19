@@ -2804,8 +2804,15 @@ def _build_parser() -> argparse.ArgumentParser:
                         "honored verbatim.")
     p.add_argument("--model", default=None,
                    help="override: force one model on every phase. Unset = per-phase policy.")
-    p.add_argument("--provider", default="deepseek",
-                   choices=["deepseek", "claude-code", "hybrid", "ollama"])
+    p.add_argument("--provider", default="hybrid",
+                   choices=["deepseek", "claude-code", "hybrid", "ollama"],
+                   help="LLM backend. Default 'hybrid' = 3-way tiering: the CHEAP tier "
+                        "runs on local ollama (mechanical steps), bulk + judgment on "
+                        "DeepSeek, and the senior/report/validate phases on Opus (via "
+                        "--senior-provider). An absent or unstable local model degrades "
+                        "to DeepSeek automatically (HybridProvider latches local off "
+                        "after repeated failures). 'deepseek' = DeepSeek-only; "
+                        "'claude-code' = legacy Claude path; 'ollama' = full-local.")
     p.add_argument("--senior-provider", default="claude-code",
                    choices=["none", "claude-code"],
                    help="Route the low-volume judgment phases (senior consult, report, "

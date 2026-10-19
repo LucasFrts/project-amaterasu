@@ -228,6 +228,11 @@ class HybridProvider(_OllamaCaller):
         # Consecutive cheap-tier calls that fell back from a dead local model.
         self._local_dead_streak = 0
         self._local_health_warned = False
+        # Circuit-breaker: once the streak reaches LOCAL_DEAD_CONSECUTIVE_CAP the
+        # local tier latches OFF for the rest of the run — every later cheap call
+        # goes straight to DeepSeek with no local probe. Sticky by design: no local
+        # attempt is made once latched, so a later success can't un-latch it.
+        self._local_latched_off = False
 
     def _emit_provider_health(self) -> None:
         """Loud, run-visible alarm that the local tier is dead and every cheap
@@ -237,6 +242,19 @@ class HybridProvider(_OllamaCaller):
             log = self._event_log
             if log is not None:
                 log.subsystem("provider_health", local_dead=True,
+                              consecutive=self._local_dead_streak,
+                              model=self._ollama_model)
+        except Exception:
+            pass
+
+    def _emit_latch(self) -> None:
+        """One-shot, run-visible marker for the exact call the run gave up on the
+        local tier — distinct from the health alarm so the trace shows WHEN the
+        breaker tripped. Swallowed like _record — telemetry must never break a hunt."""
+        try:
+            log = self._event_log
+            if log is not None:
+                log.subsystem("provider_hybrid_latch", local_dead=True,
                               consecutive=self._local_dead_streak,
                               model=self._ollama_model)
         except Exception:
@@ -258,7 +276,9 @@ class HybridProvider(_OllamaCaller):
     def complete(self, prompt: str, *, model: str, max_turns: int = 40,
                 timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
         reason = "tier"
-        if model == MODEL_CHEAP:
+        if model == MODEL_CHEAP and self._local_latched_off:
+            reason = "latched_off"   # breaker tripped earlier this run: no local probe
+        elif model == MODEL_CHEAP:
             try:
                 text = self._complete_ollama(prompt, max_turns=max_turns,
                                              timeout=timeout)
@@ -277,6 +297,10 @@ class HybridProvider(_OllamaCaller):
                     and not self._local_health_warned):
                 self._emit_provider_health()
                 self._local_health_warned = True
+            if (self._local_dead_streak >= LOCAL_DEAD_CONSECUTIVE_CAP
+                    and not self._local_latched_off):
+                self._local_latched_off = True        # trip the breaker: deepseek-only now
+                self._emit_latch()
         return self._deepseek.complete(prompt, model=model, max_turns=max_turns,
                                        timeout=timeout, tools_on=tools_on,
                                        thinking=thinking)

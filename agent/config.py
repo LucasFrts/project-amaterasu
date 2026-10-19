@@ -412,7 +412,9 @@ MODEL_HEAVY = DS_PRO   # heavy == pro + thinking(max); the id is the same as PRO
 
 DEFAULT_MODEL = DS_PRO  # default LLM for phases not explicitly configured
 
-DEFAULT_PROVIDER = "deepseek"
+DEFAULT_PROVIDER = "hybrid"   # 3-way: ollama CHEAP tier -> deepseek bulk/fallback
+                               # -> opus senior (via --senior-provider). Absent/unstable
+                               # ollama degrades to deepseek (see HybridProvider breaker).
 
 PHASE_MODELS  = {"triage": MODEL_CHEAP, "cve_analyst": MODEL_MID,
                  "validate": MODEL_MID, "report": MODEL_CHEAP,
