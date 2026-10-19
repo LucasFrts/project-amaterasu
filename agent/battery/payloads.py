@@ -25,6 +25,9 @@ PAYLOADS: dict[str, str] = {
     "sqli/error-quote": "'",
     "sqli/bool-true": "' OR '1'='1",
     "sqli/time-sleep": "' OR SLEEP(5)-- -",
+    # --- ssti ---
+    "ssti/polyglot": "{{7*7}}${7*7}#{7*7}<%= 7*7 %>*{7*7}",
+    "ssti/engine-jinja": "{{7*'7'}}",
 }
 
 
