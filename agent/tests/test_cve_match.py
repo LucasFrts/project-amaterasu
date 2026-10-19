@@ -156,6 +156,33 @@ def test_fp_products_filters_junk_tokens():
     assert fp_products(real_fp) == [("nginx", None)]
 
 
+def test_fp_products_descends_nested_js_libs_version_map():
+    """A real fingerprint nests JS-library versions one level down under
+    ``versions['js_libs']`` (e.g. {'js_libs': {'jquery': '2.2.4'}}). The flat
+    top-level iteration used to yield ('js_libs', "{'jquery': '2.2.4'}") — garbage
+    that matches no CVE — hiding every JS-lib version from cve_match. The matcher
+    must descend into a nested dict value and emit the real (lib, version) pairs."""
+    from amaterasu.agent.cve_match import fp_products
+    fp = {"server": {"versions": {"js_libs": {"jquery": "2.2.4", "lodash": "4.17.4"}},
+                     "tech": [], "webserver": ""},
+          "client": {"frameworks": []}}
+    pairs = fp_products(fp)
+    assert ("jquery", "2.2.4") in pairs
+    assert ("lodash", "4.17.4") in pairs
+    assert not any(p == "js_libs" for p, _ in pairs)  # parent key never a product
+
+
+def test_fp_products_nested_and_flat_versions_coexist():
+    from amaterasu.agent.cve_match import fp_products
+    fp = {"server": {"versions": {"nginx": "1.18.0",
+                                  "js_libs": {"jquery": "2.2.4"}},
+                     "tech": [], "webserver": ""},
+          "client": {"frameworks": []}}
+    pairs = fp_products(fp)
+    assert ("nginx", "1.18.0") in pairs
+    assert ("jquery", "2.2.4") in pairs
+
+
 def test_end_to_end_fingerprint_to_triage_cve_block(tmp_path):
     """fingerprint -> match_cves -> _format_cve_leads -> triage prompt block."""
     from amaterasu.agent.orchestrator import _format_cve_leads

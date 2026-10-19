@@ -134,6 +134,18 @@ def _fp_products(fp: dict) -> list[tuple]:
     pairs: list[tuple] = []
     server = fp.get("server", {}) or {}
     for name, ver in (server.get("versions") or {}).items():
+        # A nested dict value (e.g. versions['js_libs'] = {'jquery': '2.2.4'})
+        # is a one-level product->version map, not a product itself. Descend
+        # into it and emit the real (lib, version) pairs; the parent key
+        # ('js_libs') is a band label, never a product. Without this the whole
+        # map stringifies into a single junk ('js_libs', "{...}") pair that
+        # matches no CVE, hiding every JS-library version from the matcher.
+        if isinstance(ver, dict):
+            for lib, libver in ver.items():
+                tok = str(lib).lower()
+                if _fp_ok(tok):
+                    pairs.append((tok, str(libver) if libver else None))
+            continue
         tok = str(name).lower()
         if _fp_ok(tok):
             pairs.append((tok, str(ver) if ver else None))
