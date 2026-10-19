@@ -37,9 +37,24 @@ def test_rce_and_cloud_link_docker_privesc():
 import subprocess, sys
 
 def test_new_skills_are_rag_retrievable():
-    # docker-privesc + jwt-attack must be reachable via rag_search
-    out = subprocess.run(
-        [sys.executable, "-m", "amaterasu.rag.build", "query",
-         "docker container escape privilege escalation", "--source", "arsenal", "--k", "8"],
-        cwd="/home/lucas/projects/bug-bounty", capture_output=True, text=True)
-    assert "docker-privesc" in out.stdout.lower()
+    # docker-privesc must be reachable via rag_search. This reads the shared on-disk
+    # Chroma index (rag/chroma); a CONCURRENT `rag.build ingest` (another dev session,
+    # or the drift-test's own re-ingest) rewrites that index, and a query landing in
+    # that write window returns empty — a transient false negative, not a real gap.
+    # Retry so a genuinely-missing skill still fails (it stays absent across attempts)
+    # while a mid-write blip resolves on the next read. See the eval/test-isolation
+    # note: these tests share one on-disk index across concurrent pytest processes.
+    import time
+    last = ""
+    for attempt in range(5):
+        out = subprocess.run(
+            [sys.executable, "-m", "amaterasu.rag.build", "query",
+             "docker container escape privilege escalation", "--source", "arsenal", "--k", "8"],
+            cwd="/home/lucas/projects/bug-bounty", capture_output=True, text=True)
+        last = out.stdout.lower()
+        if "docker-privesc" in last:
+            return
+        time.sleep(1.5)   # let a concurrent index write finish, then re-read
+    raise AssertionError(
+        "docker-privesc not retrievable from the arsenal index after 5 attempts "
+        f"(persistent, not a concurrent-write blip). Last stdout: {last[:300]!r}")
