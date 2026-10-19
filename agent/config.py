@@ -311,6 +311,11 @@ TOOL_OBS_TAIL = 400         # …and this many trailing bytes
 # iterations (empty/error LLM result or no new candidate) — stops rate-limit spin
 # and unproductive churn from silently burning tokens.
 NO_PROGRESS_CAP = 5
+# Per-lead consecutive-failure threshold for write-up-assisted injection: after
+# this many failed laps on ONE lead, feed a class-matched methodology write-up
+# into the next hunt body. Distinct from NO_PROGRESS_CAP, which is a run-wide
+# empty-reply spin guard that resets on any activity and cannot see per-lead runs.
+WRITEUP_FALLBACK_CAP = 3
 # Vendored under amaterasu/dependencies/ so scope checking has no external dep.
 SCOPE_CHECKER = _PKG / "dependencies" / "scope_checker.py"
 
@@ -384,6 +389,11 @@ OLLAMA_NUM_PREDICT = int(os.environ.get("OLLAMA_NUM_PREDICT", "4096"))
 # prompt + generation together — run_loop force-harvests instead of sending
 # another turn that risks silent truncation.
 OLLAMA_CTX_SAFETY_MARGIN = 4096
+# HybridProvider raises a loud provider_health alarm after this many consecutive
+# cheap-tier calls fall back from a dead local model to DeepSeek — so a silently
+# OOM'd/absent Ollama (every call billed to DeepSeek) is visible in a live run,
+# not just in the eval health report.
+LOCAL_DEAD_CONSECUTIVE_CAP = 3
 
 # Back-compat aliases (existing imports of MODEL_* keep working; values now DeepSeek).
 MODEL_CHEAP = DS_FLASH

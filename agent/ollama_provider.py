@@ -21,12 +21,13 @@ output budget): https://github.com/ollama/ollama/blob/main/docs/api.md
 from __future__ import annotations
 
 import json
+import time
 import urllib.request
 from types import SimpleNamespace
 
-from amaterasu.agent.config import (MODEL_CHEAP, OLLAMA_API_TIMEOUT,
-                                    OLLAMA_CTX_SAFETY_MARGIN, OLLAMA_NUM_CTX,
-                                    OLLAMA_NUM_PREDICT, llm_cost_usd)
+from amaterasu.agent.config import (LOCAL_DEAD_CONSECUTIVE_CAP, MODEL_CHEAP,
+                                    OLLAMA_API_TIMEOUT, OLLAMA_CTX_SAFETY_MARGIN,
+                                    OLLAMA_NUM_CTX, OLLAMA_NUM_PREDICT, llm_cost_usd)
 from amaterasu.agent.deepseek.agent_loop import run_loop
 
 
@@ -78,6 +79,41 @@ def _adapt_message(resp: dict):
         usage=SimpleNamespace(
             prompt_tokens=resp.get("prompt_eval_count", 0) or 0,
             completion_tokens=resp.get("eval_count", 0) or 0))
+
+
+def local_health_check(*, base_url: str, model: str, post_fn=None,
+                       timeout: int = 10) -> dict:
+    """Probe the local model in-flow: send one tiny chat and report whether it
+    actually served. Never raises — a daemon that is up but cannot load the
+    model (the live CUDA-OOM -> HTTP 500) must come back ok=False with the error,
+    not an exception. Reusable as a preflight/diagnostic and by the live test.
+    Returns {ok, served, secs, error, model}."""
+    base = base_url.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-len("/v1")]
+    url = base + "/api/chat"
+    body = {"model": model,
+            "messages": [{"role": "user", "content": "Reply with one word: PONG"}],
+            "stream": False, "think": False}
+    t0 = time.time()
+    try:
+        if post_fn is not None:
+            resp = post_fn(url, body)
+        else:
+            data = json.dumps(body).encode()
+            req = urllib.request.Request(url, data=data, method="POST",
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                resp = json.loads(r.read())
+        text = _adapt_message(resp).content
+        if text and text.strip():
+            return {"ok": True, "served": "ollama", "secs": round(time.time() - t0, 2),
+                    "error": None, "model": model}
+        return {"ok": False, "served": None, "secs": round(time.time() - t0, 2),
+                "error": "empty response", "model": model}
+    except Exception as exc:
+        return {"ok": False, "served": None, "secs": round(time.time() - t0, 2),
+                "error": repr(exc)[:200], "model": model}
 
 
 class _OllamaCaller:
@@ -187,6 +223,25 @@ class _OllamaCaller:
 
 
 class HybridProvider(_OllamaCaller):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Consecutive cheap-tier calls that fell back from a dead local model.
+        self._local_dead_streak = 0
+        self._local_health_warned = False
+
+    def _emit_provider_health(self) -> None:
+        """Loud, run-visible alarm that the local tier is dead and every cheap
+        call is silently billing DeepSeek. Swallowed like _record — telemetry
+        must never break a hunt."""
+        try:
+            log = self._event_log
+            if log is not None:
+                log.subsystem("provider_health", local_dead=True,
+                              consecutive=self._local_dead_streak,
+                              model=self._ollama_model)
+        except Exception:
+            pass
+
     def _record(self, served: str, reason: str) -> None:
         """Make the silent fallback measurable. Without this counter a hybrid run
         with a dead/absent Ollama is indistinguishable in the trace from one the
@@ -209,19 +264,43 @@ class HybridProvider(_OllamaCaller):
                                              timeout=timeout)
                 if text and text.strip():
                     self._record("ollama", "ok")
+                    self._local_dead_streak = 0        # local is alive again
+                    self._local_health_warned = False
                     return text
                 reason = "empty"
             except Exception:
                 reason = "exception"   # any failure -> DeepSeek, no retry
         self._record("deepseek", reason)
+        if reason in ("empty", "exception"):   # a cheap-tier local failure, not a tier skip
+            self._local_dead_streak += 1
+            if (self._local_dead_streak >= LOCAL_DEAD_CONSECUTIVE_CAP
+                    and not self._local_health_warned):
+                self._emit_provider_health()
+                self._local_health_warned = True
         return self._deepseek.complete(prompt, model=model, max_turns=max_turns,
                                        timeout=timeout, tools_on=tools_on,
                                        thinking=thinking)
 
 
 class OllamaProvider(_OllamaCaller):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._singlemodel_logged = False
+
     def complete(self, prompt: str, *, model: str, max_turns: int = 40,
                 timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
+        # Full-local serves its one fixed model regardless of the per-phase policy
+        # model (config has a single OLLAMA_MODEL). That is intended, but log it
+        # ONCE the first time a phase asks for a different id, so the ignored
+        # routing is explicit in the trace, not a silent swallow.
+        if (model != self._ollama_model and not self._singlemodel_logged
+                and self._event_log is not None):
+            try:
+                self._event_log.subsystem("provider_local_singlemodel",
+                                          requested=model, served=self._ollama_model)
+            except Exception:
+                pass
+            self._singlemodel_logged = True
         # No tier check, no try/except: every call goes to Ollama, and any
         # failure (connection error, timeout, empty/whitespace result) is a
         # real exception raised to the caller — this provider exists to

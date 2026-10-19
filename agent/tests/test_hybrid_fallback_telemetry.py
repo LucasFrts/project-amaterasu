@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import pytest
 
-from amaterasu.agent.config import MODEL_CHEAP, MODEL_MID
+from amaterasu.agent.config import MODEL_CHEAP, MODEL_MID, LOCAL_DEAD_CONSECUTIVE_CAP
 from amaterasu.agent.ollama_provider import HybridProvider
 
 
@@ -94,3 +94,28 @@ def test_no_event_log_never_raises():
     p, ds = _hybrid(None, RuntimeError("boom"))
     p.event_log = None
     assert p.complete("hi", model=MODEL_CHEAP) == "deepseek-answer"
+
+
+def test_sustained_local_death_emits_provider_health():
+    elog = _Elog()
+    p, ds = _hybrid(elog, RuntimeError("500 oom"))
+    for _ in range(LOCAL_DEAD_CONSECUTIVE_CAP):
+        p.complete("x", model=MODEL_CHEAP)
+    health = _subsystems(elog, "provider_health")
+    assert len(health) == 1
+    assert health[0]["local_dead"] is True
+    assert health[0]["consecutive"] >= LOCAL_DEAD_CONSECUTIVE_CAP
+
+
+def test_local_success_resets_streak_no_health_alarm():
+    elog = _Elog()
+    p, ds = _hybrid(elog, "ok-answer")
+    for _ in range(LOCAL_DEAD_CONSECUTIVE_CAP + 2):
+        p.complete("x", model=MODEL_CHEAP)
+    assert _subsystems(elog, "provider_health") == []
+
+
+def test_sustained_death_with_no_event_log_is_silent():
+    p, ds = _hybrid(None, RuntimeError("500 oom"))
+    for _ in range(LOCAL_DEAD_CONSECUTIVE_CAP + 1):
+        assert p.complete("x", model=MODEL_CHEAP) == "deepseek-answer"  # never raises
