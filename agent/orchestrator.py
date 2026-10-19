@@ -2565,7 +2565,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         authed = auth_hunt_mod.build_authed_surface(
                             sub["host"], apex_dir=apex.dir, scope_gate=gate,
                             send_fn=send_fn, live_ctxs=live_ctxs,
-                            capture_fn=_capture_fn, sweep_fn=_sweep_fn)
+                            capture_fn=_capture_fn, sweep_fn=_sweep_fn,
+                            fallback_surface=list(sd.state.get("surface", [])),
+                            elog=elog)
                     except Exception as exc:  # fail-open: assembly never sinks the phase
                         print(f"auth_hunt {sub['host']}: assembly failed ({exc!r}); skipped")
                         authed = []
