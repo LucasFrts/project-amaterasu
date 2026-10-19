@@ -375,7 +375,8 @@ def think(phase, *, case=None, seed=None):
 
 
 def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provider, pick,
-                 intel, set_phase, elog, *, session=None):
+                 intel, set_phase, elog, *, session=None,
+                 senior_provider=None, senior_model=None):
     """One senior engagement: gate -> (cached or opus dispatch) -> continued hunt.
     Returns the continued hunt's parsed reply (list of candidates) or [] if blocked.
     `intel` is the calling hunt's fresh RAG hits, not the run's full history."""
@@ -388,8 +389,13 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
         set_phase("senior")
         fp = sd.state.get("fingerprint", {})
         senior_body = _senior_body(item, req, intel, fp)
+        # Lever 1: route the senior gate to a distinct backend (Opus) when one
+        # is injected; else the default provider + heavy tier (DS_PRO). Only the
+        # senior dispatch switches — the continued hunt below stays on `provider`.
+        _sp = senior_provider or provider
+        _sm = senior_model if senior_provider else heavy
         sres = run_agent("senior", senior_body,
-                         in_scope, provider=provider, model=heavy,
+                         in_scope, provider=_sp, model=_sm,
                          vuln_class=item.get("vuln_class"),
                          thinking=think("consult"))
         advice = sres["data"] if isinstance(sres["data"], dict) else {}
@@ -870,7 +876,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         dead_tools: set | None = None,
         # reachability_send_fn: injected seam for the S0 host probe. None -> the real
         # egress-guarded replay.build_send_fn(). Tests and --mock pass a fake.
-        reachability_send_fn=None) -> Apex:
+        reachability_send_fn=None,
+        # Lever 1 (senior-as-Opus): optional distinct backend + model id used ONLY
+        # at the senior-consult gate. None -> the default provider + heavy tier
+        # (back-compat). Bounded by the same ConsultLedger budget + cache.
+        senior_provider=None, senior_model: str | None = None) -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES and p not in OPTIONAL_PHASES]
     if unknown:
@@ -1740,7 +1750,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 _consult_call = lambda: _run_consult(
                     item, data, key, apex, sub, sd, ledger, heavy, in_scope,
                     provider, pick, fresh_intel, _set_phase, elog,
-                    session=session)
+                    session=session,
+                    senior_provider=senior_provider, senior_model=senior_model)
                 data = strategist.consult(_consult_call) if strategist else _consult_call()
             verdict = parse_verdict(data)
             if verdict is not None and verdict["status"] == "killed":
@@ -1829,7 +1840,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         _forced_call = lambda: _run_consult(
                             item, synth, key, apex, sub, sd, ledger, heavy,
                             in_scope, provider, pick, fresh_intel, _set_phase, elog,
-                            session=session)
+                            session=session,
+                            senior_provider=senior_provider, senior_model=senior_model)
                         redata = strategist.consult(_forced_call) if strategist else _forced_call()
                         for rc in (redata if isinstance(redata, list) else []):
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
@@ -2370,6 +2382,13 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="override: force one model on every phase. Unset = per-phase policy.")
     p.add_argument("--provider", default="deepseek",
                    choices=["deepseek", "claude-code", "hybrid", "ollama"])
+    p.add_argument("--senior-provider", default="none",
+                   choices=["none", "claude-code"],
+                   help="Lever 1: route ONLY the senior-consult gate to a distinct "
+                        "backend (Opus via claude-code). 'none' = senior stays on the "
+                        "default provider's heavy tier. Bounded by the consult budget.")
+    p.add_argument("--senior-model", default="claude-opus-5-5",
+                   help="model id for --senior-provider (default Opus 5.5).")
     p.add_argument("--phases", default=None,
                     help="comma list, e.g. recon,fingerprint,triage,hunt,validate,report")
     p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
@@ -2617,6 +2636,14 @@ def main(argv: list[str] | None = None) -> int:
                                      auth=sess)
         query_fn = lambda text: rag_query(text, embedder=emb, store=store)
 
+    # Lever 1: optional distinct backend for the senior gate only (Opus). Built
+    # from the same inputs as the main provider; stays None under --mock and when
+    # --senior-provider none (default). bundle/allowed exist in the non-mock branch.
+    senior_provider = None
+    if not args.mock and args.senior_provider != "none":
+        senior_provider = _make_provider(args.senior_provider, in_scope=in_scope,
+                                         mcp_config=bundle, allowed_tools=allowed)
+
     eff_egress = "off" if args.mock else args.egress
     crawl_seed = None
     js_libs_seed: dict[str, str] = {}
@@ -2648,7 +2675,8 @@ def main(argv: list[str] | None = None) -> int:
                    memory_writer=NullMemoryWriter() if args.mock else None,
                    recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)),
                    payload_forge=(args.payload_forge == "on"),
-                   dead_tools=dead_tools)
+                   dead_tools=dead_tools,
+                   senior_provider=senior_provider, senior_model=args.senior_model)
         if js_libs_seed:
             sd = apex.subdomain(args.apex)
             fp = sd.state.get("fingerprint") or {}
