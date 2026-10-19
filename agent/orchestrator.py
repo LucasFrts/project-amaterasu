@@ -536,10 +536,11 @@ def _verdict_reasoning(verdict: dict, hres: dict, *, why_stopped: str,
     own report wins when present; the deterministic signal is the fallback."""
     v = verdict or {}
     obs = [str(r)[:120] for r in (responses or []) if str(r or "").strip()]
+    real_obs = [o for o in obs if not evidence_mod.is_waf_block_response(o)]
     llm_payloads = list(v.get("payloads_tried") or [])
     return {
         "payloads_tried": llm_payloads or obs,
-        "surface_reached": bool(v.get("surface_reached", False)) or bool(probed) or bool(obs),
+        "surface_reached": bool(v.get("surface_reached", False)) or bool(probed) or bool(real_obs),
         "why_no_candidate": str(v.get("kill_reason") or v.get("reason") or ""),
         "why_stopped": why_stopped,
     }
@@ -1863,8 +1864,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # below (LLM self-report OR a fresh probe OR a concrete observed
             # response) — reused here, not reinvented, to gate promotion (Task 2.1).
             _obs = [str(r)[:120] for r in responses if str(r or "").strip()]
+            _real_obs = [o for o in _obs if not evidence_mod.is_waf_block_response(o)]
             _surface_reached_now = (bool((verdict or {}).get("surface_reached", False))
-                                     or bool(probed) or bool(_obs))
+                                     or bool(probed) or bool(_real_obs))
             outcome, cut = _lead_outcome(data, made_progress,
                                          cands_after=len(sd.state.get("candidates", [])),
                                          cands_before=cands_before,

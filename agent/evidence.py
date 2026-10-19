@@ -35,6 +35,26 @@ def has_probe_evidence(cand: dict) -> bool:
                 and str(cand.get("response", "")).strip())
 
 
+# A 403/401 from the ACTUAL APP is valid surface_reached evidence (the app was
+# reached and made a real access-control decision) — only an EDGE/WAF block page
+# is not, because the request never got past the edge to the app at all. Phrase-
+# matched (not a bare status code) so a legitimate app-level denial keeps counting.
+# Observed in production (project_hollow_candidate_promotion memory, 2026-09-02):
+# triage/hunt read a WAF's own 403 block page as "the endpoint exists".
+_WAF_BLOCK_SIGNATURES = (
+    "cloudflare", "akamai", "incapsula", "sucuri", "imperva", "aws waf", "awswaf",
+    "barracuda", "bigip", "envoy waf", "blocked by", "request blocked",
+    "azure front door", "waf-block", "distil", "perimeterx", "datadome",
+)
+
+
+def is_waf_block_response(text) -> bool:
+    """True when a hunter-reported response reads like an edge/WAF block page
+    rather than real application surface."""
+    t = str(text or "").lower()
+    return any(sig in t for sig in _WAF_BLOCK_SIGNATURES)
+
+
 def request_host(cand: dict) -> Optional[str]:
     """Best-effort host of the candidate's claimed request: Host: header first,
     then an absolute-URL request line. None if neither is present."""

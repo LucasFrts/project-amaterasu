@@ -85,3 +85,16 @@ def test_no_evidence_tool_keeps_existing_source():
             "proof_note": "`root:x:0:0`"}
     out = evidence.gate(cand, in_scope, proof_check=lambda c: True)
     assert out["evidence_source"] == "proof"      # unchanged
+
+
+def test_is_waf_block_response_detects_known_signatures():
+    assert evidence.is_waf_block_response("403 blocked by Cloudflare") is True
+    assert evidence.is_waf_block_response("Request blocked by the administrator") is True
+    assert evidence.is_waf_block_response("waf-block: envoy WAF") is True
+
+
+def test_is_waf_block_response_false_for_app_level_denial():
+    assert evidence.is_waf_block_response("403 Forbidden - insufficient role") is False
+    assert evidence.is_waf_block_response("200 OK") is False
+    assert evidence.is_waf_block_response("") is False
+    assert evidence.is_waf_block_response(None) is False
