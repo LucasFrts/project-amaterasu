@@ -417,7 +417,7 @@ DEFAULT_PROVIDER = "deepseek"
 PHASE_MODELS  = {"triage": MODEL_CHEAP, "cve_analyst": MODEL_MID,
                  "validate": MODEL_MID, "report": MODEL_CHEAP,
                  "payload_smith": MODEL_MID}
-TRIAGE_SONNET_CAP = 10           # triage: at most the top-N hosts by deterministic-
+TRIAGE_PRO_HOST_CAP = 10         # triage: at most the top-N hosts by deterministic-
                                   # signal confidence are *eligible* for the pro tier
 TRIAGE_PRO_SIGNAL_CUT = 0.5      # …and only if their signal actually clears this bar.
                                   # Default tier is cheap: a small program must not run

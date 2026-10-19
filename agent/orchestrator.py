@@ -50,7 +50,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      HUNT_LEAD_PROBE, HUNT_TOKEN_MAX_AGE_S,
                                      SKILL_BUDGET_CHARS_DEDICATED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
-                                     TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
+                                     TRIAGE_PRO_HOST_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
                                      VALIDATE_MAX_TURNS,
                                      HUNT_LAP_MAX_TURNS, HUNT_WAVE_WIDTH, HUNT_WAVE_CAP,
                                      HUNT_WAVE_WALL_S,
@@ -1368,8 +1368,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                               f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
 
     # triage: deterministic signals + fast analyst agent -> suspected classes.
-    # On runs with many hosts, only the top TRIAGE_SONNET_CAP by deterministic
-    # signal confidence get the sonnet agent; the rest get haiku, so triage
+    # On runs with many hosts, only the top TRIAGE_PRO_HOST_CAP by deterministic
+    # signal confidence get the pro tier; the rest get the flash tier, so triage
     # can't burn the whole phase budget on a wide-scope program.
     if "triage" in phases:
         _set_phase("triage")
@@ -1458,7 +1458,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             return _host_signal_score(apex.subdomain(sub["host"]).state.get("fingerprint", {}))
 
         ranked = sorted(eligible, key=_triage_score, reverse=True)
-        sonnet_hosts = {s["host"] for s in ranked[:TRIAGE_SONNET_CAP]}
+        pro_hosts = {s["host"] for s in ranked[:TRIAGE_PRO_HOST_CAP]}
 
         def _merge_screenshots(sd, screenshots) -> int:
             """Extend sd.state['screenshots'] with only the records not already
@@ -1535,7 +1535,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                     "visual_signal": visual_signal_summary(
                                         sd.state.get("screenshots", []), sub["host"])})
             batch_score = max((_triage_score(sub) for sub in chunk), default=0)
-            in_top = any(item["host"] in sonnet_hosts for item in batch_items)
+            in_top = any(item["host"] in pro_hosts for item in batch_items)
             batch_model = triage_model_for(signal_score=batch_score, in_top=in_top, override=model)
             # batch_model is the per-phase POLICY pick (a DeepSeek model id, always —
             # triage_model_for/config.py has no ollama awareness). OllamaProvider
