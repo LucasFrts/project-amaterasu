@@ -267,3 +267,32 @@ def test_default_pipeline_threads_provider_flag_to_orchestrator(tmp_path, monkey
 
     run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path)()
     assert "--provider" not in captured["argv"]
+
+
+def test_default_pipeline_threads_swarm_ablation_arms(tmp_path, monkeypatch):
+    """The swarm-feature ablation arms (S4 verify, S4 lever1 senior-as-Opus, S2 thin
+    cards) must reach the orchestrator so a same-sha A/B can isolate each one's
+    impact-rate delta; off (default) must leave today's argv/env unchanged."""
+    captured = {}
+
+    def fake_run(argv, **k):
+        captured["argv"] = argv
+        captured["env"] = k.get("env")
+
+    monkeypatch.setattr(run_eval.subprocess, "run", fake_run)
+    monkeypatch.setattr(run_eval, "_kill_orphan_agents", lambda: None)
+    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir: None)
+
+    # all arms on
+    run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path, verify="on",
+                                  senior_provider="claude-code", thin_skills="on")()
+    argv = captured["argv"]
+    assert argv[argv.index("--verify") + 1] == "on"
+    assert argv[argv.index("--senior-provider") + 1] == "claude-code"
+    assert captured["env"].get("AMATERASU_THIN_SKILLS") == "1"
+
+    # default: no arm flags, no thin-skills env
+    run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path)()
+    argv = captured["argv"]
+    assert "--verify" not in argv and "--senior-provider" not in argv
+    assert "AMATERASU_THIN_SKILLS" not in (captured["env"] or {})

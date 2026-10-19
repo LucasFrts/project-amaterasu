@@ -34,6 +34,28 @@ Acceptance criterion for the forge: injection/XSS **candidates** above the
 (cache-hit rate, `n_rejected`) and per-scenario confirmation rate by reading the
 run's `events.jsonl`.
 
+### Swarm-feature ablation (S2/S4/S5 validation)
+
+The agentic-swarm features ship behind flags/defaults-off; validate each with a
+**same-sha A/B** (run baseline + arm back-to-back; only the flag changes), then
+compare impact-rate (oracle `solved` flags) and cost from each run's scorecard:
+
+```bash
+SHA=$(git rev-parse --short HEAD)
+python3 -m amaterasu.eval.run_eval juice-shop --sha $SHA                       # baseline (all off)
+python3 -m amaterasu.eval.run_eval juice-shop --sha $SHA --verify on           # S4 lever2 adversarial verify
+python3 -m amaterasu.eval.run_eval juice-shop --sha $SHA --senior-provider claude-code  # S4 lever1 senior=Opus
+python3 -m amaterasu.eval.run_eval juice-shop --sha $SHA --thin-skills on       # S2 thin cards + RAG
+```
+
+Acceptance per arm: impact-rate at least matches baseline at **lower or equal
+cost** (thin-skills: fewer hunt prompt tokens, same impact; verify: fewer
+false-positive promotions; senior=Opus: more `blocked` leads resolved). The arm
+only becomes a default once an A/B shows the win — until then it stays opt-in.
+**S5** class-weight rebalance is always-on code, so validate it by comparing a
+same-sha run before vs after the S5 commit (XSS/business-logic impact up,
+sqli/idor/info-disc budget-share down) — not by a flag.
+
 ### Subsystem health report
 
 Every measured run also writes `eval/results/<date>-juice-shop-health.md`, which

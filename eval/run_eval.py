@@ -4,6 +4,7 @@ Tier A wiring test runs offline at $0."""
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -147,7 +148,8 @@ def _reset_until_zero(*, reap, soft, hard, wait, fetch_solved):
 
 def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None = None,
                          payload_forge: str = "on", crawl: bool = False,
-                         recon_strategist: bool = False):
+                         recon_strategist: bool = False, verify: str = "off",
+                         senior_provider: str = "none", thin_skills: str = "off"):
     def _run():
         # Start each run from a clean agent workdir. The orchestrator resumes
         # state.json and appends events.jsonl; without this, re-runs stack into one
@@ -176,7 +178,16 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
             argv += ["--crawl"]
         if recon_strategist:
             argv += ["--recon-strategist"]
-        subprocess.run(argv, cwd=str(Path(__file__).resolve().parents[2]), check=True)
+        # Swarm-feature ablation arms (S4 verify, S4 lever1 senior-as-Opus, S2 thin
+        # cards). Each flips ONE knob so a same-sha A/B isolates its impact-rate delta.
+        if verify == "on":
+            argv += ["--verify", "on"]
+        if senior_provider != "none":
+            argv += ["--senior-provider", senior_provider]
+        env = dict(os.environ)
+        if thin_skills == "on":
+            env["AMATERASU_THIN_SKILLS"] = "1"   # read by personas.build_context
+        subprocess.run(argv, cwd=str(Path(__file__).resolve().parents[2]), check=True, env=env)
     return _run
 
 
@@ -195,6 +206,12 @@ def main(argv=None) -> int:
                     help="deep browser crawl seed surface (ablation arm)")
     ap.add_argument("--recon-strategist", action="store_true",
                     help="LLM recon theory picking checklist stages (ablation arm)")
+    ap.add_argument("--verify", default="off", choices=["off", "on"],
+                    help="S4 lever2 adversarial verify before validate (ablation arm)")
+    ap.add_argument("--senior-provider", default="none", choices=["none", "claude-code"],
+                    help="S4 lever1 route the senior consult to Opus (ablation arm)")
+    ap.add_argument("--thin-skills", default="off", choices=["off", "on"],
+                    help="S2 inject thin agent-cards + RAG instead of full skills (ablation arm)")
     args = ap.parse_args(argv)
 
     scope_file = _HERE / "scope" / "juice-shop"
@@ -256,7 +273,10 @@ def main(argv=None) -> int:
         run_pipeline_fn=_default_pipeline_fn(scope_file, workdir, provider=args.provider,
                                              payload_forge=args.payload_forge,
                                              crawl=args.crawl,
-                                             recon_strategist=args.recon_strategist),
+                                             recon_strategist=args.recon_strategist,
+                                             verify=args.verify,
+                                             senior_provider=args.senior_provider,
+                                             thin_skills=args.thin_skills),
         fetch_challenges_fn=fetch_challenges_fn, read_state_fn=read_state_fn,
         read_events_fn=read_events_fn, read_report_fn=read_report_fn, pipeline_sha=args.sha,
     )
