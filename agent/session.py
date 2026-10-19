@@ -4,6 +4,8 @@ network. Secrets are scrubbed from telemetry via scrub()."""
 from __future__ import annotations
 
 import json
+import os
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -60,6 +62,89 @@ def auth_applies(ctx: dict, target: str) -> bool:
     if not apex or not host:
         return False
     return host == apex or host.endswith("." + apex)
+
+
+# --- reusable session-token store (hunt token-economy #2, isolated half) -------
+# A per-apex cache of login results keyed by (host, identity), so a later hunt
+# reuses a token instead of re-authenticating from scratch (the 2026-10-17 run
+# spent ~18% of its shells on re-login curls). Records are AuthContext-shaped
+# (cookies/headers), so header_args()/the session-injection path consume them
+# unchanged. Pure + file-backed; no network. The dispatch wiring that feeds a
+# cached record into the hunt body is a separate change (owned by the #2 slot).
+#
+# Concurrency: hunts run as separate processes against one store file. Writes use
+# an atomic os.replace so a reader never sees a half-written file; the read-modify-
+# write is last-writer-wins, which for a token CACHE is harmless (worst case a hunt
+# re-logs-in once). Never a source of truth — only an optimization.
+
+def token_store_path(apex_dir: Path) -> Path:
+    return Path(apex_dir) / "token_store.json"
+
+
+def _token_key(host: str, identity: str) -> str:
+    return f"{_host(host or '')}|{str(identity or '').strip().lower()}"
+
+
+def load_tokens(apex_dir: Path) -> dict:
+    """The whole store, or {} when absent/corrupt (never raises)."""
+    p = token_store_path(apex_dir)
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_tokens(apex_dir: Path, store: dict) -> Path:
+    p = token_store_path(apex_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(store, indent=2), encoding="utf-8")
+    os.replace(tmp, p)   # atomic: a concurrent reader sees old-or-new, never partial
+    return p
+
+
+def token_is_fresh(record: dict, max_age_s: float, *, now: float | None = None) -> bool:
+    """True iff `record` carries a `ts` within `max_age_s` of `now`. A record with
+    no/garbage ts is NOT fresh (fail closed -> the caller re-authenticates)."""
+    try:
+        ts = float((record or {}).get("ts"))
+    except (TypeError, ValueError):
+        return False
+    return (float(now if now is not None else time.time()) - ts) <= float(max_age_s)
+
+
+def put_token(apex_dir: Path, host: str, identity: str, record: dict,
+              *, now: float | None = None) -> Path:
+    """Cache `record` (an AuthContext-shaped dict: cookies/headers) for
+    (host, identity), stamping a `ts` for staleness checks. Returns the store path."""
+    store = load_tokens(apex_dir)
+    rec = dict(record or {})
+    rec["ts"] = float(now if now is not None else time.time())
+    store[_token_key(host, identity)] = rec
+    return _write_tokens(apex_dir, store)
+
+
+def get_token(apex_dir: Path, host: str, identity: str,
+              *, max_age_s: float | None = None, now: float | None = None) -> dict | None:
+    """The cached record for (host, identity), or None if absent — or, when
+    `max_age_s` is given, if the record is older than that (a staleness canary the
+    caller can lean on instead of a live probe)."""
+    rec = load_tokens(apex_dir).get(_token_key(host, identity))
+    if rec is None:
+        return None
+    if max_age_s is not None and not token_is_fresh(rec, max_age_s, now=now):
+        return None
+    return rec
+
+
+def invalidate_token(apex_dir: Path, host: str, identity: str) -> None:
+    """Drop a cached record (e.g. after a live 401 proves it dead). No-op if absent."""
+    store = load_tokens(apex_dir)
+    if store.pop(_token_key(host, identity), None) is not None:
+        _write_tokens(apex_dir, store)
 
 
 # A real session secret (session id, cf_clearance, Bearer JWT) is long; tiny
