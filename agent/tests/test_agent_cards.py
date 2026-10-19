@@ -3,9 +3,9 @@ from amaterasu.agent.personas import build_context, load_card
 
 
 def test_load_card_returns_content_for_top_classes():
-    assert "CARD: xss" in load_card("xss")
-    assert "CARD: business-logic" in load_card("business-logic")
-    assert "CARD: idor" in load_card("idor")
+    for cls in ("xss", "business-logic", "idor", "auth-bypass", "sqli",
+                "ssrf", "account-takeover"):
+        assert "CARD:" in load_card(cls), f"no card for {cls}"
     assert load_card("totally-unknown") == ""
 
 
@@ -27,6 +27,6 @@ def test_card_replaces_fat_inject_when_on(monkeypatch):
 
 def test_card_absent_class_falls_back_to_normal_inject(monkeypatch):
     monkeypatch.setenv("AMATERASU_THIN_SKILLS", "1")
-    # ssrf has no card file -> normal inject, no card block
-    ctx = build_context("hunt", "ssrf", dedicated=True)
+    # open-redirect has no card file -> normal inject, no card block
+    ctx = build_context("hunt", "open-redirect", dedicated=True)
     assert "SKILL CARD" not in ctx
