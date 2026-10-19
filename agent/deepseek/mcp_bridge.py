@@ -237,13 +237,26 @@ class McpBridge:
         name ONLY on an exact, unambiguous match against one of those forms —
         never a fuzzy/partial one, since misrouting to the wrong tool can
         trigger a mutating call. Returns None if the name is already valid,
-        unrecognized, or ambiguous (2+ registered tools collapse the same way)."""
+        unrecognized, or ambiguous (2+ registered tools collapse the same way).
+
+        A second, distinct guess (confirmed live, 2026-10-18: 53 identical
+        failures in one trip.com run, every one `ok: false, result_len: 45`
+        — the error string itself, a fully wasted turn each time) keeps the
+        correct 'mcp__{server}__' separator but drops the TOOL's own
+        '{server}_' prefix instead: 'mcp__rag__rag_search' -> 'mcp__rag__search'.
+        Caught the same way — exact, unambiguous reconstruction only."""
         if name in self._index:
             return None
         hits: set[str] = set()
         for fq, (server, tool) in self._index.items():
             if name in (f"mcp__{tool}", f"mcp__{server}_{tool}"):
                 hits.add(fq)
+        parts = name.split("__", 2)
+        if len(parts) == 3 and parts[0] == "mcp":
+            guessed_server, suffix = parts[1], parts[2]
+            for fq, (server, tool) in self._index.items():
+                if server == guessed_server and tool == f"{server}_{suffix}":
+                    hits.add(fq)
         return next(iter(hits)) if len(hits) == 1 else None
 
     def call(self, name: str, args: dict) -> str:
