@@ -65,7 +65,12 @@ _ROLE_SKILL = {"validate": "finding-validation", "report": "report-writing",
                "recon": "web-recon-pipeline", "senior": "methodology-mindset",
                "recon_strategist": "recon-playbook",
                "payload_smith": "payloads-waf-bypass",
-               "verifier": "finding-validation"}
+               "verifier": "finding-validation",
+               # S1 roster: non-breaking persona aliases for the explorer (breadth)
+               # and coordinator (lead) lanes. Reachable + dispatchable without
+               # renaming the existing recon/triage/strategist/senior roles.
+               "explorer": "web-recon-pipeline",
+               "coordinator": "methodology-mindset"}
 # Hunt with no known vuln_class (root surface): name these for the agent to pull
 # via rag_search after it recons and picks a class.
 _HUNT_DEFAULTS = ["methodology-mindset", "attack-surface-ranking"]
