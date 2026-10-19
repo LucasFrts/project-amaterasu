@@ -107,6 +107,42 @@ HOST_EXEC = "__host__"   # sentinel: run the tool directly on the host, not dock
 PROBE_TIMEOUT_S = 10     # per-canary cap: ~20 local probes => ~1-2min preflight
 
 
+def _host_binary(binary: str) -> str:
+    """Resolve a tool's executable for a HOST_EXEC run, preferring the Go toolchain
+    bin dir over bare-PATH resolution.
+
+    A loopback target under egress-off runs the tool directly on the host (not in
+    the Kali container). A bare ``httpx`` then resolves through PATH, where
+    ``~/.local/bin/httpx`` (an unrelated python httpx client) can shadow the
+    projectdiscovery ``httpx`` installed in ``$GOPATH/bin`` — the shadow answers
+    with empty/garbage output, so fingerprint sees ``bad_format: got ''`` and the
+    whole fingerprint (and the cve/surface it feeds) is starved. Confirmed live on
+    the Juice Shop + Elastic localhost runs.
+
+    Returns an absolute path ONLY when the binary is found in a Go bin dir (or an
+    ``AMATERASU_HOSTBIN_<TOOL>`` override is set); otherwise returns the name
+    unchanged, preserving normal PATH resolution for scripts and non-go tools."""
+    if "/" in binary:                       # already an explicit path — trust it
+        return binary
+    override = os.environ.get(
+        "AMATERASU_HOSTBIN_" + binary.upper().replace("-", "_"))
+    if override:
+        return override
+    dirs: list[str] = []
+    if os.environ.get("GOBIN"):
+        dirs.append(os.environ["GOBIN"])
+    if os.environ.get("GOPATH"):
+        dirs += [os.path.join(p, "bin")
+                 for p in os.environ["GOPATH"].split(os.pathsep) if p]
+    home = os.path.expanduser("~")
+    dirs += [os.path.join(home, "go", "bin"), os.path.join(home, "gopath", "bin")]
+    for d in dirs:
+        cand = os.path.join(d, binary)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return binary
+
+
 def _default_exec(parts: list[str], *, container: str = CONTAINER,
                   env: dict | None = None,
                   timeout: float | None = None) -> tuple[int, str, str]:
@@ -115,6 +151,8 @@ def _default_exec(parts: list[str], *, container: str = CONTAINER,
         # Host path: the tool runs directly, so it needs env vars in its own
         # process environment (docker's -e path is unavailable).
         full = list(parts)
+        if full:
+            full[0] = _host_binary(full[0])   # beat the ~/.local/bin PATH-shadow
         run_env = {**os.environ, **(env or {})}
     else:
         # Container path unchanged: env is injected via docker's -e flags; the
@@ -146,6 +184,8 @@ def exec_with_timeout(seconds: float):
         if container == HOST_EXEC:
             # Host path: tool runs directly, needs env vars in its own process.
             full = list(parts)
+            if full:
+                full[0] = _host_binary(full[0])   # beat the ~/.local/bin PATH-shadow
             run_env = {**os.environ, **(env or {})}
         else:
             # Container path unchanged: env goes to the container via -e flags.
