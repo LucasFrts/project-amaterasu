@@ -195,6 +195,15 @@ HUNT_MAX_TURNS = 40               # full budget: real leads (seed / confirmed-CV
 HUNT_ROOT_MAX_TURNS = 10          # no-signal generic root probe
 HUNT_SUSPECTED_MAX_TURNS = 18     # triage-suspected, low confidence
 HUNT_SUSPECTED_HI_MAX_TURNS = 26  # triage-suspected, confidence >= HUNT_CONF_CUT
+# Validate is a bounded 7-Q gate re-check of ONE candidate, not open-ended
+# discovery, and the deterministic impact/XSS replay evidence is already injected
+# into its prompt — so it earns a TIGHT budget, well below a real hunt lead.
+# Same ballooning mechanism as hunt (each turn re-feeds the growing transcript):
+# left at the default 40, a weak candidate's agentic flail ran up to 41 turns /
+# 939K input tokens ($0.27) on a single eventual REJECT, and rejected validates
+# cost ~2x confirmed ones (which land at a median of ~5 turns). (Root cause of the
+# 2026-10-17 validate cost blow-up: $1.74, ~55% of the run.)
+VALIDATE_MAX_TURNS = 15           # gate re-check budget — chops the 19–41 turn reject tail
 HUNT_ENDPOINT_MAX_TURNS = 20      # a mined/crawled endpoint (js-catalog): a FOCUSED
                                   # probe, not a 40-turn full lead. Progress-gated laps
                                   # still extend one that shows a real signal, so a rich

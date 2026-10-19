@@ -50,7 +50,7 @@ _LOGIN_SQLI = {"vuln_class": "sqli", "poc": "POST /rest/user/login HTTP/1.1",
 
 
 def _validate(cand, sd, elog, calls, monkeypatch):
-    def run_agent(role, body, in_scope, *, provider, model, thinking):
+    def run_agent(role, body, in_scope, *, provider, model, thinking, max_turns=None):
         calls.append(role)
         return {"data": {"confirmed": True, "severity": "critical", "poc": cand["poc"]}}
     monkeypatch.setattr(orchestrator, "run_agent", run_agent)

@@ -29,8 +29,9 @@ class _Elog:
 
 
 def _run_agent_stub(captured):
-    def run_agent(role, body, in_scope, *, provider, model, thinking):
+    def run_agent(role, body, in_scope, *, provider, model, thinking, max_turns=None):
         captured["body"] = body
+        captured["max_turns"] = max_turns
         return {"data": {"confirmed": True, "severity": "high", "poc": "GET /acct/2"}}
     return run_agent
 
@@ -76,6 +77,26 @@ def test_validate_candidate_pure_llm_fallback_when_impact_none(monkeypatch):
     assert promoted is True
     assert "DETERMINISTIC REPLAY" not in captured["body"]       # byte-unchanged prompt
     assert not any(k == "impact_check" for k, _ in elog.events)  # no replay event
+
+
+def test_validate_candidate_caps_turns_below_full_budget(monkeypatch):
+    # Validate is a bounded 7-Q gate re-check, not open-ended exploration. It must
+    # run on a TIGHT turn budget, not the full 40-turn hunt budget — otherwise one
+    # weak candidate's agentic flail re-sends its growing transcript for dozens of
+    # turns (observed: a 41-turn validate = 939K input tokens, $0.27 on one reject).
+    from amaterasu.agent.config import VALIDATE_MAX_TURNS, HUNT_MAX_TURNS
+    assert VALIDATE_MAX_TURNS < HUNT_MAX_TURNS
+    captured = {}
+    monkeypatch.setattr(orchestrator, "run_agent", _run_agent_stub(captured))
+    monkeypatch.setattr(orchestrator, "scope_audit", lambda *a, **k: False)
+    monkeypatch.setattr(orchestrator.impact_validation, "impact_check", lambda cand, **kw: None)
+    sd, elog = _SD(), _Elog()
+    orchestrator._validate_candidate(
+        {"vuln_class": "xss", "url": "https://h.t/x", "poc": "p"},
+        sub={"host": "h.t"}, parent="rid", in_scope=lambda u: True, gate=_Gate(),
+        provider=object(), pick=lambda p: "m", think=lambda p: False,
+        elog=elog, sd=sd, strategist=None, identities=[], replay_send_fn=None)
+    assert captured["max_turns"] == VALIDATE_MAX_TURNS
 
 
 def test_validate_candidate_scope_audit_blocks_promote(monkeypatch):

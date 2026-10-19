@@ -49,6 +49,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      SKILL_BUDGET_CHARS_DEDICATED,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_SONNET_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
+                                     VALIDATE_MAX_TURNS,
                                      HUNT_LAP_MAX_TURNS, HUNT_WAVE_WIDTH, HUNT_WAVE_CAP,
                                      HUNT_WAVE_WALL_S,
                                      director_budget, hunt_max_turns,
@@ -306,7 +307,7 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
     vres = run_agent("validate",
                      _validate_body(cand, impact=impact, xss_evidence=xss_evidence),
                      in_scope, provider=provider, model=pick("validate"),
-                     thinking=think("validate"))
+                     thinking=think("validate"), max_turns=VALIDATE_MAX_TURNS)
     vdata = vres["data"] if isinstance(vres["data"], dict) else {}
     vdecision = elog.emit("decision", host=sub["host"], phase="validate", parent=parent,
                           detail={"action": "validate",
