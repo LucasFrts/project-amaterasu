@@ -13,12 +13,14 @@ no event handler, pure string-presence check), egress-only transport via the
 existing replay.replay seam (scope + host-header gates apply as usual)."""
 from __future__ import annotations
 
+import re
 import secrets
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from amaterasu.agent import replay as replay_mod
 
 _XSS_PHRASES = ("xss", "cross-site-scripting", "cross site scripting")
+_PATH_PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
 
 
 def _is_xss(vuln_class) -> bool:
@@ -44,30 +46,45 @@ def skip_reason(cand: dict, *, send_fn) -> str | None:
     return None
 
 
-def _injection_point(url: str, param) -> str | None:
-    """The query param to inject into: the candidate's declared `param` if
-    present, else the URL's first query param. None when neither exists (a
-    bare path with no param — nothing to probe without guessing)."""
+def _injection_point(url: str, param) -> tuple[str, str] | None:
+    """Where to inject the marker: ("path", name) for an unresolved
+    `{name}` template segment still in the URL's path, else ("query", key)
+    for a query param. A hunt lead's URL is often still templated (e.g. a
+    listed route `/products/{id}/reviews` the hunter never substituted a
+    real id into) — that is a real, reachable injection point, not a dead
+    end, so it is tried before falling back to query. Preference order:
+    declared `param` matching a path placeholder > declared `param` as a
+    query key > the sole path placeholder (unambiguous) > the URL's first
+    query param. None when nothing above applies — a bare path with no
+    param and no template segment, nothing to probe without guessing."""
+    path_placeholders = _PATH_PLACEHOLDER.findall(urlsplit(url).path)
     p = str(param or "").strip()
+    if p and p in path_placeholders:
+        return ("path", p)
     if p:
-        return p
+        return ("query", p)
+    if len(path_placeholders) == 1:
+        return ("path", path_placeholders[0])
     q = parse_qsl(urlsplit(url).query, keep_blank_values=True)
-    return q[0][0] if q else None
+    return ("query", q[0][0]) if q else None
 
 
-def _probe_url(url: str, param: str, marker: str) -> str:
+def _probe_url(url: str, kind: str, key: str, marker: str) -> str:
     parts = urlsplit(url)
+    if kind == "path":
+        new_path = parts.path.replace("{" + key + "}", quote(marker, safe=""))
+        return urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
     q = parse_qsl(parts.query, keep_blank_values=True)
     replaced = False
     new_q = []
     for k, v in q:
-        if k == param and not replaced:
+        if k == key and not replaced:
             new_q.append((k, marker))
             replaced = True
         else:
             new_q.append((k, v))
     if not replaced:
-        new_q.append((param, marker))
+        new_q.append((key, marker))
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(new_q), parts.fragment))
 
 
@@ -85,12 +102,13 @@ def xss_check(cand: dict, *, scope_gate, send_fn) -> dict | None:
         if not _is_xss(cand.get("vuln_class")):
             return None
         url = str(cand.get("url") or cand.get("endpoint") or "").strip()
-        param = _injection_point(url, cand.get("param"))
-        if not url or param is None:
+        point = _injection_point(url, cand.get("param"))
+        if not url or point is None:
             return None
+        kind, key = point
         marker = "ama" + secrets.token_hex(4)
         payload = f'"><xss-{marker}>'
-        probe_url = _probe_url(url, param, payload)
+        probe_url = _probe_url(url, kind, key, payload)
         instance = {"method": "GET", "url": probe_url, "headers": {}, "body": None}
         rec = replay_mod.replay(instance, identity=None, scope_gate=scope_gate,
                                 send_fn=send_fn)

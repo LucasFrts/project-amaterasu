@@ -24,25 +24,45 @@ def test_is_xss_matches_family():
 
 
 def test_injection_point_prefers_declared_param():
-    assert xp._injection_point("https://h.t/x?a=1&b=2", "b") == "b"
+    assert xp._injection_point("https://h.t/x?a=1&b=2", "b") == ("query", "b")
 
 
 def test_injection_point_falls_back_to_first_query_param():
-    assert xp._injection_point("https://h.t/x?a=1&b=2", None) == "a"
+    assert xp._injection_point("https://h.t/x?a=1&b=2", None) == ("query", "a")
 
 
 def test_injection_point_none_without_param_or_query():
     assert xp._injection_point("https://h.t/x", None) is None
 
 
+def test_injection_point_sole_path_placeholder_without_declared_param():
+    assert xp._injection_point("https://h.t/products/{id}/reviews", None) == ("path", "id")
+
+
+def test_injection_point_declared_param_matching_path_placeholder():
+    assert xp._injection_point("https://h.t/products/{id}?a=1", "id") == ("path", "id")
+
+
+def test_injection_point_declared_param_wins_over_ambiguous_path_placeholders():
+    # Two path placeholders with no declared match -> no unambiguous path pick,
+    # falls back to query rather than guessing which placeholder to probe.
+    assert xp._injection_point("https://h.t/x/{a}/y/{b}?q=1", None) == ("query", "q")
+
+
 def test_probe_url_replaces_existing_param():
-    url = xp._probe_url("https://h.t/x?a=1&b=2", "b", "MARK")
+    url = xp._probe_url("https://h.t/x?a=1&b=2", "query", "b", "MARK")
     assert "b=MARK" in url and "a=1" in url
 
 
 def test_probe_url_appends_missing_param():
-    url = xp._probe_url("https://h.t/x", "q", "MARK")
+    url = xp._probe_url("https://h.t/x", "query", "q", "MARK")
     assert "q=MARK" in url
+
+
+def test_probe_url_substitutes_path_placeholder_percent_encoded():
+    url = xp._probe_url("https://h.t/products/{id}/reviews", "path", "id", '"><xss-MARK>')
+    assert "{id}" not in url
+    assert "/products/%22%3E%3Cxss-MARK%3E/reviews" in url
 
 
 def test_skip_reason_no_transport():
@@ -136,6 +156,22 @@ def test_xss_check_never_raises_on_send_fn_exception():
     out = xp.xss_check({"vuln_class": "xss", "url": "https://h.t/x?a=1"},
                        scope_gate=_Gate(), send_fn=boom)
     assert out is None
+
+
+def test_xss_check_reflected_true_for_unresolved_path_placeholder():
+    # The exact gap a real eval run hit: hunt leaves a lead URL still
+    # templated (never substituted a real id) with no query string at all.
+    def send_fn(method, url, headers, body):
+        from urllib.parse import unquote, urlsplit
+        segment = urlsplit(url).path.split("/")[2]
+        return {"status": 200, "headers": {}, "body": f"<div>{unquote(segment)}</div>"}
+
+    cand = {"vuln_class": "xss", "url": "https://h.t/products/{id}/reviews"}
+    out = xp.xss_check(cand, scope_gate=_Gate(), send_fn=send_fn)
+    assert out is not None
+    assert out["ran"] is True
+    assert out["reflected"] is True
+    assert "{id}" not in out["probe_url"]
 
 
 def test_xss_check_uses_declared_param_not_first_query_param():
