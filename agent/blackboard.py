@@ -171,5 +171,14 @@ class Apex:
                     if not any(r["host"] == st.get("host") and r.get("poc") == f.get("poc")
                                for r in rolled):
                         rolled.append({**f, "host": st.get("host")})
+        # fold cross-owner findings emitted on the swarm bus (multi-terminal),
+        # deduped by the same fingerprint the finding gate uses
+        from amaterasu.agent import swarm_bus
+        from amaterasu.agent.finding_gate import is_duplicate_finding
+        for rec in swarm_bus.read(self.dir, kinds={"finding"}):
+            f = rec.get("detail") or {}
+            if not f or is_duplicate_finding(f, rolled):
+                continue
+            rolled.append({**f, "source": "bus", "owner": rec.get("owner")})
         self.state["confirmed"] = rolled
         self.save()

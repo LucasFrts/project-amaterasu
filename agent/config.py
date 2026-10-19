@@ -133,6 +133,10 @@ REACHABILITY_PROBE_TIMEOUT = 10  # seconds for the one-request host-root probe
 REACHABILITY_PROBE_RETRIES = 1   # never abandon a host on a single network hiccup
 
 HUNT_TIMEOUT = 600
+SENIOR_TIMEOUT = 300           # senior-consult dispatch wall (s). The senior call runs
+                               # on the MAIN thread, OUTSIDE the 780s wave-watchdog, so it
+                               # gets its own bound (< HUNT_TIMEOUT) so a hung Opus/senior
+                               # subprocess can't stall the whole run. (design §11c Q4)
 DS_API_TIMEOUT = 120           # per DeepSeek API request (s); < HUNT_TIMEOUT so the
 MCP_CALL_TIMEOUT = 90          # per MCP tool JSON-RPC read (s); loop deadline stays reachable
 MCP_CALL_RETRIES = 2           # bounded retries for a slow/transient MCP tool call
@@ -511,6 +515,31 @@ def impact_weight(vuln_class) -> float:
         if v and str(v).strip().lower() in PIVOT_PRIORITY_CLASSES:
             return 1.0
     return 0.0
+
+
+# S5 data-driven rebalance: a mild additive priority nudge per class, derived from
+# telemetry (55 runs) — confirmed/total convert-rate. Boost underserved high-ROI
+# classes (xss 38%, business-logic 26%), demote dogpiling low-ROI ones (sqli 8%,
+# info-disclosure 6%, idor 5.6%) and the director-thrash noise class
+# (request-smuggling). Additive (not multiplicative) so a near-zero base score
+# (e.g. business-logic impact_weight 0.0) still moves. Kept mild (±0.35) so triage
+# confidence + impact tier still lead. A class absent here = neutral (0.0).
+CLASS_PRIORITY_DELTA: dict[str, float] = {
+    "xss": 0.35,
+    "business-logic": 0.35,
+    "account-takeover": 0.2,
+    "sqli": -0.2,
+    "info-disclosure": -0.2,
+    "idor": -0.2,
+    "request-smuggling": -0.3,
+}
+
+
+def class_priority_delta(vuln_class) -> float:
+    """Additive priority nudge for a (already-normalized) vuln-class; 0.0 if absent."""
+    if not vuln_class:
+        return 0.0
+    return CLASS_PRIORITY_DELTA.get(str(vuln_class).strip().lower(), 0.0)
 
 
 def consult_budget(live_hosts: int, cve_analyst_hosts: int = 0) -> int:

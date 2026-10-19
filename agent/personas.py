@@ -7,12 +7,32 @@ gets its specialized instructions and domain technique.
 """
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
 
 from amaterasu.agent.config import (ROLES_DIR, SKILL_BUDGET_CHARS,
                                      SKILL_BUDGET_CHARS_DEDICATED, SKILLS_DIR)
 from amaterasu.agent.vuln_catalog import normalize_vuln_class
+
+# S2 agent-cards: tight hand-authored per-class cores that REPLACE the fat inline
+# skill inject when thin-skills is on; depth stays in the KB, pulled via rag_search
+# (the card carries the pointer). Off by default — the context-cut trades against
+# the proven section-aware deep-inject and is validated by eval before default-on.
+CARDS_DIR = Path(ROLES_DIR).parent / "cards"
+
+
+def _thin_skills_on() -> bool:
+    return os.getenv("AMATERASU_THIN_SKILLS") == "1"
+
+
+@lru_cache(maxsize=None)
+def load_card(vuln_class) -> str:
+    if not vuln_class:
+        return ""
+    name = normalize_vuln_class(str(vuln_class).strip().lower())
+    p = CARDS_DIR / f"{name}.md"
+    return p.read_text(encoding="utf-8") if p.exists() else ""
 
 # vuln_class -> skill dir for the non-obvious cases. The "<class>-hunting" and
 # bare "<class>" forms are tried automatically, so only aliases live here.
@@ -44,7 +64,8 @@ _SKILL_ALIASES = {
 _ROLE_SKILL = {"validate": "finding-validation", "report": "report-writing",
                "recon": "web-recon-pipeline", "senior": "methodology-mindset",
                "recon_strategist": "recon-playbook",
-               "payload_smith": "payloads-waf-bypass"}
+               "payload_smith": "payloads-waf-bypass",
+               "verifier": "finding-validation"}
 # Hunt with no known vuln_class (root surface): name these for the agent to pull
 # via rag_search after it recons and picks a class.
 _HUNT_DEFAULTS = ["methodology-mindset", "attack-surface-ranking"]
@@ -218,7 +239,7 @@ def build_context(role: str, vuln_class=None, *, dedicated: bool = False,
 
     inline: list[str] = []
     name_only: list[str] = []
-    if role in ("hunt", "auth_hunt"):
+    if role in ("hunt", "auth_hunt", "logic_hunt"):
         sd = skill_dir_for(_first_mappable(vuln_class))
         if sd:
             inline.append(sd)
@@ -229,9 +250,20 @@ def build_context(role: str, vuln_class=None, *, dedicated: bool = False,
     elif role in _ROLE_SKILL:
         inline.append(_ROLE_SKILL[role])
 
+    # S2 thin-skills: a hand-authored card REPLACES the fat inline inject for its
+    # class (depth stays in the KB, pulled via the card's rag_search pointer). Only
+    # when enabled AND a card exists — else the normal inject below is unchanged.
+    if role in ("hunt", "auth_hunt", "logic_hunt") and _thin_skills_on():
+        _card = load_card(vuln_class)
+        if _card:
+            parts.append("# SKILL CARD ("
+                         + normalize_vuln_class(str(vuln_class).strip().lower())
+                         + ")\n" + _card)
+            inline = []
+
     ded_budget = skill_budget or SKILL_BUDGET_CHARS_DEDICATED
     for name in inline:
-        if dedicated and role in ("hunt", "auth_hunt"):
+        if dedicated and role in ("hunt", "auth_hunt", "logic_hunt"):
             txt = load_skill_sections(name, budget=ded_budget)
         else:
             txt = load_skill(name, budget=skill_budget)
@@ -241,7 +273,7 @@ def build_context(role: str, vuln_class=None, *, dedicated: bool = False,
         parts.append("# SKILLS TO PULL via rag_search: " + ", ".join(name_only)
                      + "\nRecon the surface, identify the likely vuln class, then pull "
                        "the matching skill with rag_search before probing.")
-    if role in ("hunt", "auth_hunt") and vuln_class:
+    if role in ("hunt", "auth_hunt", "logic_hunt") and vuln_class:
         from amaterasu.agent import tool_playbook as _tp
         pb = _tp.render_playbooks(_first_mappable(vuln_class))
         if pb:

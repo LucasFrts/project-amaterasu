@@ -84,7 +84,10 @@ def rag_search(query: str, k: int = 8, impact: str | None = None,
         impact: filter by vuln class, e.g. "rce", "ssrf", "sqli".
         severity: "CRITICAL" or "HIGH" (watchstack CVEs).
         min_year: only CVEs from this year onward (watchstack).
-        source: "bbd" (writeups) or "watchstack" (CVEs).
+        source: narrow to one corpus — "arsenal" (hunt SKILLS: methodology +
+            payloads for a vuln class), "bbd" (public writeups), "watchstack"
+            (CVEs), or "tool" (tool playbooks). Combine with `impact` to pull a
+            class's own skill, e.g. source="arsenal", impact="ssrf".
     Returns impact-ranked hits with title, source, ref, snippet.
     """
     return search_core(query, k, impact, severity, min_year, source)

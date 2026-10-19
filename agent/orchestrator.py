@@ -395,7 +395,8 @@ def think(phase, *, case=None, seed=None):
 
 
 def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provider, pick,
-                 intel, set_phase, elog, *, session=None):
+                 intel, set_phase, elog, *, session=None,
+                 senior_provider=None, senior_model=None):
     """One senior engagement: gate -> (cached or opus dispatch) -> continued hunt.
     Returns the continued hunt's parsed reply (list of candidates) or [] if blocked.
     `intel` is the calling hunt's fresh RAG hits, not the run's full history."""
@@ -408,10 +409,16 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
         set_phase("senior")
         fp = sd.state.get("fingerprint", {})
         senior_body = _senior_body(item, req, intel, fp)
+        # Lever 1: route the senior gate to a distinct backend (Opus) when one
+        # is injected; else the default provider + heavy tier (DS_PRO). Only the
+        # senior dispatch switches — the continued hunt below stays on `provider`.
+        _sp = senior_provider or provider
+        _sm = senior_model if senior_provider else heavy
+        from amaterasu.agent.config import SENIOR_TIMEOUT
         sres = run_agent("senior", senior_body,
-                         in_scope, provider=provider, model=heavy,
+                         in_scope, provider=_sp, model=_sm,
                          vuln_class=item.get("vuln_class"),
-                         thinking=think("consult"))
+                         thinking=think("consult"), timeout=SENIOR_TIMEOUT)
         advice = sres["data"] if isinstance(sres["data"], dict) else {}
         ledger.record(key)
         ledger.cache_put(req, advice)
@@ -850,7 +857,9 @@ def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
     parallel. `on_lap` is injected: the sd-bound callback for width-1 (crash-durable,
     behavior-identical), a worker-local counter for width>1 (no shared-state read)."""
     _vc = item.get("vuln_class")
-    _dedicated = bool(skill_dir_for(_vc))       # single-class agent w/ a real skill
+    from amaterasu.agent import routing_gate
+    _route = routing_gate.resolve(_vc)          # class -> specialist skill + persona (gate)
+    _dedicated = _route.specialist
     return run_hunt(
         lambda carry, _r=resumed: _hunt_body(
             item, carry=(carry if carry is not None else _r),
@@ -860,7 +869,7 @@ def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
         in_scope, provider=provider, model=model, max_turns=max_turns,
         lap_turns=HUNT_LAP_MAX_TURNS, compaction=compaction,
         vuln_class=_vc, on_lap=on_lap, thinking=thinking,
-        dedicated=_dedicated,
+        dedicated=_dedicated, role=_route.persona,
         skill_budget=(SKILL_BUDGET_CHARS_DEDICATED if _dedicated else None))
 
 
@@ -1126,7 +1135,15 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         dead_tools: set | None = None,
         # reachability_send_fn: injected seam for the S0 host probe. None -> the real
         # egress-guarded replay.build_send_fn(). Tests and --mock pass a fake.
-        reachability_send_fn=None) -> Apex:
+        reachability_send_fn=None,
+        # Lever 1 (senior-as-Opus): optional distinct backend + model id used ONLY
+        # at the senior-consult gate. None -> the default provider + heavy tier
+        # (back-compat). Bounded by the same ConsultLedger budget + cache.
+        senior_provider=None, senior_model: str | None = None,
+        # Lever 2 (adversarial verify): injected per-candidate verify fn. None -> off
+        # (back-compat). Advises only — annotates cand["verify"]; the 7-Q/finding gate
+        # still owns promote. Tests inject a fake; main() builds the real agent fn.
+        verify_fn=None) -> Apex:
     phases = phases or PHASES
     unknown = [p for p in phases if p not in PHASES and p not in OPTIONAL_PHASES]
     if unknown:
@@ -1747,6 +1764,33 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             if vc:
                 sd.set_suspected(apply_directive_to_suspected(suspected, vc, d.get("hint")))
 
+        # Steering via the swarm bus (multi-terminal collaboration): drain `message`
+        # records the same way as directives — fail-closed by scope, each accepted
+        # message bumps its in-scope host's suspected classes. Peer terminals and
+        # autonomous operators steer through this one seam; `since_ts` drains once.
+        from amaterasu.agent import swarm_bus as _sb
+        _last = apex.state.get("last_msg_ts", 0.0)
+        _accepted, _rejected = _sb.drain_messages(apex.dir, gate.allows, since_ts=_last)
+        _seen = [m["ts"] for m in _accepted] + [m["ts"] for m in _rejected]
+        for _m in _rejected:
+            _sb.emit(apex.dir, "rejected",
+                     {"ref": _m["id"], "seed_host": (_m.get("detail") or {}).get("seed_host")})
+        for _m in _accepted:
+            _det = _m.get("detail") or {}
+            _host = _det.get("seed_host")
+            elog.emit("directive_consumed", host=_host, phase="hunt",
+                      detail={"bus_msg_id": _m["id"], "seed_host": _host,
+                              "suspected": _det.get("suspected"), "rejected": False})
+            if not any(s["host"] == _host for s in apex.state["subdomains"]):
+                apex.add_subdomain(_host, live=True, tech=[], tier="core")
+            _sd = apex.subdomain(_host)
+            for _vc in (_det.get("suspected") or []):
+                _sd.set_suspected(apply_directive_to_suspected(
+                    _sd.state.get("suspected", []), _vc, _det.get("hint")))
+        if _seen:
+            apex.state["last_msg_ts"] = max(_seen)
+            apex.save()
+
     # Budget scales with hosts AND with the ranked surface actually seeded (mined SPA
     # API, crawl, etc.) so a single rich host isn't starved by the 1-host floor.
     max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]),
@@ -1757,6 +1801,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                                     apply_theory_effects, apply_wave_plan,
                                                     reorder_hosts)
     pending = PendingLeads()
+    _seen_no_specialist: set[tuple[str, str]] = set()  # (host, class) already flagged this run
     analyst_cache: dict[tuple, list] = {}
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
                                        cache_path=apex.dir / "consult-cache.json",
@@ -1996,7 +2041,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 _consult_call = lambda: _run_consult(
                     item, data, key, apex, sub, sd, ledger, heavy, in_scope,
                     provider, pick, fresh_intel, _set_phase, elog,
-                    session=session)
+                    session=session,
+                    senior_provider=senior_provider, senior_model=senior_model)
                 data = strategist.consult(_consult_call) if strategist else _consult_call()
             verdict = parse_verdict(data)
             if verdict is not None and verdict["status"] == "killed":
@@ -2066,6 +2112,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                           detail={"vuln_class": cand.get("vuln_class"), "confirmed": False})
                 if "validate" not in phases:
                     continue
+                # Lever 2: adversarial re-test BEFORE validate. Advises only —
+                # annotates cand["verify"]; the gate below still owns promote.
+                if verify_fn is not None:
+                    from amaterasu.agent.verify import verify_candidates
+                    verify_candidates([cand], verify_fn=verify_fn)
+                    elog.emit("verify", host=sub["host"], phase="validate",
+                              detail={"vuln_class": cand.get("vuln_class"),
+                                      "real": (cand.get("verify") or {}).get("real")})
                 _set_phase("validate")
                 promoted = _validate_candidate(
                     cand, sub=sub, parent=rid, in_scope=in_scope, gate=gate,
@@ -2085,7 +2139,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         _forced_call = lambda: _run_consult(
                             item, synth, key, apex, sub, sd, ledger, heavy,
                             in_scope, provider, pick, fresh_intel, _set_phase, elog,
-                            session=session)
+                            session=session,
+                            senior_provider=senior_provider, senior_model=senior_model)
                         redata = strategist.consult(_forced_call) if strategist else _forced_call()
                         for rc in (redata if isinstance(redata, list) else []):
                             if isinstance(rc, dict) and not consult_mod.is_consult(rc):
@@ -2319,6 +2374,20 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     def _on_lap(carry, i, _st=_st):
                         _st["n"] += 1
                         return _st["n"] < NO_PROGRESS_CAP
+                # Routing enforcement (S3): a class with no specialist skill is
+                # flagged VISIBLY (once per host+class) before falling to the
+                # generic pentester — never a silent downgrade.
+                from amaterasu.agent import routing_gate as _rg
+                _route = _rg.resolve(item.get("vuln_class"))
+                if not _route.specialist:
+                    _nk = (sub["host"], _route.vuln_class)
+                    if _nk not in _seen_no_specialist:
+                        _seen_no_specialist.add(_nk)
+                        elog.emit("no_specialist", host=sub["host"], phase="hunt",
+                                  detail={"vuln_class": _route.vuln_class})
+                        from amaterasu.agent import swarm_bus as _sb2
+                        _sb2.emit(apex.dir, "no_specialist",
+                                  {"host": sub["host"], "vuln_class": _route.vuln_class})
                 prepared.append({
                     "lead": lead, "item": item, "key": key,
                     "fresh_intel": fresh_intel, "resumed": resumed, "host_mem": host_mem,
@@ -2677,6 +2746,20 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="override: force one model on every phase. Unset = per-phase policy.")
     p.add_argument("--provider", default="deepseek",
                    choices=["deepseek", "claude-code", "hybrid", "ollama"])
+    p.add_argument("--senior-provider", default="none",
+                   choices=["none", "claude-code"],
+                   help="Lever 1: route ONLY the senior-consult gate to a distinct "
+                        "backend (Opus via claude-code). 'none' = senior stays on the "
+                        "default provider's heavy tier. Bounded by the consult budget.")
+    p.add_argument("--senior-model", default="claude-opus-5-5",
+                   help="model id for --senior-provider (default Opus 5.5).")
+    p.add_argument("--verify", default="off", choices=["off", "on"],
+                   help="Lever 2: adversarially re-test each candidate before validate "
+                        "(advises only; the gate still owns promote). Default off.")
+    p.add_argument("--thin-skills", default="off", choices=["off", "on"],
+                   help="S2: for a class with an agent-card, inject the tight card + a "
+                        "rag_search pointer instead of the fat skill body (thin context, "
+                        "depth on demand). Default off until eval-validated.")
     p.add_argument("--phases", default=None,
                     help="comma list, e.g. recon,fingerprint,triage,hunt,validate,report")
     p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
@@ -2928,6 +3011,37 @@ def main(argv: list[str] | None = None) -> int:
                                      auth=sess)
         query_fn = lambda text: rag_query(text, embedder=emb, store=store)
 
+    # Lever 1: optional distinct backend for the senior gate only (Opus). Built
+    # from the same inputs as the main provider; stays None under --mock and when
+    # --senior-provider none (default). bundle/allowed exist in the non-mock branch.
+    senior_provider = None
+    if not args.mock and args.senior_provider != "none":
+        senior_provider = _make_provider(args.senior_provider, in_scope=in_scope,
+                                         mcp_config=bundle, allowed_tools=allowed)
+
+    # S2 thin-skills: card-replaces-fat-inject is read via env by personas.build_context
+    # (avoids threading a flag through run()->run_hunt->run_agent->build_context).
+    if getattr(args, "thin_skills", "off") == "on":
+        os.environ["AMATERASU_THIN_SKILLS"] = "1"
+
+    # Lever 2: build the adversarial verify fn when --verify on (non-mock). A short
+    # validate-tier dispatch that tries to DISPROVE the candidate; advises only.
+    verify_fn = None
+    if getattr(args, "verify", "off") == "on" and not args.mock:
+        def _make_verify_fn(_prov, _scope):
+            from amaterasu.agent.config import MODEL_MID, VALIDATE_MAX_TURNS
+
+            def _vf(cand):
+                body = ("Adversarially re-test this candidate finding. Actively try to "
+                        "DISPROVE it with one benign in-scope check. Return ONLY JSON "
+                        '{"real": true|false, "why": "<one line>"}.\n'
+                        + json.dumps(cand, default=str)[:1500])
+                r = run_agent("verifier", body, _scope, provider=_prov, model=MODEL_MID,
+                              max_turns=VALIDATE_MAX_TURNS, vuln_class=cand.get("vuln_class"))
+                return r["data"] if isinstance(r.get("data"), dict) else {"real": None, "why": ""}
+            return _vf
+        verify_fn = _make_verify_fn(provider, in_scope)
+
     eff_egress = "off" if args.mock else args.egress
     crawl_seed = None
     js_libs_seed: dict[str, str] = {}
@@ -2961,7 +3075,9 @@ def main(argv: list[str] | None = None) -> int:
                    recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)),
                    payload_forge=(args.payload_forge == "on"),
                    battery=(getattr(args, "battery", "on") == "on"),
-                   dead_tools=dead_tools)
+                   dead_tools=dead_tools,
+                   senior_provider=senior_provider, senior_model=args.senior_model,
+                   verify_fn=verify_fn)
         if js_libs_seed:
             sd = apex.subdomain(args.apex)
             fp = sd.state.get("fingerprint") or {}
