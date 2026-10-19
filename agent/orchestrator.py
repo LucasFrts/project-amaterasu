@@ -221,7 +221,8 @@ def _hunt_body(item: dict, *, carry: str | None = None,
 
 
 def _validate_body(cand: dict, impact: dict | None = None,
-                   xss_evidence: dict | None = None) -> str:
+                   xss_evidence: dict | None = None,
+                   battery_evidence: dict | None = None) -> str:
     base = (f"Validate this candidate against the 7-Question Gate: {cand}. "
             "Re-test flaky signals. Return JSON "
             '{"confirmed": bool, "severity": str, "poc": str}.')
@@ -254,11 +255,21 @@ def _validate_body(cand: dict, impact: dict | None = None,
             "Confirm ONLY if the marker reflected unescaped (or you have your own "
             "independent proof of actual script execution); a non-reflecting or "
             "escaped probe is grounds to REJECT the claim.")
+    if isinstance(battery_evidence, dict):
+        block += (
+            "\nDETERMINISTIC BATTERY ORACLE (code-verified, not a guess):\n"
+            f"  oracle={battery_evidence.get('otype')} tier={battery_evidence.get('tier')} "
+            f"at {battery_evidence.get('url')}\n"
+            f"  evidence: {battery_evidence.get('evidence')}\n"
+            "A strong battery oracle is deterministic proof this class fires here. "
+            "Confirm if it supports the candidate, and use the remaining budget to "
+            "escalate impact / chaining BEYOND what the oracle already proved.")
     return base + block if block else base
 
 
 def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
-                        think, elog, sd, strategist, identities, replay_send_fn) -> bool:
+                        think, elog, sd, strategist, identities, replay_send_fn,
+                        battery_evidence: dict | None = None) -> bool:
     """Run the deterministic impact check (authz-class only), inject its verdict as
     evidence into the 7-Q gate, and promote on a confirmed + in-scope result. Returns
     True when the candidate was promoted. The 7-Q gate still owns the final decision;
@@ -311,8 +322,10 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                       detail={"reflected": xss_evidence.get("reflected"),
                               "escaped": xss_evidence.get("escaped"),
                               "probe_url": xss_evidence.get("probe_url")})
+    battery_evidence = battery_evidence or cand.get("battery_evidence")
     vres = run_agent("validate",
-                     _validate_body(cand, impact=impact, xss_evidence=xss_evidence),
+                     _validate_body(cand, impact=impact, xss_evidence=xss_evidence,
+                                    battery_evidence=battery_evidence),
                      in_scope, provider=provider, model=pick("validate"),
                      thinking=think("validate"), max_turns=VALIDATE_MAX_TURNS)
     vdata = vres["data"] if isinstance(vres["data"], dict) else {}
