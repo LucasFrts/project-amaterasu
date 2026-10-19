@@ -283,9 +283,22 @@ class McpBridge:
                 # would just re-issue the (possibly mutating) JSON-RPC for nothing.
                 retryable = isinstance(exc, (TimeoutError, ConnectionError,
                                              BrokenPipeError, OSError))
-                # Count the pending backoff against the budget too — otherwise the
-                # check passes just before a sleep that overruns it anyway.
-                pending = MCP_RETRY_BACKOFF * (2 ** attempt)
+                # Count the pending backoff AND the next attempt's own worst-case
+                # duration against the budget, not just the backoff — otherwise
+                # this check is toothless for a long-timeout server. Confirmed
+                # live (2026-10-19 telemetry audit): a single arsenal sqlmap call
+                # ran 2 full 420s attempts back to back (841s total) before this
+                # check finally blocked a 3rd, because it only looked at
+                # elapsed+backoff — a 420s attempt that already blew way past the
+                # 480s MCP_CALL_BUDGET on its own was never caught BEFORE being
+                # retried. Using the session's own per-attempt ceiling here makes
+                # the budget an honest ceiling for a long-timeout server (arsenal:
+                # one 420s attempt, no retry, budget=480) while still letting a
+                # short-timeout server's genuine transient blip retry and recover
+                # (generic MCP_CALL_TIMEOUT=90s: comfortably retries under the
+                # same 480s budget).
+                next_attempt_cost = getattr(self._sessions.get(server), "_timeout", 0) or 0
+                pending = MCP_RETRY_BACKOFF * (2 ** attempt) + next_attempt_cost
                 if time.monotonic() - started + pending >= MCP_CALL_BUDGET:
                     break
                 if retryable and attempt < MCP_CALL_RETRIES:
