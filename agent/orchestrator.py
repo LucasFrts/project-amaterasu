@@ -3047,11 +3047,15 @@ def main(argv: list[str] | None = None) -> int:
                                      auth=sess)
         query_fn = lambda text: rag_query(text, embedder=emb, store=store)
 
-    # Lever 1: optional distinct backend for the senior gate only (Opus). Built
-    # from the same inputs as the main provider; stays None under --mock and when
-    # --senior-provider none (default). bundle/allowed exist in the non-mock branch.
-    senior_provider = _build_senior_provider(args, provider=provider, in_scope=in_scope,
-                                              mcp_config=bundle, allowed_tools=allowed)
+    # Opus tiering: the senior consult + report + validate phases run on a distinct
+    # backend (Opus via claude-code) with immediate DeepSeek fallback. Built from the
+    # same inputs as the main provider; stays None under --mock and --senior-provider
+    # none. The guard keeps bundle/allowed (defined only in the non-mock branch) from
+    # being referenced when they don't exist.
+    senior_provider = None
+    if not args.mock and args.senior_provider != "none":
+        senior_provider = _build_senior_provider(args, provider=provider, in_scope=in_scope,
+                                                  mcp_config=bundle, allowed_tools=allowed)
 
     # S2 thin-skills: card-replaces-fat-inject is read via env by personas.build_context
     # (avoids threading a flag through run()->run_hunt->run_agent->build_context).
