@@ -307,6 +307,11 @@ TOOL_OBS_TAIL = 400         # …and this many trailing bytes
 # iterations (empty/error LLM result or no new candidate) — stops rate-limit spin
 # and unproductive churn from silently burning tokens.
 NO_PROGRESS_CAP = 5
+# Per-lead consecutive-failure threshold for write-up-assisted injection: after
+# this many failed laps on ONE lead, feed a class-matched methodology write-up
+# into the next hunt body. Distinct from NO_PROGRESS_CAP, which is a run-wide
+# empty-reply spin guard that resets on any activity and cannot see per-lead runs.
+WRITEUP_FALLBACK_CAP = 3
 # Vendored under amaterasu/dependencies/ so scope checking has no external dep.
 SCOPE_CHECKER = _PKG / "dependencies" / "scope_checker.py"
 
