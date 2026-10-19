@@ -54,7 +54,8 @@ def make_lead(*, url: str, host: str, param: str = "", vuln_class: str = "",
     boost = float(s.get("rank_boost", 0) or 0) * 0.25   # matrix rank (1-3) -> 0.25-0.75
     concrete = 0.4 if s.get("source") in ("js_api_miner", "crawl") else 0.0
     score = (config.impact_weight(vuln_class) + conf + boost + concrete
-             + (0.25 if signal else 0.0))
+             + (0.25 if signal else 0.0)
+             + config.class_priority_delta(normalize_vuln_class(vuln_class)))
     return Lead(priority=-score, url=url, host=host, param=param,
                 vuln_class=vuln_class, seed=seed, case=case, depth=depth)
 

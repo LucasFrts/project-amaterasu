@@ -485,6 +485,31 @@ def impact_weight(vuln_class) -> float:
     return 0.0
 
 
+# S5 data-driven rebalance: a mild additive priority nudge per class, derived from
+# telemetry (55 runs) — confirmed/total convert-rate. Boost underserved high-ROI
+# classes (xss 38%, business-logic 26%), demote dogpiling low-ROI ones (sqli 8%,
+# info-disclosure 6%, idor 5.6%) and the director-thrash noise class
+# (request-smuggling). Additive (not multiplicative) so a near-zero base score
+# (e.g. business-logic impact_weight 0.0) still moves. Kept mild (±0.35) so triage
+# confidence + impact tier still lead. A class absent here = neutral (0.0).
+CLASS_PRIORITY_DELTA: dict[str, float] = {
+    "xss": 0.35,
+    "business-logic": 0.35,
+    "account-takeover": 0.2,
+    "sqli": -0.2,
+    "info-disclosure": -0.2,
+    "idor": -0.2,
+    "request-smuggling": -0.3,
+}
+
+
+def class_priority_delta(vuln_class) -> float:
+    """Additive priority nudge for a (already-normalized) vuln-class; 0.0 if absent."""
+    if not vuln_class:
+        return 0.0
+    return CLASS_PRIORITY_DELTA.get(str(vuln_class).strip().lower(), 0.0)
+
+
 def consult_budget(live_hosts: int, cve_analyst_hosts: int = 0) -> int:
     """Proportional opus consult budget per run: max(1, ceil(hosts / 5)).
 
