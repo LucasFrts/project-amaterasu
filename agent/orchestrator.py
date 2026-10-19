@@ -940,6 +940,16 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn, cap: int = 
                          suspected=suspected, in_scope=in_scope, forge_ctx=None, cap=cap)
     results = battery_run(scenarios, send_fn=send_fn, in_scope=in_scope)
     brief = _battery_brief(results)
+    # Authz surface: id-bearing endpoints become authz candidates the hunt-entry
+    # bridge routes to the EXISTING impact_validation replay (needs a session, so
+    # detected pre-hunt, routed at the bridge). This is the missing lead source
+    # behind broken-access-control 0/9 — not a second authz engine.
+    try:
+        from amaterasu.agent.battery.authz_leads import detect as _authz_detect
+        from amaterasu.agent.battery.loader import host_tech as _host_tech
+        brief["authz_candidates"] = _authz_detect(endpoints, host_tech=_host_tech(fp))
+    except Exception:
+        brief["authz_candidates"] = []
     sd.set_battery(brief)
     return brief
 
@@ -1001,6 +1011,30 @@ def _battery_capped_skip(vuln_class: str, capped: set) -> bool:
     return bool(capped) and normalize_vuln_class(vuln_class or "") in capped
 
 
+def _route_authz_leads(cands, *, theory, identities, scope_gate, send_fn,
+                       impact_fn=None, skip_fn=None) -> list[dict]:
+    """Route battery authz leads to the EXISTING impact_validation replay (no new
+    authz engine). A strong own/cross/unauth verdict becomes a staged candidate
+    carrying authz-replay evidence for the 7-Q gate."""
+    from amaterasu.agent import impact_validation
+    impact_fn = impact_fn or impact_validation.impact_check
+    skip_fn = skip_fn or impact_validation.skip_reason
+    staged: list[dict] = []
+    for cand in cands or []:
+        if skip_fn(cand, identities=identities, send_fn=send_fn) is not None:
+            continue
+        impact = impact_fn(cand, theory=theory, identities=identities,
+                           scope_gate=scope_gate, send_fn=send_fn)
+        top = (impact or {}).get("top")
+        if impact and impact.get("ran") and top and top.get("confidence") == "strong":
+            staged.append({
+                "vuln_class": top.get("vuln_class") or cand.get("vuln_class"),
+                "url": cand.get("url"), "source": "battery-authz",
+                "battery_evidence": {"tier": "strong", "otype": "authz-replay",
+                                     "evidence": top, "url": cand.get("url")}})
+    return staged
+
+
 def _battery_bridge(sd, *, validate_fn, identities=None, **vkw) -> dict:
     """The hunt's opening brief: read the battery result BEFORE the hunt dispatches.
 
@@ -1028,6 +1062,21 @@ def _battery_bridge(sd, *, validate_fn, identities=None, **vkw) -> dict:
             confirmed += 1
             if cls not in capped:
                 capped.append(cls)
+    # authz leads: route id-bearing endpoints to impact_validation replay (needs a
+    # session), then gate any strong cross/unauth verdict like any staged candidate.
+    authz = brief.get("authz_candidates") or []
+    if authz and identities:
+        theory = getattr(vkw.get("strategist"), "current_theory", None)
+        for staged_authz in _route_authz_leads(
+                authz, theory=theory, identities=identities,
+                scope_gate=vkw.get("gate"), send_fn=vkw.get("replay_send_fn")):
+            validated += 1
+            if validate_fn(staged_authz, sd=sd, identities=identities,
+                           battery_evidence=staged_authz.get("battery_evidence"), **vkw):
+                confirmed += 1
+                acls = normalize_vuln_class(staged_authz.get("vuln_class", ""))
+                if acls not in capped:
+                    capped.append(acls)
     if capped:
         brief = dict(brief)
         brief["depth_capped_classes"] = sorted(
