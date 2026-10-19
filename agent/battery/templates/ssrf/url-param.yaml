@@ -1,0 +1,18 @@
+# The internal/metadata target sits in the query-string VALUE, which the scope
+# gate treats as payload aimed AT the in-scope destination (not a destination),
+# so it is not dropped. Strong proof needs an out-of-band callback; with no
+# collaborator wired the oracle stays a weak signal (a lead for the hunt).
+id: ssrf-url-param
+vuln_class: ssrf
+impact_tier: high
+match:
+  tech_sig: ["*"]
+  param_profile: [url, uri, host, ip, dns, callback, next, dest, destination, feed, proxy, target, domain, fetch, load, site, page]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: ssrf/metadata
+oracle:
+  type: oob
+tier: weak
+safety: read-only

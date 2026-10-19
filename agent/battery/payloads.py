@@ -34,6 +34,8 @@ PAYLOADS: dict[str, str] = {
     "open-redirect/evil": "https://evil.example/",
     "cors/evil-origin": "https://evil.example",
     "host-header/evil": "evil-xfh.example",
+    # --- ssrf (metadata target sits in the query value, not a destination) ---
+    "ssrf/metadata": "http://169.254.169.254/latest/meta-data/",
 }
 
 
