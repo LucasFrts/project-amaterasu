@@ -1,0 +1,16 @@
+id: xss-reflected-marker
+vuln_class: xss
+impact_tier: medium
+match:
+  tech_sig: ["*"]
+  param_profile: [q, query, search, term, keyword, s, name, message, comment, title, text]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: xss/reflect-unique-marker
+oracle:
+  type: reflection
+  expect: unencoded
+  marker: "{{rand_marker}}"
+tier: strong
+safety: read-only

@@ -17,6 +17,10 @@ PAYLOADS: dict[str, str] = {
     # reflects a unique marker surrounded by the dangerous chars an XSS context
     # oracle checks for survival (< > " ' /).
     "xss/reflect-unique-marker": "'\"></x{{marker}}>",
+    # breaks out of a double-quoted HTML attribute into a new event-handler attr.
+    "xss/attr-breakout": '"><x{{marker}}>',
+    # breaks out of a single-quoted JS string literal.
+    "xss/js-string-breakout": "';x{{marker}}//",
 }
 
 

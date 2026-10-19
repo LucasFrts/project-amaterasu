@@ -1,0 +1,16 @@
+id: xss-js-string-breakout
+vuln_class: xss
+impact_tier: medium
+match:
+  tech_sig: ["*"]
+  param_profile: [q, query, search, name, callback, jsonp, redirect]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: xss/js-string-breakout
+oracle:
+  type: reflection
+  expect: unencoded
+  marker: "{{rand_marker}}"
+tier: strong
+safety: read-only
