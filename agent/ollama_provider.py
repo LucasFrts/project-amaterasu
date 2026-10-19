@@ -21,6 +21,7 @@ output budget): https://github.com/ollama/ollama/blob/main/docs/api.md
 from __future__ import annotations
 
 import json
+import time
 import urllib.request
 from types import SimpleNamespace
 
@@ -78,6 +79,41 @@ def _adapt_message(resp: dict):
         usage=SimpleNamespace(
             prompt_tokens=resp.get("prompt_eval_count", 0) or 0,
             completion_tokens=resp.get("eval_count", 0) or 0))
+
+
+def local_health_check(*, base_url: str, model: str, post_fn=None,
+                       timeout: int = 10) -> dict:
+    """Probe the local model in-flow: send one tiny chat and report whether it
+    actually served. Never raises — a daemon that is up but cannot load the
+    model (the live CUDA-OOM -> HTTP 500) must come back ok=False with the error,
+    not an exception. Reusable as a preflight/diagnostic and by the live test.
+    Returns {ok, served, secs, error, model}."""
+    base = base_url.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-len("/v1")]
+    url = base + "/api/chat"
+    body = {"model": model,
+            "messages": [{"role": "user", "content": "Reply with one word: PONG"}],
+            "stream": False, "think": False}
+    t0 = time.time()
+    try:
+        if post_fn is not None:
+            resp = post_fn(url, body)
+        else:
+            data = json.dumps(body).encode()
+            req = urllib.request.Request(url, data=data, method="POST",
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                resp = json.loads(r.read())
+        text = _adapt_message(resp).content
+        if text and text.strip():
+            return {"ok": True, "served": "ollama", "secs": round(time.time() - t0, 2),
+                    "error": None, "model": model}
+        return {"ok": False, "served": None, "secs": round(time.time() - t0, 2),
+                "error": "empty response", "model": model}
+    except Exception as exc:
+        return {"ok": False, "served": None, "secs": round(time.time() - t0, 2),
+                "error": repr(exc)[:200], "model": model}
 
 
 class _OllamaCaller:

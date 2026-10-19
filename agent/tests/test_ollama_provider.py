@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import json
 
 from amaterasu.agent.deepseek.provider import DeepSeekProvider
-from amaterasu.agent.ollama_provider import HybridProvider, OllamaProvider
+from amaterasu.agent.ollama_provider import HybridProvider, OllamaProvider, local_health_check
 from amaterasu.agent.config import OLLAMA_NUM_CTX, OLLAMA_NUM_PREDICT
 
 
@@ -384,3 +384,15 @@ def test_serialize_messages_converts_prior_assistant_namespace_back_to_dict():
     assert out[1]["tool_calls"][0]["function"]["name"] == "shell"
     assert out[1]["tool_calls"][0]["function"]["arguments"] == {"command": "id"}
     assert out[2] == {"role": "tool", "tool_call_id": "call_0", "content": "uid=0"}
+
+
+def test_health_check_ok_when_model_answers():
+    post = _FakePost([_msg(content="PONG")])
+    r = local_health_check(base_url="http://x:11434/v1", model="qwen3.5:2b", post_fn=post)
+    assert r["ok"] is True and r["served"] == "ollama" and r["error"] is None
+
+
+def test_health_check_reports_500_not_raises():
+    post = _FakePost(raise_exc=RuntimeError("HTTPError 500: out of memory"))
+    r = local_health_check(base_url="http://x:11434/v1", model="qwen3.5:2b", post_fn=post)
+    assert r["ok"] is False and r["served"] is None and "out of memory" in r["error"]
