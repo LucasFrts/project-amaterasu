@@ -22,7 +22,10 @@ def test_push_rejects_garbage_recon_leads():
 
 
 def _wl(classes):
-    seeds = [pv.make_lead(url=f"http://h/{i}", host="h", vuln_class=c, case="suspected")
+    # Non-numeric path segments (u0, u1, ...) so distinct same-class leads stay
+    # distinct under lead clustering (#4 collapses pure-numeric/UUID/hex segments);
+    # these fixtures test wave class-diversity mechanics, not endpoint templates.
+    seeds = [pv.make_lead(url=f"http://h/u{i}", host="h", vuln_class=c, case="suspected")
              for i, c in enumerate(classes)]
     return pv.Worklist(seeds, is_tested=lambda k: False, in_scope=lambda h: True)
 

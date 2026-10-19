@@ -273,6 +273,15 @@ UNREACHABLE_SURFACE_CAP = 6
 HUNT_LEAD_PROBE = True
 LEAD_ABSENT_STATUSES = frozenset({404, 410})
 
+# #4 lead clustering: the breadth producers (vuln_class_breadth S1-S5) enqueue many
+# near-duplicate leads — /users/1, /users/2, /users/3 are one bug surface, not three,
+# yet each cost a full hunt (73 hunts on a single host in the 2026-10-17 run). The
+# worklist collapses leads whose endpoint TEMPLATE x vuln_class matches (numeric/UUID/
+# hex path segments and query VALUES normalized; distinct resources/versions/classes
+# and param NAMES stay separate), hunting one representative per cluster. Off -> only
+# the exact-URL dedup applies.
+HUNT_LEAD_CLUSTER = True
+
 HUNT_LEAD_LAP_CAP = 10            # hard ceiling on laps a single promising lead may
                                   # earn via 'continue' (Spec 3: 6->10). Laps only
                                   # extend WHILE the lead keeps promoting candidates
