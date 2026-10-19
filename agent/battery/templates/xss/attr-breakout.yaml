@@ -1,0 +1,16 @@
+id: xss-attr-breakout
+vuln_class: xss
+impact_tier: medium
+match:
+  tech_sig: ["*"]
+  param_profile: [q, query, search, name, redirect, url, callback, title]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: xss/attr-breakout
+oracle:
+  type: reflection
+  expect: unencoded
+  marker: "{{rand_marker}}"
+tier: strong
+safety: read-only

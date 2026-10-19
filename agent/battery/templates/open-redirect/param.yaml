@@ -1,0 +1,16 @@
+id: open-redirect-param
+vuln_class: open-redirect
+impact_tier: medium
+match:
+  tech_sig: ["*"]
+  param_profile: [redirect, redirect_uri, redirecturl, url, uri, next, return, returnurl, callback, continue, dest, destination, goto]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: open-redirect/evil
+oracle:
+  type: header
+  expect: location-to-marker
+  marker: "https://evil.example/"
+tier: strong
+safety: read-only

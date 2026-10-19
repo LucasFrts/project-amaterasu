@@ -1,0 +1,15 @@
+id: ssti-engine-fingerprint
+vuln_class: ssti
+impact_tier: critical
+match:
+  tech_sig: ["*"]
+  param_profile: [q, query, search, name, template, page, title, message]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: ssti/engine-jinja
+oracle:
+  type: diff
+  expect: "7777777"   # {{7*'7'}} => 7777777 disambiguates Jinja2 from Twig (49)
+tier: weak
+safety: read-only

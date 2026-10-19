@@ -1,0 +1,17 @@
+id: sqli-time
+vuln_class: sqli
+impact_tier: high
+match:
+  tech_sig: ["*"]
+  param_profile: [id, user, uid, pid, item, product, order, cat, category, page]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: sqli/time-sleep
+oracle:
+  type: time
+  expect: "5000"
+  confirm:
+    - payload: "' OR SLEEP(5)-- -"
+tier: strong
+safety: read-only

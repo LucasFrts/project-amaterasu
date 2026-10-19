@@ -21,10 +21,19 @@ def analyze_run(events: list[dict]) -> dict:
     flows_recorded = 0
     flows_cost = 0.0
     flows_stalled = 0
+    battery = {"sent": 0, "strong": 0, "weak": 0, "confirmed_via_gate": 0}
 
     for ev in events:
         t = ev.get("type")
         d = ev.get("detail") or {}
+        if t == "battery_oracle":
+            battery["sent"] += 1
+            if d.get("tier") == "strong":
+                battery["strong"] += 1
+            elif d.get("tier") == "weak":
+                battery["weak"] += 1
+        elif t == "subsystem" and d.get("name") == "battery_bridge":
+            battery["confirmed_via_gate"] += d.get("confirmed") or 0
         if t == "llm_call":
             llm_calls.append(ev)
             for bucket, key in ((cost_by_phase, ev.get("phase")), (cost_by_host, ev.get("host"))):
@@ -79,6 +88,7 @@ def analyze_run(events: list[dict]) -> dict:
                    "abandoned": abandoned},
         "flows": {"recorded": flows_recorded, "cost_usd": flows_cost,
                   "stalled": flows_stalled},
+        "battery": battery,
     }
     return out
 
@@ -131,6 +141,11 @@ def _format(report: dict, records: list[dict] | None = None) -> str:
     lines.append("== phase fanout ==")
     for ph, c in sorted(report["phase_fanout"].items(), key=lambda kv: kv[1], reverse=True):
         lines.append(f"  {str(ph):14} {c}")
+    b = report.get("battery") or {}
+    if b.get("sent"):
+        lines.append(f"== battery: {b['sent']} sent | strong {b.get('strong', 0)} "
+                     f"| weak {b.get('weak', 0)} | confirmed-via-gate "
+                     f"{b.get('confirmed_via_gate', 0)} ==")
     lines.append(f"== leads without verdict: {report['leads_without_verdict']} ==")
     lines.append(f"== capped mid-investigation: {len(report['capped_mid_investigation'])} ==")
     for lk in report["capped_mid_investigation"]:

@@ -1,0 +1,14 @@
+id: disclosure-api-docs
+vuln_class: info-disclosure
+impact_tier: medium
+match:
+  tech_sig: ["*"]
+  path_profile: ["/swagger.json", "/openapi.json", "/v2/api-docs", "/v3/api-docs"]
+send:
+  method: GET
+  inject_at: path
+oracle:
+  type: signature
+  expect: "\"paths\""
+tier: strong
+safety: read-only

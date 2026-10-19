@@ -221,7 +221,8 @@ def _hunt_body(item: dict, *, carry: str | None = None,
 
 
 def _validate_body(cand: dict, impact: dict | None = None,
-                   xss_evidence: dict | None = None) -> str:
+                   xss_evidence: dict | None = None,
+                   battery_evidence: dict | None = None) -> str:
     base = (f"Validate this candidate against the 7-Question Gate: {cand}. "
             "Re-test flaky signals. Return JSON "
             '{"confirmed": bool, "severity": str, "poc": str}.')
@@ -254,11 +255,21 @@ def _validate_body(cand: dict, impact: dict | None = None,
             "Confirm ONLY if the marker reflected unescaped (or you have your own "
             "independent proof of actual script execution); a non-reflecting or "
             "escaped probe is grounds to REJECT the claim.")
+    if isinstance(battery_evidence, dict):
+        block += (
+            "\nDETERMINISTIC BATTERY ORACLE (code-verified, not a guess):\n"
+            f"  oracle={battery_evidence.get('otype')} tier={battery_evidence.get('tier')} "
+            f"at {battery_evidence.get('url')}\n"
+            f"  evidence: {battery_evidence.get('evidence')}\n"
+            "A strong battery oracle is deterministic proof this class fires here. "
+            "Confirm if it supports the candidate, and use the remaining budget to "
+            "escalate impact / chaining BEYOND what the oracle already proved.")
     return base + block if block else base
 
 
 def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
-                        think, elog, sd, strategist, identities, replay_send_fn) -> bool:
+                        think, elog, sd, strategist, identities, replay_send_fn,
+                        battery_evidence: dict | None = None) -> bool:
     """Run the deterministic impact check (authz-class only), inject its verdict as
     evidence into the 7-Q gate, and promote on a confirmed + in-scope result. Returns
     True when the candidate was promoted. The 7-Q gate still owns the final decision;
@@ -311,8 +322,10 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                       detail={"reflected": xss_evidence.get("reflected"),
                               "escaped": xss_evidence.get("escaped"),
                               "probe_url": xss_evidence.get("probe_url")})
+    battery_evidence = battery_evidence or cand.get("battery_evidence")
     vres = run_agent("validate",
-                     _validate_body(cand, impact=impact, xss_evidence=xss_evidence),
+                     _validate_body(cand, impact=impact, xss_evidence=xss_evidence,
+                                    battery_evidence=battery_evidence),
                      in_scope, provider=provider, model=pick("validate"),
                      thinking=think("validate"), max_turns=VALIDATE_MAX_TURNS)
     vdata = vres["data"] if isinstance(vres["data"], dict) else {}
@@ -860,6 +873,237 @@ def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
         skill_budget=(SKILL_BUDGET_CHARS_DEDICATED if _dedicated else None))
 
 
+def _battery_result_row(r: dict) -> dict:
+    """JSON-serializable projection of a BatteryResult (OracleResult is a dataclass)."""
+    o = r.get("oracle")
+    return {"vuln_class": r.get("vuln_class"), "tier": r.get("tier"),
+            "otype": getattr(o, "otype", None), "refused": r.get("refused"),
+            "url": (r.get("request") or {}).get("url"),
+            "evidence": getattr(o, "evidence", {})}
+
+
+def _battery_brief(results: list[dict]) -> dict:
+    """Classify battery results into the brief the hunt reads before dispatch.
+
+    strong -> a staged candidate (+ confirmed class); weak -> a warm signal lead;
+    a class that ran with neither -> cleared (so the hunt does not dogpile it).
+    The 7-Q gate still owns promotion — nothing here lands in `confirmed`.
+    """
+    confirmed: list[str] = []
+    signals: list[dict] = []
+    staged: list[dict] = []
+    ran: set[str] = set()
+    for r in results:
+        cls = r.get("vuln_class")
+        ran.add(cls)
+        o = r.get("oracle")
+        url = (r.get("request") or {}).get("url")
+        if r.get("tier") == "strong":
+            if cls not in confirmed:
+                confirmed.append(cls)
+            staged.append({
+                "vuln_class": cls, "url": url, "source": "battery",
+                "oracle_type": getattr(o, "otype", None),
+                "battery_evidence": {"tier": "strong", "otype": getattr(o, "otype", None),
+                                     "evidence": getattr(o, "evidence", {}), "url": url},
+            })
+        elif r.get("tier") == "weak":
+            # the hunt follows this lead — give it the CLEAN endpoint URL + param,
+            # never the payload-injected request URL (which would bake an attack
+            # string into the lead and drop the param name).
+            signals.append({
+                "url": r.get("endpoint_url") or url, "param": r.get("param", ""),
+                "vuln_class": cls, "source": "battery-signal",
+                "oracle_type": getattr(o, "otype", None),
+            })
+    signaled = {s["vuln_class"] for s in signals}
+    cleared = sorted(ran - set(confirmed) - signaled)
+    return {"confirmed_classes": sorted(set(confirmed)), "signals": signals,
+            "cleared_classes": cleared, "staged_candidates": staged,
+            "results": [_battery_result_row(r) for r in results]}
+
+
+def _battery_endpoints(sd, base_url: str) -> list[dict]:
+    """Endpoint dicts for the battery: mined surface URLs + a root fallback."""
+    from amaterasu.agent import endpoint_matrix
+    eps: list[dict] = []
+    seen: set[str] = set()
+    for s in sd.state.get("surface", []) or []:
+        u = s.get("url")
+        if not u or u in seen:
+            continue
+        seen.add(u)
+        try:
+            eps.append(endpoint_matrix.url_to_endpoint(u, s.get("method", "GET")))
+        except Exception:
+            continue
+    if not eps:
+        eps.append({"method": "GET", "path": "/", "params": [], "url": base_url})
+    return eps
+
+
+def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn, cap: int = 24) -> dict:
+    """Seed-only (zero-LLM) deterministic battery for one host; writes + returns the brief."""
+    from amaterasu.agent.battery.assemble import assemble
+    from amaterasu.agent.battery.executor import run as battery_run
+    fp = sd.state.get("fingerprint", {}) or {}
+    suspected = [s.get("vuln_class") for s in sd.state.get("suspected", []) if s.get("vuln_class")]
+    endpoints = _battery_endpoints(sd, base_url)
+    scenarios = assemble(host=base_url, fingerprint=fp, endpoints=endpoints,
+                         suspected=suspected, in_scope=in_scope, forge_ctx=None, cap=cap)
+    results = battery_run(scenarios, send_fn=send_fn, in_scope=in_scope)
+    brief = _battery_brief(results)
+    # Authz surface: id-bearing endpoints become authz candidates the hunt-entry
+    # bridge routes to the EXISTING impact_validation replay (needs a session, so
+    # detected pre-hunt, routed at the bridge). This is the missing lead source
+    # behind broken-access-control 0/9 — not a second authz engine.
+    try:
+        from amaterasu.agent.battery.authz_leads import detect as _authz_detect
+        from amaterasu.agent.battery.loader import host_tech as _host_tech
+        brief["authz_candidates"] = _authz_detect(endpoints, host_tech=_host_tech(fp))
+    except Exception:
+        brief["authz_candidates"] = []
+    sd.set_battery(brief)
+    return brief
+
+
+def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None, cap: int = 24) -> int:
+    """Run the battery on every subdomain (idempotent: skips an already-battered host)."""
+    ran = 0
+    for sub in apex.state.get("subdomains", []):
+        sd = apex.subdomain(sub["host"])
+        if sd.state.get("battery"):
+            continue  # resume / re-entry: keep the prior brief, no duplicates
+        base_url = _host_seed_url(sub["host"])
+        try:
+            brief = _run_battery(sd, base_url=base_url, in_scope=in_scope, send_fn=send_fn, cap=cap)
+        except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
+            if elog:
+                elog.emit("battery_error", host=sub["host"], phase="battery",
+                          detail={"error": repr(exc)})
+            continue
+        ran += 1
+        if elog:
+            for row in brief.get("results", []):
+                elog.emit("battery_oracle", host=sub["host"], phase="battery",
+                          detail={"vuln_class": row.get("vuln_class"), "tier": row.get("tier"),
+                                  "otype": row.get("otype"), "url": row.get("url"),
+                                  "refused": row.get("refused")})
+            elog.subsystem("battery", host=sub["host"], phase="battery",
+                           confirmed=len(brief["confirmed_classes"]),
+                           signals=len(brief["signals"]),
+                           cleared=len(brief["cleared_classes"]),
+                           staged=len(brief["staged_candidates"]))
+    return ran
+
+
+def _battery_signals_to_surface(sd) -> list[dict]:
+    """Turn the battery's weak-tier signals into warm hunt leads on the surface.
+
+    add_surface dedups by (url, param, vuln_class), so a signal that duplicates
+    an already-mined endpoint is dropped. The hunt's existing worklist ranking
+    then picks these warm leads (carrying their originating oracle) above cold
+    root guesses — the fix for the invented-API / surface_reached=False waste.
+    """
+    signals = (sd.state.get("battery") or {}).get("signals") or []
+    items = []
+    for s in signals:
+        if not s.get("url"):
+            continue
+        items.append({"url": s["url"], "param": s.get("param", ""),
+                      "vuln_class": s.get("vuln_class", ""),
+                      "source": "battery-signal", "oracle_type": s.get("oracle_type")})
+    if items:
+        sd.add_surface(items)
+    return items
+
+
+_BATTERY_AUTHZ_CLASSES = {"idor", "broken-access-control", "bola",
+                          "access-control", "authorization"}
+
+
+def _battery_capped_skip(vuln_class: str, capped: set) -> bool:
+    """A lead whose class the battery already confirmed on this host is not worth a
+    fresh LLM hunt — skip it so the budget goes to unproven surface."""
+    from amaterasu.agent.vuln_catalog import normalize_vuln_class
+    return bool(capped) and normalize_vuln_class(vuln_class or "") in capped
+
+
+def _route_authz_leads(cands, *, theory, identities, scope_gate, send_fn,
+                       impact_fn=None, skip_fn=None) -> list[dict]:
+    """Route battery authz leads to the EXISTING impact_validation replay (no new
+    authz engine). A strong own/cross/unauth verdict becomes a staged candidate
+    carrying authz-replay evidence for the 7-Q gate."""
+    from amaterasu.agent import impact_validation
+    impact_fn = impact_fn or impact_validation.impact_check
+    skip_fn = skip_fn or impact_validation.skip_reason
+    staged: list[dict] = []
+    for cand in cands or []:
+        if skip_fn(cand, identities=identities, send_fn=send_fn) is not None:
+            continue
+        impact = impact_fn(cand, theory=theory, identities=identities,
+                           scope_gate=scope_gate, send_fn=send_fn)
+        top = (impact or {}).get("top")
+        if impact and impact.get("ran") and top and top.get("confidence") == "strong":
+            staged.append({
+                "vuln_class": top.get("vuln_class") or cand.get("vuln_class"),
+                "url": cand.get("url"), "source": "battery-authz",
+                "battery_evidence": {"tier": "strong", "otype": "authz-replay",
+                                     "evidence": top, "url": cand.get("url")}})
+    return staged
+
+
+def _battery_bridge(sd, *, validate_fn, identities=None, **vkw) -> dict:
+    """The hunt's opening brief: read the battery result BEFORE the hunt dispatches.
+
+    Promotes weak signals to warm leads, feeds strong staged candidates to the
+    7-Q gate (carrying battery evidence; the gate still promotes), and records
+    the classes it confirmed so the hunt depth-caps them instead of re-proving.
+    Authz-class candidates are left to the session-aware impact_validation /
+    auth_hunt path when no identities exist yet.
+    """
+    from amaterasu.agent.vuln_catalog import normalize_vuln_class
+    brief = sd.state.get("battery") or {}
+    staged = brief.get("staged_candidates") or []
+    signals_promoted = len(_battery_signals_to_surface(sd))
+    validated = 0
+    confirmed = 0
+    capped: list[str] = []
+    for cand in staged:
+        cls = normalize_vuln_class(cand.get("vuln_class", ""))
+        if cls in _BATTERY_AUTHZ_CLASSES and not identities:
+            continue  # needs a session — auth_hunt/impact_validation owns authz
+        validated += 1
+        ok = validate_fn(cand, sd=sd, identities=identities,
+                         battery_evidence=cand.get("battery_evidence"), **vkw)
+        if ok:
+            confirmed += 1
+            if cls not in capped:
+                capped.append(cls)
+    # authz leads: route id-bearing endpoints to impact_validation replay (needs a
+    # session), then gate any strong cross/unauth verdict like any staged candidate.
+    authz = brief.get("authz_candidates") or []
+    if authz and identities:
+        theory = getattr(vkw.get("strategist"), "current_theory", None)
+        for staged_authz in _route_authz_leads(
+                authz, theory=theory, identities=identities,
+                scope_gate=vkw.get("gate"), send_fn=vkw.get("replay_send_fn")):
+            validated += 1
+            if validate_fn(staged_authz, sd=sd, identities=identities,
+                           battery_evidence=staged_authz.get("battery_evidence"), **vkw):
+                confirmed += 1
+                acls = normalize_vuln_class(staged_authz.get("vuln_class", ""))
+                if acls not in capped:
+                    capped.append(acls)
+    if capped:
+        brief = dict(brief)
+        brief["depth_capped_classes"] = sorted(
+            set((brief.get("depth_capped_classes") or []) + capped))
+        sd.set_battery(brief)
+    return {"validated": validated, "confirmed": confirmed,
+            "depth_capped_classes": capped, "signals_promoted": signals_promoted}
+
+
 def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = None,
         base: Path = TARGETS_DIR, provider, runner_fn, query_fn,
         seed_surface: list[dict] | None = None, model: str | None = None,
@@ -877,6 +1121,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         auth_transport: str = "browser", always_on: bool = True,
         recon_strategist_enabled: bool = False,
         payload_forge: bool = True,
+        # battery: the deterministic pre-hunt exploit battery (seed-only/zero-LLM
+        # by default). battery_send_fn mirrors reachability_send_fn — injected
+        # seam so --mock/tests run it offline; None -> the real egress send_fn.
+        battery: bool = True,
+        battery_send_fn=None,
         # dead_tools: the SAME set object main()'s preflight arsenal-health gate
         # (Task 6) built from `disabled_tools(gate)`. Shared by reference with
         # _instrument_runner's runtime gate so a preflight-disabled tool and a
@@ -1427,6 +1676,16 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 print(f"triage {sub['host']}: model={actual_model} suspected="
                       f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
 
+    # battery: deterministic, seed-only (zero-LLM) exploit battery. Runs AFTER
+    # triage (so it has fingerprint + suspected) and BEFORE cve_analyst/hunt, so
+    # its brief (confirmed / warm signals / cleared classes + staged candidates)
+    # is what the hunt reads before it dispatches — not a side channel.
+    if "battery" in phases and battery:
+        _set_phase("battery")
+        bsend = battery_send_fn or replay_mod.build_send_fn()
+        n_battery = _battery_phase(apex, in_scope=in_scope, send_fn=bsend, elog=elog)
+        print(f"battery: ran on {n_battery} host(s)")
+
     # cve_analyst: tool-enabled confirmation of the deterministic CVE candidates +
     # the tool playbook -> definitive CVEs (confirmed ones seed the hunt).
     # Task 2.3 (SP-D): hosts cve_analyst actually ran on (non-empty candidates/
@@ -1735,6 +1994,24 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 _iv_ids.append(_c)
         _iv_send_fn = replay_mod.build_send_fn() if _iv_ids else None
 
+        # Hunt-analysis bridge: the hunt reads the battery brief BEFORE it
+        # dispatches. Warm signals are already on the surface (seed_leads above);
+        # here strong staged candidates go to the 7-Q gate (carrying battery
+        # evidence) and confirmed classes are depth-capped so the LLM budget
+        # goes to unproven surface instead of re-proving what code already proved.
+        _battery_capped: set = set()
+        if battery and sd.state.get("battery"):
+            _bridge = _battery_bridge(
+                sd, validate_fn=_validate_candidate, identities=_iv_ids,
+                sub=sub, parent=None, in_scope=in_scope, gate=gate, provider=provider,
+                pick=pick, think=think, elog=elog, strategist=strategist,
+                replay_send_fn=_iv_send_fn)
+            _battery_capped = set(_bridge["depth_capped_classes"])
+            elog.subsystem("battery_bridge", host=sub["host"], phase="hunt",
+                           validated=_bridge["validated"], confirmed=_bridge["confirmed"],
+                           depth_capped=len(_bridge["depth_capped_classes"]),
+                           signals_promoted=_bridge["signals_promoted"])
+
         no_progress = 0   # consecutive no-progress hunt counter (reset per host)
         unreachable = 0   # consecutive hunts whose surface was never reached (per host)
         # pentest-playbook "3-attempt rule": per-surface (host + vuln_class)
@@ -2007,6 +2284,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                .get("title", "")}
                 key = worklist.key(lead)
                 if sd.is_tested(key) or "hunt" not in phases:
+                    continue
+                if _battery_capped_skip(lead.vuln_class, _battery_capped):
+                    elog.emit("lead_skipped", host=sub["host"], phase="hunt",
+                              detail={"lead_key": key, "reason": "battery_confirmed",
+                                      "vuln_class": normalize_vuln_class(lead.vuln_class or "")})
+                    sd.mark_tested(key)
                     continue
                 # #1 per-lead reachability gate: before spending a hunt LLM on a lead
                 # with a concrete path, one GET decides whether the endpoint exists. A
@@ -2550,6 +2833,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--payload-forge", default="on", choices=["on", "off"],
                    help="forge encoded, oracle-carrying payload scenarios for "
                         "payload-dependent classes before each hunt (default on)")
+    p.add_argument("--battery", default="on", choices=["on", "off"],
+                   help="deterministic seed-only exploit battery pre-hunt: sends "
+                        "ready attack scenarios, confirms via code oracles, briefs "
+                        "the hunt (default on)")
     return p
 
 
@@ -2787,6 +3074,7 @@ def main(argv: list[str] | None = None) -> int:
                    memory_writer=NullMemoryWriter() if args.mock else None,
                    recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)),
                    payload_forge=(args.payload_forge == "on"),
+                   battery=(getattr(args, "battery", "on") == "on"),
                    dead_tools=dead_tools,
                    senior_provider=senior_provider, senior_model=args.senior_model,
                    verify_fn=verify_fn)

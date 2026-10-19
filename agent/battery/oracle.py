@@ -1,0 +1,241 @@
+"""Deterministic oracle engine — judges a response in pure code, no LLM.
+
+Each oracle `type` returns an `OracleResult(hit, tier, otype, evidence)`. Tiers:
+`strong` (unambiguous — becomes EVIDENCE + a candidate), `weak` (ambiguous —
+becomes a warm lead for the hunt), `none`. Calibration follows the spec §5.7
+research: reflection needs a baseline pre-existence check + executable context;
+`time` needs ≥2 confirmations over a baseline; ssti (`diff` + confirm) needs a
+second arithmetic confirm; `oob` is strong only on a real callback.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Protocol
+
+from .schema import OracleSpec
+
+
+@dataclass
+class OracleResult:
+    hit: bool
+    tier: str  # strong | weak | none
+    otype: str
+    evidence: dict = field(default_factory=dict)
+
+
+class OOBCollaborator(Protocol):
+    """Out-of-band callback sink (self-hosted interactsh / canary host)."""
+
+    def new_token(self) -> tuple[str, str]:  # (token, callback_host)
+        ...
+
+    def polled(self, token: str) -> bool:
+        ...
+
+
+class NullCollaborator:
+    """Default: no OOB infra. ssrf/oob stays a weak signal, never EVIDENCE."""
+
+    def new_token(self) -> tuple[str, str]:
+        return ("", "")
+
+    def polled(self, token: str) -> bool:
+        return False
+
+
+_FORGE_VOCAB = {
+    "reflect": "reflection",
+    "timing": "time",
+    "error": "sql-error",
+    "callback": "oob",
+}
+
+# DB error signatures (MySQL/Postgres/MSSQL/Oracle/SQLite), case-insensitive.
+_SQL_ERRORS = re.compile(
+    r"(you have an error in your sql syntax"
+    r"|warning:\s*mysql"
+    r"|unclosed quotation mark after the character string"
+    r"|quoted string not properly terminated"
+    r"|pg_query\(\)|postgresql.*error|psql:.*error"
+    r"|ora-\d{5}"
+    r"|sqlite3?::|sqlite_error|sqlite3.OperationalError"
+    r"|odbc.*sql server|microsoft ole db provider for sql server"
+    r"|sql syntax.*near|syntax error at or near)",
+    re.IGNORECASE,
+)
+
+_DANGEROUS = ("<", ">", '"', "'", "/")
+
+
+def normalize_type(forge_type: str) -> str:
+    """Map forge oracle vocab onto battery vocab; pass battery vocab through."""
+    return _FORGE_VOCAB.get(forge_type, forge_type)
+
+
+def header_from(resp: dict, name: str) -> str | None:
+    name = name.lower()
+    for k, v in (resp.get("headers") or {}).items():
+        if str(k).lower() == name:
+            return v
+    return None
+
+
+def _body(resp: dict | None) -> str:
+    return (resp or {}).get("body") or ""
+
+
+# --- per-type oracles -------------------------------------------------------
+
+
+def _script_spans(body: str) -> list[tuple[int, int]]:
+    spans = []
+    for m in re.finditer(r"<script\b[^>]*>(.*?)</script>", body, re.IGNORECASE | re.DOTALL):
+        spans.append((m.start(1), m.end(1)))
+    return spans
+
+
+def _reflection(spec: OracleSpec, baseline, responses, marker) -> OracleResult:
+    if not marker:
+        return OracleResult(False, "none", "reflection", {"why": "no marker"})
+    if marker in _body(baseline):
+        return OracleResult(False, "none", "reflection", {"why": "marker pre-exists in baseline"})
+    body = _body(responses[0] if responses else None)
+    if marker not in body:
+        return OracleResult(False, "none", "reflection", {"why": "marker not reflected"})
+
+    # strong if any occurrence lands in an executable (script) context, or a
+    # tag/attr breakout char survives unencoded adjacent to the marker.
+    executable = any(s <= body.index(marker) < e for (s, e) in _script_spans(body))
+    idx = body.index(marker)
+    window = body[max(0, idx - 2): idx + len(marker) + 2]
+    breakout = any(c in window for c in ("<", ">"))
+    survived = [c for c in _DANGEROUS if c in window]
+    if executable or breakout:
+        return OracleResult(True, "strong", "reflection",
+                            {"context": "executable" if executable else "tag-breakout",
+                             "survived_chars": survived})
+    return OracleResult(True, "weak", "reflection", {"context": "inert", "survived_chars": survived})
+
+
+def _sql_error(spec, baseline, responses, marker) -> OracleResult:
+    for r in responses:
+        m = _SQL_ERRORS.search(_body(r))
+        if m:
+            return OracleResult(True, "strong", "sql-error", {"match": m.group(0)[:80]})
+    return OracleResult(False, "none", "sql-error", {})
+
+
+def _time(spec, baseline, responses, marker) -> OracleResult:
+    try:
+        threshold = float(spec.expect)
+    except (TypeError, ValueError):
+        threshold = 5000.0
+    base_ms = float((baseline or {}).get("elapsed_ms", 0) or 0)
+    over = 0
+    for r in responses:
+        ms = float(r.get("elapsed_ms", 0) or 0)
+        if ms >= threshold and (base_ms == 0 or ms >= base_ms + threshold * 0.8):
+            over += 1
+    if over >= 2:
+        return OracleResult(True, "strong", "time", {"over_threshold": over, "threshold_ms": threshold})
+    if over == 1:
+        return OracleResult(True, "weak", "time", {"over_threshold": 1, "threshold_ms": threshold})
+    return OracleResult(False, "none", "time", {})
+
+
+def _diff(spec, baseline, responses, marker) -> OracleResult:
+    if not spec.expect or not responses:
+        return OracleResult(False, "none", "diff", {})
+    # boolean oracle: TRUE-payload (responses[0]) vs FALSE-payload (responses[1])
+    # response-length differential — length is a cleaner signal than page text.
+    if spec.expect == "len-differs":
+        if len(responses) < 2:
+            return OracleResult(False, "weak", "diff", {"why": "need true+false responses"})
+        la, lb = len(_body(responses[0])), len(_body(responses[1]))
+        bigger, smaller = max(la, lb), min(la, lb)
+        if bigger == 0:
+            return OracleResult(False, "none", "diff", {"why": "empty responses"})
+        ratio = (bigger - smaller) / bigger
+        if ratio >= 0.3:
+            return OracleResult(True, "strong", "diff",
+                                {"mode": "bool-len", "true_len": la, "false_len": lb, "ratio": round(ratio, 3)})
+        return OracleResult(False, "none", "diff",
+                            {"mode": "bool-len", "ratio": round(ratio, 3)})
+    primary = _body(responses[0])
+    if spec.expect not in primary:
+        return OracleResult(False, "none", "diff", {"why": "primary expect absent"})
+    if spec.expect in _body(baseline):
+        return OracleResult(False, "none", "diff", {"why": "expect pre-exists in baseline"})
+    # each confirm.expect must appear in its own follow-up response
+    for i, c in enumerate(spec.confirm):
+        want = c.get("expect")
+        resp = responses[i + 1] if i + 1 < len(responses) else None
+        if not want or resp is None or want not in _body(resp):
+            return OracleResult(True, "weak", "diff", {"primary": spec.expect, "confirm_failed": want})
+    return OracleResult(True, "strong", "diff", {"primary": spec.expect,
+                                                 "confirms": [c.get("expect") for c in spec.confirm]})
+
+
+def _signature(spec, baseline, responses, marker) -> OracleResult:
+    want = spec.expect or ""
+    for r in responses:
+        if want and want in _body(r) and int(r.get("status", 0)) < 400:
+            return OracleResult(True, "strong", "signature", {"match": want})
+    return OracleResult(False, "none", "signature", {})
+
+
+def _header(spec, baseline, responses, marker) -> OracleResult:
+    resp = responses[0] if responses else {}
+    rule = spec.expect or ""
+    if rule == "acao-reflects+acac-true":
+        acao = (header_from(resp, "access-control-allow-origin") or "").strip()
+        acac = (header_from(resp, "access-control-allow-credentials") or "").strip().lower()
+        if marker and acao == marker and acac == "true":
+            return OracleResult(True, "strong", "header",
+                                {"acao": acao, "acac": acac})
+        return OracleResult(False, "none", "header", {"acao": acao, "acac": acac})
+    if rule == "location-to-marker":
+        loc = header_from(resp, "location") or ""
+        # Require the marker's HOST in the Location — a bare "//" (legit
+        # protocol-relative redirect to another host) is NOT our open-redirect.
+        from urllib.parse import urlparse
+        mhost = urlparse(marker or "").netloc or (marker or "")
+        if mhost and mhost in loc:
+            return OracleResult(True, "strong", "header", {"location": loc, "marker_host": mhost})
+        return OracleResult(False, "none", "header", {"location": loc})
+    if rule == "host-reflected":
+        if marker and marker in _body(resp):
+            return OracleResult(True, "strong", "header", {"why": "injected host reflected"})
+        return OracleResult(False, "none", "header", {})
+    return OracleResult(False, "none", "header", {"why": f"unknown header rule {rule!r}"})
+
+
+def _oob(spec, baseline, responses, marker, collaborator) -> OracleResult:
+    if collaborator is not None and marker and collaborator.polled(marker):
+        return OracleResult(True, "strong", "oob", {"token": marker})
+    # no callback infra / no hit yet -> a signal, never EVIDENCE
+    return OracleResult(False, "weak", "oob", {"note": "no OOB callback; differential only"})
+
+
+_DISPATCH = {
+    "reflection": _reflection,
+    "sql-error": _sql_error,
+    "time": _time,
+    "diff": _diff,
+    "signature": _signature,
+    "header": _header,
+}
+
+
+def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
+             marker: str | None, collaborator: OOBCollaborator | None = None) -> OracleResult:
+    """Judge `responses` against `spec`. Pure; `responses` are send_fn-shape dicts."""
+    otype = normalize_type(spec.type)
+    if otype == "oob":
+        return _oob(spec, baseline, responses, marker, collaborator)
+    fn = _DISPATCH.get(otype)
+    if fn is None:
+        return OracleResult(False, "none", otype, {"why": f"unknown oracle type {otype!r}"})
+    return fn(spec, baseline, responses, marker)

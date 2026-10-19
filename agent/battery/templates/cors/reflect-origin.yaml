@@ -1,0 +1,16 @@
+id: cors-reflect-origin
+vuln_class: cors-misconfig
+impact_tier: high
+match:
+  tech_sig: ["*"]
+send:
+  method: GET
+  inject_at: header
+  header_name: Origin
+  payload_ref: cors/evil-origin
+oracle:
+  type: header
+  expect: acao-reflects+acac-true
+  marker: "https://evil.example"
+tier: strong
+safety: read-only

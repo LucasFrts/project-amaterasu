@@ -32,7 +32,8 @@ class Subdomain:
                           "tested": [], "candidates": [], "confirmed": []}
             self.save()
         for k, default in (("fingerprint", {}), ("suspected", []),
-                           ("hypotheses", []), ("probe_memory", [])):
+                           ("hypotheses", []), ("probe_memory", []),
+                           ("battery", {})):
             self.state.setdefault(k, default)
 
     def save(self) -> None:
@@ -54,6 +55,12 @@ class Subdomain:
 
     def set_suspected(self, items: list[dict]) -> None:
         self.state["suspected"] = items
+        self.save()
+
+    def set_battery(self, brief: dict) -> None:
+        """Persist the deterministic battery brief the hunt reads before dispatch:
+        {confirmed_classes, signals, cleared_classes, staged_candidates, results}."""
+        self.state["battery"] = brief
         self.save()
 
     def set_scenarios(self, key: str, scenarios: list[dict]) -> None:

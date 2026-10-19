@@ -1,0 +1,18 @@
+id: ssti-polyglot
+vuln_class: ssti
+impact_tier: critical
+match:
+  tech_sig: ["*"]
+  param_profile: [q, query, search, name, template, page, title, message, comment, preview]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: ssti/polyglot
+oracle:
+  type: diff
+  expect: "49"
+  confirm:
+    - payload: "{{8*9}}${8*9}#{8*9}<%= 8*9 %>*{8*9}"
+      expect: "72"
+tier: strong
+safety: read-only
