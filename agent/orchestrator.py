@@ -2405,6 +2405,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--verify", default="off", choices=["off", "on"],
                    help="Lever 2: adversarially re-test each candidate before validate "
                         "(advises only; the gate still owns promote). Default off.")
+    p.add_argument("--thin-skills", default="off", choices=["off", "on"],
+                   help="S2: for a class with an agent-card, inject the tight card + a "
+                        "rag_search pointer instead of the fat skill body (thin context, "
+                        "depth on demand). Default off until eval-validated.")
     p.add_argument("--phases", default=None,
                     help="comma list, e.g. recon,fingerprint,triage,hunt,validate,report")
     p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
@@ -2659,6 +2663,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.mock and args.senior_provider != "none":
         senior_provider = _make_provider(args.senior_provider, in_scope=in_scope,
                                          mcp_config=bundle, allowed_tools=allowed)
+
+    # S2 thin-skills: card-replaces-fat-inject is read via env by personas.build_context
+    # (avoids threading a flag through run()->run_hunt->run_agent->build_context).
+    if getattr(args, "thin_skills", "off") == "on":
+        os.environ["AMATERASU_THIN_SKILLS"] = "1"
 
     # Lever 2: build the adversarial verify fn when --verify on (non-mock). A short
     # validate-tier dispatch that tries to DISPROVE the candidate; advises only.

@@ -7,12 +7,32 @@ gets its specialized instructions and domain technique.
 """
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
 
 from amaterasu.agent.config import (ROLES_DIR, SKILL_BUDGET_CHARS,
                                      SKILL_BUDGET_CHARS_DEDICATED, SKILLS_DIR)
 from amaterasu.agent.vuln_catalog import normalize_vuln_class
+
+# S2 agent-cards: tight hand-authored per-class cores that REPLACE the fat inline
+# skill inject when thin-skills is on; depth stays in the KB, pulled via rag_search
+# (the card carries the pointer). Off by default — the context-cut trades against
+# the proven section-aware deep-inject and is validated by eval before default-on.
+CARDS_DIR = Path(ROLES_DIR).parent / "cards"
+
+
+def _thin_skills_on() -> bool:
+    return os.getenv("AMATERASU_THIN_SKILLS") == "1"
+
+
+@lru_cache(maxsize=None)
+def load_card(vuln_class) -> str:
+    if not vuln_class:
+        return ""
+    name = normalize_vuln_class(str(vuln_class).strip().lower())
+    p = CARDS_DIR / f"{name}.md"
+    return p.read_text(encoding="utf-8") if p.exists() else ""
 
 # vuln_class -> skill dir for the non-obvious cases. The "<class>-hunting" and
 # bare "<class>" forms are tried automatically, so only aliases live here.
@@ -229,6 +249,17 @@ def build_context(role: str, vuln_class=None, *, dedicated: bool = False,
             inline.append("idor-replay")   # always teach the replay MCP tool
     elif role in _ROLE_SKILL:
         inline.append(_ROLE_SKILL[role])
+
+    # S2 thin-skills: a hand-authored card REPLACES the fat inline inject for its
+    # class (depth stays in the KB, pulled via the card's rag_search pointer). Only
+    # when enabled AND a card exists — else the normal inject below is unchanged.
+    if role in ("hunt", "auth_hunt", "logic_hunt") and _thin_skills_on():
+        _card = load_card(vuln_class)
+        if _card:
+            parts.append("# SKILL CARD ("
+                         + normalize_vuln_class(str(vuln_class).strip().lower())
+                         + ")\n" + _card)
+            inline = []
 
     ded_budget = skill_budget or SKILL_BUDGET_CHARS_DEDICATED
     for name in inline:
