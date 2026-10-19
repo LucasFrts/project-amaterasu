@@ -1,5 +1,22 @@
 from amaterasu.agent import orchestrator as orch
+from amaterasu.agent.battery.oracle import OracleResult
 from amaterasu.agent.blackboard import Apex
+
+
+def test_battery_brief_signal_carries_clean_url_and_param():
+    # the executor records the injected request URL AND the clean endpoint URL +
+    # param; the weak signal must use the CLEAN pair, not the attack URL.
+    results = [{
+        "vuln_class": "xss", "tier": "weak",
+        "oracle": OracleResult(True, "weak", "reflection", {}),
+        "request": {"method": "GET", "url": "http://h/s?q=%27%3Cmarker%3E"},
+        "endpoint_url": "http://h/s", "param": "q", "refused": None,
+    }]
+    brief = orch._battery_brief(results)
+    sig = brief["signals"][0]
+    assert sig["url"] == "http://h/s"
+    assert sig["param"] == "q"
+    assert "%27" not in sig["url"] and "%3C" not in sig["url"]
 
 
 def _apex(tmp_path, surface=None, signals=None):

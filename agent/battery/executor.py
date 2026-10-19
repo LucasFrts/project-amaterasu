@@ -211,6 +211,9 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
             cp = c.get("payload")
             if cp is None or sent >= max_scenarios:
                 break
+            # payload_gate every library confirm send too (not just the primary)
+            if sc.source == "library" and payload_gate.check(cp) is not None:
+                continue
             cm, cu, ch, cb = _inject(sc, cp)
             responses.append(_timed_send(send_fn, cm, cu, ch, cb))
             sent += 1
@@ -220,7 +223,9 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
                                       marker=sc.marker, collaborator=collaborator)
         results.append({"scenario_id": sc.template_id, "vuln_class": sc.vuln_class,
                         "tier": verdict.tier, "oracle": verdict,
-                        "request": {"method": method, "url": url}, "refused": None})
+                        "request": {"method": method, "url": url},
+                        "endpoint_url": sc.url, "param": sc.param or "",
+                        "refused": None})
         if verdict.tier == "strong":
             confirmed_templates.add(sc.template_id)
 

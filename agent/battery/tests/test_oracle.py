@@ -84,6 +84,16 @@ def test_header_oracle_cors_reflect():
     assert r.hit and r.tier == "strong"
 
 
+def test_open_redirect_requires_marker_host_not_bare_slashes():
+    spec = OracleSpec(type="header", expect="location-to-marker", marker="https://evil.example/")
+    # benign protocol-relative redirect to a DIFFERENT host -> not a hit
+    benign = _resp(headers={"location": "//cdn.good.example/asset.js"}, status=302)
+    assert evaluate(spec, baseline=None, responses=[benign], marker="https://evil.example/").tier != "strong"
+    # protocol-relative redirect to OUR marker host -> strong
+    evil = _resp(headers={"location": "//evil.example/x"}, status=302)
+    assert evaluate(spec, baseline=None, responses=[evil], marker="https://evil.example/").hit
+
+
 def test_oob_weak_with_null_collaborator():
     r = evaluate(
         OracleSpec(type="oob"),

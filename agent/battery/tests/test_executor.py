@@ -57,6 +57,20 @@ def test_destructive_scenario_gated_out():
     assert results[0]["refused"] == "payload-gate"
 
 
+def test_confirm_payload_is_gated():
+    # a destructive CONFIRM payload must never reach send_fn (payload_gate on
+    # every library send, not just the primary)
+    sc = ex.Scenario(template_id="t", vuln_class="sqli", tier="weak", method="GET",
+                     url="http://h/a", inject_at="param", param="id", payload="1",
+                     oracle=OracleSpec(type="diff", expect="x",
+                                       confirm=[{"payload": "'; DROP TABLE t; --", "expect": "y"}]),
+                     marker=None)
+    calls = []
+    ex.run([sc], send_fn=_fake_send(calls), in_scope=["h"], max_scenarios=10)
+    # diff fetches a baseline + primary; the destructive confirm is gated out
+    assert len(calls) == 2
+
+
 def test_out_of_scope_host_header_dropped():
     sc = ex.Scenario(template_id="t", vuln_class="host-header", tier="weak", method="GET",
                      url="http://good.example/", inject_at="header", header_name="Host",

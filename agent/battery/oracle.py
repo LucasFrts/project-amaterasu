@@ -198,8 +198,12 @@ def _header(spec, baseline, responses, marker) -> OracleResult:
         return OracleResult(False, "none", "header", {"acao": acao, "acac": acac})
     if rule == "location-to-marker":
         loc = header_from(resp, "location") or ""
-        if marker and (loc.startswith(marker) or loc.startswith("//") or marker in loc):
-            return OracleResult(True, "strong", "header", {"location": loc})
+        # Require the marker's HOST in the Location — a bare "//" (legit
+        # protocol-relative redirect to another host) is NOT our open-redirect.
+        from urllib.parse import urlparse
+        mhost = urlparse(marker or "").netloc or (marker or "")
+        if mhost and mhost in loc:
+            return OracleResult(True, "strong", "header", {"location": loc, "marker_host": mhost})
         return OracleResult(False, "none", "header", {"location": loc})
     if rule == "host-reflected":
         if marker and marker in _body(resp):

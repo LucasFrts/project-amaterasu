@@ -899,9 +899,13 @@ def _battery_brief(results: list[dict]) -> dict:
                                      "evidence": getattr(o, "evidence", {}), "url": url},
             })
         elif r.get("tier") == "weak":
+            # the hunt follows this lead — give it the CLEAN endpoint URL + param,
+            # never the payload-injected request URL (which would bake an attack
+            # string into the lead and drop the param name).
             signals.append({
-                "url": url, "param": "", "vuln_class": cls,
-                "source": "battery-signal", "oracle_type": getattr(o, "otype", None),
+                "url": r.get("endpoint_url") or url, "param": r.get("param", ""),
+                "vuln_class": cls, "source": "battery-signal",
+                "oracle_type": getattr(o, "otype", None),
             })
     signaled = {s["vuln_class"] for s in signals}
     cleared = sorted(ran - set(confirmed) - signaled)
