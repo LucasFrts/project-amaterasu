@@ -90,8 +90,10 @@ def test_no_auto_phase_uses_max_thinking():
     assert thinking_for("consult") == (True, "max")
 
 
-def test_default_provider_is_deepseek():
-    assert config.DEFAULT_PROVIDER == "deepseek"
+def test_default_provider_is_hybrid():
+    # The 3-way hybrid (ollama CHEAP -> deepseek -> opus senior) is the default;
+    # an absent/unstable local tier degrades to deepseek at runtime.
+    assert config.DEFAULT_PROVIDER == "hybrid"
 
 
 def test_model_for_maps_to_deepseek_ids():
