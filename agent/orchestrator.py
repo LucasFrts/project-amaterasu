@@ -1480,6 +1480,33 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             if vc:
                 sd.set_suspected(apply_directive_to_suspected(suspected, vc, d.get("hint")))
 
+        # Steering via the swarm bus (multi-terminal collaboration): drain `message`
+        # records the same way as directives — fail-closed by scope, each accepted
+        # message bumps its in-scope host's suspected classes. Peer terminals and
+        # autonomous operators steer through this one seam; `since_ts` drains once.
+        from amaterasu.agent import swarm_bus as _sb
+        _last = apex.state.get("last_msg_ts", 0.0)
+        _accepted, _rejected = _sb.drain_messages(apex.dir, gate.allows, since_ts=_last)
+        _seen = [m["ts"] for m in _accepted] + [m["ts"] for m in _rejected]
+        for _m in _rejected:
+            _sb.emit(apex.dir, "rejected",
+                     {"ref": _m["id"], "seed_host": (_m.get("detail") or {}).get("seed_host")})
+        for _m in _accepted:
+            _det = _m.get("detail") or {}
+            _host = _det.get("seed_host")
+            elog.emit("directive_consumed", host=_host, phase="hunt",
+                      detail={"bus_msg_id": _m["id"], "seed_host": _host,
+                              "suspected": _det.get("suspected"), "rejected": False})
+            if not any(s["host"] == _host for s in apex.state["subdomains"]):
+                apex.add_subdomain(_host, live=True, tech=[], tier="core")
+            _sd = apex.subdomain(_host)
+            for _vc in (_det.get("suspected") or []):
+                _sd.set_suspected(apply_directive_to_suspected(
+                    _sd.state.get("suspected", []), _vc, _det.get("hint")))
+        if _seen:
+            apex.state["last_msg_ts"] = max(_seen)
+            apex.save()
+
     # Budget scales with hosts AND with the ranked surface actually seeded (mined SPA
     # API, crawl, etc.) so a single rich host isn't starved by the 1-host floor.
     max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]),
