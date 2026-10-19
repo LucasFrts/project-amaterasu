@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -2637,9 +2638,10 @@ def main(argv: list[str] | None = None) -> int:
     crawl_seed = None
     js_libs_seed: dict[str, str] = {}
     if getattr(args, "crawl", False) and not args.mock:
-        crawl_seed = _crawl_seed_surface(args.apex, in_scope=in_scope, out_scope=out_scope,
-                                         apex_dir=apex_dir_resolved, provider=provider, sess=sess,
-                                         browser_driver=args.browser_driver)
+        crawl_seed = _crawl_seed_surface_bounded(
+            args.apex, in_scope=in_scope, out_scope=out_scope,
+            apex_dir=apex_dir_resolved, provider=provider, sess=sess,
+            browser_driver=args.browser_driver)
     # JS-bundle API-catalog mining (default-on): fetch the site's bundles, mine the
     # endpoint templates, seed them money/PII-first. Off with --no-js-mine or under
     # --mock. Skipped when egress is off (no bare-IP fetch) EXCEPT for a loopback
@@ -3034,6 +3036,41 @@ def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] 
     print(f"--crawl: harvested {len(result.get('endpoints', []))} endpoints, "
           f"{len(seed)} surface items, {len(secrets)} bundle secrets from {apex}")
     return seed or None
+
+
+def _crawl_seed_surface_bounded(apex: str, *, in_scope: list[str], out_scope: list[str] | None,
+                                apex_dir: Path, provider, sess,
+                                browser_driver: str = "agent-browser",
+                                timeout: float | None = None,
+                                fn=None) -> list[dict] | None:
+    """Hard outer wall-clock bound around _crawl_seed_surface (2026-10-18 audit):
+    its own try/except only catches a RAISED error, but a hung browser launch/CDP
+    attach (observed: a futex wait at 0% CPU, no exception) blocks BEFORE any
+    phase/watchdog exists to catch it — a confirmed full-run hang, not a
+    hypothetical one, since this runs in main() ahead of the phase machine.
+    Same fail-open contract on timeout as the except branch inside
+    _crawl_seed_surface: returns None so the hunt proceeds on the fingerprint
+    surface only. The worker thread is abandoned on timeout (no wait on
+    shutdown) rather than joined, so a genuinely stuck call can still delay
+    process exit (a ThreadPoolExecutor worker is not killable from outside in
+    Python) — the same accepted limitation replay.py's burst() executor already
+    lives with — but it no longer blocks the ORCHESTRATOR'S OWN progress."""
+    from amaterasu.agent.config import CRAWL_TIMEOUT_S
+    fn = fn or _crawl_seed_surface
+    budget = timeout if timeout is not None else CRAWL_TIMEOUT_S * 2
+    ex = ThreadPoolExecutor(max_workers=1)
+    try:
+        fut = ex.submit(fn, apex, in_scope=in_scope, out_scope=out_scope,
+                        apex_dir=apex_dir, provider=provider, sess=sess,
+                        browser_driver=browser_driver)
+        try:
+            return fut.result(timeout=budget)
+        except FuturesTimeoutError:
+            print(f"--crawl: browser crawl exceeded {budget}s wall-clock "
+                  "(hung launch/attach); hunting the fingerprint surface only")
+            return None
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
 
 def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None,
