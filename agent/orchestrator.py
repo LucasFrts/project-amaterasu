@@ -829,7 +829,8 @@ def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
     parallel. `on_lap` is injected: the sd-bound callback for width-1 (crash-durable,
     behavior-identical), a worker-local counter for width>1 (no shared-state read)."""
     _vc = item.get("vuln_class")
-    _dedicated = bool(skill_dir_for(_vc))       # single-class agent w/ a real skill
+    from amaterasu.agent import routing_gate
+    _dedicated = routing_gate.resolve(_vc).specialist  # class -> specialist skill (gate)
     return run_hunt(
         lambda carry, _r=resumed: _hunt_body(
             item, carry=(carry if carry is not None else _r),
@@ -1517,6 +1518,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                                     apply_theory_effects, apply_wave_plan,
                                                     reorder_hosts)
     pending = PendingLeads()
+    _seen_no_specialist: set[tuple[str, str]] = set()  # (host, class) already flagged this run
     analyst_cache: dict[tuple, list] = {}
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
                                        cache_path=apex.dir / "consult-cache.json",
@@ -2012,6 +2014,20 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     def _on_lap(carry, i, _st=_st):
                         _st["n"] += 1
                         return _st["n"] < NO_PROGRESS_CAP
+                # Routing enforcement (S3): a class with no specialist skill is
+                # flagged VISIBLY (once per host+class) before falling to the
+                # generic pentester — never a silent downgrade.
+                from amaterasu.agent import routing_gate as _rg
+                _route = _rg.resolve(item.get("vuln_class"))
+                if not _route.specialist:
+                    _nk = (sub["host"], _route.vuln_class)
+                    if _nk not in _seen_no_specialist:
+                        _seen_no_specialist.add(_nk)
+                        elog.emit("no_specialist", host=sub["host"], phase="hunt",
+                                  detail={"vuln_class": _route.vuln_class})
+                        from amaterasu.agent import swarm_bus as _sb2
+                        _sb2.emit(apex.dir, "no_specialist",
+                                  {"host": sub["host"], "vuln_class": _route.vuln_class})
                 prepared.append({
                     "lead": lead, "item": item, "key": key,
                     "fresh_intel": fresh_intel, "resumed": resumed, "host_mem": host_mem,
