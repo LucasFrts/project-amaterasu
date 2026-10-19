@@ -109,6 +109,20 @@ services:
       HAPROXY_PORT: "8888"
       HTTP_PROXY: http://haproxy:8888
       HTTPS_PROXY: http://haproxy:8888
+      # curl (and several other HTTP clients) deliberately does NOT honor the
+      # uppercase HTTP_PROXY for a plain http:// request — a deliberate choice
+      # since the 2016 "httpoxy" CVE class (an attacker-controlled HTTP header
+      # could inject it server-side). It only reads the lowercase form for the
+      # http:// scheme. Without this, a bare `curl http://target/...` from the
+      # shell tool skips the proxy entirely, then gets silently DROPped by
+      # arsenal-firewall.sh's default-deny OUTPUT policy — not a leak (the
+      # firewall still blocks the direct connection), but a real efficiency
+      # bug: the call just hangs until it times out instead of routing through
+      # haproxy like every other request does. https:// is unaffected (curl
+      # does accept HTTPS_PROXY in either case), so this only ever bit a
+      # plain-HTTP target/endpoint.
+      http_proxy: http://haproxy:8888
+      https_proxy: http://haproxy:8888
     entrypoint: ["/workspace/amaterasu/arsenal/docker/arsenal-firewall.sh"]
     volumes:
       - ${AMATERASU_DIR:-../../..}:/workspace
