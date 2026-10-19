@@ -53,6 +53,15 @@ _PHRASE_TO_CLASS: dict[str, str] = {
 _QUALIFIER = re.compile(r"\s*[(\[:]|\s*(?:->|→|—|--)\s*")
 
 
+def family_of(vc: str) -> str:
+    """The sibling-family a vuln class belongs to ("sqli"/"xxe"/"ssrf" → "injection",
+    "idor"/"account-takeover" → "access"). Canonicalizes the free-text label first,
+    then folds it to its family; an unfamilied class is returned as its own canonical
+    token. Generic — the single source of truth for 'are these the same kind of bug'
+    used by both the dedup gate and the eval oracle's category↔member matching."""
+    return _FAMILY.get(canonical_finding_class(vc), canonical_finding_class(vc))
+
+
 def canonical_finding_class(vc: str) -> str:
     """Canonical class for a finding, read out of a FREE-TEXT label.
 

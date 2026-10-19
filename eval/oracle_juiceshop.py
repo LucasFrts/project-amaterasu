@@ -43,16 +43,28 @@ def exploited(entry: dict, challenges: list[dict]) -> bool:
     return False
 
 
-def _finding_matches(finding: dict, cls: str, hint: str) -> bool:
+def _finding_matches(finding: dict, cls: str, hint: str, *, family: bool = False) -> bool:
     fcls = str(finding.get("vuln_class") or finding.get("class") or "").lower()
     ftext = " ".join(str(v) for v in finding.values()).lower()
-    return (fcls == cls or cls in ftext) and hint in ftext
+    class_ok = fcls == cls or cls in ftext
+    if family and not class_ok:
+        # The manifest's vuln_class is Juice Shop's CATEGORY slug ("injection"); the
+        # pipeline confirms the fine member class ("sqli"). Fold both through the
+        # shared vuln taxonomy so a category entry matches its member — the literal
+        # substring check alone misses it and drops the report rung of a genuinely
+        # solved+reported finding.
+        from amaterasu.agent.finding_gate import family_of
+        class_ok = family_of(fcls) == family_of(cls)
+    return class_ok and hint in ftext
 
 
 def reported(entry: dict, confirmed: list[dict], report_text: str) -> bool:
     cls = str(entry["vuln_class"]).lower()
     hint = str(entry.get("endpoint_hint") or "").lower()   # optional
-    if any(_finding_matches(f, cls, hint) for f in confirmed or []):
+    # Family match (category↔member) is safe here: score_run only awards the report
+    # rung when the exploit is ALSO oracle-confirmed (solved flag), so a coarser class
+    # match can never fabricate impact — only restore the rung of a solved finding.
+    if any(_finding_matches(f, cls, hint, family=True) for f in confirmed or []):
         return True
     # report-text fallback only when a hint exists — an empty hint would match any text.
     return bool(hint) and hint in (report_text or "").lower()

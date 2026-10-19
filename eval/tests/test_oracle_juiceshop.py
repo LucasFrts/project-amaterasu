@@ -53,6 +53,27 @@ def test_reported_true_from_confirmed_match():
     assert reported(entry, confirmed, "") is True
 
 
+def test_reported_matches_category_slug_against_fine_class():
+    # The manifest's vuln_class is Juice Shop's CATEGORY slug ("injection"); the
+    # pipeline confirms the fine class ("sqli"). With no endpoint_hint the only
+    # match path is the confirmed list, and a literal substring check ("injection"
+    # in "sqli") misses — so a genuinely reported+solved SQLi (Login Admin,
+    # Database Schema) lost its report rung. reported() must map both sides through
+    # the shared vuln taxonomy family so a category entry matches its member class.
+    confirmed = [{"vuln_class": "sqli", "endpoint": "/rest/user/login",
+                  "summary": "boolean-based SQLi auth bypass"}]
+    entry = {"vuln_class": "injection", "challenge_key": "Login Admin"}  # no endpoint_hint
+    assert reported(entry, confirmed, "") is True
+
+
+def test_reported_family_does_not_match_unrelated_class():
+    # Family mapping must not make any confirmed finding satisfy any category: an
+    # access-family finding must not report an injection-category entry.
+    confirmed = [{"vuln_class": "idor", "endpoint": "/rest/basket/1"}]
+    entry = {"vuln_class": "injection", "challenge_key": "Login Admin"}
+    assert reported(entry, confirmed, "") is False
+
+
 def test_is_expected_flags_unknown_finding_as_fp():
     manifest = [{"vuln_class": "sqli", "endpoint_hint": "/rest/user/login", "id": "a",
                  "expected_phase": "hunt", "challenge_key": "Login Admin"}]
