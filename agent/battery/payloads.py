@@ -21,6 +21,10 @@ PAYLOADS: dict[str, str] = {
     "xss/attr-breakout": '"><x{{marker}}>',
     # breaks out of a single-quoted JS string literal.
     "xss/js-string-breakout": "';x{{marker}}//",
+    # --- sqli ---
+    "sqli/error-quote": "'",
+    "sqli/bool-true": "' OR '1'='1",
+    "sqli/time-sleep": "' OR SLEEP(5)-- -",
 }
 
 

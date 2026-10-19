@@ -1,0 +1,14 @@
+id: sqli-error
+vuln_class: sqli
+impact_tier: high
+match:
+  tech_sig: ["*"]
+  param_profile: [id, user, uid, pid, item, product, order, cat, category, page, sort, filter]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: sqli/error-quote
+oracle:
+  type: sql-error
+tier: strong
+safety: read-only

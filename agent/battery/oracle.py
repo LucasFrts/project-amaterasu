@@ -148,6 +148,21 @@ def _time(spec, baseline, responses, marker) -> OracleResult:
 def _diff(spec, baseline, responses, marker) -> OracleResult:
     if not spec.expect or not responses:
         return OracleResult(False, "none", "diff", {})
+    # boolean oracle: TRUE-payload (responses[0]) vs FALSE-payload (responses[1])
+    # response-length differential — length is a cleaner signal than page text.
+    if spec.expect == "len-differs":
+        if len(responses) < 2:
+            return OracleResult(False, "weak", "diff", {"why": "need true+false responses"})
+        la, lb = len(_body(responses[0])), len(_body(responses[1]))
+        bigger, smaller = max(la, lb), min(la, lb)
+        if bigger == 0:
+            return OracleResult(False, "none", "diff", {"why": "empty responses"})
+        ratio = (bigger - smaller) / bigger
+        if ratio >= 0.3:
+            return OracleResult(True, "strong", "diff",
+                                {"mode": "bool-len", "true_len": la, "false_len": lb, "ratio": round(ratio, 3)})
+        return OracleResult(False, "none", "diff",
+                            {"mode": "bool-len", "ratio": round(ratio, 3)})
     primary = _body(responses[0])
     if spec.expect not in primary:
         return OracleResult(False, "none", "diff", {"why": "primary expect absent"})

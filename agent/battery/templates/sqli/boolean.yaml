@@ -1,0 +1,17 @@
+id: sqli-boolean
+vuln_class: sqli
+impact_tier: high
+match:
+  tech_sig: ["*"]
+  param_profile: [id, user, uid, pid, item, product, order, cat, category, page]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: sqli/bool-true
+oracle:
+  type: diff
+  expect: len-differs
+  confirm:
+    - payload: "' AND '1'='2"
+tier: strong
+safety: read-only
