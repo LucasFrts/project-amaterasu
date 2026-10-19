@@ -196,7 +196,7 @@ def test_run_container_agent_configures_bridge_before_waiting_on_the_tool(monkey
     class _FakeProc:
         returncode = 0
 
-        def communicate(self):
+        def communicate(self, timeout=None):
             calls.append("communicate")
             return "ok\n", ""
 

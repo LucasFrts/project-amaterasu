@@ -144,6 +144,9 @@ SENIOR_TIMEOUT = 300           # senior-consult dispatch wall (s). The senior ca
                                # on the MAIN thread, OUTSIDE the 780s wave-watchdog, so it
                                # gets its own bound (< HUNT_TIMEOUT) so a hung Opus/senior
                                # subprocess can't stall the whole run. (design §11c Q4)
+STRIX_RUN_TIMEOUT = 900        # strix container-agent wall (s). strix drives its own LLM
+                               # loop in a subprocess with no watchdog of ours; without this
+                               # a mis/unconfigured strix (no key, stuck model) hangs the run.
 DS_API_TIMEOUT = 120           # per DeepSeek API request (s); < HUNT_TIMEOUT so the
 MCP_CALL_TIMEOUT = 90          # per MCP tool JSON-RPC read (s); loop deadline stays reachable
 MCP_CALL_RETRIES = 2           # bounded retries for a slow/transient MCP tool call
