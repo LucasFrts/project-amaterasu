@@ -34,3 +34,15 @@ CHUNK_OVERLAP_WORDS = 48
 # --- Retrieval / impact ranking ---
 RANK_WEIGHT = 0.05     # penalty subtracted per impact_tier from cosine similarity
 OVERFETCH = 4          # fetch k*OVERFETCH candidates before re-ranking down to k
+
+# --- MCP output fit-to-cap ---
+# The agent appends a tool observation to its (per-turn re-sent) transcript, but
+# truncates anything over agent/config.py:TOOL_OBS_CAP_BYTES (2048) to a head+tail
+# stub. A raw rag_search returned ~9.6KB (k full chunk documents), so 47/48 calls in
+# the 2026-10-17 run were truncated and the hunter read ~20% of its own retrieval ->
+# poor grounding -> invented/unreachable paths. search_core now truncates each hit's
+# snippet and drops tail hits (keeping the top-ranked) so the FULL result lands under
+# the cap and is read in full. Kept below 2048 with margin for JSON overhead; mirror
+# any change to TOOL_OBS_CAP_BYTES here (rag layer must not import agent/config).
+RAG_SNIPPET_CHARS = 160      # per-hit snippet cap (enough to identify a technique/ref)
+RAG_RESULT_MAX_BYTES = 1800  # total JSON budget for the rag_search result (< 2048)

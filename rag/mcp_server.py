@@ -1,10 +1,12 @@
 """MCP server exposing the amaterasu RAG index (read-only query surface)."""
 from __future__ import annotations
 
+import json
 from dataclasses import asdict
 
 from mcp.server.fastmcp import FastMCP
 
+from amaterasu.rag.config import RAG_RESULT_MAX_BYTES, RAG_SNIPPET_CHARS
 from amaterasu.rag.query import query as _query
 
 mcp = FastMCP("amaterasu-rag")
@@ -31,13 +33,39 @@ def get_store():
     return _store
 
 
+def _fit_to_cap(hits: list[dict]) -> list[dict]:
+    """Truncate each hit's snippet and drop tail hits (keeping the top-ranked) so the
+    JSON-serialized result lands under RAG_RESULT_MAX_BYTES — i.e. the hunter reads the
+    FULL retrieval instead of a head+tail stub of it. Always returns >=1 hit when any
+    exist (the top hit's snippet is hard-truncated if even it alone would overflow)."""
+    fitted: list[dict] = []
+    for h in hits:
+        snip = h.get("snippet") or ""
+        if len(snip) > RAG_SNIPPET_CHARS:
+            h = {**h, "snippet": snip[:RAG_SNIPPET_CHARS]}
+        trial = fitted + [h]
+        if len(json.dumps(trial)) <= RAG_RESULT_MAX_BYTES:
+            fitted.append(h)
+            continue
+        if fitted:
+            break  # budget reached — keep the higher-ranked hits already packed
+        # first hit alone overflows (metadata + capped snippet): hard-shrink it so a
+        # retrieval is never returned empty, then stop.
+        over = len(json.dumps([h])) - RAG_RESULT_MAX_BYTES
+        snip = h.get("snippet") or ""
+        h = {**h, "snippet": snip[:max(0, len(snip) - over)]}
+        fitted.append(h)
+        break
+    return fitted
+
+
 def search_core(query: str, k: int = 8, impact: str | None = None,
                 severity: str | None = None, min_year: int | None = None,
                 source: str | None = None) -> list[dict]:
     hits = _query(query, k=k, impact=impact, severity=severity,
                   min_year=min_year, source=source,
                   embedder=get_embedder(), store=get_store())
-    return [asdict(h) for h in hits]
+    return _fit_to_cap([asdict(h) for h in hits])
 
 
 def stats_core() -> dict:
