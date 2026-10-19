@@ -51,7 +51,8 @@ def _dedup(items: list[dict]) -> list[dict]:
 
 
 def build_authed_surface(host, *, apex_dir, scope_gate, send_fn, live_ctxs,
-                         capture_fn, sweep_fn) -> list[dict]:
+                         capture_fn, sweep_fn, fallback_surface=None,
+                         elog=None) -> list[dict]:
     """Assemble the authenticated worklist (§4.8 steps 2-4), deduped + impact-ranked.
     (2/3) dual-context crawl -> each context's endpoints as authed surface;
     (4) replay sweep across each sweep_pair -> replay_case authed surface.
@@ -60,11 +61,30 @@ def build_authed_surface(host, *, apex_dir, scope_gate, send_fn, live_ctxs,
     injected live seams (real = crawl.capture_contexts result + replay.sweep)."""
     items: list[dict] = []
     cap = capture_fn(host, contexts=live_ctxs) or {}
+    captured = 0
     for ctx, res in cap.items():
         for it in crawl_mod.endpoints_to_surface((res or {}).get("endpoints", []), host):
             it["auth_level"] = "authed"
             it["captured_as"] = ctx
             items.append(it)
+            captured += 1
+    # Fallback: live contexts exist but capture yielded NO endpoints (a raw /
+    # no-browser / no --crawl run). Without this the authed hunt silently no-ops
+    # (hunts:0) despite live sessions + budget, because browser-capture was the only
+    # authed-surface source. Re-seed the authed surface from the already-discovered
+    # UNAUTH surface so those endpoints get re-probed under each live context (raw
+    # HTTP, no browser). merge_authed_surface then promotes the matching unauth items
+    # to authed in place. The replay sweep below still adds the cross-account cases.
+    if not captured and fallback_surface:
+        for it in fallback_surface:
+            clone = dict(it)
+            clone["auth_level"] = "authed"
+            clone["source"] = "authed-fallback"
+            items.append(clone)
+        if elog is not None:
+            elog.emit("subsystem", phase="auth_hunt",
+                      detail={"name": "authed_surface_fallback", "reason": "no_capture",
+                              "seeded": len(fallback_surface), "contexts": len(live_ctxs)})
     for owner, other in sweep_pairs(live_ctxs):
         cases = sweep_fn(apex_dir, owner_ctx=owner, other_ctx=other,
                          scope_gate=scope_gate, send_fn=send_fn) or []

@@ -17,7 +17,18 @@ _MAX_RETRIES = 3
 
 
 class LimitHit(Exception):
-    """Terminal API condition (balance/auth/rate) — collapse to empty-result."""
+    """Terminal API condition (balance/auth/rate) — collapse to empty-result.
+
+    `fatal=True` marks an UNRECOVERABLE account error (insufficient balance / auth):
+    every subsequent call will fail too, so the run must fail LOUD (a real alarm +
+    honest status), not masquerade as a soft turn-cap that silently caps every hunt
+    and emits a bogus scorecard. `reason` is a short machine tag for the health report.
+    """
+
+    def __init__(self, msg: str = "", *, fatal: bool = False, reason: str = ""):
+        super().__init__(msg)
+        self.fatal = fatal
+        self.reason = reason
 
 
 def _build_client():
@@ -77,9 +88,18 @@ class DeepSeekProvider:
         if getattr(self, "_executor", None) is not None:
             self._executor._event_log = value
 
-    def _emit_limit(self, marker: str) -> None:
-        if self._event_log is not None:
-            self._event_log.emit("limit_hit", detail={"marker": marker})
+    def _emit_limit(self, marker: str, *, fatal: bool = False, reason: str = "") -> None:
+        if self._event_log is None:
+            return
+        self._event_log.emit("limit_hit", detail={"marker": marker, "fatal": fatal,
+                                                   "reason": reason})
+        if fatal:
+            # An unrecoverable provider error (balance/auth) must surface as a loud
+            # health alarm, not a silent soft-cap — so the status/health report says
+            # "LLM provider exhausted" instead of a bogus low impact-rate.
+            self._event_log.emit("provider_health",
+                                 detail={"status": "fatal", "reason": reason or "provider_error",
+                                         "marker": marker[:120]})
 
     def _emit_llm_call(self, model: str, usage_sink: list, thoughts_sink: list) -> None:
         if self._event_log is None:
@@ -132,7 +152,13 @@ class DeepSeekProvider:
                     if status == 429 and attempt < _MAX_RETRIES - 1:
                         time.sleep(2 ** attempt)
                         continue
-                    raise LimitHit(str(exc))
+                    # 402 (insufficient balance) / 401/403 (auth) are UNRECOVERABLE —
+                    # retrying or soft-capping is pointless, so fail loud.
+                    msg = str(exc)
+                    fatal = status in (401, 402, 403) or "insufficient balance" in msg.lower()
+                    reason = ("insufficient_balance" if status == 402 or "insufficient balance" in msg.lower()
+                              else "auth" if status in (401, 403) else "")
+                    raise LimitHit(msg, fatal=fatal, reason=reason)
         return create_fn
 
     def close(self) -> None:
@@ -158,7 +184,8 @@ class DeepSeekProvider:
                             usage_sink=usage_sink, thoughts_sink=thoughts_sink,
                             harvest_fn=harvest_fn)
         except LimitHit as exc:
-            self._emit_limit(str(exc))
+            self._emit_limit(str(exc), fatal=getattr(exc, "fatal", False),
+                             reason=getattr(exc, "reason", ""))
             return ""
         self.last_thoughts = list(thoughts_sink)
         from amaterasu.agent.config import llm_cost_usd
