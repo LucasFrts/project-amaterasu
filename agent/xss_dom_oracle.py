@@ -14,16 +14,18 @@ The assertion over that snapshot is deterministic; `None` always reads as
 """
 from __future__ import annotations
 
+import re
+
 
 def _marker_unescaped(dom_html: str, marker: str) -> bool:
-    """True when the marker sits inside a live (un-encoded) tag, not an entity-
-    escaped one. A DOM that only shows `&lt;...marker...&gt;` has escaped it."""
-    if marker not in dom_html:
+    """True when the marker sits inside a LIVE tag — a raw `<` with no intervening
+    `>` before the marker (tag name / attribute / event handler). Marker that
+    landed as element TEXT (`<div>...marker</div>`) or entity-escaped
+    (`&lt;...marker...&gt;`) is inert -> False. This is context-scoped, so a stray
+    `<` elsewhere in the snapshot neither false-confirms nor false-negates."""
+    if not marker or marker not in dom_html:
         return False
-    # Entity-escaped angle brackets mean the payload was neutralized as text.
-    if "&lt;" in dom_html or "&gt;" in dom_html:
-        return False
-    return "<" in dom_html
+    return re.search(r"<[^>]*" + re.escape(marker), dom_html) is not None
 
 
 def dom_marker_executed(url: str, marker: str, *, dom_oracle_fn=None) -> bool | None:

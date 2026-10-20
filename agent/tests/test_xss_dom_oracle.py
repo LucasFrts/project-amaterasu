@@ -26,3 +26,11 @@ def test_no_backend_is_none_never_true():
 def test_default_fn_is_none():
     # No backend injected -> unknown, never a false confirm.
     assert dom_marker_executed("http://x/?q=p", "ZZ") is None
+
+
+def test_inert_text_marker_is_false():
+    # Marker injected as inert TEXT inside an element (not a live tag) must NOT
+    # read as executed, even if the snapshot contains a stray '<'.
+    fn = lambda url, marker: {"dialog_fired": False,
+                              "dom_html": '<div class="comment">hello ZZ</div>'}
+    assert dom_marker_executed("http://x/?q=p", "ZZ", dom_oracle_fn=fn) is False

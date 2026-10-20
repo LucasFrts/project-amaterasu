@@ -165,12 +165,15 @@ def _merge_kb_seeds(existing: list[dict], vc: str, fingerprint: dict, item: dict
         grown, _ = filter_scenarios(grown)
         grown, _ = scope_filter(grown, in_scope)
         have = {str((e or {}).get("payload")) for e in existing if isinstance(e, dict)}
-        merged = list(existing)
-        for s in grown:
-            if str(s.get("payload")) in have:
-                continue
-            merged.append(s)
-            have.add(str(s.get("payload")))
+        new_seeds = [s for s in grown if str(s.get("payload")) not in have]
+        if not new_seeds:
+            return _renumber(list(existing))
+        # Reserve at least one slot for the deterministic floor: a FULL stale cache
+        # (already PAYLOAD_MAX_SCENARIOS LLM scenarios) must not crowd every KB seed
+        # out, or a resumed run gets zero KB grounding — the exact failure this floor
+        # exists to prevent (R5).
+        keep = min(len(existing), PAYLOAD_MAX_SCENARIOS - 1)
+        merged = list(existing[:keep]) + new_seeds
         return _renumber(merged[:PAYLOAD_MAX_SCENARIOS])
     except Exception:
         return _renumber(list(existing))

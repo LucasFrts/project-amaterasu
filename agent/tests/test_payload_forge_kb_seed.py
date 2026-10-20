@@ -60,3 +60,19 @@ def test_forge_seeds_not_cached(tmp_path):
     flat = [s for v in data.values() if isinstance(v, list) for s in v]
     assert not any(isinstance(s, dict) and s.get("kb_oracle") for s in flat), \
         "KB seeds must not be persisted to the distrusted cache"
+
+
+def test_forge_floor_survives_full_cache(tmp_path):
+    led = _ledger(tmp_path)
+    # A stale pre-KB cache already yielding the full 6 scenarios (no kb_oracle).
+    full = {"data": [{"payload": f"' OR {i}=1--",
+                      "inject_at": {"location": "param", "name": "email"},
+                      "oracle": {"type": "reflect", "expect": "x"}} for i in range(1, 7)]}
+    pf.forge(ITEM, FP, host="t.example", provider=FakeProvider(),
+             in_scope=["t.example"], ledger=led, model="m",
+             run_agent=lambda *a, **k: full)
+    out2 = pf.forge(ITEM, FP, host="t.example", provider=FakeProvider(),
+                    in_scope=["t.example"], ledger=led, model="m",
+                    run_agent=_empty_llm)
+    assert len(out2) <= 6
+    assert _has_kb_oracle(out2), "at least one KB seed must survive a full cache"

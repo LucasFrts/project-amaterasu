@@ -8,6 +8,7 @@ quarantined build infra, never imported by the pipeline.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -53,6 +54,11 @@ def write_entries(entries: list[dict], root: Path) -> list[Path]:
         d = root / vc
         d.mkdir(parents=True, exist_ok=True)
         p = d / f"{slugify(e.get('id') or e.get('title'))}.yml"
+        if p.exists():
+            # Two distinct entries whose id/title slugify the same must not clobber
+            # each other — disambiguate with a short dedup-key hash.
+            h = hashlib.sha1(repr(_dedup_key(e)).encode()).hexdigest()[:8]
+            p = d / f"{slugify(e.get('id') or e.get('title'))}-{h}.yml"
         p.write_text(yaml.safe_dump(e, sort_keys=False, allow_unicode=True))
         written.append(p)
     return written
