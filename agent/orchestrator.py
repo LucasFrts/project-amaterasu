@@ -23,6 +23,7 @@ from amaterasu.agent import cve_analyst as cve_analyst_mod
 from amaterasu.agent import cve_match as cve_match_mod
 from amaterasu.agent import msf_match as msf_match_mod
 from amaterasu.agent import payload_forge as pf
+from amaterasu.agent import technique_kb as tkb
 from amaterasu.agent import tool_playbook as tool_playbook_mod
 from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
@@ -115,6 +116,7 @@ def _hunt_body(item: dict, *, carry: str | None = None,
                allow_continue: bool = False, probe_memory: list[dict] | None = None,
                session: dict | None = None, briefing: str = "",
                scenarios: list[dict] | None = None,
+               fingerprint: dict | None = None,
                confirmed: list[dict] | None = None) -> str:
     # Retrieval-first (spec §4): no probe_memory dump, no raw intel dump. The
     # hunter PULLS what it needs — analyst hits + prior probes are in RunMemory,
@@ -164,9 +166,19 @@ def _hunt_body(item: dict, *, carry: str | None = None,
         f"# THIS LEAD: prove {item.get('vuln_class')} at {item.get('url')} "
         f"(param={item.get('param')}). {budget_clause}: confirmed / dead / continue. "
         "Do not wander to other classes or endpoints — this lead only.\n")
+    # Technique-KB block (all classes, incl. idor/auth-bypass which the forge
+    # does not cover): grounded injection points + success oracle + the EXPOSED
+    # tool to run. Degrade-safe — empty string when the KB has no match.
+    _vc = str(item.get("vuln_class") or "")
+    _fp = fingerprint if fingerprint is not None else (item.get("fingerprint") or {})
+    _tech = tkb.render_technique_block(tkb.lookup(_vc, _fp, lead=item))
+    _rec = tkb.recommend_tools(_vc)
+    technique_block = (_tech + (f"\n- RECOMMENDED TOOL (run it): {', '.join(_rec)}\n"
+                                if _rec else "\n")) if _tech else ""
     return (session_block +
             _confirmed_brief(confirmed) +
             pf.render_block(scenarios or []) +
+            technique_block +
             (briefing + "\n" if briefing else "") +
             objective_line +
             f"{app_line}{seed_line}{carry_line}"
