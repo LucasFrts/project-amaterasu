@@ -27,7 +27,10 @@ screen.
 - **Thinking banner** — one line from `thinking.compose_thinking`, redrawn
   every ~300ms as new events are drained from `EventSource.poll()` into a
   bounded in-memory ring buffer (2000 events) so a long run can't grow the
-  process without bound.
+  process without bound. The ring only feeds the Activity/Thinking feeds;
+  **Health, Hosts and Cost are computed over the whole `events.jsonl` file**
+  (`telemetry.parse_events`), not the capped ring, so `h` (full-history) and
+  long runs stay accurate for those views regardless of the ring cap.
 - **Views (number keys select; Activity is the default):**
   - `1` **Activity** — the `tool_run` feed (host, tool, target, exit code).
     `enter` on a row opens the evidence file the event recorded

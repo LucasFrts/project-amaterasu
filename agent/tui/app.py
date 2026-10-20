@@ -82,7 +82,7 @@ class CockpitApp(App):
         Binding("r", "resume_run", "Resume"),
         Binding("d", "toggle_direct_form", "Direct"),
         Binding("h", "toggle_history", "Full history"),
-        Binding("enter", "open_evidence", "Open evidence", show=False),
+        Binding("escape", "close_direct_form", "Close form", show=False),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -99,6 +99,9 @@ class CockpitApp(App):
         # Parallel list of result_ref strings for each row currently shown
         # in the Activity ListView, indexed the same way.
         self._activity_refs: list[str | None] = []
+        # Whole-run records (parsed from the file, NOT the capped ring) for
+        # Health / Hosts / Cost, so `h` and long runs stay accurate.
+        self._full_records: list[dict] = []
 
     # -- layout ------------------------------------------------------------
 
@@ -111,9 +114,9 @@ class CockpitApp(App):
         yield Static("", id="error-banner", classes="hidden")
         with Vertical(id="direct-form", classes="hidden"):
             yield Label("Direct the hunt (seed_host required)")
-            yield Input(placeholder="seed_host (required)", id="direct-host")
-            yield Input(placeholder="vuln_class (optional)", id="direct-vuln")
-            yield Input(placeholder="hint (optional)", id="direct-hint")
+            yield Input(placeholder="seed_host (required)", id="direct-host", disabled=True)
+            yield Input(placeholder="vuln_class (optional)", id="direct-vuln", disabled=True)
+            yield Input(placeholder="hint (optional)", id="direct-hint", disabled=True)
         with ContentSwitcher(initial="activity-view", id="views"):
             yield ListView(id="activity-view")
             yield VerticalScroll(Static(id="thinking-body"), id="thinking-view")
@@ -126,6 +129,8 @@ class CockpitApp(App):
         self.query_one("#hosts-view", DataTable).add_columns("host", "phase", "health")
         self._poll()
         self.set_interval(POLL_INTERVAL, self._poll)
+        # Keys 1-5/p/r/d/h/q must reach the app bindings, never a form field.
+        self.query_one("#activity-view", ListView).focus()
 
     # -- polling / rendering -------------------------------------------------
 
@@ -133,13 +138,16 @@ class CockpitApp(App):
         new_events = self.source.poll()
         self.events.extend(new_events)
         records = list(self.events)
+        if new_events or not self._full_records:
+            self._full_records = telemetry.parse_events(self.events_path)
+        full = self._full_records
 
         for ev in reversed(records):
             if ev.get("phase"):
                 self.current_phase = ev["phase"]
                 break
 
-        self.health = telemetry.compute_health_from(records) if records else "idle"
+        self.health = telemetry.compute_health_from(full) if full else "idle"
 
         self.query_one("#phase-strip", Static).update(
             _fmt_phase_strip(config.PHASES, self.current_phase))
@@ -153,8 +161,8 @@ class CockpitApp(App):
             self._refresh_activity(records)
             self._refresh_thinking_view(records)
             self._refresh_findings(records)
-            self._refresh_hosts(records)
-            self._refresh_cost(records)
+            self._refresh_hosts(full)
+            self._refresh_cost(full)
 
     def _refresh_activity(self, records: list[dict]) -> None:
         tool_runs = [e for e in records if e.get("type") == "tool_run"]
@@ -228,11 +236,21 @@ class CockpitApp(App):
         self.events.clear()
         self._poll()
 
-    def action_toggle_direct_form(self) -> None:
+    def _set_direct_form(self, show: bool) -> None:
         form = self.query_one("#direct-form")
-        form.set_class("hidden" not in form.classes, "hidden")
-        if "hidden" not in form.classes:
+        form.set_class(not show, "hidden")
+        for field_id in ("#direct-host", "#direct-vuln", "#direct-hint"):
+            self.query_one(field_id, Input).disabled = not show
+        if show:
             self.query_one("#direct-host", Input).focus()
+        else:
+            self.query_one("#activity-view", ListView).focus()
+
+    def action_toggle_direct_form(self) -> None:
+        self._set_direct_form("hidden" in self.query_one("#direct-form").classes)
+
+    def action_close_direct_form(self) -> None:
+        self._set_direct_form(False)
 
     @on(Input.Submitted, "#direct-hint")
     def _submit_direct_form(self, event: Input.Submitted) -> None:
@@ -251,22 +269,24 @@ class CockpitApp(App):
         self._set_error("")
         for field_id in ("#direct-host", "#direct-vuln", "#direct-hint"):
             self.query_one(field_id, Input).value = ""
-        form = self.query_one("#direct-form")
-        form.add_class("hidden")
+        self._set_direct_form(False)
 
-    def action_open_evidence(self) -> None:
-        switcher = self.query_one("#views", ContentSwitcher)
-        if switcher.current != "activity-view":
-            return
-        view = self.query_one("#activity-view", ListView)
-        idx = view.index
+    @on(ListView.Selected, "#activity-view")
+    def _activity_selected(self, event: ListView.Selected) -> None:
+        self._open_evidence(event.list_view.index)
+
+    def _open_evidence(self, idx: int | None) -> None:
         if idx is None or idx >= len(self._activity_refs):
             return
         ref = self._activity_refs[idx]
         if not ref:
             self._set_error("no evidence file for this row")
             return
-        path = self.apex_dir / ref
+        root = self.apex_dir.resolve()
+        path = (root / ref).resolve()
+        if not path.is_relative_to(root):
+            self._set_error("evidence path escapes the run directory")
+            return
         try:
             text = path.read_text(encoding="utf-8")
         except OSError as exc:
