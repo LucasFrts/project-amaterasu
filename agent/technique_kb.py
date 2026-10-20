@@ -90,3 +90,93 @@ def load(root: Path | None = None, *, elog=None) -> list[dict]:
     if root is not None or elog is not None:
         return _load_root(Path(root) if root is not None else _DEFAULT_ROOT, elog=elog)
     return [dict(e) for e in _load_cached(str(_DEFAULT_ROOT))]
+
+
+_LEAD_FIELDS = ("url", "path", "param", "title", "note", "endpoint")
+
+
+def _lead_blob(lead: dict | None) -> str:
+    """Lowercased join of a lead's addressable fields — surface tokens match here."""
+    if not isinstance(lead, dict):
+        return ""
+    return " ".join(str(lead.get(f, "")) for f in _LEAD_FIELDS).lower()
+
+
+def coerce_vuln_class(vc: str) -> str:
+    """Freeform / editorialized class -> a single canonical token.
+
+    `normalize_vuln_class` only collapses known aliases and otherwise passes an
+    unknown token through verbatim, so an editorialized lead like
+    'sqli (union-based)' never equals a canonical token. This coerces it: normalize
+    first, and if the result is still non-canonical, return the earliest canonical
+    token that appears as a word in the string ('' if none)."""
+    norm = normalize_vuln_class(str(vc or ""))
+    canon = _canonical_set()
+    if norm in canon:
+        return norm
+    toks = [t for t in norm.replace("(", " ").replace(")", " ").replace("/", " ").split() if t]
+    for t in toks:
+        if t in canon:
+            return t
+    return ""
+
+
+def _sig_matches(entry: dict, fp_blob: str, lead_blob: str) -> int:
+    """Count matched tech_signature signals. An entry with an empty signature is
+    class-generic and matches any surface (score 0)."""
+    sig = entry.get("tech_signature") or {}
+    backend = [str(t).lower() for t in (sig.get("backend") or [])]
+    surface = [str(t).lower() for t in (sig.get("surface") or [])]
+    if not backend and not surface:
+        return 0  # generic — always eligible
+    b = sum(1 for t in backend if t and t in fp_blob)
+    s = sum(1 for t in surface if t and t in lead_blob)
+    return (b + s) if (b or s) else -1  # -1 => a specific sig that matched nothing
+
+
+def lookup(vuln_class: str, fingerprint: dict, *, lead: dict | None = None,
+           limit: int = 6, kb: list[dict] | None = None) -> list[dict]:
+    """KB entries for this lead's class, ranked (impact-class first, then match
+    strength). Non-matching specific signatures are dropped. Never raises."""
+    try:
+        vc = coerce_vuln_class(vuln_class)
+        if not vc:
+            return []
+        entries = kb if kb is not None else load()
+        fp_blob = _fp_blob(fingerprint) if isinstance(fingerprint, dict) else ""
+        lead_blob = _lead_blob(lead)
+        scored: list[tuple[bool, int, dict]] = []
+        for e in entries:
+            if coerce_vuln_class(str(e.get("vuln_class") or "")) != vc:
+                continue
+            score = _sig_matches(e, fp_blob, lead_blob)
+            if score < 0:
+                continue  # specific signature that matched nothing
+            scored.append((bool(e.get("impact_class")), score, e))
+        scored.sort(key=lambda t: (not t[0], -t[1]))
+        return [e for _, _, e in scored[:limit]]
+    except Exception:
+        return []
+
+
+def render_technique_block(techs: list[dict]) -> str:
+    """The TECHNIQUE prompt block for a lead — injection point + payloads + the
+    success oracle. Empty list -> ''. Never raises."""
+    if not techs:
+        return ""
+    try:
+        lines = ["\n# TECHNIQUE KB (grounded techniques for this lead's class):"]
+        for t in techs:
+            lines.append(f"## {t.get('title', t.get('id', '?'))}  [{t.get('vuln_class')}]")
+            pts = t.get("injection_points") or []
+            for ip in pts:
+                if isinstance(ip, dict):
+                    lines.append(f"- inject in {ip.get('in', '?')} (field: {ip.get('field', '*')})")
+            pl = [p for p in (t.get("payloads") or []) if isinstance(p, str)][:4]
+            if pl:
+                lines.append("- payloads: " + " | ".join(pl))
+            orc = t.get("oracle") or {}
+            lines.append(f"- SUCCESS ORACLE ({orc.get('type', '?')}): {orc.get('signal', '')}")
+        return "\n".join(lines)
+    except Exception:
+        return ""

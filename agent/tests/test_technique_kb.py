@@ -59,3 +59,46 @@ def test_shim_oracle_type():
     assert tk.shim_oracle_type("dom-render") == "diff"
     assert tk.shim_oracle_type("auth-state-change") == "diff"
     assert tk.shim_oracle_type("content-diff") == "diff"
+
+
+# ---- Task 2: lookup + render_technique_block ----
+
+_SQLI = {"id": "s", "vuln_class": "sqli", "title": "sqli t",
+         "tech_signature": {"surface": ["login"], "backend": ["sqlite"]},
+         "injection_points": [{"in": "json-body", "field": "email"}],
+         "payloads": ["' OR 1=1--"], "impact_class": True,
+         "oracle": {"type": "auth-state-change", "signal": "logged in"}}
+_SQLI2 = {"id": "s2", "vuln_class": "sqli", "title": "sqli weak",
+          "tech_signature": {"surface": [], "backend": []},
+          "injection_points": [{"in": "query-param", "field": "id"}],
+          "payloads": ["1 OR 1=1"], "impact_class": False,
+          "oracle": {"type": "error-leak", "signal": "db error"}}
+
+
+def test_lookup_canonicalizes_and_matches():
+    fp = {"server": {"tech": ["sqlite3"]}}
+    hits = tk.lookup("sqli (union-based)", fp, kb=[_SQLI])
+    assert [h["id"] for h in hits] == ["s"]
+    assert tk.lookup("", fp, kb=[_SQLI]) == []
+
+
+def test_lookup_surface_matches_lead():
+    fp = {}
+    lead_hit = {"url": "https://x/rest/user/login"}
+    lead_miss = {"url": "https://x/rest/products/search"}
+    assert tk.lookup("sqli", fp, lead=lead_hit, kb=[_SQLI])
+    # surface=[login] does not appear in the search lead and backend empty in fp
+    assert tk.lookup("sqli", fp, lead=lead_miss, kb=[_SQLI]) == []
+
+
+def test_lookup_ranks_impact_first():
+    fp = {"server": {"tech": ["sqlite"]}}
+    lead = {"url": "https://x/login"}
+    hits = tk.lookup("sqli", fp, lead=lead, kb=[_SQLI2, _SQLI])
+    assert hits[0]["id"] == "s"   # impact_class entry ranks first
+
+
+def test_render_block_contains_oracle_and_injection():
+    block = tk.render_technique_block([_SQLI])
+    assert "json-body" in block and "logged in" in block
+    assert tk.render_technique_block([]) == ""
