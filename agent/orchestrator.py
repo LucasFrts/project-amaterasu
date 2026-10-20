@@ -287,18 +287,33 @@ def _validate_body(cand: dict, impact: dict | None = None,
             "Confirm ONLY if this deterministic evidence supports it; an empty/null diff "
             "is grounds to REJECT the claim.")
     if isinstance(xss_evidence, dict):
-        if xss_evidence.get("reflected"):
-            xss_line = f"verdict: marker reflected UNESCAPED at {xss_evidence.get('probe_url')}"
+        _url = xss_evidence.get("probe_url")
+        if xss_evidence.get("reflected") and xss_evidence.get("html_context"):
+            # unescaped breakout in an executable HTML context = the reflected-XSS
+            # PoC bar; no separate "script executed" proof is required to confirm.
+            block += (
+                "\nDETERMINISTIC REFLECTION PROBE (ground truth, not a guess):\n"
+                f"  verdict: an inert context-breaking sequence `\"><xss-MARKER>` "
+                f"round-tripped UNESCAPED into a text/html response at {_url}\n"
+                "This is a demonstrable reflected-XSS injection point — reflected "
+                "unescaped in an executable HTML context IS the PoC bar. CONFIRM.")
+        elif xss_evidence.get("reflected"):
+            block += (
+                "\nDETERMINISTIC REFLECTION PROBE (ground truth, not a guess):\n"
+                f"  verdict: marker reflected UNESCAPED at {_url}, but the response is "
+                f"non-HTML (Content-Type: {xss_evidence.get('content_type') or 'unknown'})\n"
+                "A `\"><xss-..>` echoed into a non-HTML body is inert. Confirm ONLY if "
+                "you can show it reaches an HTML render sink; otherwise REJECT.")
         elif xss_evidence.get("escaped"):
-            xss_line = "verdict: marker reflected but HTML-escaped — not vulnerable to this probe"
+            block += (
+                "\nDETERMINISTIC REFLECTION PROBE (ground truth, not a guess):\n"
+                "  verdict: marker reflected but HTML-escaped — not vulnerable to this probe\n"
+                "An escaped reflection is grounds to REJECT the claim.")
         else:
-            xss_line = "verdict: marker never came back — probe param may be wrong, or it's sanitized/dropped"
-        block += (
-            "\nDETERMINISTIC REFLECTION PROBE (ground truth, not a guess):\n"
-            f"  {xss_line}\n"
-            "Confirm ONLY if the marker reflected unescaped (or you have your own "
-            "independent proof of actual script execution); a non-reflecting or "
-            "escaped probe is grounds to REJECT the claim.")
+            block += (
+                "\nDETERMINISTIC REFLECTION PROBE (ground truth, not a guess):\n"
+                "  verdict: marker never came back — probe param may be wrong, or it's sanitized/dropped\n"
+                "A non-reflecting probe is grounds to REJECT the claim.")
     if isinstance(battery_evidence, dict):
         block += (
             "\nDETERMINISTIC BATTERY ORACLE (code-verified, not a guess):\n"

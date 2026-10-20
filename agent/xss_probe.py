@@ -117,7 +117,18 @@ def xss_check(cand: dict, *, scope_gate, send_fn) -> dict | None:
         body = str(rec.get("body", ""))
         reflected = payload in body
         escaped = (not reflected) and (marker in body)
+        # Context matters: a `"><xss-..>` that round-trips into a text/html body is a
+        # demonstrable injection point; the same string echoed into a JSON/text API
+        # response is inert (no browser parses it as markup), so html_context guards
+        # the validate gate against over-claiming reflected XSS on a non-HTML sink.
+        ctype = ""
+        for k, v in (rec.get("headers") or {}).items():
+            if str(k).lower() == "content-type":
+                ctype = str(v or "")
+                break
+        html_context = "text/html" in ctype.lower()
         return {"ran": True, "reflected": reflected, "escaped": escaped,
-                "marker": marker, "probe_url": probe_url}
+                "marker": marker, "probe_url": probe_url,
+                "content_type": ctype, "html_context": html_context}
     except Exception:
         return None

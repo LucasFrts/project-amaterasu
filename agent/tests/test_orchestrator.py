@@ -1717,3 +1717,28 @@ def test_validate_body_includes_race_block_on_signal():
 def test_validate_body_omits_race_when_none():
     cand = {"vuln_class": "race", "url": "https://h/x"}
     assert "RACE BURST" not in _validate_body(cand, race_evidence=None)
+
+
+# ---------------------------------------------------------------------------
+# Slice 3: XSS evidence block — un-hedge on proven HTML reflection
+# ---------------------------------------------------------------------------
+def test_validate_body_xss_confirm_on_html_reflection():
+    body = _validate_body({"vuln_class": "xss", "url": "https://h/x"},
+                          xss_evidence={"reflected": True, "html_context": True,
+                                        "probe_url": "https://h/x?q=MARK"})
+    assert "CONFIRM" in body
+    assert "proof of actual script execution" not in body
+
+
+def test_validate_body_xss_hedge_on_non_html():
+    body = _validate_body({"vuln_class": "xss", "url": "https://h/x"},
+                          xss_evidence={"reflected": True, "html_context": False,
+                                        "content_type": "application/json",
+                                        "probe_url": "https://h/x?q=MARK"})
+    assert "non-HTML" in body or "application/json" in body
+
+
+def test_validate_body_xss_reject_on_escaped():
+    body = _validate_body({"vuln_class": "xss", "url": "https://h/x"},
+                          xss_evidence={"reflected": False, "escaped": True})
+    assert "REJECT" in body

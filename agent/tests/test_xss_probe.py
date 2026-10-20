@@ -187,3 +187,41 @@ def test_xss_check_uses_declared_param_not_first_query_param():
     q = dict(parse_qsl(urlsplit(seen["url"]).query))
     assert q["a"] == "1"           # untouched
     assert q["b"].startswith('"><xss-')   # the declared param got the payload
+
+
+# ---------------------------------------------------------------------------
+# Slice 3: response-context awareness (Content-Type -> html_context)
+# ---------------------------------------------------------------------------
+from urllib.parse import unquote
+
+
+def _echo_send(ctype):
+    """Reflect the (decoded) request URL into the body so the raw marker appears,
+    with the given Content-Type (None = header absent)."""
+    def fn(method, url, headers, body):
+        hdrs = {"Content-Type": ctype} if ctype else {}
+        return {"status": 200, "headers": hdrs, "body": unquote(url)}
+    return fn
+
+
+def _xss_cand():
+    return {"vuln_class": "xss", "url": "https://h.t/x?q=1", "param": "q"}
+
+
+def test_xss_check_html_context_true():
+    v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=_echo_send("text/html; charset=utf-8"))
+    assert v["reflected"] is True
+    assert v["html_context"] is True
+    assert "text/html" in v["content_type"]
+
+
+def test_xss_check_json_not_html_context():
+    v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=_echo_send("application/json"))
+    assert v["reflected"] is True
+    assert v["html_context"] is False
+
+
+def test_xss_check_content_type_absent():
+    v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=_echo_send(None))
+    assert v["reflected"] is True
+    assert v["html_context"] is False
