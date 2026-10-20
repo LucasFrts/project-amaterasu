@@ -44,6 +44,33 @@ def agent_holds(apex_dir) -> bool:
     return read_control(apex_dir)["holder"] == "agent"
 
 
+def operator_paused(apex_dir) -> bool:
+    """True IFF the control file EXISTS and holder == 'operator'. Unlike
+    read_control's fail-safe (operator-holds-by-default when the file is
+    absent), a missing file here means NOT paused -- a headless run with no
+    control file must never be considered paused."""
+    p = _path(apex_dir)
+    if not p.exists():
+        return False
+    return read_control(apex_dir)["holder"] == "operator"
+
+
+def pause_wait(apex_dir, *, sleep_fn, emit_fn=None, poll_s=1.0, is_paused_fn=None) -> None:
+    """Block at a phase boundary while the operator holds pause. Headless-safe:
+    with no control file, is_paused_fn() is False on the first check and this
+    returns immediately with no sleep and no emit."""
+    check = is_paused_fn or (lambda: operator_paused(apex_dir))
+    blocked = False
+    while check():
+        if not blocked:
+            blocked = True
+            if emit_fn is not None:
+                emit_fn("paused")
+        sleep_fn(poll_s)
+    if blocked and emit_fn is not None:
+        emit_fn("resumed")
+
+
 def _now() -> str:  # pragma: no cover - trivial wall-clock
     from datetime import datetime, timezone
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

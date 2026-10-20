@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
@@ -18,6 +19,7 @@ from amaterasu.agent import auth_hunt as auth_hunt_mod
 from amaterasu.agent import api_version as api_version_mod
 from amaterasu.agent import browser_transport as browser_transport_mod
 from amaterasu.agent import consult as consult_mod
+from amaterasu.agent import copilot_control
 from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent import cve_analyst as cve_analyst_mod
 from amaterasu.agent import cve_match as cve_match_mod
@@ -1352,6 +1354,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                        "crawl": bool(crawl_anon) or bool(seed_surface),
                                        "egress": egress, "model": model,
                                        "provider": type(provider).__name__})
+    if copilot_control.operator_paused(apex.dir):
+        copilot_control.set_holder(apex.dir, "agent")
+        elog.emit("pause_cleared", detail={"reason": "stale operator-hold reset at session_start"})
     if seed_surface:
         # Seed surface is produced OUTSIDE run() (--crawl deep crawl + JS mining
         # in main()), so without this the whole pre-run harvest is invisible to
@@ -1914,6 +1919,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     # path, existing budgets still bound it). Out-of-scope directives are
     # consumed + logged as rejected, never dispatched (fail-closed).
     if "hunt" in phases:
+        copilot_control.pause_wait(apex.dir, sleep_fn=time.sleep,
+                                    emit_fn=lambda t: elog.emit(t, phase="hunt"))
         from amaterasu.agent import directives as directives_mod
         for d in directives_mod.pending(apex.dir):
             host = d.get("seed_host")

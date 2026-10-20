@@ -72,6 +72,8 @@ python3 -m amaterasu.arsenal.runner run sqlmap --target https://x --egress direc
 
 # plugin install (run from inside repo; assembles layout, prints /plugin commands)
 ./install.sh [--dry-run]                           # python3 -m amaterasu.plugin.assemble
+
+python3 -m amaterasu.agent.tui <apex>  # live cockpit TUI (attach to a run)
 ```
 
 `--mock` runs the whole pipeline offline with fakes — use it to verify pipeline
