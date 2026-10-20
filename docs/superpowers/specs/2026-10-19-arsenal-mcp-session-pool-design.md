@@ -89,9 +89,10 @@ the bridge calls on a session (`call_tool`, `list_tools`, `close`, `_timeout`):
 - `call_tool(tool, args)` — `sess = self._q.get(timeout=MCP_LOCK_WAIT)` (bounded
   checkout; on `queue.Empty` raise `McpBusy` with the same message shape as the
   lock-wait path), then `try: return sess.call_tool(tool, args) finally:
-  self._q.put(sess)`. A dead/broken session is still returned to the pool
-  (closing-and-respawning on fault is a follow-up; a broken session surfaces as a
-  normal call error and the existing retry/budget handles it).
+  self._q.put(sess)`. A FAULTED session is NOT re-queued: a timed-out arsenal
+  call desyncs its stdio (the late JSON-RPC reply poisons the next caller), so it
+  is closed and replaced by a fresh session (respawn-on-fault — PHASE 1 per
+  builder-check #1; without it the pool degrades to N-1 on every slow tool).
 - `list_tools()` — check out one member, list, return it.
 - `close()` — close every member (drain the queue + the members list).
 
@@ -120,9 +121,8 @@ wave width / egress ceiling, not for linear speedup.
 
 ## What's left to the builder
 
-- Whether a faulted session should be closed+respawned on return vs returned
-  as-is (default: returned as-is; the call surfaces an error and retry/budget
-  handles it — respawn-on-fault is a noted follow-up, not Phase-1-of-this).
+- (RESOLVED by builder-check #1: respawn-on-fault ships in Phase 1 — a timed-out
+  session is poisoned, so closed+replaced, never re-queued.)
 - Exact `McpBusy` message text on checkout timeout (keep it recognizably the same
   class/shape as the lock-wait message).
 - Whether to also pool other slow servers later (out of scope; default size 1).
