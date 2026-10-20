@@ -52,21 +52,59 @@ def _build_instance(cand: dict) -> dict | None:
     return {"method": "GET", "url": url, "headers": {}, "body": None}
 
 
+# How many times to probe the endpoint serially to learn its per-request limit.
+_SERIAL_K = 2
+
+
+def _serial_allowed(instance, *, scope_gate, send_fn) -> int:
+    """How many consecutive serial reads the server allows before the first block.
+    A limit shows up as a serial repeat that stops succeeding."""
+    allowed = 0
+    for _ in range(_SERIAL_K):
+        rec = replay_mod.replay(instance, identity=None, scope_gate=scope_gate,
+                                send_fn=send_fn, confirm=False)
+        if replay_mod._is_success(rec):
+            allowed += 1
+        else:
+            break
+    return allowed
+
+
+def _neutral(why: str) -> dict:
+    return {"ran": True, "verdict": {"mode": "read-burst", "confidence": "none",
+                                     "signal": False, "why": why}}
+
+
 def race_check(cand: dict, *, scope_gate, send_fn, executor=None) -> dict | None:
-    """Fire one bounded read burst; return {"ran": True, "verdict": <burst dict>}
-    or None when it could not run (skip/error) so the caller falls back to pure-LLM
-    validate rather than injecting a misleading signal. Never raises."""
+    """Serial-baseline differential race oracle.
+
+    A bare "N concurrent reads succeeded" count is NOT a race — a normal endpoint
+    serves every read. So first probe serially: if the server allows every serial
+    repeat (no per-request limit) or the baseline read is unreadable, there is
+    nothing a read burst can prove -> neutral (the gate rejects). Only when a serial
+    repeat was actually blocked do we fire the bounded concurrent burst with
+    expected_max = the serially-allowed count; concurrency defeating that observed
+    limit is the race signal. Read-only (confirm=False, GET). Never raises; None =>
+    fall back to pure-LLM validate."""
     try:
         if not _is_race(cand.get("vuln_class")):
             return None
         instance = _build_instance(cand)
         if instance is None:
             return None
+        allowed = _serial_allowed(instance, scope_gate=scope_gate, send_fn=send_fn)
+        if allowed <= 0:
+            return _neutral("baseline read did not succeed — cannot evidence a race")
+        if allowed >= _SERIAL_K:
+            return _neutral(
+                f"{allowed}/{_SERIAL_K} serial reads succeeded — no per-request limit "
+                "observed, a read burst cannot prove a race here")
         verdict = replay_mod.burst(
             instance, identity=None, scope_gate=scope_gate, send_fn=send_fn,
-            executor=executor, confirm=False)
+            executor=executor, confirm=False, expected_max=allowed)
         if not isinstance(verdict, dict):
             return None
+        verdict["serial_allowed"] = allowed
         return {"ran": True, "verdict": verdict}
     except Exception:
         return None

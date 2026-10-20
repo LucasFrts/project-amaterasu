@@ -2,16 +2,19 @@
 
 A race/anti-automation candidate surfaced by the normal hunt gets no deterministic
 evidence today (impact_validation is authz-only), so it falls to a read-only LLM
-validate that cannot demonstrate the race and dies at `detect`. race_check fires a
-bounded READ burst (replay.burst confirm=False — replay's destructive gate refuses
-non-idempotent, so it can never mutate) and hands the verdict to the 7-Q gate."""
-import pytest
+validate that cannot demonstrate the race and dies at `detect`.
 
+The oracle is a SERIAL-BASELINE DIFFERENTIAL, not a bare success count: it first
+probes the endpoint serially to see how many repeats the server allows, then fires
+a bounded concurrent READ burst (replay.burst confirm=False — never mutates). It
+only signals a race when concurrency defeats a limit the serial probe actually
+observed. A plain endpoint that serves every read is NOT a race — the key FP guard
+(a success-count-vs-1 oracle fabricated a race on every live GET)."""
 from amaterasu.agent import race_validation, replay as replay_mod
 
 
 class _Gate:
-    def allows(self, host):  # scope gate stand-in
+    def allows(self, host):
         return True
 
 
@@ -19,13 +22,30 @@ def _cand(vuln_class="race", method="GET", url="https://h/api/coupon/check"):
     return {"vuln_class": vuln_class, "method": method, "url": url}
 
 
+def _scripted_send(statuses):
+    """send_fn returning a scripted status per call (serial baseline), 200 after."""
+    it = iter(statuses)
+
+    def fn(method, url, headers, body):
+        try:
+            s = next(it)
+        except StopIteration:
+            s = 200
+        return {"status": s, "headers": {}, "body": ""}
+    return fn
+
+
+def _no_burst_executor(shots, *, timeout):
+    raise AssertionError("burst executor must not run when no serial limit was observed")
+
+
+# ── skip_reason ──────────────────────────────────────────────────────────────
 def test_skip_reason_not_race():
     assert race_validation.skip_reason(
         _cand(vuln_class="idor"), send_fn=lambda *a: {}) == "not_race"
 
 
 def test_skip_reason_non_idempotent():
-    # a mutating race (POST) is human-run (h1-race) per ROE — never a read burst
     assert race_validation.skip_reason(
         _cand(method="POST"), send_fn=lambda *a: {}) == "non_idempotent"
 
@@ -43,22 +63,35 @@ def test_skip_reason_runs():
     assert race_validation.skip_reason(_cand(), send_fn=lambda *a: {}) is None
 
 
-def test_race_check_signal():
-    # 5 concurrent 2xx reads, expected_max defaults to 1 -> race window
+# ── race_check differential ───────────────────────────────────────────────────
+def test_race_check_signal_when_concurrency_defeats_serial_limit():
+    # serial: 1st read OK, 2nd blocked -> a per-request limit of 1 exists.
+    # concurrent burst gets 5 successes > 1 -> genuine race window.
+    send = _scripted_send([200, 429])
     ex = lambda shots, *, timeout: [{"status": 200}] * 5
-    out = race_validation.race_check(
-        _cand(), scope_gate=_Gate(), send_fn=lambda *a: {"status": 200}, executor=ex)
+    out = race_validation.race_check(_cand(), scope_gate=_Gate(), send_fn=send, executor=ex)
     assert out["ran"] is True
-    assert out["verdict"]["confidence"] == "strong"
     assert out["verdict"]["signal"] is True
+    assert out["verdict"]["confidence"] == "strong"
 
 
-def test_race_check_no_signal():
-    ex = lambda shots, *, timeout: [{"status": 200}, {"status": 429}]
+def test_race_check_no_signal_when_no_serial_limit():
+    # F1 regression: every read succeeds -> NOT a race. The burst must not even run,
+    # and the verdict must NOT be strong (the old oracle fabricated strong here).
+    send = _scripted_send([200, 200])
     out = race_validation.race_check(
-        _cand(), scope_gate=_Gate(), send_fn=lambda *a: {"status": 429}, executor=ex)
+        _cand(), scope_gate=_Gate(), send_fn=send, executor=_no_burst_executor)
     assert out["ran"] is True
-    assert out["verdict"]["confidence"] == "none"
+    assert out["verdict"]["signal"] is False
+    assert out["verdict"]["confidence"] != "strong"
+
+
+def test_race_check_baseline_unreadable_no_signal():
+    # endpoint not readable at all -> cannot evidence a race, neutral (no burst)
+    send = _scripted_send([403, 403])
+    out = race_validation.race_check(
+        _cand(), scope_gate=_Gate(), send_fn=send, executor=_no_burst_executor)
+    assert out["ran"] is True
     assert out["verdict"]["signal"] is False
 
 
@@ -70,7 +103,9 @@ def test_race_check_confirm_false(monkeypatch):
         return {"mode": "burst", "confidence": "none", "signal": False, "why": "x"}
 
     monkeypatch.setattr(replay_mod, "burst", _spy)
-    race_validation.race_check(_cand(), scope_gate=_Gate(), send_fn=lambda *a: {})
+    # serial [200,429] -> allowed=1 -> burst fires
+    race_validation.race_check(_cand(), scope_gate=_Gate(),
+                               send_fn=_scripted_send([200, 429]))
     assert seen.get("confirm") is False   # read-only guarantee
 
 
@@ -79,4 +114,4 @@ def test_race_check_fail_safe(monkeypatch):
         raise RuntimeError("burst blew up")
     monkeypatch.setattr(replay_mod, "burst", _boom)
     assert race_validation.race_check(
-        _cand(), scope_gate=_Gate(), send_fn=lambda *a: {}) is None
+        _cand(), scope_gate=_Gate(), send_fn=_scripted_send([200, 429])) is None

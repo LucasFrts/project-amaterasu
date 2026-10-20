@@ -80,3 +80,30 @@ def test_drain_fail_safe():
     # the raising candidate does not sink the drain; the rest still run
     assert seen == ["a", "boom", "b"]
     assert res["promoted"] == 0
+
+
+def test_drain_skips_already_validated():
+    calls = []
+    cands = [_cand("done"), _cand("fresh")]
+    cands[0]["_validated"] = True
+    res = validate_drain.drain(
+        cands, confirmed=[], validate_fn=lambda c: calls.append(c["name"]) or False,
+        is_dupe_fn=lambda c, cf: False, rank_fn=lambda x: x, cap=10)
+    assert calls == ["fresh"]
+    assert res["skipped_validated"] == 1
+
+
+def test_drain_fail_safe_bad_rank():
+    # a rank_fn that raises (e.g. impact_tier=None breaking the sort key) must not
+    # sink the drain — it falls back to unranked order and still validates
+    calls = []
+    cands = [_cand("a"), _cand("b")]
+
+    def _boom_rank(x):
+        raise TypeError("'<' not supported between NoneType and int")
+
+    res = validate_drain.drain(
+        cands, confirmed=[], validate_fn=lambda c: calls.append(c["name"]) or False,
+        is_dupe_fn=lambda c, cf: False, rank_fn=_boom_rank, cap=10)
+    assert set(calls) == {"a", "b"}
+    assert res["validated"] == 2

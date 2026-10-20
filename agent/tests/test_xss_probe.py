@@ -225,3 +225,31 @@ def test_xss_check_content_type_absent():
     v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=_echo_send(None))
     assert v["reflected"] is True
     assert v["html_context"] is False
+
+
+def _wrap_send(ctype, pre="", post=""):
+    """Reflect the decoded request URL into a body wrapped by pre/post (to place the
+    marker inside an inert container like <textarea> or an HTML comment)."""
+    def fn(method, url, headers, body):
+        hdrs = {"Content-Type": ctype} if ctype else {}
+        return {"status": 200, "headers": hdrs, "body": pre + unquote(url) + post}
+    return fn
+
+
+def test_xss_check_executable_context_plain_html():
+    v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=_wrap_send("text/html"))
+    assert v["reflected"] is True and v["html_context"] is True
+    assert v["executable_context"] is True
+
+
+def test_xss_check_inert_textarea_context():
+    send = _wrap_send("text/html", pre="<textarea>", post="</textarea>")
+    v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=send)
+    assert v["reflected"] is True and v["html_context"] is True
+    assert v["executable_context"] is False   # inside <textarea> -> inert
+
+
+def test_xss_check_inert_comment_context():
+    send = _wrap_send("text/html", pre="<!-- ", post=" -->")
+    v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=send)
+    assert v["executable_context"] is False   # inside an HTML comment -> inert

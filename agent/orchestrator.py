@@ -288,15 +288,24 @@ def _validate_body(cand: dict, impact: dict | None = None,
             "is grounds to REJECT the claim.")
     if isinstance(xss_evidence, dict):
         _url = xss_evidence.get("probe_url")
-        if xss_evidence.get("reflected") and xss_evidence.get("html_context"):
+        if (xss_evidence.get("reflected") and xss_evidence.get("html_context")
+                and xss_evidence.get("executable_context")):
             # unescaped breakout in an executable HTML context = the reflected-XSS
             # PoC bar; no separate "script executed" proof is required to confirm.
             block += (
                 "\nDETERMINISTIC REFLECTION PROBE (ground truth, not a guess):\n"
                 f"  verdict: an inert context-breaking sequence `\"><xss-MARKER>` "
-                f"round-tripped UNESCAPED into a text/html response at {_url}\n"
+                f"round-tripped UNESCAPED into an executable text/html context at {_url}\n"
                 "This is a demonstrable reflected-XSS injection point — reflected "
                 "unescaped in an executable HTML context IS the PoC bar. CONFIRM.")
+        elif xss_evidence.get("reflected") and xss_evidence.get("html_context"):
+            # reflected unescaped in HTML, but inside a rawtext element or comment —
+            # the `<` does not start a tag there, so it is not executable as-is.
+            block += (
+                "\nDETERMINISTIC REFLECTION PROBE (ground truth, not a guess):\n"
+                f"  verdict: marker reflected UNESCAPED at {_url}, but inside an INERT "
+                "HTML container (textarea/title/comment/script/style) — not executable as-is\n"
+                "Confirm ONLY if you can show a breakout of that container; otherwise REJECT.")
         elif xss_evidence.get("reflected"):
             block += (
                 "\nDETERMINISTIC REFLECTION PROBE (ground truth, not a guess):\n"
@@ -350,6 +359,8 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                   detail={"vuln_class": canonical_finding_class(cand.get("vuln_class", "")),
                           "confirmed": False, "reason": "duplicate_of_confirmed",
                           "endpoint": finding_endpoint(cand)})
+        if isinstance(cand, dict):
+            cand["_validated"] = True   # resolved — do not re-drain it next run
         return False
     theory = getattr(strategist, "current_theory", None) if strategist else None
     impact = None
@@ -419,6 +430,8 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                           detail={"action": "validate",
                                   "confirmed": vdata.get("confirmed", False)})
     touched_out = scope_audit(str(cand.get("poc", "")) + " " + str(vdata.get("poc", "")), gate)
+    if isinstance(cand, dict):
+        cand["_validated"] = True   # the gate ran on it (promote or not) — not unvalidated
     if vdata.get("confirmed") and not touched_out:
         added = sd.confirm({"vuln_class": cand.get("vuln_class"),
                             "severity": vdata.get("severity", "unknown"),
@@ -3070,19 +3083,25 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 if isinstance(_c, dict):
                     _c.setdefault("name", _n)
                     _ids.append(_c)
-            _send = replay_mod.build_send_fn() if _ids else None
-            _dres = validate_drain.drain(
-                _residual, confirmed=apex.state.get("confirmed", []),
-                validate_fn=lambda c: bool(_validate_candidate(
-                    c, sub=_sub, parent=None, in_scope=in_scope, gate=gate,
-                    provider=_judgment_provider(senior_provider, provider),
-                    pick=pick, think=think, elog=elog, sd=_sd,
-                    strategist=strategist, identities=_ids, replay_send_fn=_send)),
-                is_dupe_fn=is_duplicate_finding, rank_fn=validate_drain.rank_candidates,
-                cap=validate_drain.DRAIN_CAP)
-            elog.subsystem("validate_drain", host=_sub["host"], phase="validate",
-                           ran=True, **_dres)
-            _sd.save()
+            # Build transport unconditionally: the xss/race oracles work unauthenticated
+            # (identity=None), so gating transport on captured sessions left them dark on
+            # session-less targets. impact_validation still self-skips when _ids is empty.
+            _send = replay_mod.build_send_fn()
+            try:
+                _dres = validate_drain.drain(
+                    _residual, confirmed=apex.state.get("confirmed", []),
+                    validate_fn=lambda c: bool(_validate_candidate(
+                        c, sub=_sub, parent=None, in_scope=in_scope, gate=gate,
+                        provider=_judgment_provider(senior_provider, provider),
+                        pick=pick, think=think, elog=elog, sd=_sd,
+                        strategist=strategist, identities=_ids, replay_send_fn=_send)),
+                    is_dupe_fn=is_duplicate_finding, rank_fn=validate_drain.rank_candidates,
+                    cap=validate_drain.DRAIN_CAP)
+                elog.subsystem("validate_drain", host=_sub["host"], phase="validate",
+                               ran=True, **_dres)
+                _sd.save()
+            except Exception as _exc:   # a host's drain never sinks the report phase
+                print(f"validate_drain {_sub['host']}: skipped ({_exc!r})")
 
     if strategist is not None:
         strategist.distill(confirmed_count=len(apex.state.get("confirmed", [])),
@@ -3766,8 +3785,14 @@ def compute_status(apex: Apex) -> dict:
         1 for s in subs if s.get("tier") == "internal"
         and not apex.subdomain(s["host"]).state.get("fingerprint"))
 
-    unvalidated = sum(len(apex.subdomain(h).state.get("candidates", []))
-                       for h in core_hosts) - len(apex.state.get("confirmed", []))
+    # Count only candidates the validate gate has NOT yet run on. A candidate is
+    # tagged `_validated` by _validate_candidate (inline hunt-loop OR the validate
+    # drain), whether it promoted or not — so a fully-drained host reaches 0 and a
+    # promoted candidate (also _validated) is not double-counted against confirmed.
+    unvalidated = sum(
+        1 for h in core_hosts
+        for c in apex.subdomain(h).state.get("candidates", [])
+        if not (isinstance(c, dict) and c.get("_validated")))
 
     return {
         "core_done": core_done,

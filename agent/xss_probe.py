@@ -21,6 +21,24 @@ from amaterasu.agent import replay as replay_mod
 
 _XSS_PHRASES = ("xss", "cross-site-scripting", "cross site scripting")
 _PATH_PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
+# HTML elements whose content is raw/escapable text — a `<` inside them does NOT
+# start a tag, so a reflected `"><xss-..>` there is inert, not executable.
+_RAWTEXT_OPEN = re.compile(r"<(textarea|title|script|style|xmp|noscript)\b[^>]*>", re.I)
+
+
+def _executable_context(body: str, idx: int) -> bool:
+    """Would a `"><xss-..>` reflected at `idx` actually parse as a tag? False when it
+    sits inside an HTML comment or a rawtext/escapable-rawtext element still open at
+    that point (textarea/title/script/style/xmp/noscript) — the marker round-trips
+    unescaped but is not executable, so the gate must not claim a PoC."""
+    pre = body[:idx]
+    if pre.rfind("<!--") > pre.rfind("-->"):
+        return False
+    for m in _RAWTEXT_OPEN.finditer(pre):
+        tag = m.group(1).lower()
+        if not re.search(r"</" + tag + r"\s*>", pre[m.end():], re.I):
+            return False   # an un-closed rawtext element encloses the marker
+    return True
 
 
 def _is_xss(vuln_class) -> bool:
@@ -127,8 +145,11 @@ def xss_check(cand: dict, *, scope_gate, send_fn) -> dict | None:
                 ctype = str(v or "")
                 break
         html_context = "text/html" in ctype.lower()
+        executable_context = bool(
+            reflected and html_context and _executable_context(body, body.find(payload)))
         return {"ran": True, "reflected": reflected, "escaped": escaped,
                 "marker": marker, "probe_url": probe_url,
-                "content_type": ctype, "html_context": html_context}
+                "content_type": ctype, "html_context": html_context,
+                "executable_context": executable_context}
     except Exception:
         return None

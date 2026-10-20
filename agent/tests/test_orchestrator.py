@@ -816,6 +816,20 @@ def test_compute_status_counts_unvalidated_candidates(tmp_path):
     assert status["unvalidated_candidates"] == 1
 
 
+def test_compute_status_excludes_validated_candidates(tmp_path):
+    from amaterasu.agent.orchestrator import compute_status
+    from amaterasu.agent.blackboard import Apex
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("api.t.com", live=True, tech=["nginx"], tier="core")
+    sd = apex.subdomain("api.t.com")
+    sd.set_fingerprint({"server": {"tech": ["nginx"], "cve": []}})
+    sd.add_candidate({"vuln_class": "ssrf", "poc": "x", "_validated": True})
+    sd.add_candidate({"vuln_class": "idor", "poc": "y"})
+
+    status = compute_status(apex)
+    assert status["unvalidated_candidates"] == 1   # the _validated one is excluded
+
+
 def _make_done_apex(base, name):
     from amaterasu.agent.blackboard import Apex
     apex = Apex(base / name)
@@ -1722,12 +1736,23 @@ def test_validate_body_omits_race_when_none():
 # ---------------------------------------------------------------------------
 # Slice 3: XSS evidence block — un-hedge on proven HTML reflection
 # ---------------------------------------------------------------------------
-def test_validate_body_xss_confirm_on_html_reflection():
+def test_validate_body_xss_confirm_on_executable_html_reflection():
     body = _validate_body({"vuln_class": "xss", "url": "https://h/x"},
                           xss_evidence={"reflected": True, "html_context": True,
+                                        "executable_context": True,
                                         "probe_url": "https://h/x?q=MARK"})
     assert "CONFIRM" in body
     assert "proof of actual script execution" not in body
+
+
+def test_validate_body_xss_hedge_on_inert_html_container():
+    # reflected unescaped in text/html but inside textarea/comment -> not executable
+    body = _validate_body({"vuln_class": "xss", "url": "https://h/x"},
+                          xss_evidence={"reflected": True, "html_context": True,
+                                        "executable_context": False,
+                                        "probe_url": "https://h/x?q=MARK"})
+    assert "INERT" in body
+    assert "CONFIRM." not in body
 
 
 def test_validate_body_xss_hedge_on_non_html():

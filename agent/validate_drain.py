@@ -31,25 +31,35 @@ def drain(candidates, *, confirmed, validate_fn, is_dupe_fn, rank_fn, cap,
     rank_fn(list) -> list (ranked copy); on_event(name, **kw) optional telemetry.
     Fail-safe: a validate_fn that raises on one candidate never sinks the drain.
     Returns tallies {validated, promoted, skipped_dupe, capped}."""
-    res = {"validated": 0, "promoted": 0, "skipped_dupe": 0, "capped": 0}
-    ranked = rank_fn(list(candidates or []))
+    res = {"validated": 0, "promoted": 0, "skipped_dupe": 0,
+           "skipped_validated": 0, "capped": 0}
+    try:
+        ranked = rank_fn(list(candidates or []))
+    except Exception:
+        # a malformed candidate (e.g. impact_tier=None) must not sink the drain
+        ranked = list(candidates or [])
     for cand in ranked:
-        if is_dupe_fn(cand, confirmed):
-            res["skipped_dupe"] += 1
-            if on_event:
-                on_event("skip_dupe", cand=cand)
+        if cand.get("_validated"):
+            # already run through the gate (inline hunt-loop or an earlier drain) —
+            # never re-spend a validate call on it, including across resumes
+            res["skipped_validated"] += 1
             continue
-        if res["validated"] >= cap:
-            res["capped"] += 1
-            continue
-        res["validated"] += 1
         try:
+            if is_dupe_fn(cand, confirmed):
+                res["skipped_dupe"] += 1
+                if on_event:
+                    on_event("skip_dupe", cand=cand)
+                continue
+            if res["validated"] >= cap:
+                res["capped"] += 1
+                continue
+            res["validated"] += 1
             if validate_fn(cand):
                 res["promoted"] += 1
                 if on_event:
                     on_event("promoted", cand=cand)
         except Exception:
-            # a single candidate's validate failure is attributable noise, not a
+            # a single candidate's dup/validate failure is attributable noise, not a
             # reason to abandon the rest of the drain
             if on_event:
                 on_event("error", cand=cand)
