@@ -337,6 +337,70 @@ HUNT_LEAD_LAP_CAP = 10            # hard ceiling on laps a single promising lead
                                   # (progress-gated); a stall still dies at
                                   # NO_PROGRESS_CAP, so this spends turns only on
                                   # leads the LLM says are paying off.
+
+# --- Depth/width A/B (2026-10-19 depth-ab experiment) ------------------------
+# Arm A = the current default behavior (the baseline control: wave width 4, no
+# converter depth floor, no surface gate). Arm B = depth-over-breadth: a narrower
+# wave (3, still breadth — never 2) frees budget for a guaranteed depth floor on
+# the high-ROI "converter" classes plus an adaptive, target-agnostic surface gate.
+# Selected by env AMATERASU_DEPTH_AB_ARM ("A"|"B"); default "A" so a run is
+# unchanged unless the arm is flipped — a clean same-sha A/B. Everything below is
+# a no-op under arm A, so arm A == main's behavior byte-for-byte.
+DEPTH_AB_ARM_DEFAULT = "A"
+HUNT_WAVE_WIDTH_ARM_B = 3          # arm B wave width (keeps breadth; not 2)
+# Converter classes: high-ROI classes that turn a lead into a confirmed finding
+# but get depth-starved by breadth rotation + priority demotion (CLASS_PRIORITY_
+# DELTA demotes sqli/idor/info-disclosure). Named by security value, not any
+# target's challenge list. In arm B they earn a guaranteed depth floor so a
+# promising converter lead is not abandoned shallow.
+CONVERTER_CLASSES = frozenset({"auth-bypass", "idor", "sqli", "info-disclosure",
+                               "account-takeover"})
+CONVERTER_LEAD_LAP_CAP = 16        # arm B: deeper progress-gated lap ceiling for a
+                                   # converter lead (vs HUNT_LEAD_LAP_CAP=10).
+CONVERTER_MIN_MAX_TURNS = 26       # arm B: per-lead turn-budget floor for a converter
+                                   # lead (so a converter is never dispatched shallow).
+# Adaptive surface gate (arm B): a (host, vuln_class) whose hunts repeatedly show
+# surface_reached=False (its probes keep landing on nonexistent surface) stops
+# consuming breadth slots on that host. Keyed on the deterministic surface_reached
+# signal, never on class names — target-agnostic by construction.
+SURFACE_GATE_DEAD_AFTER = 3        # consecutive surface_reached=False (no candidate)
+                                   # hunts of a (host, class) before it is gated off.
+
+
+def depth_ab_arm() -> str:
+    """Active A/B arm ("A" or "B"), from env AMATERASU_DEPTH_AB_ARM; default A."""
+    v = (os.environ.get("AMATERASU_DEPTH_AB_ARM") or DEPTH_AB_ARM_DEFAULT).strip().upper()
+    return v if v in ("A", "B") else DEPTH_AB_ARM_DEFAULT
+
+
+def effective_wave_width() -> int:
+    """Wave width for the active arm: HUNT_WAVE_WIDTH (A) or the narrower arm-B
+    width. The orchestrator calls this instead of reading HUNT_WAVE_WIDTH so the
+    arm selection is honored at the one dispatch point."""
+    return HUNT_WAVE_WIDTH_ARM_B if depth_ab_arm() == "B" else HUNT_WAVE_WIDTH
+
+
+def _is_converter(vuln_class) -> bool:
+    if not vuln_class:
+        return False
+    from amaterasu.agent.vuln_catalog import normalize_vuln_class  # lazy: avoid cycle
+    return normalize_vuln_class(str(vuln_class)) in CONVERTER_CLASSES
+
+
+def converter_lead_lap_cap(vuln_class) -> int | None:
+    """Arm B: deeper lap cap for a converter class; None = use HUNT_LEAD_LAP_CAP
+    (also None under arm A, so the default path is untouched)."""
+    if depth_ab_arm() != "B":
+        return None
+    return CONVERTER_LEAD_LAP_CAP if _is_converter(vuln_class) else None
+
+
+def converter_max_turns(vuln_class, base: int) -> int:
+    """Arm B: raise a converter lead's per-lead turn budget to the floor; `base`
+    unchanged under arm A or for a non-converter class."""
+    if depth_ab_arm() != "B":
+        return base
+    return max(base, CONVERTER_MIN_MAX_TURNS) if _is_converter(vuln_class) else base
 # Tool-observation cap (DeepSeek path only — we own that tool loop). A single tool
 # result is truncated to head+tail before it is appended to the agent transcript,
 # so a full page/JSON dump can't balloon context every turn regardless of whether

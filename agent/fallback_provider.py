@@ -70,28 +70,46 @@ class FallbackProvider:
         except Exception:
             pass
 
+    @staticmethod
+    def _complete_ex(child, prompt, **kw):
+        """Call child.complete_ex when it has one, else wrap complete() as
+        (text, None). Lets a child that only implements complete() still work."""
+        fn = getattr(child, "complete_ex", None)
+        if fn is not None:
+            return fn(prompt, **kw)
+        return child.complete(prompt, **kw), None
+
     def complete(self, prompt: str, *, model: str | None = None, max_turns: int = 40,
                  timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
+        return self.complete_ex(prompt, model=model, max_turns=max_turns,
+                                timeout=timeout, tools_on=tools_on,
+                                thinking=thinking)[0]
+
+    def complete_ex(self, prompt: str, *, model: str | None = None, max_turns: int = 40,
+                    timeout: int = 600, tools_on: bool = False,
+                    thinking=None) -> tuple[str, int | None]:
         reason = "empty"
         try:
-            out = self._primary.complete(prompt, model=self._primary_model,
-                                         max_turns=max_turns, timeout=timeout,
-                                         tools_on=tools_on, thinking=thinking)
+            out, turns = self._complete_ex(
+                self._primary, prompt, model=self._primary_model,
+                max_turns=max_turns, timeout=timeout, tools_on=tools_on,
+                thinking=thinking)
             if out and out.strip():
-                return out
+                return out, turns
         except Exception:
             reason = "exception"
         self._emit_fallback(reason)
         try:
-            out = self._fallback.complete(prompt, model=self._fallback_model,
-                                          max_turns=max_turns, timeout=timeout,
-                                          tools_on=tools_on, thinking=thinking)
+            out, turns = self._complete_ex(
+                self._fallback, prompt, model=self._fallback_model,
+                max_turns=max_turns, timeout=timeout, tools_on=tools_on,
+                thinking=thinking)
         except Exception as exc:
             self._emit_both_down(repr(exc)[:120])
-            return ""
+            return "", None
         if not (out and out.strip()):
             self._emit_both_down("fallback_empty")
-        return out
+        return out, turns
 
     def close(self):
         for child in (self._primary, self._fallback):

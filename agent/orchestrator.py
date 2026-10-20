@@ -57,8 +57,10 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      TRIAGE_PRO_HOST_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
                                      VALIDATE_MAX_TURNS,
                                      HUNT_LAP_MAX_TURNS, HUNT_WAVE_WIDTH, HUNT_WAVE_CAP,
-                                     HUNT_WAVE_WALL_S,
+                                     HUNT_WAVE_WIDTH_ARM_B, HUNT_WAVE_WALL_S,
                                      director_budget, hunt_max_turns,
+                                     converter_lead_lap_cap,
+                                     converter_max_turns, depth_ab_arm,
                                      model_for, thinking_for, triage_model_for)
 from amaterasu.agent.dispatch import run_agent
 from amaterasu.agent.fallback_provider import FallbackProvider
@@ -942,7 +944,7 @@ def _forge_scenarios(item, sd, *, ledger, in_scope, provider, model, elog, host)
 
 def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
                    in_scope, provider, model, max_turns, thinking, compaction,
-                   scenarios=None, confirmed=None) -> dict:
+                   scenarios=None, confirmed=None, lead_lap_cap=None) -> dict:
     """Run ONE lead's hunt (the blocking run_hunt lap-chain) and return its result.
     Pure w.r.t. shared state: no sd/worklist/elog mutation, no validate/consult — the
     main thread does all of that after the wave. This is the unit a wave runs in
@@ -960,7 +962,7 @@ def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
             confirmed=confirmed),
         in_scope, provider=provider, model=model, max_turns=max_turns,
         lap_turns=HUNT_LAP_MAX_TURNS, compaction=compaction,
-        vuln_class=_vc, on_lap=on_lap, thinking=thinking,
+        vuln_class=_vc, on_lap=on_lap, thinking=thinking, lead_lap_cap=lead_lap_cap,
         dedicated=_dedicated, role=_route.persona,
         skill_budget=(SKILL_BUDGET_CHARS_DEDICATED if _dedicated else None))
 
@@ -1996,6 +1998,16 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         return out
     _director_budget = director_budget(len(apex.state["subdomains"]))
     _provider_retries: dict = {}   # lead key -> already retried once (provider error)
+    # depth-ab (arm B only): narrower wave width + an adaptive per-(host,class)
+    # surface gate, both no-ops under arm A. The gate persists across hosts for the
+    # whole run (a class dead on one host is judged per host, but the tracker is one).
+    _arm_b = depth_ab_arm() == "B"
+    # Mirror config.effective_wave_width() but off the module-level HUNT_WAVE_WIDTH
+    # so the many tests that monkeypatch orchestrator.HUNT_WAVE_WIDTH (the width-1/2
+    # anchors) still drive the width. Arm A == that constant; arm B narrows it.
+    _wave_width = HUNT_WAVE_WIDTH_ARM_B if _arm_b else HUNT_WAVE_WIDTH
+    from amaterasu.agent.surface_gate import SurfaceGate
+    _surface_gate = SurfaceGate()
     # Fix A: run-scoped XSS-scanner-drive budget, lock-guarded (the hook fires in
     # the concurrent hunt wave). Disabled => budget 0 => reserve always refuses.
     _scanner_has_budget, _scanner_reserve = scanner_drive_mod.make_reserver(
@@ -2545,7 +2557,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     continue
 
         while hunts < max_hunts and (hunts - _host_spent_start) < _host_quota:
-            wave = worklist.pop_wave(min(HUNT_WAVE_WIDTH, max_hunts - hunts,
+            wave = worklist.pop_wave(min(_wave_width, max_hunts - hunts,
                                          _host_quota - (hunts - _host_spent_start)))
             if not wave:
                 break
@@ -2562,6 +2574,17 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 if _battery_capped_skip(lead.vuln_class, _battery_capped):
                     elog.emit("lead_skipped", host=sub["host"], phase="hunt",
                               detail={"lead_key": key, "reason": "battery_confirmed",
+                                      "vuln_class": normalize_vuln_class(lead.vuln_class or "")})
+                    sd.mark_tested(key)
+                    continue
+                # depth-ab arm B surface gate: a (host, class) whose hunts kept
+                # showing surface_reached=False is structurally dead on this target
+                # — stop spending breadth slots on it. No-op under arm A (the gate is
+                # only ever fed under arm B, so is_dead stays False). The budget slot
+                # is reclaimed (mark_tested) exactly like the battery-capped skip.
+                if _arm_b and _surface_gate.is_dead(sub["host"], lead.vuln_class):
+                    elog.emit("lead_skipped", host=sub["host"], phase="hunt",
+                              detail={"lead_key": key, "reason": "surface_dead",
                                       "vuln_class": normalize_vuln_class(lead.vuln_class or "")})
                     sd.mark_tested(key)
                     continue
@@ -2634,7 +2657,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 host_mem = sd.state.get("probe_memory", [])
                 # on_lap: sd-bound for width-1 (crash-durable, byte-identical), worker-
                 # local counter for width>1 (no shared-sd read under concurrency).
-                if HUNT_WAVE_WIDTH <= 1:
+                if _wave_width <= 1:
                     stalls = {"n": 0}
                     def _on_lap(carry, i, _lk=key, _cb=cands_before, _st=stalls):
                         _persist_inflight(sd, lead_key=_lk, carry=carry, lap=i)
@@ -2669,9 +2692,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     "confirmed": list(sd.state.get("confirmed") or []),
                     "probes_before": probes_before,
                     "model": pick("hunt", case=item.get("case"), seed=item.get("seed")),
-                    "max_turns": hunt_max_turns(
+                    # depth-ab arm B: a converter class earns a per-lead turn-budget
+                    # floor + a deeper progress-gated lap cap; both are no-ops under
+                    # arm A (converter_max_turns returns base, converter_lead_lap_cap
+                    # returns None -> run_hunt uses HUNT_LEAD_LAP_CAP as before).
+                    "max_turns": converter_max_turns(item.get("vuln_class"), hunt_max_turns(
                         case=("suspected" if item.get("case") == "always_on"
-                              else item.get("case")), seed=item.get("seed")),
+                              else item.get("case")), seed=item.get("seed"))),
+                    "lead_lap_cap": converter_lead_lap_cap(item.get("vuln_class")),
                     "thinking": think("hunt", case=item.get("case"), seed=item.get("seed")),
                     "scenarios": _forge_scenarios(
                         item, sd, ledger=forge_ledger, in_scope=in_scope,
@@ -2687,10 +2715,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     in_scope=in_scope, provider=provider, model=p["model"],
                     max_turns=p["max_turns"], thinking=p["thinking"],
                     compaction=compaction, scenarios=p.get("scenarios"),
+                    lead_lap_cap=p.get("lead_lap_cap"),
                         # snapshot taken on the MAIN thread at prepare time —
                         # a wave worker must never read shared state
                         confirmed=p.get("confirmed"))
-            results = wave_mod.run_wave(prepared, _run_one, width=HUNT_WAVE_WIDTH,
+            results = wave_mod.run_wave(prepared, _run_one, width=_wave_width,
                                         wall=HUNT_WAVE_WALL_S)
             # MAIN THREAD: merge each result in wave order.
             broke = False
@@ -2722,6 +2751,16 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     worklist.push(p["lead"])
                 else:
                     sd.mark_tested(p["key"])
+                    # depth-ab arm B: feed the surface gate ONLY on a genuine hunt
+                    # completion (not a provider-error requeue above). A promoted
+                    # candidate or a surface-reaching probe is a hit (resets the
+                    # streak); a no-progress/no-candidate that reached no surface is
+                    # the miss that eventually gates the (host, class) off.
+                    if _arm_b:
+                        _surface_gate.record(
+                            sub["host"], p["item"].get("vuln_class"),
+                            surface_reached=_reached,
+                            had_candidate=_outcome not in ("no_progress", "no_candidate"))
                 if _outcome in ("no_progress", "no_candidate"):
                     sk = f"{sub['host']}|{normalize_vuln_class(p['item'].get('vuln_class') or '')}"
                     if _track_lateral_attempt(_attempts, _lateraled, sk, LEAD_ATTEMPT_CAP):
