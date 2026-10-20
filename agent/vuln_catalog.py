@@ -98,6 +98,72 @@ def normalize_vuln_class(vc: str, *, elog=None, caller: str | None = None) -> st
     return canon
 
 
+# Narrative phrases the hunter writes in long form -> canonical class. Only the
+# unambiguous ones; a token already in the canonical vocabulary needs no entry.
+_PHRASE_SYNONYMS = {
+    "cross-site scripting": "xss", "cross site scripting": "xss",
+    "sql injection": "sqli", "insecure deserialization": "deserialization",
+    "server-side request forgery": "ssrf", "remote code execution": "rce",
+    "command injection": "command-injection", "local file inclusion": "lfi",
+    "path traversal": "lfi", "broken access control": "auth-bypass",
+    "information disclosure": "info-disclosure",
+    "information-disclosure": "info-disclosure",
+    "account takeover": "account-takeover",
+}
+
+_COERCE_VOCAB: "list[tuple[int, str, str]] | None" = None
+
+
+def _coerce_vocab() -> "list[tuple[int, str, str]]":
+    """(priority, needle, canonical) rows for freeform scanning, longest needle
+    first so a specific phrase wins over a bare token at the same position."""
+    global _COERCE_VOCAB
+    if _COERCE_VOCAB is None:
+        rows: list[tuple[str, str]] = []
+        for c in _canonical_set():            # canonical tokens map to themselves
+            rows.append((c, c))
+        for alias, canon in _CANON_ALIASES.items():
+            rows.append((alias, canon))
+        for phrase, canon in _PHRASE_SYNONYMS.items():
+            rows.append((phrase, canon))
+        # longest needle first (specificity); dedup needles keeping first.
+        seen: set[str] = set()
+        uniq = []
+        for needle, canon in sorted(rows, key=lambda r: -len(r[0])):
+            if needle not in seen:
+                seen.add(needle)
+                uniq.append((needle, canon))
+        _COERCE_VOCAB = [(len(n), n, c) for n, c in uniq]
+    return _COERCE_VOCAB
+
+
+def coerce_vuln_class(vc: str | None) -> str:
+    """Best canonical class for a possibly editorialized freeform string, e.g.
+    "sqli (union-based ...)" -> "sqli", "reflected xss / ... / ssrf" -> "xss".
+
+    For ROUTING and TOOL SELECTION only (skill_dir_for, routing_gate,
+    tool_playbook) — NOT for dedup/identity, which must keep normalize_vuln_class's
+    deliberate passthrough so distinct findings never merge. A clean canonical
+    token returns unchanged (idempotent); an unmapped string passes through like
+    normalize. On a freeform string, scans for the EARLIEST recognized class
+    token/phrase (ties broken by the longer/more-specific needle)."""
+    t = normalize_vuln_class(vc)
+    if not t or t in _canonical_set():
+        return t
+    import re
+    best_pos: int | None = None
+    best_len = -1
+    best_canon = t
+    for nlen, needle, canon in _coerce_vocab():
+        m = re.search(r"(?<![a-z0-9])" + re.escape(needle) + r"(?![a-z0-9])", t)
+        if m is None:
+            continue
+        pos = m.start()
+        if best_pos is None or pos < best_pos or (pos == best_pos and nlen > best_len):
+            best_pos, best_len, best_canon = pos, nlen, canon
+    return best_canon
+
+
 def __getattr__(name):  # module-level lazy attr for CANONICAL_CLASSES
     if name == "CANONICAL_CLASSES":
         return _canonical_set()

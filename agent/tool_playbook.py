@@ -137,6 +137,18 @@ def _load_catalog(path_str: str) -> frozenset:
     return frozenset(str(t.get("name", "")) for t in tools if isinstance(t, dict) and t.get("name"))
 
 
+def biased_tools(vuln_class=None) -> set:
+    """Class-preferred tools for `vuln_class`, tolerant of editorialized freeform
+    strings (coerce to canonical first, then the raw key as a fallback for the
+    few VULN_CLASS_TOOLS keys that aren't canonical classes, e.g. dom-xss/ato)."""
+    from amaterasu.agent.vuln_catalog import coerce_vuln_class
+    raw = (vuln_class or "").strip().lower()
+    if not raw:
+        return set()
+    return set(VULN_CLASS_TOOLS.get(coerce_vuln_class(raw),
+                                    VULN_CLASS_TOOLS.get(raw, [])))
+
+
 def recommend_tools(fp: dict, vuln_class=None, *, tools_path=TOOLS_YAML) -> list[dict]:
     """Ranked, catalog-filtered tool recommendations for a fingerprint. Empty fp or
     missing catalog -> []. vuln_class biases its preferred tools to the front."""
@@ -147,7 +159,7 @@ def recommend_tools(fp: dict, vuln_class=None, *, tools_path=TOOLS_YAML) -> list
         return []
     tt = target_type(fp)
     profile = detect_profile(fp)
-    biased = set(VULN_CLASS_TOOLS.get((vuln_class or "").strip().lower(), []))
+    biased = biased_tools(vuln_class)
     out: list[dict] = []
     for tool, score in TOOL_EFFECTIVENESS.get(tt, {}).items():
         if tool not in catalog:
