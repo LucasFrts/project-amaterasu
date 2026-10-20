@@ -30,6 +30,8 @@ def categorize_misses(*, events: list[dict], state: dict,
         vc_findings = [f for f in findings if _class_of(f.get("detail", {})) == vc]
         vc_rejects = [r for r in rejects if _class_of(r.get("detail", {})) == vc]
 
+        reached: bool | None = None   # surface_reached of the last verdict (hunt branch)
+        turns: int | None = None
         if vc_findings and not any(f["detail"].get("confirmed") for f in vc_findings):
             reason = (vc_rejects[-1]["detail"].get("reason")
                       if vc_rejects else "candidate raised, not confirmed")
@@ -37,14 +39,26 @@ def categorize_misses(*, events: list[dict], state: dict,
         elif vc_verdicts:
             d = vc_verdicts[-1].get("detail", {})
             turns = d.get("turns_used")
+            reached = bool(d.get("surface_reached"))
+            why = (d.get("why_no_candidate") or d.get("why_stopped")
+                   or d.get("reason") or "")
+            tried = d.get("payloads_tried") or []
             if not turns:   # None or 0 — the hunt ran but returned nothing usable
-                cat, reason = "hunted-empty", (
-                    "lead hunted but returned empty (likely a weak/wrong lead for "
-                    "this class; a stronger param lead was never served)")
+                # Surface the REAL verdict signal instead of a static guess so the 91
+                # hunted-empties split into reachability misses (surface_reached=False —
+                # the hunter never got to the target) vs weak-lead misses (reached but
+                # no candidate). That distinction is the whole point of instrumenting it.
+                cat = "hunted-empty"
+                parts = [f"surface_reached={reached}"]
+                if why:
+                    parts.append(f"why={why}")
+                if tried:
+                    parts.append("tried=" + ", ".join(str(t) for t in tried[:4]))
+                reason = "; ".join(parts) or "empty verdict, no signal captured"
             else:
-                reason = d.get("why_no_candidate") or d.get("reason") or "—"
-                if d.get("payloads_tried"):
-                    reason = f"{reason} (tried: {', '.join(d['payloads_tried'][:4])})"
+                reason = why or "—"
+                if tried:
+                    reason = f"{reason} (tried: {', '.join(str(t) for t in tried[:4])})"
                 cat = "dispatched-no-candidate"
         elif vc in surface_classes:
             reason = "lead existed but was never hunted (quota/budget)"
@@ -53,7 +67,8 @@ def categorize_misses(*, events: list[dict], state: dict,
             reason = "no surface item / lead covered this class"
             cat = "not-seen"
         misses.append({"challenge": ch.get("name"), "vuln_class": vc,
-                       "category": cat, "reason": reason})
+                       "category": cat, "reason": reason,
+                       "surface_reached": reached, "turns": turns})
     return misses
 
 
@@ -64,6 +79,18 @@ def render_miss_md(misses: list[dict]) -> str:
     lines = ["# miss analysis", "", "## rollup", ""]
     for c in CATEGORIES:
         lines.append(f"- **{c}**: {rollup.get(c, 0)}")
+    # hunted-empty split: the diagnostic that separates a reachability miss (the hunter
+    # never reached the surface) from a genuine weak-lead miss (reached, no candidate).
+    he = [m for m in misses if m["category"] == "hunted-empty"]
+    if he:
+        reached = sum(1 for m in he if m.get("surface_reached") is True)
+        not_reached = sum(1 for m in he if m.get("surface_reached") is False)
+        unknown = len(he) - reached - not_reached
+        lines += ["",
+                  "### hunted-empty breakdown",
+                  f"- surface_reached=True (weak-lead / no-payload): {reached}",
+                  f"- surface_reached=False (reachability miss): {not_reached}",
+                  f"- unknown: {unknown}"]
     lines += ["", "## misses", "",
               "| challenge | class | category | reason |",
               "|---|---|---|---|"]

@@ -2894,11 +2894,13 @@ def _build_parser() -> argparse.ArgumentParser:
                    default="chrome-cdp",
                    help="cloud browser provider (default chrome-cdp; cloud bypasses the "
                         "egress mesh, gated)")
-    p.add_argument("--recon-strategist", action="store_true",
-                   help="enable the recon-strategist reasoning pass during triage (off by "
-                        "default): a bounded MODEL_HEAVY call per host decides which "
-                        "recon-checklist stages (subdomain/port/content-discovery/param "
-                        "enum) to actually dispatch, grounded in the recon-playbook skill.")
+    p.add_argument("--recon-strategist", action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help="recon-strategist reasoning pass during triage (ON by default; "
+                        "disable with --no-recon-strategist): a bounded MODEL_HEAVY call "
+                        "per host decides which recon-checklist stages (subdomain/port/"
+                        "content-discovery/param enum) to actually dispatch, grounded in "
+                        "the recon-playbook skill.")
     p.add_argument("--payload-forge", default="on", choices=["on", "off"],
                    help="forge encoded, oracle-carrying payload scenarios for "
                         "payload-dependent classes before each hunt (default on)")
