@@ -39,3 +39,61 @@ else:
     _module = importlib.util.module_from_spec(_spec)
     sys.modules["amaterasu"] = _module
     _spec.loader.exec_module(_module)
+
+
+# ---------------------------------------------------------------------------
+# Test-suite embedding guard.
+#
+# The real `BAAI/bge-small-en-v1.5` load (rag/embed.py) does two things that
+# hang or OOM the suite on CI / a contended box:
+#   1. a live Hugging Face Hub check on every load -> an ssl recv that hangs
+#      for the whole per-test timeout when egress is blocked or slow;
+#   2. it grabs CUDA by default -> CUDA-OOM when other embedders hold the GPU.
+# No test needs real embeddings (every memory/rag test injects a fake), but the
+# guard is per-test and leaky: any unguarded non-mock path that reaches a
+# default `Embedder().encode()` (strategist recall, orchestrator memory,
+# store.py's lazy default) loads the real model. This replaces the model class
+# with a deterministic stand-in for every non-`slow` test, so no real load,
+# network, or GPU use can creep back in.
+# ---------------------------------------------------------------------------
+import os as _os
+
+# belt-and-suspenders: even if something bypasses the patch below, no hub call.
+_os.environ.setdefault("HF_HUB_OFFLINE", "1")
+_os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+import pytest as _pytest
+
+
+class _FakeSentenceTransformer:
+    """Deterministic stand-in for sentence_transformers.SentenceTransformer.
+
+    Returns small, stable vectors (dim 8, bge-small is 384) with no network and
+    no GPU — enough for ChromaDB upsert/query wiring, which is all tests need.
+    """
+
+    _DIM = 8
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def encode(self, texts, normalize_embeddings=True, batch_size=64, **kwargs):
+        rows = []
+        for t in texts:
+            # stable per-string (no PYTHONHASHSEED dependence), no network
+            b = (str(t) or "x").encode("utf-8", "ignore")
+            rows.append([float((sum(b[i::self._DIM]) % 97)) for i in range(self._DIM)])
+        return rows
+
+
+@_pytest.fixture(autouse=True)
+def _no_real_embedding_model(request, monkeypatch):
+    """Swap the real embedding model out for every non-`slow` test."""
+    if request.node.get_closest_marker("slow"):
+        return  # a slow/integration test may genuinely want the real model
+    try:
+        import amaterasu.rag.embed as _embed_mod
+    except Exception:
+        return  # rag deps not importable in this environment -> nothing to guard
+    monkeypatch.setattr(
+        _embed_mod, "SentenceTransformer", _FakeSentenceTransformer, raising=False)
