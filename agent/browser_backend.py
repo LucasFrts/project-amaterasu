@@ -93,11 +93,23 @@ class AgentBrowserBackend:
         return self._session.port
 
     def observe_network(self, since=None) -> list[dict]:
-        return B.parse_ab_network_rows(self._session.call("agent_browser_network_requests", {}))
+        # The pinned agent-browser dropped the passive request-list tool
+        # (agent_browser_network_requests) — only network_route/_unroute remain — so
+        # calling it blocked each observation on AgentBrowserSession's call timeout
+        # (CRAWL_TIMEOUT_S) and hung the crawl. Read the page Resource Timing buffer via
+        # agent_browser_eval (a tool that exists) instead; fail-open to [] so a future
+        # tool rename can never re-hang (consumers already tolerate an empty list).
+        try:
+            return B.parse_ab_resource_timing(
+                self._session.call("agent_browser_eval", {"script": B.AB_RESOURCE_TIMING_JS}))
+        except Exception:
+            return []
 
     def get_request(self, ref) -> dict:
-        return B.parse_ab_network_request(
-            self._session.call("agent_browser_network_request", {"requestId": ref}))
+        # Resource Timing carries no per-request headers, and the dropped detail tool
+        # would block; return the URL best-effort (never a blocking tool call) so the
+        # capture path still records the endpoint.
+        return {"url": str(ref or ""), "headers": {}}
 
     def snapshot_dom(self) -> str:
         return self._session.call("agent_browser_snapshot", {})

@@ -71,3 +71,36 @@ def test_parse_ab_snapshot_links_with_urls():
     assert [l["ref"] for l in links] == ["e1", "e2", "e3", "e4"]
     for i, link in enumerate(links, start=1):
         assert link["url"] == f"https://httpbin.org/links/5/{i}"
+
+
+# ── parse_ab_resource_timing (crawl-hang fix: version-stable network surface) ──
+
+def test_parse_ab_resource_timing_plain_array():
+    from amaterasu.agent.browser import parse_ab_resource_timing
+    txt = '[{"url":"https://x/api","type":"fetch"},{"url":"https://x/app.js","type":"script"}]'
+    rows = parse_ab_resource_timing(txt)
+    assert [r["url"] for r in rows] == ["https://x/api", "https://x/app.js"]
+    assert rows[0] == {"reqid": "https://x/api", "method": "GET", "url": "https://x/api", "status": 0}
+
+
+def test_parse_ab_resource_timing_envelope_wrapped_string():
+    import json
+    from amaterasu.agent.browser import parse_ab_resource_timing
+    inner = json.dumps([{"url": "https://x/a", "type": "xmlhttprequest"}])
+    txt = json.dumps({"success": True, "data": inner})      # data = the JSON.stringify string
+    assert parse_ab_resource_timing(txt) == [
+        {"reqid": "https://x/a", "method": "GET", "url": "https://x/a", "status": 0}]
+
+
+def test_parse_ab_resource_timing_dedups_and_drops_empty():
+    from amaterasu.agent.browser import parse_ab_resource_timing
+    txt = '[{"url":"https://x/a"},{"url":"https://x/a"},{"url":""},{"nope":1}]'
+    assert parse_ab_resource_timing(txt) == [
+        {"reqid": "https://x/a", "method": "GET", "url": "https://x/a", "status": 0}]
+
+
+def test_parse_ab_resource_timing_malformed_returns_empty():
+    from amaterasu.agent.browser import parse_ab_resource_timing
+    assert parse_ab_resource_timing("not json at all") == []
+    assert parse_ab_resource_timing("") == []
+    assert parse_ab_resource_timing('{"data": 42}') == []

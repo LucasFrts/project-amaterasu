@@ -502,6 +502,48 @@ def parse_ab_network_rows(text: str) -> list[dict]:
     return out
 
 
+# Version-stable network surface: the pinned agent-browser dropped the passive
+# `network requests` tool (only network_route/_unroute remain), so observe_network
+# reads the page Resource Timing buffer via agent_browser_eval (a tool that exists).
+AB_RESOURCE_TIMING_JS = (
+    "JSON.stringify((performance.getEntriesByType('resource')||[])"
+    ".map(function(e){return {url:e.name,type:e.initiatorType};}))"
+)
+
+
+def parse_ab_resource_timing(text: str) -> list[dict]:
+    """agent_browser_eval(AB_RESOURCE_TIMING_JS) payload -> [{reqid,method,url,status}].
+    Resource Timing exposes no request id / method / status, so reqid := the URL
+    (opaque string), method := GET, status := 0. Fail-open: anything unparseable or
+    non-list -> [] (the crawl must never hang or raise on a browser quirk)."""
+    obj = _ab_json(text)
+    if isinstance(obj, dict):                         # envelope {"data": <value>}
+        obj = obj.get("data", obj)
+    if isinstance(obj, str):                          # data was the JSON.stringify string
+        try:
+            obj = _json.loads(obj)
+        except Exception:
+            obj = None
+    if not isinstance(obj, list):                     # last resort: pull first [...] from raw
+        raw = (text or "").strip()
+        i, j = raw.find("["), raw.rfind("]")
+        if i == -1 or j <= i:
+            return []
+        try:
+            obj = _json.loads(raw[i:j + 1])
+        except Exception:
+            return []
+    out = []
+    seen = set()
+    for e in obj:
+        url = str((e.get("url") if isinstance(e, dict) else e) or "")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        out.append({"reqid": url, "method": "GET", "url": url, "status": 0})
+    return out
+
+
 def parse_ab_network_request(text: str) -> dict:
     """agent-browser `network request <id> --json` -> {url, headers} (request side).
     Fields live under `data`; request headers are `data.headers`."""
