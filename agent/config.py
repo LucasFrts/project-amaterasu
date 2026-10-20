@@ -147,6 +147,9 @@ SENIOR_TIMEOUT = 300           # senior-consult dispatch wall (s). The senior ca
 STRIX_RUN_TIMEOUT = 900        # strix container-agent wall (s). strix drives its own LLM
                                # loop in a subprocess with no watchdog of ours; without this
                                # a mis/unconfigured strix (no key, stuck model) hangs the run.
+STRIX_REHUNT_CAP = 3           # max strix findings re-hunted natively per run (ranked by
+                               # strix severity). Bounds the cost of promoting strix leads
+                               # — only these get a native request/response re-probe.
 DS_API_TIMEOUT = 120           # per DeepSeek API request (s); < HUNT_TIMEOUT so the
 MCP_CALL_TIMEOUT = 90          # per MCP tool JSON-RPC read (s); loop deadline stays reachable
 MCP_CALL_RETRIES = 2           # bounded retries for a slow/transient MCP tool call
