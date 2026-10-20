@@ -9,8 +9,10 @@ def _lead(url, cls, sev="high"):
 
 
 def test_promote_skips_already_hunted():
+    # already_hunted uses the REAL Worklist.key string format "url|param|vuln_class"
+    # (sd.state["tested"]), NOT a tuple — the dedup must match it.
     leads = [_lead("u1", "sqli"), _lead("u2", "xss")]
-    hunted = {("u1", None, "sqli")}
+    hunted = {"u1||sqli"}                     # param "" (absent) | class, pivots.Worklist.key shape
     calls = []
     r = promote_strix_leads(leads, already_hunted=hunted, cap=5,
                             rehunt_fn=lambda L: calls.append(L["url"]) or {})

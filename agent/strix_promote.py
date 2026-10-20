@@ -15,8 +15,11 @@ from typing import Any, Callable
 from amaterasu.agent.strix_integration import _SEVERITY_RANK
 
 
-def _lead_key(lead: dict) -> tuple:
-    return (lead.get("url"), lead.get("param"), lead.get("vuln_class"))
+def _lead_key(lead: dict) -> str:
+    """Match pivots.Worklist.key EXACTLY ("url|param|vuln_class", param "" when
+    absent) so a strix lead dedups against sd.state["tested"] (string keys the
+    native wave wrote). A tuple here silently never matches -> duplicate re-hunts."""
+    return f"{lead.get('url') or ''}|{lead.get('param') or ''}|{lead.get('vuln_class') or ''}"
 
 
 def promote_hunt_result(
