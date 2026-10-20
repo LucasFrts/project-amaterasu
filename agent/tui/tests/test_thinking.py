@@ -1,7 +1,7 @@
 """Tests for the plain-language thinking-line composer."""
 from __future__ import annotations
 
-from agent.tui.thinking import compose_thinking
+from amaterasu.agent.tui.thinking import compose_thinking
 
 
 def test_reasoning_event_renders_now_and_next() -> None:
