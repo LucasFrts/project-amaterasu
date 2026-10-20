@@ -138,6 +138,44 @@ def _expand_all(base: list[dict]) -> list[dict]:
     return grown[:PAYLOAD_MAX_SCENARIOS]
 
 
+def _merge_kb_seeds(existing: list[dict], vc: str, fingerprint: dict, item: dict,
+                    in_scope: list[str]) -> list[dict]:
+    """Union the deterministic Technique-KB seed floor into forge output.
+
+    Applied AFTER the cache/LLM step on BOTH paths, so a stale pre-KB cache entry
+    cannot suppress the floor. Seeds are gated + mutation-expanded + scoped like any
+    base payload and are deduped against what the LLM/cache already produced. Seeds
+    are NEVER written to the cache (the caller persists only the LLM base). The
+    result is renumbered and capped. Returns `existing` (renumbered) on any failure
+    or empty KB — never raises, never shrinks below the LLM output."""
+    def _renumber(xs: list[dict]) -> list[dict]:
+        for i, s in enumerate(xs, start=1):
+            if isinstance(s, dict):
+                s["id"], s["rank"] = f"s{i}", i
+        return xs
+    try:
+        from amaterasu.agent import technique_kb
+        seeds = technique_kb.seed_payloads(vc, fingerprint, lead=item)
+        if not seeds:
+            return _renumber(list(existing))
+        for s in seeds:
+            s.setdefault("vuln_class", vc)
+        base_allowed, _ = filter_scenarios(seeds)
+        grown = _expand_all(base_allowed)
+        grown, _ = filter_scenarios(grown)
+        grown, _ = scope_filter(grown, in_scope)
+        have = {str((e or {}).get("payload")) for e in existing if isinstance(e, dict)}
+        merged = list(existing)
+        for s in grown:
+            if str(s.get("payload")) in have:
+                continue
+            merged.append(s)
+            have.add(str(s.get("payload")))
+        return _renumber(merged[:PAYLOAD_MAX_SCENARIOS])
+    except Exception:
+        return _renumber(list(existing))
+
+
 def _revalidate_cached(cached, vuln_class: str) -> list[dict]:
     """Re-run structural validation over cached entries, one at a time so a single
     wrong-shaped entry cannot take the rest (or the hunt) down. The deterministic
@@ -254,8 +292,7 @@ def forge(item: dict, fingerprint: dict, *, host: str, provider, in_scope: list[
             safe = _revalidate_cached(cached, vc)
             safe, _ = filter_scenarios(safe)
             safe, oos = scope_filter(safe, in_scope)
-            for i, s in enumerate(safe, start=1):
-                s["id"], s["rank"] = f"s{i}", i
+            safe = _merge_kb_seeds(safe, vc, fingerprint, item, in_scope)
             if elog is not None:
                 elog.emit("payload_forge", host=host, phase="hunt",
                           detail={"key": key, "cache_hit": True,
@@ -279,7 +316,8 @@ def forge(item: dict, fingerprint: dict, *, host: str, provider, in_scope: list[
         rejected = base_rejected + rejected + oos
         for i, s in enumerate(allowed, start=1):
             s["id"], s["rank"] = f"s{i}", i          # re-number after gating
-        ledger.cache_put(key, allowed)
+        ledger.cache_put(key, allowed)               # cache the LLM base ONLY
+        allowed = _merge_kb_seeds(allowed, vc, fingerprint, item, in_scope)
         if elog is not None:
             elog.emit("payload_forge", host=host, phase="hunt",
                       detail={"key": key, "cache_hit": False, "vuln_class": vc,
