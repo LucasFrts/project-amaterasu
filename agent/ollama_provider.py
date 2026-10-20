@@ -193,7 +193,8 @@ class _OllamaCaller:
                     "num_turns": len(usage_sink),
                     "thoughts": thoughts_sink[-15:]})
 
-    def _complete_ollama(self, prompt: str, *, max_turns: int, timeout: int) -> str:
+    def _complete_ollama(self, prompt: str, *, max_turns: int,
+                         timeout: int) -> tuple[str, int]:
         tools = self._executor.schemas()
         create_fn = self._make_create_fn(tools)
         harvest_fn = self._make_create_fn([])
@@ -219,7 +220,8 @@ class _OllamaCaller:
         self._deepseek.last_cost_usd = llm_cost_usd(self._ollama_model, in_tok, out_tok)
         self._deepseek.last_thoughts = list(thoughts_sink)
         self._emit_llm_call(usage_sink, thoughts_sink)
-        return text
+        # num_turns == assistant turns spent == len(usage_sink) (one per turn).
+        return text, len(usage_sink)
 
 
 class HybridProvider(_OllamaCaller):
@@ -275,18 +277,25 @@ class HybridProvider(_OllamaCaller):
 
     def complete(self, prompt: str, *, model: str, max_turns: int = 40,
                 timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
+        return self.complete_ex(prompt, model=model, max_turns=max_turns,
+                                timeout=timeout, tools_on=tools_on,
+                                thinking=thinking)[0]
+
+    def complete_ex(self, prompt: str, *, model: str, max_turns: int = 40,
+                    timeout: int = 600, tools_on: bool = False,
+                    thinking=None) -> tuple[str, int | None]:
         reason = "tier"
         if model == MODEL_CHEAP and self._local_latched_off:
             reason = "latched_off"   # breaker tripped earlier this run: no local probe
         elif model == MODEL_CHEAP:
             try:
-                text = self._complete_ollama(prompt, max_turns=max_turns,
-                                             timeout=timeout)
+                text, turns = self._complete_ollama(prompt, max_turns=max_turns,
+                                                    timeout=timeout)
                 if text and text.strip():
                     self._record("ollama", "ok")
                     self._local_dead_streak = 0        # local is alive again
                     self._local_health_warned = False
-                    return text
+                    return text, turns
                 reason = "empty"
             except Exception:
                 reason = "exception"   # any failure -> DeepSeek, no retry
@@ -301,9 +310,17 @@ class HybridProvider(_OllamaCaller):
                     and not self._local_latched_off):
                 self._local_latched_off = True        # trip the breaker: deepseek-only now
                 self._emit_latch()
+        # Defensive: the wrapped deepseek has complete_ex in production, but a
+        # child stubbed with only complete() (some tests) still works — degrade to
+        # (text, None) exactly like FallbackProvider does.
+        ds_complete_ex = getattr(self._deepseek, "complete_ex", None)
+        if ds_complete_ex is not None:
+            return ds_complete_ex(prompt, model=model, max_turns=max_turns,
+                                  timeout=timeout, tools_on=tools_on,
+                                  thinking=thinking)
         return self._deepseek.complete(prompt, model=model, max_turns=max_turns,
                                        timeout=timeout, tools_on=tools_on,
-                                       thinking=thinking)
+                                       thinking=thinking), None
 
 
 class OllamaProvider(_OllamaCaller):
@@ -313,6 +330,13 @@ class OllamaProvider(_OllamaCaller):
 
     def complete(self, prompt: str, *, model: str, max_turns: int = 40,
                 timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
+        return self.complete_ex(prompt, model=model, max_turns=max_turns,
+                                timeout=timeout, tools_on=tools_on,
+                                thinking=thinking)[0]
+
+    def complete_ex(self, prompt: str, *, model: str, max_turns: int = 40,
+                    timeout: int = 600, tools_on: bool = False,
+                    thinking=None) -> tuple[str, int | None]:
         # Full-local serves its one fixed model regardless of the per-phase policy
         # model (config has a single OLLAMA_MODEL). That is intended, but log it
         # ONCE the first time a phase asks for a different id, so the ignored

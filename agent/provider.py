@@ -10,6 +10,15 @@ class LLMProvider(Protocol):
     def complete(self, prompt: str, *, model: str, max_turns: int,
                  timeout: int, tools_on: bool, thinking=None) -> str: ...
 
+    # Optional: the same call, but also surfacing the number of agent turns the
+    # provider used (what claude -p reports as num_turns / the number of
+    # assistant turns a DeepSeek/Ollama loop spent). run_agent prefers this when
+    # present so `turns_used` reaches the hunt verdict; a provider that only
+    # implements complete() still works (turns_used degrades to None).
+    def complete_ex(self, prompt: str, *, model: str, max_turns: int,
+                    timeout: int, tools_on: bool,
+                    thinking=None) -> tuple[str, int | None]: ...
+
 
 # Usage/auth notices claude -p may emit instead of doing work. They must never be
 # parsed as agent output (would corrupt reports / fabricate findings).
@@ -94,6 +103,13 @@ class ClaudeCodeProvider:
     def complete(self, prompt: str, *, model: str = "claude-sonnet-4-6",
                  max_turns: int = 40, timeout: int = 600, tools_on: bool = False,
                  thinking=None) -> str:   # claude has no thinking flag — ignored
+        return self.complete_ex(prompt, model=model, max_turns=max_turns,
+                                timeout=timeout, tools_on=tools_on,
+                                thinking=thinking)[0]
+
+    def complete_ex(self, prompt: str, *, model: str = "claude-sonnet-4-6",
+                    max_turns: int = 40, timeout: int = 600, tools_on: bool = False,
+                    thinking=None) -> tuple[str, int | None]:
         cmd = ["claude", "-p", prompt,
                "--permission-mode", "bypassPermissions",
                "--max-turns", str(max_turns), "--model", model,
@@ -107,7 +123,7 @@ class ClaudeCodeProvider:
             p = subprocess.run(cmd, capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
-            return ""
+            return "", None
         try:
             obj = json.loads(p.stdout)
         except Exception:
@@ -116,27 +132,31 @@ class ClaudeCodeProvider:
             marker = _matched_marker(p.stdout)
             if marker:
                 self._emit_limit(marker)
-                return ""
-            return p.stdout[:500]
+                return "", None
+            return p.stdout[:500], None
         # claude -p signals failures (max-turns, exec error, usage limit) with
         # is_error. Returning the error text as a "result" would corrupt reports
         # and risk spurious findings, so collapse any error to empty.
         if obj.get("is_error") or str(obj.get("subtype", "")).startswith("error"):
-            return ""
+            return "", None
         result = obj.get("result") or ""
         marker = _matched_marker(result)
         if marker:
             self._emit_limit(marker)
-            return ""
+            return "", None
         self._emit_llm_call(model, obj)
-        return result
+        return result, obj.get("num_turns")
 
 
 class FakeProvider:
     """Test/--mock provider: returns canned responses, records prompts."""
 
-    def __init__(self, responses: list[str] | None = None):
+    def __init__(self, responses: list[str] | None = None, num_turns=None):
         self._responses = list(responses or [])
+        # Known turn count(s) complete_ex surfaces. An int (or None) is used for
+        # every call; a list is consumed one entry per call (then falls back to
+        # None) so a test can vary turns across a lap-chain.
+        self._num_turns = num_turns
         self.calls: list[str] = []
         self.models: list[str] = []
         self.last_kwargs: dict = {}
@@ -162,3 +182,16 @@ class FakeProvider:
         if self._responses:
             return self._responses.pop(0)
         return "```json\n{}\n```"
+
+    def _next_turns(self):
+        if isinstance(self._num_turns, list):
+            return self._num_turns.pop(0) if self._num_turns else None
+        return self._num_turns
+
+    def complete_ex(self, prompt: str, *, model="", max_turns=0, timeout=0,
+                    tools_on=False, thinking=None) -> tuple[str, int | None]:
+        # Record the turn count BEFORE complete() (a list is consumed per call).
+        turns = self._next_turns()
+        text = self.complete(prompt, model=model, max_turns=max_turns,
+                             timeout=timeout, tools_on=tools_on, thinking=thinking)
+        return text, turns

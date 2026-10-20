@@ -64,6 +64,17 @@ def run_agent(role: str, body: str, in_scope: list[str], *, provider,
                             skill_budget=skill_budget)
     prompt = ((context + "\n\n") if context else "") + \
         build_roe(in_scope) + "\n# ROLE: " + role + "\n" + body
-    text = provider.complete(prompt, model=model, max_turns=max_turns,
-                             timeout=timeout, tools_on=tools_on, thinking=thinking)
-    return {"role": role, "raw": text, "data": extract_json(text)}
+    # Prefer complete_ex so the provider's num_turns reaches the verdict as
+    # `turns_used`. A provider with only complete() (e.g. an inline test double)
+    # still works — turns_used degrades to None.
+    complete_ex = getattr(provider, "complete_ex", None)
+    if complete_ex is not None:
+        text, turns_used = complete_ex(prompt, model=model, max_turns=max_turns,
+                                       timeout=timeout, tools_on=tools_on,
+                                       thinking=thinking)
+    else:
+        text = provider.complete(prompt, model=model, max_turns=max_turns,
+                                 timeout=timeout, tools_on=tools_on, thinking=thinking)
+        turns_used = None
+    return {"role": role, "raw": text, "data": extract_json(text),
+            "turns_used": turns_used}

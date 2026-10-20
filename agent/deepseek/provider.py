@@ -169,6 +169,13 @@ class DeepSeekProvider:
 
     def complete(self, prompt: str, *, model: str, max_turns: int = 40,
                  timeout: int = 600, tools_on: bool = False, thinking=None) -> str:
+        return self.complete_ex(prompt, model=model, max_turns=max_turns,
+                                timeout=timeout, tools_on=tools_on,
+                                thinking=thinking)[0]
+
+    def complete_ex(self, prompt: str, *, model: str, max_turns: int = 40,
+                    timeout: int = 600, tools_on: bool = False,
+                    thinking=None) -> tuple[str, int | None]:
         tools = self._executor.schemas()
         create_fn = self._make_create_fn(model, tools, thinking)
         # Tools-off variant for the forced-harvest call: an empty tools list makes
@@ -186,11 +193,13 @@ class DeepSeekProvider:
         except LimitHit as exc:
             self._emit_limit(str(exc), fatal=getattr(exc, "fatal", False),
                              reason=getattr(exc, "reason", ""))
-            return ""
+            return "", None
         self.last_thoughts = list(thoughts_sink)
         from amaterasu.agent.config import llm_cost_usd
         in_tok = sum(getattr(u, "prompt_tokens", 0) or 0 for u in usage_sink)
         out_tok = sum(getattr(u, "completion_tokens", 0) or 0 for u in usage_sink)
         self.last_cost_usd = llm_cost_usd(model, in_tok, out_tok)
         self._emit_llm_call(model, usage_sink, thoughts_sink)
-        return text
+        # num_turns == assistant turns spent, which is len(usage_sink) (one usage
+        # record per turn) — the same count _emit_llm_call reports.
+        return text, len(usage_sink)

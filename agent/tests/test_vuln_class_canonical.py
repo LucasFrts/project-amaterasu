@@ -28,3 +28,19 @@ def test_unknown_passthrough_lowercased():
 def test_every_canonical_is_stable():
     for c in CANONICAL_CLASSES:
         assert normalize_vuln_class(c) == c
+
+
+def test_info_disclosure_spellings_collapse():
+    # Real events showed three alias spellings escaping normalize despite the
+    # info-disclosure canonical: an underscore variant and the long form.
+    assert normalize_vuln_class("info_disclosure") == "info-disclosure"
+    assert normalize_vuln_class("information-disclosure") == "info-disclosure"
+    assert normalize_vuln_class("information_disclosure") == "info-disclosure"
+    assert normalize_vuln_class("source-code-disclosure") == "info-disclosure"
+
+
+def test_underscore_separator_normalized_generically():
+    # Underscores are a separator variant the LLM emits; no canonical class uses
+    # one, so collapse '_' -> '-' generically (not an info-disclosure-only hack).
+    assert normalize_vuln_class("open_redirect") == "open-redirect"
+    assert normalize_vuln_class("auth_bypass") == "auth-bypass"

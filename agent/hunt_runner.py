@@ -60,21 +60,32 @@ def run_hunt(body_fn, in_scope, *, provider, model, max_turns,
     carry = None
     last = None
     lap = 0
+    # turns_used is the SUM across every lap of the chain (each lap is a fresh
+    # agent session). None stays None unless at least one lap reported a count.
+    turns_total = 0
+    seen_turns = False
+
     while lap < min(base_laps if on_lap is None else cap, cap):
         last = run_agent(role, body_fn(carry), in_scope, provider=provider,
                          model=model, max_turns=lap_turns, vuln_class=vuln_class,
                          thinking=thinking, dedicated=dedicated, skill_budget=skill_budget)
+        # Accumulate this lap's turns, but not into `last` yet — only the final
+        # returned result carries the running total.
+        t = last.get("turns_used")
+        if t is not None:
+            turns_total += t
+            seen_turns = True
         data = last["data"]
         if is_consult(data):
-            last.setdefault("turns_used", None)
+            last["turns_used"] = turns_total if seen_turns else None
             return last                      # senior path — orchestrator owns it
         carry = extract_carry_forward(data)
         if carry is None:
-            last.setdefault("turns_used", None)
+            last["turns_used"] = turns_total if seen_turns else None
             return last                      # candidate / terminal reply -> done
         # a 'continue' was emitted; ask the caller whether to extend
         if on_lap is not None and not on_lap(carry, lap):
             break
         lap += 1
-    last.setdefault("turns_used", None)
+    last["turns_used"] = turns_total if seen_turns else None
     return last                              # laps exhausted -> return the last reply

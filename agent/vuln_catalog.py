@@ -63,6 +63,10 @@ _CANON_ALIASES = {
     "broken-authentication": "auth-bypass",
     "ato": "account-takeover",
     "source-code-disclosure": "info-disclosure",
+    # info-disclosure long form (the LLM writes it out); the underscore variants
+    # (info_disclosure / information_disclosure) are folded by the generic
+    # separator normalization below, then resolved through these entries.
+    "information-disclosure": "info-disclosure",
 }
 
 _CANONICAL_CLASSES: "frozenset[str] | None" = None
@@ -91,6 +95,16 @@ def normalize_vuln_class(vc: str, *, elog=None, caller: str | None = None) -> st
     `vuln_class_unrecognized` event naming the raw token and the caller that saw
     it. No `elog` (the default) means no telemetry and zero behavior change."""
     t = (vc or "").strip().lower()
+    # Underscore is a separator variant the LLM emits (info_disclosure,
+    # open_redirect, ...). No canonical class token uses one, so fold '_'->'-'
+    # — but ONLY when the hyphenated form is a known token (canonical or alias).
+    # An unknown underscored token still passes through verbatim, preserving the
+    # deliberate no-silent-merge contract above (an unknown '-' spelling and an
+    # unknown '_' spelling stay distinct; only recognized classes get unified).
+    if "_" in t:
+        hyphenated = t.replace("_", "-")
+        if hyphenated in _CANON_ALIASES or hyphenated in _canonical_set():
+            t = hyphenated
     canon = _CANON_ALIASES.get(t, t)
     if elog is not None and canon not in _canonical_set():
         elog.subsystem("vuln_class_unrecognized", raw=t, canonical=canon,

@@ -48,7 +48,7 @@ def _hybrid(elog, ollama_result):
     def _fake(prompt, *, max_turns, timeout):
         if isinstance(ollama_result, Exception):
             raise ollama_result
-        return ollama_result
+        return ollama_result, 1          # (text, num_turns) — _complete_ollama contract
 
     p._complete_ollama = _fake
     return p, ds
