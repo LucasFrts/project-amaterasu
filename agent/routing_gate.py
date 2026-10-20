@@ -37,7 +37,9 @@ def resolve(vuln_class: str | None) -> Route:
     from amaterasu.agent import personas
 
     raw = (vuln_class or "").strip()
-    norm = personas.normalize_vuln_class(raw.lower()) if raw else ""
+    # coerce the (often editorialized) class so the canonical label + persona
+    # match the same token skill_dir_for resolves the specialist from.
+    norm = personas.coerce_vuln_class(raw.lower()) if raw else ""
     skill = personas.skill_dir_for(raw) if raw else None
     persona = _CLASS_PERSONA.get(norm, "hunt")
     return Route(persona=persona, skill=skill, specialist=skill is not None, vuln_class=norm)

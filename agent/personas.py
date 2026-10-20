@@ -13,7 +13,7 @@ from pathlib import Path
 
 from amaterasu.agent.config import (ROLES_DIR, SKILL_BUDGET_CHARS,
                                      SKILL_BUDGET_CHARS_DEDICATED, SKILLS_DIR)
-from amaterasu.agent.vuln_catalog import normalize_vuln_class
+from amaterasu.agent.vuln_catalog import coerce_vuln_class, normalize_vuln_class
 
 # S2 agent-cards: tight hand-authored per-class cores that REPLACE the fat inline
 # skill inject when thin-skills is on; depth stays in the KB, pulled via rag_search
@@ -144,7 +144,9 @@ def skill_dir_for(vuln_class: str | None) -> str | None:
     vc = (vuln_class or "").strip().lower()
     if not vc:
         return None
-    vc = normalize_vuln_class(vc)
+    # coerce (not just normalize): an editorialized freeform class like
+    # "sqli (union-based ...)" must still resolve to its specialist skill.
+    vc = coerce_vuln_class(vc)
     if vc in _SKILL_ALIASES:
         return _SKILL_ALIASES[vc]
     for cand in (f"{vc}-hunting", vc):
