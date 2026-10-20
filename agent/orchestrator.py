@@ -1207,6 +1207,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         auth_transport: str = "browser", always_on: bool = True,
         recon_strategist_enabled: bool = False,
         payload_forge: bool = True,
+        sandbox: bool = False,
         # battery: the deterministic pre-hunt exploit battery (seed-only/zero-LLM
         # by default). battery_send_fn mirrors reachability_send_fn — injected
         # seam so --mock/tests run it offline; None -> the real egress send_fn.
@@ -1993,6 +1994,28 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         if seed_surface:
             sd.add_surface([s for s in seed_surface
                             if (s.get("host") or _url_host(s["url"])) == sub["host"]])
+        # Phase 2: precise source-analog. Resolve the exact OSS the fingerprint
+        # names, clone+mine it, fold its route/sink leads (urls target the REAL
+        # host). Once per host; skipped under --sandbox; fail-open. Reading an
+        # analog is a source read -> record source_read=True provenance.
+        if not sandbox and sd.state.get("fingerprint") and not sd.state.get("_analog_done"):
+            try:
+                from amaterasu.agent.analog_precise import analog_precise_surface
+                from amaterasu.agent.targeturl import loopback_host_egress as _lb
+                _abase = _host_seed_url(sub["host"])
+                _aitems = analog_precise_surface(
+                    sd.state["fingerprint"], sub["host"], base_url=_abase,
+                    sandbox=sandbox, egress=egress, cache_dir=_analog_cache_dir(),
+                    loopback_fn=lambda: _lb(_abase), elog=elog)
+                if _aitems:
+                    sd.add_surface(_aitems)
+                    elog.subsystem("source_provenance", source_read=True)
+            except Exception as _aexc:
+                elog.emit("subsystem", host=sub["host"], phase="hunt",
+                          detail={"name": "analog_precise_error",
+                                  "error": str(_aexc)[:120]})
+            sd.state["_analog_done"] = True
+            sd.save()
         seeded = [s for s in sd.state.get("surface", [])
                   if s.get("auth_level", "unauth") != "authed"]
         if not seeded and not sd.state.get("fingerprint"):
@@ -3329,6 +3352,7 @@ def main(argv: list[str] | None = None) -> int:
                    recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)),
                    payload_forge=(args.payload_forge == "on"),
                    battery=(getattr(args, "battery", "on") == "on"),
+                   sandbox=bool(getattr(args, "sandbox", False)),
                    dead_tools=dead_tools,
                    senior_provider=senior_provider, senior_model=args.senior_model,
                    verify_fn=verify_fn)
@@ -3787,6 +3811,18 @@ def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None,
           f"{len(res.get('catalog', []))} endpoints, {len(surface)} surface items, "
           f"api hosts: {', '.join(res.get('hosts', [])) or '(none)'}")
     return surface or None, (res.get("js_libs") or {})
+
+
+def _analog_cache_dir() -> Path:
+    """Non-agent-visible cache for cloned analog repos (outside targets/ and any
+    scope dir). Honors AMATERASU_ANALOG_CACHE; default ~/.amaterasu/analog-cache."""
+    p = Path(os.environ.get("AMATERASU_ANALOG_CACHE",
+                            Path.home() / ".amaterasu" / "analog-cache"))
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return p
 
 
 def _source_seed_surface(source_dir, host, *, base_url=None, sandbox=False,
