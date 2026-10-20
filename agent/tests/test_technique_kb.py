@@ -123,3 +123,29 @@ def test_seed_payloads_forge_shaped():
 def test_seed_payloads_unknown_class_empty():
     assert tk.seed_payloads("totally-unknown-class", {}) == []
     assert tk.seed_payloads("", {}) == []
+
+
+# ---- Task 5: recommend_tools (EXPOSED-filtered) ----
+
+from amaterasu.agent.tool_playbook import VULN_CLASS_TOOLS  # noqa: E402
+
+_HUMAN_OR_UNREACHABLE = {"fuxploider", "multipart-mutator", "h1-race", "x8",
+                         "wpscan", "chrome"}
+
+
+def _exposed_names():
+    from amaterasu.agent.mcp import arsenal_mcp_server as a
+    return set(a.EXPOSED)
+
+
+def test_recommend_only_exposed():
+    exposed = _exposed_names()
+    for cls in VULN_CLASS_TOOLS:
+        recs = tk.recommend_tools(cls)
+        assert set(recs) <= exposed
+        assert not (set(recs) & _HUMAN_OR_UNREACHABLE)
+
+
+def test_recommend_blank_and_editorialized():
+    assert tk.recommend_tools("") == []
+    assert tk.recommend_tools("sqli (union-based)") == ["sqlmap"]

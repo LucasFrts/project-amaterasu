@@ -211,3 +211,39 @@ def seed_payloads(vuln_class: str, fingerprint: dict, *,
         return out
     except Exception:
         return []
+
+
+# EXPOSED-tool allowlist (names reachable from the hunt loop). Resolved live from
+# the MCP server; the fallback mirrors it for environments where that module can't
+# import (it only governs which EXPOSED tools get recommended, never what can run).
+_EXPOSED_FALLBACK = frozenset({
+    "arjun", "byp4xx", "cspt-finder", "dalfox", "ffuf", "h1-idor-scanner",
+    "h1-oauth-tester", "interactsh-client", "jwt_tool", "katana", "linkfinder",
+    "msf-check", "nuclei", "origin-ip-unmask", "response-differ", "sqlmap",
+    "sspp-probe", "xsstrike",
+})
+
+
+@lru_cache(maxsize=1)
+def _exposed_tools() -> frozenset:
+    try:
+        from amaterasu.agent.mcp import arsenal_mcp_server as a
+        return frozenset(a.EXPOSED)
+    except Exception:
+        return _EXPOSED_FALLBACK
+
+
+def recommend_tools(vuln_class: str) -> list[str]:
+    """Tools to recommend auto-running for a lead's class: the class's
+    `VULN_CLASS_TOOLS` entry ∩ the EXPOSED allowlist. Human-run-only and
+    unreachable tools (fuxploider/multipart-mutator/h1-race/x8/wpscan/chrome)
+    are excluded by construction (absent from EXPOSED). Blank/unknown -> []."""
+    try:
+        from amaterasu.agent.tool_playbook import VULN_CLASS_TOOLS
+        vc = coerce_vuln_class(vuln_class)
+        if not vc:
+            return []
+        exposed = _exposed_tools()
+        return [t for t in VULN_CLASS_TOOLS.get(vc, []) if t in exposed]
+    except Exception:
+        return []
