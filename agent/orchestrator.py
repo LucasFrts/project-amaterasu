@@ -33,6 +33,7 @@ from amaterasu.agent import host_budget as host_budget_mod
 from amaterasu.agent import session as session_mod
 from amaterasu.agent import impact_validation
 from amaterasu.agent import xss_probe
+from amaterasu.agent import validate_drain
 from amaterasu.agent import triage as triage_mod
 from amaterasu.agent import evidence as evidence_mod
 from amaterasu.agent.vector_feeder import propose_classes
@@ -3003,6 +3004,41 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                 _leads, already_hunted=set(_sd.state.get("tested") or []),
                                 cap=STRIX_REHUNT_CAP, rehunt_fn=_rehunt)
                             elog.emit("strix_promoted", phase="strix_exploit", detail=_pc)
+
+    # Slice 1: validate-phase candidate drain. The inline hunt-loop validate only
+    # sees candidates while a host still has hunt budget; residual candidates (added
+    # after budget, by auth_hunt, or by staged paths that were skipped) otherwise end
+    # the run unexamined (`unvalidated_candidates` > 0). Drain each host's residual
+    # candidates through the SAME 7-Q gate, impact-ranked, deduped, hard-capped.
+    if "validate" in phases:
+        _set_phase("validate")
+        for _sub in apex.state["subdomains"]:
+            if _sub.get("variant_of"):
+                continue
+            _sd = apex.subdomain(_sub["host"])
+            _residual = list(_sd.state.get("candidates", []) or [])
+            if not _residual:
+                continue
+            _names = session_mod.list_sessions(apex.dir)
+            _ids = []
+            for _n in _names:
+                _c = session_mod.load(apex.dir, _n)
+                if isinstance(_c, dict):
+                    _c.setdefault("name", _n)
+                    _ids.append(_c)
+            _send = replay_mod.build_send_fn() if _ids else None
+            _dres = validate_drain.drain(
+                _residual, confirmed=apex.state.get("confirmed", []),
+                validate_fn=lambda c: bool(_validate_candidate(
+                    c, sub=_sub, parent=None, in_scope=in_scope, gate=gate,
+                    provider=_judgment_provider(senior_provider, provider),
+                    pick=pick, think=think, elog=elog, sd=_sd,
+                    strategist=strategist, identities=_ids, replay_send_fn=_send)),
+                is_dupe_fn=is_duplicate_finding, rank_fn=validate_drain.rank_candidates,
+                cap=validate_drain.DRAIN_CAP)
+            elog.subsystem("validate_drain", host=_sub["host"], phase="validate",
+                           ran=True, **_dres)
+            _sd.save()
 
     if strategist is not None:
         strategist.distill(confirmed_count=len(apex.state.get("confirmed", [])),
