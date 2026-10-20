@@ -16,7 +16,8 @@ def test_coverage_is_fraction_of_covered_classes():
 
 
 def test_real_kb_meets_threshold():
+    # Measured over a FIXED key-class list (not the KB's own classes, which would
+    # be trivially 1.0) so this is a real regression floor.
     from amaterasu.agent import technique_kb as tkb
     real = tkb.load()
-    classes = sorted({tkb.coerce_vuln_class(e["vuln_class"]) for e in real})
-    assert tc.coverage(real, classes) >= tc.COVERAGE_THRESHOLD
+    assert tc.coverage(real, tc.KEY_CLASSES) >= tc.COVERAGE_THRESHOLD

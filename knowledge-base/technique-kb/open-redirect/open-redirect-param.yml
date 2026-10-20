@@ -1,0 +1,50 @@
+id: open-redirect-param
+vuln_class: open-redirect
+title: Open redirect via an unvalidated return/next URL parameter
+tech_signature:
+  surface:
+  - redirect
+  - url
+  - next
+  - return
+  - returnurl
+  - returnto
+  - dest
+  - destination
+  - continue
+  - goto
+  - callback
+  - r
+  - u
+  backend: []
+injection_points:
+- in: query-param
+  field: redirect|url|next|return|returnUrl|dest|continue|goto|r|u
+payloads:
+- https://attacker-canary.example
+- //attacker-canary.example
+- /\attacker-canary.example
+- https:attacker-canary.example
+mutations:
+- url-encode
+- double-encode
+oracle:
+  type: status-delta
+  signal: the app issues a 3xx (or client-side navigation) whose Location points to
+    the attacker-controlled external host, redirecting the user off-site
+  detect:
+    status_in:
+    - 301
+    - 302
+    - 303
+    - 307
+    - 308
+    location_is_external_attacker_host: true
+severity: medium
+impact_class: false
+waf_bypass: false
+chaining:
+- open-redirect-filter-bypass
+sources:
+- corpus: payloadsallthethings
+  ref: Open Redirect/README.md

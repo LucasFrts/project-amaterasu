@@ -1,0 +1,46 @@
+id: deser-java-gadget-oob
+vuln_class: deserialization
+title: Java deserialization gadget-chain execution confirmed out-of-band
+tech_signature:
+  surface:
+  - session
+  - state
+  - data
+  - object
+  - token
+  - viewstate
+  - rO0
+  backend:
+  - java
+  - spring
+  - jsf
+  - jackson
+  - jboss
+  - weblogic
+injection_points:
+- in: cookie
+  field: session|state|data
+- in: json-body
+  field: object|data|payload
+- in: header
+  field: X-Serialized|Authorization
+payloads:
+- <base64 Java serialized stream beginning rO0AB...>
+- '<ysoserial CommonsCollections gadget invoking: curl http://OOB-CANARY-HOST/>'
+- <ysoserial URLDNS gadget resolving OOB-CANARY-HOST>
+mutations:
+- url-encode
+oracle:
+  type: oob-interaction
+  signal: deserializing the crafted stream triggers an out-of-band DNS/HTTP callback
+    to the canary host (URLDNS/command gadget), proving attacker-controlled object
+    graph execution
+  detect:
+    oob_callback_received: true
+severity: critical
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: payloadsallthethings
+  ref: Insecure Deserialization/README.md

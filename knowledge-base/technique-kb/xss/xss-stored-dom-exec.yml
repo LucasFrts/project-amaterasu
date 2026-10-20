@@ -1,0 +1,45 @@
+id: xss-stored-dom-exec
+vuln_class: xss
+title: Stored XSS firing when persisted input is rendered to the DOM
+tech_signature:
+  surface:
+  - comment
+  - profile
+  - name
+  - bio
+  - message
+  - review
+  - post
+  - feedback
+  backend:
+  - spa
+  - react
+  - vue
+  - angular
+  - server-render
+  - client-render
+injection_points:
+- in: json-body
+  field: comment|bio|name|message|review|content
+- in: form-field
+  field: comment|displayName|about
+payloads:
+- <img src=x onerror=alert('MARKER')>
+- <svg/onload=alert('MARKER')>
+- <iframe src="javascript:alert('MARKER')"></iframe>
+mutations:
+- url-encode
+- case-toggle
+oracle:
+  type: dom-render
+  signal: the persisted payload executes (dialog fires / marker node present un-escaped)
+    when a later page load renders the stored value, not merely stored escaped
+  detect:
+    marker_executes_in_dom: true
+severity: high
+impact_class: false
+waf_bypass: false
+chaining: []
+sources:
+- corpus: payloadsallthethings
+  ref: XSS Injection/README.md

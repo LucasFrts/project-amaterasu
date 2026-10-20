@@ -8,8 +8,16 @@ from __future__ import annotations
 
 from amaterasu.agent.technique_kb import coerce_vuln_class
 
-# Raised once the swarm (Task 11) fills the corpus; the floor guards regressions.
-COVERAGE_THRESHOLD = 0.0
+# Regression floor over KEY_CLASSES once the swarm filled the corpus (achieved 1.0).
+COVERAGE_THRESHOLD = 0.75
+
+# The impact/converter + common classes the KB must keep covering.
+KEY_CLASSES = [
+    "sqli", "xss", "idor", "auth-bypass", "account-takeover", "ssrf", "rce",
+    "ssti", "xxe", "nosqli", "command-injection", "deserialization", "jwt",
+    "lfi", "open-redirect", "cors", "csrf", "host-header", "info-disclosure",
+    "race-condition", "security-misconfig", "file-upload",
+]
 
 
 def coverage(kb: list[dict], challenge_classes: list[str]) -> float:

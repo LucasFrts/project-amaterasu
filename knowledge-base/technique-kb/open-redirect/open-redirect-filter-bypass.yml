@@ -1,0 +1,44 @@
+id: open-redirect-filter-bypass
+vuln_class: open-redirect
+title: Open redirect allowlist bypass via host-confusion tricks
+tech_signature:
+  surface:
+  - redirect
+  - url
+  - next
+  - return
+  - dest
+  - continue
+  - goto
+  - callback
+  backend: []
+injection_points:
+- in: query-param
+  field: redirect|url|next|return|dest|continue|goto
+payloads:
+- https://trusted.example@attacker-canary.example
+- https://attacker-canary.example#trusted.example
+- https://attacker-canary.example\@trusted.example
+- https://trusted.example.attacker-canary.example
+mutations:
+- url-encode
+- double-encode
+oracle:
+  type: status-delta
+  signal: a payload that defeats the host allowlist (userinfo @, backslash, or suffix-confusion)
+    still redirects to the attacker host, where a naive same-domain control is rejected
+  detect:
+    status_in:
+    - 301
+    - 302
+    - 303
+    - 307
+    - 308
+    location_is_external_attacker_host: true
+severity: medium
+impact_class: false
+waf_bypass: true
+chaining: []
+sources:
+- corpus: payloadsallthethings
+  ref: Open Redirect/README.md
