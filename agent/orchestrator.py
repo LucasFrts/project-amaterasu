@@ -1981,6 +1981,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         return out
     _director_budget = director_budget(len(apex.state["subdomains"]))
     _provider_retries: dict = {}   # lead key -> already retried once (provider error)
+    _strategy_calls = 0            # Phase 3: one source-grounded strategy brief per run
     _hi = 0
     while _hi < len(remaining):
         sub = remaining[_hi]
@@ -2018,6 +2019,46 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                           detail={"name": "analog_precise_error",
                                   "error": str(_aexc)[:120]})
             sd.state["_analog_done"] = True
+            sd.save()
+        # Phase 3 (reduced, safe): one source-grounded strategy + business-logic
+        # brief per run. Reasons over fingerprint + sector + source already in hand
+        # (no GitHub search, no network). business-logic hypotheses -> report;
+        # scenario classes -> suspected (dispatch -> logic_hunt persona). Skipped
+        # under --sandbox; budget-bounded; fail-open.
+        if (not sandbox and _strategy_calls < 1
+                and not sd.state.get("_strategy_done") and sd.state.get("fingerprint")):
+            try:
+                from amaterasu.agent.analog_strategist import (strategy_brief,
+                                                               apply_strategy_brief)
+                from amaterasu.agent.sector import detect_sector
+                _srcs = [it for it in sd.state.get("surface", [])
+                         if it.get("source") in ("source_miner", "analog-precise")]
+                _summary = "; ".join(
+                    f"{it.get('resource') or it.get('url')} [{it.get('vuln_class')}] "
+                    f"{(it.get('evidence') or {}).get('file')}:"
+                    f"{(it.get('evidence') or {}).get('line')}"
+                    for it in _srcs[:12])
+                _sector = detect_sector(sd.state.get("fingerprint", {}), context_text)
+
+                def _strat_run(body, _ip=in_scope):
+                    r = run_agent("analog_strategist", body, _ip,
+                                  provider=_judgment_provider(senior_provider, provider),
+                                  model=pick("report"), thinking=think("report"))
+                    return (r or {}).get("raw", "")
+
+                _brief = strategy_brief(sd.state.get("fingerprint", {}), _sector,
+                                        _summary, sub["host"], run_fn=_strat_run,
+                                        sandbox=sandbox, budget_ok=True, elog=elog)
+                if _brief:
+                    apply_strategy_brief(_brief, sd.state, sub["host"],
+                                         merge_suspected_fn=triage_mod.merge_suspected,
+                                         merge_hypotheses_fn=_merge_hypotheses)
+                    _strategy_calls += 1
+            except Exception as _sexc:
+                elog.emit("subsystem", host=sub["host"], phase="hunt",
+                          detail={"name": "analog_strategist_error",
+                                  "error": str(_sexc)[:120]})
+            sd.state["_strategy_done"] = True
             sd.save()
         seeded = [s for s in sd.state.get("surface", [])
                   if s.get("auth_level", "unauth") != "authed"]
