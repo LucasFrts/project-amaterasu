@@ -68,6 +68,13 @@ PHASES = ["recon", "fingerprint", "triage", "battery", "cve_analyst", "hunt",
 # Kept as a list (not folded into PHASES membership checks) so a future genuinely
 # opt-in phase has somewhere to go without re-threading the validation below.
 OPTIONAL_PHASES: list[str] = []
+# --- Fix B: default param-discovery (2026-10-20 lead-quality spec) -----------
+# arjun runs against param-LESS mined endpoints (sensitive-first) + the host root,
+# and each discovered param is re-matrixed into real xss/sqli leads. Endpoint cap
+# (not just host cap) bounds the tool spend on a dense target.
+PARAM_DISCOVERY_ENDPOINT_CAP = 20   # max endpoints arjun probes per host per run
+PARAM_DISCOVERY_HOST_CAP = 25       # max hosts param-discovery runs on per run
+
 SPECIALIZED_PER_HOST = 8        # Top-N suspected classes hunted per host (Spec 3:
                                 # 3->8; the breadth quota rotates them, so a wider
                                 # per-host class set no longer dogpiles tier-1).
