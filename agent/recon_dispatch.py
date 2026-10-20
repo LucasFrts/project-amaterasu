@@ -436,6 +436,14 @@ def build_param_surface(endpoints: list[str], *, gate, runner_fn) -> list[dict]:
     return out
 
 
+def param_discovery_allowed(enabled: bool, policy_ok: bool, hosts_done: int,
+                            host_cap: int) -> bool:
+    """Run-level gate for default param-discovery: the feature flag, the ROE
+    policy gate for arjun, AND the per-run host cap (PARAM_DISCOVERY_HOST_CAP) —
+    so a wide-scope run can't fire arjun on hundreds of hosts."""
+    return bool(enabled and policy_ok and hosts_done < host_cap)
+
+
 def param_discovery_for_host(surface: list[dict], *, root_url: str, gate,
                              runner_fn, allowed: bool, endpoint_cap: int) -> dict:
     """Fix B composer: select hollow endpoints -> arjun -> re-matrix, with counts

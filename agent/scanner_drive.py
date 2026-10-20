@@ -113,15 +113,22 @@ def make_reserver(budget: int):
     return has_budget, reserve
 
 
-def drive(lead: dict, *, scope_gate, runner_fn, try_reserve) -> dict | None:
+def drive(lead: dict, *, scope_gate, runner_fn, try_reserve,
+          tool_allowed=None) -> dict | None:
     """Scope-check the lead URL (fail-closed), reserve budget atomically, run the
     first available confirmer, parse its output. Returns a never-auto-confirmed
     candidate dict on evidence, else None. No reserve + no tool call on an
-    out-of-scope URL or a denied reservation."""
+    out-of-scope URL, a denied reservation, or when every confirming tool is
+    ROE-denied (`tool_allowed(tool)` False — same policy gate as every other
+    orchestrator tool dispatch)."""
     cls = _norm((lead or {}).get("vuln_class"))
     tools = SCANNER_CONFIRM_CLASSES.get(cls)
     url = (lead or {}).get("url") or ""
     if not tools or not url:
+        return None
+    if tool_allowed is not None:
+        tools = [t for t in tools if tool_allowed(t)]
+    if not tools:                           # every confirmer ROE-denied
         return None
     if not scope_gate.allows(url):          # fail-closed: before reserve + run
         return None

@@ -271,3 +271,13 @@ def test_scanner_drive_skipped_when_no_eligible_verdict():
 def test_scanner_drive_skipped_when_disabled():
     evs = [_start(scanner_drive=False), _phase_change("hunt"), _verdict("xss")]
     assert grade(evs)["scanner_drive"]["status"] == "SKIPPED"
+
+
+def test_scanner_drive_not_dead_when_hunter_self_confirmed_xss():
+    # hunter found the XSS itself (outcome=confirmed) -> scanner_drive correctly
+    # never fires; that is NOT a dead subsystem (no cry-wolf, cf cve_analyst)
+    v = {"type": "hunt_verdict",
+         "detail": {"vuln_class": "xss", "surface_reached": True,
+                    "outcome": "confirmed"}}
+    evs = [_start(scanner_drive=True), _phase_change("hunt"), v]
+    assert grade(evs)["scanner_drive"]["status"] != "DEAD"

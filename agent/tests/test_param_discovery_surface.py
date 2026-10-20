@@ -95,3 +95,14 @@ def test_build_garbage_arjun_output_does_not_raise():
     out = build_param_surface(["http://h/api/x"], gate=_Gate(True),
                               runner_fn=lambda t, u, extra_args=(): _Res(stdout="not json <<"))
     assert out == []
+
+
+# ---- I2: host-cap decision ---------------------------------------------------
+
+def test_param_discovery_allowed_decision():
+    from amaterasu.agent.recon_dispatch import param_discovery_allowed
+    assert param_discovery_allowed(True, True, 0, 25) is True
+    assert param_discovery_allowed(False, True, 0, 25) is False      # feature off
+    assert param_discovery_allowed(True, False, 0, 25) is False      # policy deny
+    assert param_discovery_allowed(True, True, 25, 25) is False      # host cap hit
+    assert param_discovery_allowed(True, True, 24, 25) is True       # last slot

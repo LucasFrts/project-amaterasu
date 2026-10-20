@@ -174,3 +174,37 @@ def test_make_reserver_zero_budget_refuses():
     has_budget, reserve = make_reserver(0)
     assert has_budget() is False
     assert reserve("lead-x") is False
+
+
+# ---- I1: ROE policy gate (tool_allowed) --------------------------------------
+
+def test_drive_skips_policy_denied_tool():
+    ran = []
+
+    def runner(tool, target, extra_args=()):
+        ran.append(tool)
+        return _Res(stdout="[V] [GET] http://h/s?q=<svg onload=alert(1)> param=q")
+
+    # dalfox denied by ROE -> falls through to xsstrike (allowed)
+    cand = drive(_lead(), scope_gate=_Gate(True), runner_fn=runner,
+                 try_reserve=lambda: True,
+                 tool_allowed=lambda t: t != "dalfox")
+    assert ran == ["xsstrike"]
+    assert cand is not None
+
+
+def test_drive_all_tools_denied_runs_nothing_no_reserve():
+    calls = {"run": 0, "reserve": 0}
+
+    def runner(tool, target, extra_args=()):
+        calls["run"] += 1
+        return _Res(stdout="[V] x")
+
+    def reserve():
+        calls["reserve"] += 1
+        return True
+
+    cand = drive(_lead(), scope_gate=_Gate(True), runner_fn=runner,
+                 try_reserve=reserve, tool_allowed=lambda t: False)
+    assert cand is None
+    assert calls == {"run": 0, "reserve": 0}

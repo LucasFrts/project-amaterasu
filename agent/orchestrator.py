@@ -47,7 +47,8 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, OPTIONAL_PHASES, PHASES, PROOF_REQUIRED,
-                                     PARAM_DISCOVERY_ENDPOINT_CAP, scanner_drive_budget,
+                                     PARAM_DISCOVERY_ENDPOINT_CAP, PARAM_DISCOVERY_HOST_CAP,
+                                     scanner_drive_budget,
                                     UNREACHABLE_SURFACE_CAP, REACHABILITY_PROBE_TIMEOUT,
                                      HUNT_LEAD_PROBE, HUNT_TOKEN_MAX_AGE_S,
                                      SKILL_BUDGET_CHARS_DEDICATED,
@@ -1902,6 +1903,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     # the concurrent hunt wave). Disabled => budget 0 => reserve always refuses.
     _scanner_has_budget, _scanner_reserve = scanner_drive_mod.make_reserver(
         scanner_drive_budget(len(remaining)) if scanner_drive_enabled else 0)
+    _pd_hosts_done = {"n": 0}   # run-scoped host counter for PARAM_DISCOVERY_HOST_CAP
     _hi = 0
     while _hi < len(remaining):
         sub = remaining[_hi]
@@ -1923,27 +1925,30 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # discovered param into real injection leads, so the hunt is served
         # ?param= xss/sqli leads instead of a weak generic root lead. Scope-gated,
         # endpoint-bounded, once per host.
-        if (param_discovery_enabled
-                and policy_gate.allows_tool("arjun", "recon")
-                and not sd.state.get("param_discovered")):
-            from amaterasu.agent.recon_dispatch import param_discovery_for_host
-            _pd = param_discovery_for_host(
-                sd.state.get("surface", []),
-                root_url=_host_seed_url(sub["host"]), gate=gate,
-                runner_fn=runner_fn, allowed=True,
-                endpoint_cap=PARAM_DISCOVERY_ENDPOINT_CAP)
-            sd.state["param_discovered"] = True
-            if _pd["surface"]:
-                sd.add_surface(_pd["surface"])
-            elog.subsystem("param_discovery", host=sub["host"], phase="hunt",
-                           endpoints_probed=_pd["endpoints_probed"],
-                           params_found=_pd["params_found"],
-                           new_param_surface_count=len(_pd["surface"]))
-        elif param_discovery_enabled and not sd.state.get("param_discovered") \
-                and not policy_gate.allows_tool("arjun", "recon"):
-            elog.emit("policy_deny", host=sub["host"], phase="hunt",
-                      detail={"tool": "arjun", "category": "recon"})
-            sd.state["param_discovered"] = True
+        if param_discovery_enabled and not sd.state.get("param_discovered"):
+            from amaterasu.agent.recon_dispatch import (
+                param_discovery_allowed, param_discovery_for_host)
+            _pd_policy_ok = policy_gate.allows_tool("arjun", "recon")
+            if param_discovery_allowed(True, _pd_policy_ok,
+                                       _pd_hosts_done["n"], PARAM_DISCOVERY_HOST_CAP):
+                _pd = param_discovery_for_host(
+                    sd.state.get("surface", []),
+                    root_url=_host_seed_url(sub["host"]), gate=gate,
+                    runner_fn=runner_fn, allowed=True,
+                    endpoint_cap=PARAM_DISCOVERY_ENDPOINT_CAP)
+                sd.state["param_discovered"] = True
+                _pd_hosts_done["n"] += 1
+                if _pd["surface"]:
+                    sd.add_surface(_pd["surface"])
+                elog.subsystem("param_discovery", host=sub["host"], phase="hunt",
+                               endpoints_probed=_pd["endpoints_probed"],
+                               params_found=_pd["params_found"],
+                               new_param_surface_count=len(_pd["surface"]))
+            else:
+                if not _pd_policy_ok:
+                    elog.emit("policy_deny", host=sub["host"], phase="hunt",
+                              detail={"tool": "arjun", "category": "recon"})
+                sd.state["param_discovered"] = True   # host-cap or policy -> skip, once
         seeded = [s for s in sd.state.get("surface", [])
                   if s.get("auth_level", "unauth") != "authed"]
         if not seeded and not sd.state.get("fingerprint"):
@@ -2259,7 +2264,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         has_budget=_scanner_has_budget())):
                 _sd_cand = scanner_drive_mod.drive(
                     item, scope_gate=gate, runner_fn=runner_fn,
-                    try_reserve=lambda: _scanner_reserve(lk))
+                    try_reserve=lambda: _scanner_reserve(lk),
+                    tool_allowed=lambda t: policy_gate.allows_tool(t, "scanner"))
                 elog.emit("scanner_drive", host=sub["host"], phase="hunt",
                           detail={"fired": bool(_sd_cand),
                                   "vuln_class": normalize_vuln_class(

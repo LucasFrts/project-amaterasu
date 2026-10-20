@@ -97,7 +97,10 @@ def _scanner_eligible_verdict(ev: dict) -> bool:
         return False
     d = ev.get("detail") or {}
     cls = str(d.get("vuln_class") or "").strip().lower()
-    return cls in ("xss", "dom-xss") and bool(d.get("surface_reached"))
+    # outcome=confirmed means the hunter found the XSS itself, so scanner_drive
+    # correctly never fires — not a dead subsystem (no cry-wolf, cf cve_analyst).
+    return (cls in ("xss", "dom-xss") and bool(d.get("surface_reached"))
+            and str(d.get("outcome") or "") != "confirmed")
 
 
 def _validated_candidate(ev: dict) -> bool:
