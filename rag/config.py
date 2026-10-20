@@ -22,6 +22,7 @@ BBD_POSTS = _PKG / "knowledge-base" / "bugbountydaily" / "posts"
 WS_POSTS = _PKG / "knowledge-base" / "watchstack-cve" / "posts"
 ARSENAL_SKILLS = _PKG / "arsenal" / "skills"
 TOOL_CARDS = _PKG / "arsenal" / "tool-cards"
+TECHNIQUE_KB = _PKG / "knowledge-base" / "technique-kb"
 
 # Hash manifest of the ingested skill files; lets a test detect skills edited
 # without a re-ingest. Rebuilt by `rag.build ingest`; gitignored like the index.

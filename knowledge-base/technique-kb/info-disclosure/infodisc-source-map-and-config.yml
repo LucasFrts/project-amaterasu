@@ -1,0 +1,39 @@
+id: infodisc-source-map-and-config
+vuln_class: info-disclosure
+title: Sensitive data exposure via source maps, backups and debug/config endpoints
+tech_signature:
+  surface:
+  - map
+  - backup
+  - config
+  - debug
+  - actuator
+  - env
+  - status
+  - metrics
+  - api
+  backend: []
+injection_points:
+- in: path-segment
+  field: /main.js.map|/.git/|/actuator/env|/config|/backup
+payloads:
+- GET /main.js.map
+- GET /.git/config
+- GET /actuator/env
+- GET /api/../package.json
+mutations: []
+oracle:
+  type: data-exfil-match
+  signal: the response returns secrets/internal data (keys, source, internal hosts,
+    creds) not meant for the requester
+  detect:
+    secret_pattern_in_body: true
+    status_in:
+    - 200
+severity: medium
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: generic-technique
+  ref: exposed artifacts class

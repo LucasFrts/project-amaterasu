@@ -1,0 +1,40 @@
+id: idor-rest-path-id
+vuln_class: idor
+title: IDOR via a numeric/UUID object id in a REST path
+tech_signature:
+  surface:
+  - id
+  - user
+  - order
+  - account
+  - invoice
+  - document
+  - basket
+  - rest
+  - api
+  backend: []
+injection_points:
+- in: path-segment
+  field: /{id}
+- in: query-param
+  field: id|uid|orderId|userId
+payloads:
+- <other-user-object-id>
+- <own-id +/- 1>
+- <unpadded sequential id>
+mutations: []
+oracle:
+  type: data-exfil-match
+  signal: another principal's record is returned (fields owned by a different user),
+    confirmed by cross-account replay
+  detect:
+    other_owner_fields_present: true
+    status_in:
+    - 200
+severity: high
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: generic-technique
+  ref: object-reference authorization class

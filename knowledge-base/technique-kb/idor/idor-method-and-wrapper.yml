@@ -1,0 +1,36 @@
+id: idor-method-and-wrapper
+vuln_class: idor
+title: IDOR via HTTP method swap or JSON id wrapper on a write endpoint
+tech_signature:
+  surface:
+  - update
+  - edit
+  - delete
+  - profile
+  - settings
+  - api
+  backend: []
+injection_points:
+- in: json-body
+  field: id|userId|ownerId
+- in: path-segment
+  field: /{id}
+payloads:
+- '{"id":"<victim-id>"}'
+- PUT with victim id in body while authed as attacker
+mutations: []
+oracle:
+  type: status-delta
+  signal: a write/update targeting another owner's id succeeds (2xx) instead of 403,
+    verified by reading the mutated victim object
+  detect:
+    status_in:
+    - 200
+    - 204
+severity: high
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: generic-technique
+  ref: function+object level authz

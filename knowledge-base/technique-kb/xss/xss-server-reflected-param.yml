@@ -1,0 +1,48 @@
+id: xss-server-reflected-param
+vuln_class: xss
+title: Server-reflected XSS via an unescaped parameter echoed into HTML
+tech_signature:
+  surface:
+  - q
+  - search
+  - query
+  - name
+  - msg
+  - error
+  - keyword
+  - redirect
+  backend:
+  - php
+  - jsp
+  - asp
+  - flask
+  - express
+  - server-render
+injection_points:
+- in: query-param
+  field: q|search|name|msg|error|keyword
+- in: form-field
+  field: comment|name|message
+payloads:
+- <script>alert('MARKER')</script>
+- '"><svg onload=alert(''MARKER'')>'
+- '''><img src=x onerror=alert(''MARKER'')>'
+- '"><body onpageshow=alert(''MARKER'')>'
+mutations:
+- url-encode
+- double-encode
+- case-toggle
+oracle:
+  type: body-reflection
+  signal: the injected MARKER payload is reflected into the server HTML response un-escaped
+    (angle brackets/quotes intact, breaking out of the original context), so it would
+    parse as an executable element
+  detect:
+    marker_unescaped_in_body: true
+severity: medium
+impact_class: false
+waf_bypass: false
+chaining: []
+sources:
+- corpus: payloadsallthethings
+  ref: XSS Injection/README.md

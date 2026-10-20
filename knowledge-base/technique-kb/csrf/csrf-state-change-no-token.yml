@@ -1,0 +1,34 @@
+id: csrf-state-change-no-token
+vuln_class: csrf
+title: CSRF on a state-changing request lacking anti-CSRF protection
+tech_signature:
+  surface:
+  - account
+  - email
+  - password
+  - settings
+  - transfer
+  - profile
+  backend: []
+injection_points:
+- in: form-field
+  field: '*'
+payloads:
+- cross-origin auto-submitting form to the state-change endpoint
+- method/content-type downgrade to a simple request
+mutations: []
+oracle:
+  type: status-delta
+  signal: a cross-origin request with no CSRF token performs the state change (2xx
+    + persisted effect) and SameSite/Origin is not enforced
+  detect:
+    status_in:
+    - 200
+    - 302
+severity: medium
+impact_class: false
+waf_bypass: false
+chaining: []
+sources:
+- corpus: generic-technique
+  ref: missing csrf protection

@@ -1,0 +1,33 @@
+id: ato-response-token-leak
+vuln_class: account-takeover
+title: ATO via reset/confirm token or security answer leaked in an API response
+tech_signature:
+  surface:
+  - reset
+  - token
+  - security-question
+  - confirm
+  - api
+  backend: []
+injection_points:
+- in: query-param
+  field: email|user
+- in: json-body
+  field: email
+payloads:
+- request reset for a victim and inspect the JSON/redirect for a token
+- enumerate security-question answer endpoints
+mutations: []
+oracle:
+  type: data-exfil-match
+  signal: the response (or a redirect Location) exposes a usable reset token / secret
+    answer for a victim account
+  detect:
+    token_in_body: true
+severity: critical
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: generic-technique
+  ref: credential-recovery leak

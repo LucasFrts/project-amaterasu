@@ -1,0 +1,33 @@
+id: secmisconfig-default-creds-and-verbose
+vuln_class: security-misconfig
+title: 'Security misconfiguration: default creds, verbose errors, open admin'
+tech_signature:
+  surface:
+  - admin
+  - login
+  - console
+  - manage
+  - phpmyadmin
+  - actuator
+  backend: []
+injection_points:
+- in: form-field
+  field: username|password
+payloads:
+- admin:admin
+- admin:password
+- trigger a stack trace with malformed input
+mutations: []
+oracle:
+  type: error-leak
+  signal: a default credential authenticates, or an error response leaks a stack trace
+    / framework internals
+  detect:
+    stacktrace_in_body: true
+severity: medium
+impact_class: false
+waf_bypass: false
+chaining: []
+sources:
+- corpus: generic-technique
+  ref: misconfiguration class

@@ -1,0 +1,37 @@
+id: jwt-alg-none
+vuln_class: jwt
+title: JWT signature bypass via alg:none / empty signature
+tech_signature:
+  surface:
+  - token
+  - auth
+  - api
+  - bearer
+  backend:
+  - jwt
+  - jsonwebtoken
+  - jose
+injection_points:
+- in: header
+  field: Authorization
+- in: cookie
+  field: token|jwt|session
+payloads:
+- '{"alg":"none"} header + modified claims + empty signature'
+- alg:None / alg:nOnE case variants
+mutations:
+- case-toggle
+oracle:
+  type: auth-state-change
+  signal: a token with no/invalid signature but elevated claims is accepted (protected
+    route returns 200 as the forged principal)
+  detect:
+    status_in:
+    - 200
+severity: critical
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: generic-technique
+  ref: jwt alg confusion

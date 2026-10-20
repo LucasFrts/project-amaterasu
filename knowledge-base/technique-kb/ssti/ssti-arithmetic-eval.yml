@@ -1,0 +1,53 @@
+id: ssti-arithmetic-eval
+vuln_class: ssti
+title: SSTI detection via arithmetic evaluation reflected in the response
+tech_signature:
+  surface:
+  - name
+  - template
+  - greeting
+  - message
+  - email
+  - preview
+  - render
+  backend:
+  - jinja2
+  - twig
+  - freemarker
+  - velocity
+  - smarty
+  - erb
+  - handlebars
+  - python
+  - java
+  - ruby
+  - php
+injection_points:
+- in: query-param
+  field: name|template|msg|preview
+- in: json-body
+  field: name|template|subject|body
+payloads:
+- ${7*7}
+- '{{7*7}}'
+- '#{7*7}'
+- <%= 7*7 %>
+- ${{7*7}}
+mutations:
+- url-encode
+oracle:
+  type: body-reflection
+  signal: the evaluated arithmetic result (e.g. 49) appears in the response in place
+    of the literal expression, proving the template engine rendered attacker input
+    rather than echoing it
+  detect:
+    evaluated_result_in_body: '49'
+    literal_expression_absent: true
+severity: high
+impact_class: true
+waf_bypass: false
+chaining:
+- ssti-blind-timing
+sources:
+- corpus: payloadsallthethings
+  ref: Server Side Template Injection/README.md

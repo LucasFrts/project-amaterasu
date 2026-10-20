@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
@@ -74,6 +75,51 @@ def to_hypothesis(finding: dict[str, Any]) -> tuple[dict, dict]:
         "reason": "strix_finding_pending_reverification",
     }
     return cand, gate_result
+
+
+def to_surface_lead(finding: dict[str, Any]) -> dict[str, Any]:
+    """Map a strix finding into a native hunt SURFACE LEAD (the shape every surface
+    producer emits, deduped by (url, param, vuln_class)). Unlike to_hypothesis this
+    is destined for the hunt worklist: a native re-hunt re-probes it for a real
+    request/response, and ONLY that evidence.gate() result can promote it — the
+    strix report itself is never trusted as a candidate. The freeform strix class
+    (cwe/title) is coerced to canonical so it routes to the right specialist skill."""
+    from amaterasu.agent.vuln_catalog import coerce_vuln_class
+    raw_class = finding.get("cwe") or finding.get("title") or "unknown"
+    url = finding.get("endpoint") or finding.get("target") or ""
+    host = urlsplit(url).hostname or "" if url else ""
+    return {
+        "url": url,
+        "host": host,
+        "param": finding.get("param"),
+        "vuln_class": coerce_vuln_class(raw_class),
+        "method": finding.get("method"),
+        "severity": finding.get("severity"),
+        "case": "strix",
+        "source": "strix",
+        "strix_finding_id": finding.get("id"),
+        "seed": {
+            "vuln_class": coerce_vuln_class(raw_class),
+            "signal": "strix finding (needs native re-verification)",
+            "evidence": finding.get("poc_description") or finding.get("evidence") or "",
+        },
+    }
+
+
+def strix_surface_leads(run_dir: str | Path, scope_gate) -> list[dict[str, Any]]:
+    """In-scope strix findings as surface leads (for the hunt worklist). Mirrors
+    ingest_strix_run's parse + mandatory scope filter, WITHOUT touching the
+    hypothesis writes — the two paths are independent and additive."""
+    from amaterasu.agent.scope_gate import scope_audit
+    leads = []
+    for finding in parse_findings(run_dir):
+        try:
+            if scope_audit(_finding_scope_text(finding), scope_gate):
+                continue                       # out-of-scope PoC text -> never seed
+            leads.append(to_surface_lead(finding))
+        except Exception:  # noqa: BLE001 — one bad finding must not drop the rest
+            continue
+    return leads
 
 
 def _finding_scope_text(finding: dict[str, Any]) -> str:
