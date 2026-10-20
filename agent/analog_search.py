@@ -30,11 +30,20 @@ def _build_query(fp: dict, sector) -> str:
     tech = [str(t).strip() for t in
             ((fp or {}).get("server", {}) or {}).get("tech", []) if str(t).strip()]
     specific = [t for t in tech if t.lower() not in _SKIP_TECH]
-    terms = specific[:2] or tech[:1]
-    top_sector = (sector or [{}])[0].get("sector", "") if sector else ""
-    if top_sector:
-        terms.append(top_sector)
-    return " ".join(dict.fromkeys(terms))   # dedup, preserve order
+    slug = (sector or [{}])[0].get("sector", "") if sector else ""
+    # GitHub ANDs query terms, so 3+ terms (and a hyphenated sector slug like
+    # "community-forum") match almost nothing — confirmed live: "discourse rails
+    # community-forum" -> 0, while "discourse forum" -> 594. Cap at 2 terms:
+    # the single most-specific tech token + ONE sector keyword (the slug's last
+    # word), or the sector words alone when no specific tech was fingerprinted.
+    if specific:
+        sector_kw = slug.split("-")[-1] if slug else ""
+        terms = [specific[0]] + ([sector_kw] if sector_kw else [])
+    elif slug:
+        terms = slug.split("-")
+    else:
+        terms = tech[:1]
+    return " ".join(dict.fromkeys(t for t in terms if t))   # dedup, preserve order
 
 
 def _search_request(query: str, k: int = 3) -> urllib.request.Request:

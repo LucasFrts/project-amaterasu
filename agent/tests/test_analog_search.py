@@ -94,3 +94,18 @@ def test_egress_off_loopback_also_skips():
     # even a loopback run must not bare-IP github
     assert search_niche(_fp(), _sector(), api_fn=api, egress="off",
                         loopback_fn=lambda: True) == []
+
+
+def test_query_is_at_most_two_terms_not_overconstrained():
+    # GitHub ANDs terms; 3+ terms (and a hyphenated sector slug) match ~nothing.
+    from amaterasu.agent.analog_search import _build_query
+    q = _build_query({"server": {"tech": ["discourse", "ruby", "rails"]}},
+                     [{"sector": "community-forum"}])
+    assert q == "discourse forum", q          # 1 tech + sector last-word, not 3 ANDed
+
+
+def test_query_sector_only_when_no_specific_tech():
+    from amaterasu.agent.analog_search import _build_query
+    q = _build_query({"server": {"tech": ["ruby", "nginx"]}},  # all generic/skip
+                     [{"sector": "community-forum"}])
+    assert q == "community forum", q          # sector words, not ANDed with infra tech
