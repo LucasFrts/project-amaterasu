@@ -9,3 +9,6 @@ cve-mcp-server @ git+https://github.com/mukul975/cve-mcp-server.git@d666bac37435
 # test runner: parallel execution (-n auto) + per-test hang guard
 pytest-xdist>=3.5
 pytest-timeout>=2.3
+
+# cockpit TUI (agent/tui/) — live attach to a running hunt
+textual>=0.80
