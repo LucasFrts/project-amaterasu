@@ -124,3 +124,32 @@ def test_pool_respawns_poisoned_session_on_fault(monkeypatch):
     # a fresh session was spawned to refill the pool; next call works
     assert pool.call_tool("run", {}).endswith(":run")
     assert len(made) == 2
+
+
+def test_respawn_failure_logs_and_drains_distinctly(monkeypatch):
+    # all members fault AND respawn fails -> pool drains; must emit a drain event
+    # and the McpBusy message must say "pool empty", not "all busy".
+    monkeypatch.setattr(mb, "MCP_LOCK_WAIT", 0.2)
+    calls = {"n": 0}
+    class _Elog:
+        def __init__(self): self.events = []
+        def emit(self, t, **kw): self.events.append((t, kw))
+        def subsystem(self, name, **kw): self.events.append((name, kw))
+    elog = _Elog()
+    def spawn(argv, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            s = _FakeSession(argv, **kw)
+            def boom(tool, args): raise TimeoutError("desync")
+            s.call_tool = boom
+            return s
+        raise RuntimeError("respawn failed")   # replacement can't spawn
+    pool = _SessionPool(spawn, ["x"], size=1, timeout=90, event_log=elog)
+    import pytest as _pt
+    with _pt.raises(TimeoutError):
+        pool.call_tool("run", {})              # faults -> _replace -> respawn fails
+    assert any("drain" in str(e[0]).lower() or "drain" in str(e[1]).lower()
+               for e in elog.events), f"no drain emit: {elog.events}"
+    with _pt.raises(McpBusy) as ei:
+        pool.call_tool("run", {})              # pool now empty
+    assert "empty" in str(ei.value).lower(), f"message not distinct: {ei.value}"

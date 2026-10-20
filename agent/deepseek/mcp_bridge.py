@@ -64,11 +64,17 @@ class _SessionPool:
     under the very slow-tool case this exists to fix. size=1 is behaviorally a
     single bare session."""
 
-    def __init__(self, spawn, argv: list[str], *, size: int, timeout: float):
+    def __init__(self, spawn, argv: list[str], *, size: int, timeout: float,
+                 event_log=None, name: str = ""):
         self._spawn = spawn
         self._argv = argv
         self._timeout = timeout              # per-attempt ceiling the retry-budget reads
+        self._event_log = event_log
+        self._name = name
         self._q: queue.Queue = queue.Queue(maxsize=max(1, size))
+        # _members is mutated (append/remove/list) only by the one thread holding a
+        # checked-out session (plus construction/close) — relied on as atomic on
+        # CPython (GIL). No separate lock: the queue is the sync primitive.
         self._members: list = []
         for _ in range(max(1, size)):
             s = spawn(argv, timeout=timeout)
@@ -79,6 +85,14 @@ class _SessionPool:
         try:
             return self._q.get(timeout=MCP_LOCK_WAIT)
         except queue.Empty:
+            # Distinguish genuine contention (members alive, all busy) from a
+            # drained pool (every member faulted AND respawn failed) — the latter
+            # is a dead server mislabeled as "busy", a known hard-to-diagnose stall
+            # class (project_mcp_session_pool_contention / project_hunt_no_watchdog_hang).
+            if not self._members:
+                raise McpBusy(f"MCP session pool empty: all sessions faulted and "
+                              f"respawn failed{(' ('+self._name+')') if self._name else ''} "
+                              f"— server is down, not busy")
             raise McpBusy(f"MCP session pool busy: all {self._q.maxsize} sessions "
                           f"in use past {MCP_LOCK_WAIT}s")
 
@@ -99,8 +113,22 @@ class _SessionPool:
             fresh = self._spawn(self._argv, timeout=self._timeout)
             self._members.append(fresh)
             self._q.put(fresh)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Respawn failed -> the pool just shrank. Surface it: a silently
+            # draining pool later raises a misleading "all busy" McpBusy. Log +
+            # emit so the real cause (respawn failure, possibly a drained pool) is
+            # visible in events.jsonl / cost_report.
+            remaining = len(self._members)
+            _log.warning(f"mcp_bridge: {self._name or 'pool'} respawn failed "
+                         f"({exc}); {remaining} session(s) left")
+            if self._event_log is not None:
+                try:
+                    self._event_log.emit("mcp_pool_drain",
+                                         detail={"server": self._name,
+                                                 "remaining": remaining,
+                                                 "reason": str(exc)[:120]})
+                except Exception:
+                    pass
 
     def call_tool(self, tool: str, args: dict) -> str:
         sess = self._checkout()
@@ -281,7 +309,8 @@ class McpBridge:
             pool_size = ARSENAL_SESSION_POOL_SIZE if name == "arsenal" else 1
             try:
                 session = _SessionPool(self._spawn, resolved,
-                                       size=pool_size, timeout=timeout)
+                                       size=pool_size, timeout=timeout,
+                                       event_log=self._event_log, name=name)
                 tools = session.list_tools()
             except Exception as exc:                  # spawn/list failed -> skip
                 _log.warning(f"mcp_bridge: skipping '{name}' ({exc})")
