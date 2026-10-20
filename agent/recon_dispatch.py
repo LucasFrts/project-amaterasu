@@ -436,6 +436,22 @@ def build_param_surface(endpoints: list[str], *, gate, runner_fn) -> list[dict]:
     return out
 
 
+def param_discovery_for_host(surface: list[dict], *, root_url: str, gate,
+                             runner_fn, allowed: bool, endpoint_cap: int) -> dict:
+    """Fix B composer: select hollow endpoints -> arjun -> re-matrix, with counts
+    for telemetry/health. `allowed` folds the policy-gate + feature-flag decision
+    (False -> no-op zeros, no tool call). endpoints_probed counts only in-scope
+    endpoints actually handed to arjun."""
+    if not allowed:
+        return {"surface": [], "endpoints_probed": 0, "params_found": 0}
+    eps = select_paramless_endpoints(surface, root_url=root_url, cap=endpoint_cap)
+    in_scope = [u for u in eps if gate.allows(u)]
+    leads = build_param_surface(in_scope, gate=gate, runner_fn=runner_fn)
+    params_found = len({(l["url"].split("?", 1)[0], l["param"]) for l in leads})
+    return {"surface": leads, "endpoints_probed": len(in_scope),
+            "params_found": params_found}
+
+
 def dispatch_param_discovery_stages(stages: list[dict], *, gate, runner_fn) -> list[dict]:
     pairs: list[tuple[dict, str]] = []
     for stage in stages or []:

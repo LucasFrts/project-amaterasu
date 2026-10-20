@@ -1,0 +1,176 @@
+"""Fix A — deterministic scanner drive. For a reflective lead that reached
+surface but produced no candidate, run dalfox/xsstrike via the scope-gated
+runner and synthesize a never-auto-confirmed candidate. Pure, injectable deps.
+"""
+from amaterasu.agent.scanner_drive import (
+    should_drive,
+    parse_scanner_output,
+    drive,
+    make_reserver,
+    SCANNER_CONFIRM_CLASSES,
+)
+
+
+class _Res:
+    def __init__(self, stdout="", returncode=0):
+        self.stdout = stdout
+        self.returncode = returncode
+        self.ok = returncode == 0
+
+
+class _Gate:
+    def __init__(self, allow=True):
+        self._allow = allow
+
+    def allows(self, url):
+        return self._allow
+
+
+# ---- should_drive truth table ------------------------------------------------
+
+def _lead(cls="xss", param="q", url="http://h/s?q=FUZZ"):
+    return {"vuln_class": cls, "param": param, "url": url}
+
+
+def _verdict(reached=True, confirmed=False):
+    v = {"surface_reached": reached}
+    if confirmed:
+        v["candidates"] = [{"confirmed": True}]
+    return v
+
+
+def test_should_drive_true_for_reflective_xss_reached_no_candidate():
+    assert should_drive(_lead(), _verdict(), has_budget=True) is True
+
+
+def test_should_drive_false_when_class_not_scanner_backed():
+    assert should_drive(_lead(cls="idor"), _verdict(), has_budget=True) is False
+
+
+def test_should_drive_false_when_surface_not_reached():
+    assert should_drive(_lead(), _verdict(reached=False), has_budget=True) is False
+
+
+def test_should_drive_false_when_candidate_already_confirmed():
+    assert should_drive(_lead(), _verdict(confirmed=True), has_budget=True) is False
+
+
+def test_should_drive_false_without_param_for_reflected_class():
+    assert should_drive(_lead(param=""), _verdict(), has_budget=True) is False
+
+
+def test_should_drive_false_when_budget_exhausted():
+    assert should_drive(_lead(), _verdict(), has_budget=False) is False
+
+
+# ---- parse_scanner_output ----------------------------------------------------
+
+def test_parse_verified_poc_line():
+    out = "[V] [GET] http://h/s?q=<svg onload=alert(1)> param=q"
+    ev = parse_scanner_output("dalfox", out)
+    assert ev is not None and ev["verified"] is True and ev["tool"] == "dalfox"
+
+
+def test_parse_unverified_poc_line():
+    ev = parse_scanner_output("dalfox", "[POC][G][GET] http://h/s?q=payload")
+    assert ev is not None and ev["verified"] is False
+
+
+def test_parse_encoded_reflection_is_not_evidence():
+    # correct output-encoding, not XSS -> no evidence
+    ev = parse_scanner_output("dalfox", "reflected: &lt;script&gt; (encoded)")
+    assert ev is None
+
+
+def test_parse_clean_output_is_none():
+    assert parse_scanner_output("dalfox", "no xss found\n") is None
+
+
+# ---- drive -------------------------------------------------------------------
+
+def test_drive_happy_path_returns_unconfirmed_candidate():
+    reserved = {"n": 0}
+
+    def try_reserve():
+        reserved["n"] += 1
+        return True
+
+    def runner(tool, target, extra_args=()):
+        return _Res(stdout="[V] [GET] http://h/s?q=<svg onload=alert(1)> param=q")
+
+    cand = drive(_lead(), scope_gate=_Gate(True), runner_fn=runner,
+                 try_reserve=try_reserve)
+    assert cand is not None
+    assert cand["confirmed"] is False
+    assert cand["source"] == "scanner_drive"
+    assert cand["vuln_class"] == "xss"
+    assert reserved["n"] == 1
+
+
+def test_drive_out_of_scope_blocks_before_reserve_and_run():
+    calls = {"reserve": 0, "run": 0}
+
+    def try_reserve():
+        calls["reserve"] += 1
+        return True
+
+    def runner(tool, target, extra_args=()):
+        calls["run"] += 1
+        return _Res(stdout="[V] x")
+
+    cand = drive(_lead(url="http://evil/s?q=FUZZ"), scope_gate=_Gate(False),
+                 runner_fn=runner, try_reserve=try_reserve)
+    assert cand is None
+    assert calls == {"reserve": 0, "run": 0}   # fail-closed before anything
+
+
+def test_drive_budget_denied_runs_nothing():
+    calls = {"run": 0}
+
+    def runner(tool, target, extra_args=()):
+        calls["run"] += 1
+        return _Res(stdout="[V] x")
+
+    cand = drive(_lead(), scope_gate=_Gate(True), runner_fn=runner,
+                 try_reserve=lambda: False)
+    assert cand is None
+    assert calls["run"] == 0
+
+
+def test_xss_class_maps_to_dalfox_first():
+    assert SCANNER_CONFIRM_CLASSES["xss"][0] == "dalfox"
+
+
+# ---- make_reserver (concurrency / budget) ------------------------------------
+
+def test_make_reserver_budget_cap_under_threads():
+    import threading
+    from amaterasu.agent.scanner_drive import make_reserver
+    _, reserve = make_reserver(2)
+    results = []
+    lock = threading.Lock()
+
+    def worker(i):
+        r = reserve(f"lead-{i}")
+        with lock:
+            results.append(r)
+
+    ts = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert sum(results) == 2        # exactly the budget granted, no double-spend
+
+
+def test_make_reserver_one_drive_per_lead():
+    has_budget, reserve = make_reserver(5)
+    assert reserve("lead-x") is True
+    assert reserve("lead-x") is False      # same lead never drives twice
+    assert has_budget() is True
+
+
+def test_make_reserver_zero_budget_refuses():
+    has_budget, reserve = make_reserver(0)
+    assert has_budget() is False
+    assert reserve("lead-x") is False

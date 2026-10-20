@@ -23,6 +23,7 @@ from amaterasu.agent import cve_analyst as cve_analyst_mod
 from amaterasu.agent import cve_match as cve_match_mod
 from amaterasu.agent import msf_match as msf_match_mod
 from amaterasu.agent import payload_forge as pf
+from amaterasu.agent import scanner_drive as scanner_drive_mod
 from amaterasu.agent import tool_playbook as tool_playbook_mod
 from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
@@ -46,6 +47,7 @@ from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budge
                                      MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, OPTIONAL_PHASES, PHASES, PROOF_REQUIRED,
+                                     PARAM_DISCOVERY_ENDPOINT_CAP, scanner_drive_budget,
                                     UNREACHABLE_SURFACE_CAP, REACHABILITY_PROBE_TIMEOUT,
                                      HUNT_LEAD_PROBE, HUNT_TOKEN_MAX_AGE_S,
                                      SKILL_BUDGET_CHARS_DEDICATED,
@@ -1121,6 +1123,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         memory_writer=None, strategist=None,
         auth_transport: str = "browser", always_on: bool = True,
         recon_strategist_enabled: bool = False,
+        param_discovery_enabled: bool = True,
+        scanner_drive_enabled: bool = True,
         payload_forge: bool = True,
         # battery: the deterministic pre-hunt exploit battery (seed-only/zero-LLM
         # by default). battery_send_fn mirrors reachability_send_fn — injected
@@ -1192,6 +1196,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     elog.emit("session_start", detail={"apex": apex_host, "phases": phases, "tier": tier,
                                        "payload_forge": bool(payload_forge),
                                        "recon_strategist": bool(recon_strategist_enabled),
+                                       "param_discovery": bool(param_discovery_enabled),
+                                       "scanner_drive": bool(scanner_drive_enabled),
                                        "crawl": bool(crawl_anon) or bool(seed_surface),
                                        "egress": egress, "model": model,
                                        "provider": type(provider).__name__})
@@ -1892,6 +1898,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         return out
     _director_budget = director_budget(len(apex.state["subdomains"]))
     _provider_retries: dict = {}   # lead key -> already retried once (provider error)
+    # Fix A: run-scoped XSS-scanner-drive budget, lock-guarded (the hook fires in
+    # the concurrent hunt wave). Disabled => budget 0 => reserve always refuses.
+    _scanner_has_budget, _scanner_reserve = scanner_drive_mod.make_reserver(
+        scanner_drive_budget(len(remaining)) if scanner_drive_enabled else 0)
     _hi = 0
     while _hi < len(remaining):
         sub = remaining[_hi]
@@ -1908,6 +1918,32 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         if seed_surface:
             sd.add_surface([s for s in seed_surface
                             if (s.get("host") or _url_host(s["url"])) == sub["host"]])
+        # Fix B (lead-quality): run arjun on param-LESS mined endpoints by default
+        # (NOT gated behind the opt-in recon-strategist) and re-matrix each
+        # discovered param into real injection leads, so the hunt is served
+        # ?param= xss/sqli leads instead of a weak generic root lead. Scope-gated,
+        # endpoint-bounded, once per host.
+        if (param_discovery_enabled
+                and policy_gate.allows_tool("arjun", "recon")
+                and not sd.state.get("param_discovered")):
+            from amaterasu.agent.recon_dispatch import param_discovery_for_host
+            _pd = param_discovery_for_host(
+                sd.state.get("surface", []),
+                root_url=_host_seed_url(sub["host"]), gate=gate,
+                runner_fn=runner_fn, allowed=True,
+                endpoint_cap=PARAM_DISCOVERY_ENDPOINT_CAP)
+            sd.state["param_discovered"] = True
+            if _pd["surface"]:
+                sd.add_surface(_pd["surface"])
+            elog.subsystem("param_discovery", host=sub["host"], phase="hunt",
+                           endpoints_probed=_pd["endpoints_probed"],
+                           params_found=_pd["params_found"],
+                           new_param_surface_count=len(_pd["surface"]))
+        elif param_discovery_enabled and not sd.state.get("param_discovered") \
+                and not policy_gate.allows_tool("arjun", "recon"):
+            elog.emit("policy_deny", host=sub["host"], phase="hunt",
+                      detail={"tool": "arjun", "category": "recon"})
+            sd.state["param_discovered"] = True
         seeded = [s for s in sd.state.get("surface", [])
                   if s.get("auth_level", "unauth") != "authed"]
         if not seeded and not sd.state.get("fingerprint"):
@@ -2209,6 +2245,38 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             _real_obs = [o for o in _obs if not evidence_mod.is_waf_block_response(o)]
             _surface_reached_now = (bool((verdict or {}).get("surface_reached", False))
                                      or bool(probed) or bool(_real_obs))
+            # Fix A: a reflective lead reached surface but the hunter returned no
+            # candidate -> deterministically DRIVE the XSS confirmer (dalfox/
+            # xsstrike) rather than relying on the prompt suggestion the LLM
+            # ignores. Evidence becomes a never-auto-confirmed candidate through
+            # the SAME 7-Q gate; scope-gated + lock-reserved.
+            if (scanner_drive_enabled
+                    and len(sd.state.get("candidates", [])) == cands_before
+                    and _surface_reached_now
+                    and scanner_drive_mod.should_drive(
+                        item, {"surface_reached": True,
+                               "candidates": sd.state.get("candidates", [])},
+                        has_budget=_scanner_has_budget())):
+                _sd_cand = scanner_drive_mod.drive(
+                    item, scope_gate=gate, runner_fn=runner_fn,
+                    try_reserve=lambda: _scanner_reserve(lk))
+                elog.emit("scanner_drive", host=sub["host"], phase="hunt",
+                          detail={"fired": bool(_sd_cand),
+                                  "vuln_class": normalize_vuln_class(
+                                      item.get("vuln_class") or ""),
+                                  "param": item.get("param", ""),
+                                  "got_evidence": bool(_sd_cand)})
+                if _sd_cand and "validate" in phases:
+                    sd.state.setdefault("candidates", []).append(_sd_cand)
+                    sd.save()
+                    _set_phase("validate")
+                    _validate_candidate(
+                        _sd_cand, sub=sub, parent=None, in_scope=in_scope,
+                        gate=gate,
+                        provider=_judgment_provider(senior_provider, provider),
+                        pick=pick, think=think, elog=elog, sd=sd,
+                        strategist=strategist, identities=_iv_ids,
+                        replay_send_fn=_iv_send_fn)
             outcome, cut = _lead_outcome(data, made_progress,
                                          cands_after=len(sd.state.get("candidates", [])),
                                          cands_before=cands_before,
@@ -2901,6 +2969,16 @@ def _build_parser() -> argparse.ArgumentParser:
                         "per host decides which recon-checklist stages (subdomain/port/"
                         "content-discovery/param enum) to actually dispatch, grounded in "
                         "the recon-playbook skill.")
+    p.add_argument("--param-discovery", default="on", choices=["on", "off"],
+                   help="run arjun hidden-param discovery on param-less mined "
+                        "endpoints by default and re-matrix discovered params into "
+                        "injection leads (ON by default; --param-discovery off to "
+                        "disable). Scope-gated + endpoint-bounded.")
+    p.add_argument("--scanner-drive", default="on", choices=["on", "off"],
+                   help="deterministically drive dalfox/xsstrike on a reflective "
+                        "lead that reached surface but produced no candidate (ON "
+                        "by default; --scanner-drive off to disable). Scope-gated, "
+                        "budget-bounded, evidence-only (7-Q gate still promotes).")
     p.add_argument("--payload-forge", default="on", choices=["on", "off"],
                    help="forge encoded, oracle-carrying payload scenarios for "
                         "payload-dependent classes before each hunt (default on)")
@@ -3146,6 +3224,8 @@ def main(argv: list[str] | None = None) -> int:
                    browser_driver=args.browser_driver,
                    memory_writer=NullMemoryWriter() if args.mock else None,
                    recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)),
+                   param_discovery_enabled=(getattr(args, "param_discovery", "on") == "on"),
+                   scanner_drive_enabled=(getattr(args, "scanner_drive", "on") == "on"),
                    payload_forge=(args.payload_forge == "on"),
                    battery=(getattr(args, "battery", "on") == "on"),
                    dead_tools=dead_tools,

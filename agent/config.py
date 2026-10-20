@@ -75,6 +75,13 @@ OPTIONAL_PHASES: list[str] = []
 PARAM_DISCOVERY_ENDPOINT_CAP = 20   # max endpoints arjun probes per host per run
 PARAM_DISCOVERY_HOST_CAP = 25       # max hosts param-discovery runs on per run
 
+
+def scanner_drive_budget(live_hosts: int) -> int:
+    """Fix A: deterministic XSS-scanner (dalfox/xsstrike) drives allowed per run.
+    Bounded so an autonomous run can't turn into a bulk scan — one drive per lead,
+    reserved under a lock (the hook fires inside the concurrent hunt wave)."""
+    return max(2, int(live_hosts or 0))
+
 SPECIALIZED_PER_HOST = 8        # Top-N suspected classes hunted per host (Spec 3:
                                 # 3->8; the breadth quota rotates them, so a wider
                                 # per-host class set no longer dogpiles tier-1).

@@ -89,6 +89,17 @@ def _cve_candidates_found(ev: dict) -> bool:
     return _named("cve_match")(ev) and (ev.get("detail") or {}).get("cves", 0) > 0
 
 
+def _scanner_eligible_verdict(ev: dict) -> bool:
+    """A hunt_verdict that scanner_drive SHOULD have driven: a scanner-backed XSS
+    class that reached surface. Its presence is the input that makes a silent
+    scanner_drive a genuine DEAD (not the zero-CVE-style false alarm)."""
+    if ev.get("type") != "hunt_verdict":
+        return False
+    d = ev.get("detail") or {}
+    cls = str(d.get("vuln_class") or "").strip().lower()
+    return cls in ("xss", "dom-xss") and bool(d.get("surface_reached"))
+
+
 def _validated_candidate(ev: dict) -> bool:
     """A candidate reached the 7-Q gate — the only condition under which the
     finding gate has anything to canonicalize or dedupe."""
@@ -143,6 +154,14 @@ SPECS: tuple[Spec, ...] = (
     Spec("recon_strategist", _types("recon_theory"),
          "LLM recon theory (opt-in via --recon-strategist)",
          enabled=lambda cfg: bool(cfg.get("recon_strategist"))),
+    Spec("param_discovery", _named("param_discovery"),
+         "Fix B: arjun on param-less endpoints -> re-matrixed injection leads",
+         enabled=lambda cfg: cfg.get("param_discovery", True) is not False,
+         requires_event=_entered_phase("hunt")),
+    Spec("scanner_drive", _named("scanner_drive"),
+         "Fix A: deterministic dalfox/xsstrike drive on a reflective reached-surface lead",
+         enabled=lambda cfg: cfg.get("scanner_drive", True) is not False,
+         requires_event=_scanner_eligible_verdict),
     Spec("triage", _types("triage_batch"),
          "batched analyst -> suspected vuln classes",
          requires="fingerprint", enabled=_phase("triage")),
