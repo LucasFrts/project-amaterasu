@@ -50,7 +50,12 @@ re-reads scope, recomputes egress, and spawns a fresh `docker exec` —
 - **Not pooling for correctness of stateful servers.** Safe ONLY because arsenal
   is stateless per call (verified: no module-global container handle / scope
   cache in `arsenal_mcp_server` / `runner.run_tool`). Generic servers (memory,
-  replay, rag) keep a pool size of 1 (behavior identical to today).
+  replay, rag) keep a pool size of 1 — same concurrency as today, PLUS
+  respawn-on-fault now also protects them (a latent improvement: a timed-out
+  memory/replay/rag session is replaced, not reused desynced). Safe because those
+  servers are disk-backed / stateless-per-call; a future STATEFUL pool-of-1 server
+  would lose in-process state on a transient fault — do not add one without
+  revisiting this.
 - **Anti-goal:** an unbounded checkout wait that re-introduces the parked-sibling
   hang `MCP_LOCK_WAIT` was added to prevent. Checkout is bounded by
   `MCP_LOCK_WAIT`; exhausting it raises `McpBusy` exactly as today.
