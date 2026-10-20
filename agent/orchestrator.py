@@ -1374,6 +1374,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         print(f"fingerprint {host}: tech={tech} "
                               f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
 
+    # Fail-open ROE gate default, bound BEFORE the triage block so the hunt-loop
+    # param-discovery/scanner-drive gates (which run even when `triage` is not in
+    # phases) always see a policy_gate. The triage block below reassigns it from
+    # the program ROE when that phase runs.
+    from amaterasu.agent.policy_gate import PolicyGate as _PolicyGate
+    policy_gate = _PolicyGate()
+
     # triage: deterministic signals + fast analyst agent -> suspected classes.
     # On runs with many hosts, only the top TRIAGE_PRO_HOST_CAP by deterministic
     # signal confidence get the pro tier; the rest get the flash tier, so triage
