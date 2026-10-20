@@ -2710,11 +2710,77 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # lose them and never write an error notice as the report body.
             (apex.dir / "report.md").write_text(
                 rres["raw"] or _fallback_report(apex.state), encoding="utf-8")
+        # Source-grounded hypotheses (config-gated, unconfirmed) are appended to
+        # whichever report body was written — they must surface even when there
+        # are zero confirmed findings. Persist them to each host's state too (the
+        # auditable record, same as strix hypotheses).
+        _hyps = _source_hypotheses(apex)
+        if _hyps:
+            for _h in {h["host"] for h in _hyps if h.get("host")}:
+                _sd = apex.subdomain(_h)
+                _existing = _sd.state.setdefault("hypotheses", [])
+                _existing.extend(h for h in _hyps if h.get("host") == _h)
+                _sd.save()
+            _rp = apex.dir / "report.md"
+            _prev = _rp.read_text(encoding="utf-8") if _rp.exists() else ""
+            _rp.write_text(_prev + _render_hypotheses_block(_hyps), encoding="utf-8")
     apex.save()
     elog.stop_heartbeat()
     reason = "budget_exhausted" if hunts >= max_hunts and unhunted else "done"
     elog.emit("session_end", detail={"reason": reason, "unhunted": unhunted})
     return apex
+
+
+def _source_hypotheses(apex) -> list[dict]:
+    """Collect config-gated (sub_type=gated_off) source leads as unconfirmed
+    source-grounded hypotheses. A gated_off lead has no attacker-reachable toggle,
+    so it can never yield a live PoC — by CLAUDE.md it is never a confirmed
+    finding, but its `file:line` evidence is a real, reportable hypothesis
+    (mirrors how strix findings land as hypotheses, never auto-confirmed). Pure +
+    deterministic: read from each host's surface, never promotes anything."""
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for s in apex.state.get("subdomains", []):
+        host = s.get("host")
+        try:
+            sd = apex.subdomain(host)
+        except Exception:
+            continue
+        for it in sd.state.get("surface", []):
+            if not (it.get("source_grounded") and it.get("sub_type") == "gated_off"):
+                continue
+            ev = it.get("evidence") or {}
+            key = (host, it.get("vuln_class"), ev.get("file"), ev.get("line"))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"vuln_class": it.get("vuln_class"), "host": host,
+                        "url": it.get("url"), "gated_by": it.get("gated_by"),
+                        "source": "source_miner", "confirmed": False,
+                        "evidence": {"file": ev.get("file"), "line": ev.get("line"),
+                                     "snippet": ev.get("snippet", "")}})
+    return out
+
+
+def _render_hypotheses_block(hyps: list[dict]) -> str:
+    """Deterministic markdown block for source-grounded hypotheses (no LLM). Empty
+    list -> empty string (nothing appended to the report)."""
+    if not hyps:
+        return ""
+    lines = ["", "## Source-grounded hypotheses (unconfirmed)", "",
+             "Found by reading the target's source. These are gated behind a "
+             "server-side config/flag with no attacker-controlled toggle, so no "
+             "live PoC is possible without enabling the flag — reported as "
+             "hypotheses, NOT confirmed findings.", ""]
+    for h in hyps:
+        ev = h.get("evidence") or {}
+        loc = f"{ev.get('file')}:{ev.get('line')}"
+        lines.append(
+            f"- **{h.get('vuln_class')}** on `{h.get('host')}` "
+            f"({h.get('url')}) — gated by `{h.get('gated_by')}` — evidence "
+            f"`{loc}`: `{(ev.get('snippet') or '').strip()}`")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _fallback_report(state: dict) -> str:
