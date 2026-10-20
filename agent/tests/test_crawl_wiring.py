@@ -61,7 +61,7 @@ def test_crawl_seed_surface_bounded_times_out_on_a_hang():
     import time
 
     def hang(host, **kw):
-        time.sleep(5)
+        time.sleep(1)           # > timeout(0.2): the bound must fire first
         return ["too-late"]
     t0 = time.monotonic()
     out = _crawl_seed_surface_bounded("t.com", in_scope=["t.com"], out_scope=[],

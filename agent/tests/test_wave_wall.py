@@ -14,7 +14,7 @@ from amaterasu.agent.wave import run_wave
 def test_wave_wall_skips_an_overrunning_lead_and_returns():
     def hunt_one(lead):
         if lead == "slow":
-            time.sleep(30)                 # would hang the wave without a wall
+            time.sleep(3)                  # > wall(1.0): overruns, but a killed worker
             return "should-not-appear"
         return f"done:{lead}"
 
