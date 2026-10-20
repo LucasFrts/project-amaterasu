@@ -40,15 +40,33 @@ def clone_analog(ref: dict, *, cache_dir, run_fn=subprocess.run, egress: str = "
         return None                       # no bare-IP fetch to github
 
     org_repo, want = ref["org_repo"], ref["ref"]
-    dest = _dest_for(cache_dir, org_repo, want)
-    if (dest / ".git").exists():
-        return dest                       # cached from a prior run
 
     _env = dict(env if env is not None else os.environ)
-    # git honors http(s)_proxy; the egress proxy is a CONNECT proxy so github's
-    # TLS + DNS tunnel through it (no host-side pre-resolution leak).
+    # CRITICAL IP-COVER: the host has NO VPN, so a host-side `git clone` to
+    # github.com would go out on the operator's real IP. The only host cover is
+    # the published haproxy CONNECT proxy (same one js_api_miner uses). Inject it
+    # into git's env for any non-off egress; git/libcurl tunnels TLS+DNS through
+    # CONNECT, so github never sees the host IP and no DNS pre-resolves on the
+    # host. Without this the analog clone silently leaks (see memory
+    # project_burp_egress_ip_leak / project_strix_egress_ip_leak).
+    if egress != "off":
+        proxy = os.environ.get("AMATERASU_BROWSER_PROXY", "http://127.0.0.1:8888")
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                  "http_proxy", "https_proxy", "all_proxy"):
+            _env[k] = proxy
+
+    variants = _ref_variants(want)
+    # Cache check across ALL ref variants FIRST — a prior run may have recovered
+    # the v-prefix alternate, so the templated ref's dir is absent but the alt's
+    # is present. Checking only the templated dir re-triggered a clone into an
+    # existing dir (git aborts -> None, analog silently lost).
+    for cand in variants:
+        cand_dest = _dest_for(cache_dir, org_repo, cand)
+        if (cand_dest / ".git").exists():
+            return cand_dest
+
     url = f"https://github.com/{org_repo}"
-    for cand in _ref_variants(want):
+    for cand in variants:
         cand_dest = _dest_for(cache_dir, org_repo, cand)
         argv = ["git", "clone", "--depth", "1", "--branch", cand, url, str(cand_dest)]
         try:

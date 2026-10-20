@@ -51,7 +51,7 @@ def source_lead_count(state) -> int:
     mapping of host -> subdomain state."""
     def _count(sub):
         return sum(1 for it in (sub.get("surface") or [])
-                   if it.get("source") == "source_miner")
+                   if it.get("source") in ("source_miner", "analog-precise"))
     if isinstance(state, dict) and "surface" in state:
         return _count(state)
     total = 0

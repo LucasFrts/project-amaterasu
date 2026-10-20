@@ -65,3 +65,41 @@ def test_v_prefix_recovery(tmp_path):
     assert p is not None
     tried = [c[c.index("--branch") + 1] for c in run.calls]
     assert tried == ["v9.5.5", "9.5.5"]
+
+
+class _RunEnv:
+    """Records env + argv; fails refs in fail_refs."""
+    def __init__(self, fail_refs=()):
+        self.calls = []
+        self._fail = set(fail_refs)
+    def __call__(self, argv, **kw):
+        self.calls.append({"argv": argv, "env": kw.get("env") or {}})
+        ref = argv[argv.index("--branch") + 1] if "--branch" in argv else ""
+        class _R: pass
+        r = _R(); r.returncode = 1 if ref in self._fail else 0
+        return r
+
+
+def test_proxy_injected_into_git_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("AMATERASU_BROWSER_PROXY", raising=False)
+    run = _RunEnv()
+    clone_analog(_ref(), cache_dir=tmp_path, run_fn=run, egress="proxy",
+                 loopback_fn=lambda: False)
+    env = run.calls[0]["env"]
+    assert env.get("HTTPS_PROXY", "").endswith(":8888"), f"no proxy in git env: {env}"
+    assert env.get("HTTP_PROXY")  # both set for IP cover
+
+
+def test_recovered_ref_is_cached_and_reused(tmp_path):
+    # first run: templated v-ref fails, recovery clones the alt ref
+    run1 = _Run(fail_refs=("v9.5.5",))
+    p1 = clone_analog(_ref(), cache_dir=tmp_path, run_fn=run1, egress="proxy",
+                      loopback_fn=lambda: False)
+    assert p1 is not None
+    (p1 / ".git").mkdir(parents=True, exist_ok=True)   # simulate the clone landing
+    # second run: cache must be reused (no clone shelled), not poisoned -> None
+    run2 = _Run(fail_refs=("v9.5.5",))
+    p2 = clone_analog(_ref(), cache_dir=tmp_path, run_fn=run2, egress="proxy",
+                      loopback_fn=lambda: False)
+    assert p2 == p1, "recovered-ref cache not reused"
+    assert run2.calls == [], "re-cloned despite populated cache"

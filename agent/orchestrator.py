@@ -139,6 +139,9 @@ def _hunt_body(item: dict, *, carry: str | None = None,
         _loc = f"{_ev.get('file')}:{_ev.get('line')}"
         _snip = (_ev.get("snippet") or "").strip()
         _gated = item.get("gated_by")
+        _repo = item.get("analog_repo")
+        _origin = (f"the upstream OSS `{_repo}` the target runs (analog)"
+                   if _repo else "the target's source")
         if item.get("sub_type") == "gated_off":
             _guidance = (
                 f"This route is gated by `{_gated}` (server config/flag, OFF by "
@@ -150,7 +153,7 @@ def _hunt_body(item: dict, *, carry: str | None = None,
             _hint = (f" It is gated by `{_gated}` — find the privilege/param that "
                      "reaches it." if _gated else "")
             _guidance = (
-                "This lead came from reading the target's source — the sink is real. "
+                f"This lead came from reading {_origin} — the sink is real. "
                 f"Find the auth/param that reaches it and demonstrate a live PoC.{_hint} ")
         source_line = (f"SOURCE EVIDENCE ({_loc}): {_snip!r}. {_guidance}")
     carry_line = ""
@@ -2840,7 +2843,8 @@ def _source_hypotheses(apex) -> list[dict]:
             seen.add(key)
             out.append({"vuln_class": it.get("vuln_class"), "host": host,
                         "url": it.get("url"), "gated_by": it.get("gated_by"),
-                        "source": "source_miner", "confirmed": False,
+                        "source": it.get("source", "source_miner"),
+                        "analog_repo": it.get("analog_repo"), "confirmed": False,
                         "evidence": {"file": ev.get("file"), "line": ev.get("line"),
                                      "snippet": ev.get("snippet", "")}})
     return out
