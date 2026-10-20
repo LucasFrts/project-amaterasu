@@ -564,11 +564,21 @@ def _next_no_progress(prev: int, *, raw: bool, cand_gain: bool, pivots: int, pro
     return prev + 1
 
 
-def _next_unreachable(prev: int, *, surface_reached: bool) -> int:
+def _next_unreachable(prev: int, *, surface_reached: bool,
+                      source_grounded: bool = False) -> int:
     """Consecutive hunts whose verdict never reached the surface. A hunt that reached
     it resets the streak; UNREACHABLE_SURFACE_CAP consecutive misses mean the
-    transport to this host is blocked, not that the leads are bad."""
-    return 0 if surface_reached else prev + 1
+    transport to this host is blocked, not that the leads are bad.
+
+    A `source_grounded` miss is EXEMPT: a config/flag-gated source lead looks
+    unreachable by construction (the feature is OFF), so counting it would burn the
+    streak — and, via the demotion that keys off the streak, starve the very host
+    it was mined for. Such a miss leaves the streak unchanged."""
+    if surface_reached:
+        return 0
+    if source_grounded:
+        return prev
+    return prev + 1
 
 
 def _verdict_reasoning(verdict: dict, hres: dict, *, why_stopped: str,
@@ -2454,7 +2464,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 no_progress, _outcome, _reached = _process_hunt_result(
                     hres, p["item"], p["key"], p["key"], p["cands_before"],
                     p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
-                unreachable = _next_unreachable(unreachable, surface_reached=_reached)
+                unreachable = _next_unreachable(
+                    unreachable, surface_reached=_reached,
+                    source_grounded=bool((p.get("item") or {}).get("source_grounded")))
                 # pentest-playbook "3-attempt rule": counted per SURFACE (host +
                 # vuln_class), not per exact lead key — Worklist's one-shot-per-key
                 # dedup means a given key can only ever pass through this merge
