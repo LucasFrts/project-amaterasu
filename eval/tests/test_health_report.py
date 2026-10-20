@@ -226,3 +226,58 @@ def test_no_surface_still_skipped():
     g = grade([_start(), _sub("fingerprint", products=1, endpoints=0, sourcemaps=0)])
     assert g["js_api_miner"]["status"] == "SKIPPED"
     assert g["endpoint_matrix"]["status"] == "SKIPPED"
+
+
+def test_param_discovery_fired_when_emitted():
+    evs = [_start(param_discovery=True), _phase_change("hunt"),
+           _sub("param_discovery", endpoints_probed=3, params_found=2,
+                new_param_surface_count=4)]
+    assert grade(evs)["param_discovery"]["status"] == "FIRED"
+
+
+def test_param_discovery_skipped_when_disabled():
+    evs = [_start(param_discovery=False), _phase_change("hunt")]
+    assert grade(evs)["param_discovery"]["status"] == "SKIPPED"
+
+
+def test_param_discovery_not_an_alarm_before_hunt():
+    # enabled but the run never reached hunt -> SKIPPED, not DEAD
+    evs = [_start(param_discovery=True)]
+    assert grade(evs)["param_discovery"]["status"] == "SKIPPED"
+
+
+def _verdict(cls, reached=True):
+    return {"type": "hunt_verdict",
+            "detail": {"vuln_class": cls, "surface_reached": reached}}
+
+
+def test_scanner_drive_fired_when_emitted():
+    evs = [_start(scanner_drive=True), _phase_change("hunt"),
+           _verdict("xss"), _sub("scanner_drive", fired=True, got_evidence=True)]
+    assert grade(evs)["scanner_drive"]["status"] == "FIRED"
+
+
+def test_scanner_drive_dead_when_eligible_verdict_but_silent():
+    evs = [_start(scanner_drive=True), _phase_change("hunt"), _verdict("xss")]
+    assert grade(evs)["scanner_drive"]["status"] == "DEAD"
+
+
+def test_scanner_drive_skipped_when_no_eligible_verdict():
+    evs = [_start(scanner_drive=True), _phase_change("hunt"),
+           _verdict("idor")]
+    assert grade(evs)["scanner_drive"]["status"] == "SKIPPED"
+
+
+def test_scanner_drive_skipped_when_disabled():
+    evs = [_start(scanner_drive=False), _phase_change("hunt"), _verdict("xss")]
+    assert grade(evs)["scanner_drive"]["status"] == "SKIPPED"
+
+
+def test_scanner_drive_not_dead_when_hunter_self_confirmed_xss():
+    # hunter found the XSS itself (outcome=confirmed) -> scanner_drive correctly
+    # never fires; that is NOT a dead subsystem (no cry-wolf, cf cve_analyst)
+    v = {"type": "hunt_verdict",
+         "detail": {"vuln_class": "xss", "surface_reached": True,
+                    "outcome": "confirmed"}}
+    evs = [_start(scanner_drive=True), _phase_change("hunt"), v]
+    assert grade(evs)["scanner_drive"]["status"] != "DEAD"

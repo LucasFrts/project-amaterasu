@@ -1,0 +1,34 @@
+id: race-double-spend
+vuln_class: race-condition
+title: 'Race condition: limit/balance bypass via concurrent identical requests'
+tech_signature:
+  surface:
+  - coupon
+  - redeem
+  - balance
+  - wallet
+  - transfer
+  - vote
+  - apply
+  - checkout
+  backend: []
+injection_points:
+- in: json-body
+  field: '*'
+payloads:
+- send N identical state-changing requests in a single-packet / tight burst
+- parallel redeem of the same one-time token
+mutations: []
+oracle:
+  type: content-diff
+  signal: the limited action succeeds more than once (balance/count exceeds the single-request
+    maximum) vs the serialized baseline
+  detect:
+    count_exceeds_limit: true
+severity: high
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: generic-technique
+  ref: TOCTOU limit bypass

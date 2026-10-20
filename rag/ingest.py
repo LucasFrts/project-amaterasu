@@ -8,7 +8,8 @@ from pathlib import Path
 import yaml
 
 from amaterasu.rag.chunk import Chunk, chunk_document
-from amaterasu.rag.config import ARSENAL_SKILLS, BBD_POSTS, TOOL_CARDS, WS_POSTS
+from amaterasu.rag.config import (ARSENAL_SKILLS, BBD_POSTS, TECHNIQUE_KB,
+                                  TOOL_CARDS, WS_POSTS)
 from amaterasu.rag.tag import tag_document
 
 _FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n(.*)$", re.S)
@@ -113,6 +114,36 @@ def _iter_corpus(limit: int | None):
                 return
 
 
+def technique_kb_chunks(root: Path | None = None) -> list[Chunk]:
+    """Load the technique-kb YAML corpus into RAG chunks (source='technique-kb').
+
+    One entry -> one chunk whose text carries injection points + payloads + the
+    success oracle, tagged with the entry's canonical vuln_class. A malformed entry
+    is skipped. Never raises on a missing corpus."""
+    from amaterasu.agent import technique_kb as tkb
+    root = root if root is not None else TECHNIQUE_KB
+    out: list[Chunk] = []
+    for e in tkb.load(root=root):
+        vc = tkb.coerce_vuln_class(str(e.get("vuln_class") or ""))
+        orc = e.get("oracle") or {}
+        ipt = "; ".join(
+            f"{ip.get('in', '?')}:{ip.get('field', '*')}"
+            for ip in (e.get("injection_points") or []) if isinstance(ip, dict))
+        text = (f"{e.get('title', '')}\n"
+                f"vuln_class: {vc}\n"
+                f"injection points: {ipt}\n"
+                f"payloads: {' | '.join(str(p) for p in (e.get('payloads') or []))}\n"
+                f"oracle ({orc.get('type', '?')}): {orc.get('signal', '')}")
+        out.append(Chunk(
+            id=f"technique-kb-{e.get('id', len(out))}",
+            text=text, heading=str(e.get("title", "")), chunk_idx=0,
+            source="technique-kb", doc_id=str(e.get("id", "")),
+            title=str(e.get("title", "")), url="",
+            vuln_class=[vc] if vc else [],
+            impact_tier=1 if e.get("impact_class") else 3))
+    return out
+
+
 def _skip(path: Path, exc: Exception) -> None:
     """Report a doc skipped due to a malformed/incomplete frontmatter."""
     print(f"skip {path}: {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -140,6 +171,11 @@ def ingest_corpus(embedder, store, limit: int | None = None,
         if writeback:
             write_tags(path, chunks[0].vuln_class)
         total += len(chunks)
+    # technique-kb YAML corpus (no frontmatter writeback — it is authored YAML).
+    tk_chunks = technique_kb_chunks()
+    if tk_chunks and limit is None:
+        store.upsert(tk_chunks, embedder.encode([c.text for c in tk_chunks]))
+        total += len(tk_chunks)
     return total
 
 

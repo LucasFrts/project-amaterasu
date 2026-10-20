@@ -23,6 +23,44 @@ from amaterasu.eval.health_report import grade, render_health_md
 _HERE = Path(__file__).resolve().parent
 
 
+def assert_source_provenance(events, *, expect_read: bool) -> bool:
+    """The honest black-box/grey-box invariant, from the RUN not the filesystem.
+    The orchestrator records one `source_provenance` subsystem event (source_read
+    true the moment any target source is read, false under --sandbox / no source).
+    The black-box arm asserts expect_read=False (nothing was read); the grey-box
+    arm asserts expect_read=True. A missing event means no read happened (False).
+    Fail-loud on mismatch — a contaminated baseline must never score silently."""
+    read = False
+    for e in reversed(events or []):
+        d = (e or {}).get("detail") or {}
+        if d.get("name") == "source_provenance":
+            read = bool(d.get("source_read"))
+            break
+    if read != expect_read:
+        raise AssertionError(
+            f"source_read provenance = {read}, expected {expect_read}. "
+            + ("black-box baseline was contaminated by a source read"
+               if not expect_read else
+               "grey-box arm read no source (did --source-dir resolve?)"))
+    return read
+
+
+def source_lead_count(state) -> int:
+    """Number of source-miner surface leads across the run's state (source ==
+    'source_miner'). Accepts a subdomain state with a top-level `surface`, or a
+    mapping of host -> subdomain state."""
+    def _count(sub):
+        return sum(1 for it in (sub.get("surface") or [])
+                   if it.get("source") in ("source_miner", "analog-precise"))
+    if isinstance(state, dict) and "surface" in state:
+        return _count(state)
+    total = 0
+    for v in (state or {}).values() if isinstance(state, dict) else []:
+        if isinstance(v, dict) and "surface" in v:
+            total += _count(v)
+    return total
+
+
 def _compute_misses(*, events, state, challenges):
     return categorize_misses(events=events, state=state, challenges=challenges)
 
@@ -35,8 +73,13 @@ def _write_misses(misses, out_dir, date, target):
 def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir, date,
                   up_fn, wait_healthy_fn, reset_fn, run_pipeline_fn, fetch_challenges_fn,
                   read_state_fn, read_events_fn, read_report_fn, pipeline_sha,
-                  clock=time.monotonic) -> dict:
-    assert_blackbox(agent_workdir=agent_workdir, scope_dir=scope_dir, source_clone=source_clone)
+                  greybox: bool = False, clock=time.monotonic) -> dict:
+    # assert_blackbox stays as a secondary (filesystem) guard; the real
+    # black-box/grey-box honesty invariant is the source_read provenance asserted
+    # after the run (see assert_source_provenance). Grey-box deliberately reads the
+    # source clone, so the containment guard only runs for the black-box arm.
+    if not greybox:
+        assert_blackbox(agent_workdir=agent_workdir, scope_dir=scope_dir, source_clone=source_clone)
     manifest = load_manifest(spec_path)
     up_fn()
     wait_healthy_fn()
@@ -52,9 +95,15 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
     state = read_state_fn()
     events = read_events_fn()
     report_text = read_report_fn()
+    # Honesty invariant: the black-box arm must have read NO source; the grey-box
+    # arm must have read it. Fail-loud before scoring so a contaminated baseline
+    # never produces a number.
+    assert_source_provenance(events, expect_read=greybox)
     score = score_run(manifest, state, events, challenges, report_text)
     sc = build_scorecard(score=score, events=events, target="juice-shop",
                          pipeline_sha=pipeline_sha, wall_seconds=wall)
+    sc["source_leads"] = source_lead_count(state)
+    sc["greybox"] = greybox
     write_scorecard(sc, out_dir, date)
     try:
         _misses = _compute_misses(events=events, state=state, challenges=challenges)
@@ -149,7 +198,8 @@ def _reset_until_zero(*, reap, soft, hard, wait, fetch_solved):
 def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None = None,
                          payload_forge: str = "on", crawl: bool = False,
                          recon_strategist: bool = False, verify: str = "off",
-                         senior_provider: str = "none", thin_skills: str = "off"):
+                         senior_provider: str = "none", thin_skills: str = "off",
+                         sandbox: bool = True, source_dir: str | None = None):
     def _run():
         # Start each run from a clean agent workdir. The orchestrator resumes
         # state.json and appends events.jsonl; without this, re-runs stack into one
@@ -170,6 +220,12 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
                 "--out-dir", str(workdir)]
         if provider:
             argv += ["--provider", provider]
+        # Grey-box vs black-box: --sandbox forbids any source read (honest
+        # baseline); --source-dir points the grey-box arm at the source clone.
+        if sandbox:
+            argv += ["--sandbox"]
+        elif source_dir:
+            argv += ["--source-dir", str(source_dir)]
         if payload_forge != "on":
             argv += ["--payload-forge", payload_forge]
         # Ablation arms toggle these; the run's own session_start records them, so
@@ -216,6 +272,10 @@ def _build_argparser() -> argparse.ArgumentParser:
                     help="S4 lever1 route the senior consult to Opus (ablation arm)")
     ap.add_argument("--thin-skills", default="off", choices=["off", "on"],
                     help="S2 inject thin agent-cards + RAG instead of full skills (ablation arm)")
+    ap.add_argument("--greybox", action="store_true",
+                    help="grey-box arm: read the Juice Shop source clone (--source-dir) "
+                         "instead of running blind. Default (omitted) is the black-box "
+                         "baseline, which runs --sandbox and asserts no source was read.")
     return ap
 
 
@@ -284,11 +344,16 @@ def main(argv=None) -> int:
                                              recon_strategist=args.recon_strategist,
                                              verify=args.verify,
                                              senior_provider=args.senior_provider,
-                                             thin_skills=args.thin_skills),
+                                             thin_skills=args.thin_skills,
+                                             sandbox=not args.greybox,
+                                             source_dir=(str(source_clone)
+                                                         if args.greybox else None)),
         fetch_challenges_fn=fetch_challenges_fn, read_state_fn=read_state_fn,
         read_events_fn=read_events_fn, read_report_fn=read_report_fn, pipeline_sha=args.sha,
+        greybox=args.greybox,
     )
-    print(f"impact-rate: {sc['impact_rate'] * 100:.0f}%  cost=${sc['cost_usd']:.4f}")
+    print(f"impact-rate: {sc['impact_rate'] * 100:.0f}%  cost=${sc['cost_usd']:.4f}"
+          + (f"  source-leads={sc.get('source_leads', 0)}" if args.greybox else ""))
     return 0
 
 

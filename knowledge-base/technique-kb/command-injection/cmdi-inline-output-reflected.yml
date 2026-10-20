@@ -1,0 +1,51 @@
+id: cmdi-inline-output-reflected
+vuln_class: command-injection
+title: OS command injection with evaluated output reflected in the response
+tech_signature:
+  surface:
+  - cmd
+  - exec
+  - ping
+  - host
+  - ip
+  - domain
+  - dns
+  - convert
+  - download
+  - file
+  - query
+  backend:
+  - php
+  - node
+  - python
+  - perl
+  - shell
+  - cgi
+injection_points:
+- in: query-param
+  field: cmd|host|ip|domain|file|target
+- in: json-body
+  field: host|domain|command|target
+payloads:
+- ; id
+- '| id'
+- $(id)
+- '`id`'
+- '& whoami'
+mutations:
+- url-encode
+- case-toggle
+oracle:
+  type: body-reflection
+  signal: output of the injected command (e.g. uid=/gid= from id, or a username from
+    whoami) appears in the response body, which the benign input alone never produces
+  detect:
+    command_output_in_body: true
+severity: critical
+impact_class: true
+waf_bypass: false
+chaining:
+- cmdi-blind-oob-timing
+sources:
+- corpus: payloadsallthethings
+  ref: Command Injection/README.md

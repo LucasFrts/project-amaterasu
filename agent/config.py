@@ -68,6 +68,20 @@ PHASES = ["recon", "fingerprint", "triage", "battery", "cve_analyst", "hunt",
 # Kept as a list (not folded into PHASES membership checks) so a future genuinely
 # opt-in phase has somewhere to go without re-threading the validation below.
 OPTIONAL_PHASES: list[str] = []
+# --- Fix B: default param-discovery (2026-10-20 lead-quality spec) -----------
+# arjun runs against param-LESS mined endpoints (sensitive-first) + the host root,
+# and each discovered param is re-matrixed into real xss/sqli leads. Endpoint cap
+# (not just host cap) bounds the tool spend on a dense target.
+PARAM_DISCOVERY_ENDPOINT_CAP = 20   # max endpoints arjun probes per host per run
+PARAM_DISCOVERY_HOST_CAP = 25       # max hosts param-discovery runs on per run
+
+
+def scanner_drive_budget(live_hosts: int) -> int:
+    """Fix A: deterministic XSS-scanner (dalfox/xsstrike) drives allowed per run.
+    Bounded so an autonomous run can't turn into a bulk scan — one drive per lead,
+    reserved under a lock (the hook fires inside the concurrent hunt wave)."""
+    return max(2, int(live_hosts or 0))
+
 SPECIALIZED_PER_HOST = 8        # Top-N suspected classes hunted per host (Spec 3:
                                 # 3->8; the breadth quota rotates them, so a wider
                                 # per-host class set no longer dogpiles tier-1).
@@ -147,6 +161,9 @@ SENIOR_TIMEOUT = 300           # senior-consult dispatch wall (s). The senior ca
 STRIX_RUN_TIMEOUT = 900        # strix container-agent wall (s). strix drives its own LLM
                                # loop in a subprocess with no watchdog of ours; without this
                                # a mis/unconfigured strix (no key, stuck model) hangs the run.
+STRIX_REHUNT_CAP = 3           # max strix findings re-hunted natively per run (ranked by
+                               # strix severity). Bounds the cost of promoting strix leads
+                               # — only these get a native request/response re-probe.
 DS_API_TIMEOUT = 120           # per DeepSeek API request (s); < HUNT_TIMEOUT so the
 MCP_CALL_TIMEOUT = 90          # per MCP tool JSON-RPC read (s); loop deadline stays reachable
 MCP_CALL_RETRIES = 2           # bounded retries for a slow/transient MCP tool call
@@ -243,6 +260,16 @@ HUNT_WAVE_WIDTH = 4    # dedicated per-class sub-agents per wave, run concurrent
                        # session thread-safety, and (b) the width>1 worker-local lap
                        # gate uses its own candidate-delta-free counter (spec §5), not
                        # a shared-sd read, per final-review Important #1.
+# Arsenal MCP session pool: a width>1 wave shares the bridge, so the arsenal
+# server gets a POOL of this many independent stdio sessions (own subprocess +
+# lock each) instead of one — else sibling hunt threads serialize through one
+# lock and McpBusy-timeout at MCP_LOCK_WAIT while one slow tool holds it for
+# ARSENAL_MCP_CALL_TIMEOUT. Sized to the wave width (so every wave thread can
+# hold one arsenal session), NOT for linear speedup — the single Kali container
+# + egress POOL_SIZE cap real concurrency. Kept == HUNT_WAVE_WIDTH by an
+# invariant test. Generic servers stay a pool of 1 (behavior unchanged).
+ARSENAL_SESSION_POOL_SIZE = HUNT_WAVE_WIDTH
+
 HUNT_WAVE_CAP = 12     # max waves per host before the director stops steering that host
 # Wall-clock cap on the TOTAL wait for one wave (run_wave). A hunt already self-bounds
 # between turns (run_loop `timeout`=HUNT_TIMEOUT) now that every primitive is bounded

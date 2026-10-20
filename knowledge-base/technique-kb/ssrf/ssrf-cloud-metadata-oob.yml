@@ -1,0 +1,52 @@
+id: ssrf-cloud-metadata-oob
+vuln_class: ssrf
+title: SSRF reaching an internal/metadata endpoint, confirmed out-of-band or by a
+  response delta
+tech_signature:
+  surface:
+  - url
+  - uri
+  - callback
+  - webhook
+  - image
+  - proxy
+  - fetch
+  - load
+  - dest
+  - feed
+  - next
+  backend:
+  - aws
+  - gcp
+  - azure
+  - cloud
+  - metadata
+  - server-fetch
+injection_points:
+- in: json-body
+  field: url|uri|callback|webhook|image|target
+- in: query-param
+  field: url|uri|dest|redirect|image|feed
+payloads:
+- http://169.254.169.254/latest/meta-data/
+- http://metadata.google.internal/computeMetadata/v1/
+- http://OOB-CANARY-HOST/ssrf
+- http://127.0.0.1:80/
+mutations:
+- url-encode
+- double-encode
+oracle:
+  type: oob-interaction
+  signal: the server makes a request to the attacker-controlled canary host (DNS/HTTP
+    hit observed) OR an internal-only resource (metadata JSON / internal banner) is
+    returned in the response — confirming server-side fetch of an unintended destination
+  detect:
+    oob_callback_received: true
+    internal_resource_in_body: true
+severity: high
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: payloadsallthethings
+  ref: Server Side Request Forgery/README.md

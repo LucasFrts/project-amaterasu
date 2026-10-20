@@ -1,0 +1,36 @@
+id: authbypass-forced-browsing-admin
+vuln_class: auth-bypass
+title: Broken access control via forced browsing to privileged routes
+tech_signature:
+  surface:
+  - admin
+  - internal
+  - manage
+  - dashboard
+  - config
+  - api
+  backend: []
+injection_points:
+- in: path-segment
+  field: /admin|/internal|/api/admin
+payloads:
+- GET /admin (no session)
+- GET /api/admin/users with a low-priv token
+- path case/encoding variants of a privileged route
+mutations:
+- case-toggle
+- url-encode
+oracle:
+  type: auth-state-change
+  signal: a privileged page/endpoint returns its authorized content to an unauth or
+    low-priv principal (200 + privileged data) instead of 401/403
+  detect:
+    status_in:
+    - 200
+severity: high
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: generic-technique
+  ref: missing function-level access control

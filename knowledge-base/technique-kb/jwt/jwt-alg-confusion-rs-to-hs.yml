@@ -1,0 +1,48 @@
+id: jwt-alg-confusion-rs-to-hs
+vuln_class: jwt
+title: 'JWT algorithm confusion: RS256 verified as HS256 with the public key'
+tech_signature:
+  surface:
+  - token
+  - jwt
+  - authorization
+  - bearer
+  - session
+  - access_token
+  - id_token
+  - jwks
+  backend:
+  - jwt
+  - jose
+  - rs256
+  - oauth
+  - openid
+injection_points:
+- in: header
+  field: Authorization
+- in: cookie
+  field: jwt|token|session|access_token
+payloads:
+- Re-sign the token as HS256 using the server's RSA public key (PEM) as the HMAC secret,
+  with tampered claims
+- '{"alg":"HS256"} header + elevated {"role":"admin"} claims, HMAC''d with the known
+  public key'
+- Forge HS256 token keyed on the public key fetched from the /jwks or certificate
+  endpoint
+mutations: []
+oracle:
+  type: auth-state-change
+  signal: a token the attacker forged by HMAC-signing with the public key is accepted,
+    granting an elevated/other-user session — proving the verifier confused the asymmetric
+    and symmetric algorithms
+  detect:
+    status_in:
+    - 200
+    privileged_access_granted: true
+severity: critical
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+- corpus: payloadsallthethings
+  ref: JSON Web Token/README.md

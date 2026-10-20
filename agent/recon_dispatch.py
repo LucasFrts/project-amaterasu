@@ -11,7 +11,8 @@ from pathlib import Path
 
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.config import RECON_DISPATCH_WAVE_WALL_S, RECON_DISPATCH_WAVE_WIDTH
-from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, url_to_endpoint
+from amaterasu.agent.endpoint_matrix import (
+    _is_static, endpoint_vuln_classes, is_sensitive, url_to_endpoint)
 from amaterasu.agent.evidence_paths import container_path, evidence_dir
 from amaterasu.agent.fingerprint import _ffuf_urls, _scope_lines
 from amaterasu.agent.recon import _valid_host
@@ -358,6 +359,105 @@ def dispatch_dork_stages(apex_host: str, *, gate, runner_fn) -> list[dict]:
         except Exception:
             continue
     return out
+
+
+def _parse_arjun_params(stdout: str) -> list[str]:
+    """Discovered param names from arjun's JSON stdout, order-preserving + deduped.
+    Fail-open: unparseable / non-dict output yields no params, never raises."""
+    out: list[str] = []
+    try:
+        data = json.loads(stdout or "")
+    except Exception:
+        return out
+    if not isinstance(data, dict):
+        return out
+    seen: set[str] = set()
+    for params in data.values():
+        if not isinstance(params, list):
+            continue
+        for p in params:
+            if isinstance(p, str) and p and p not in seen:
+                seen.add(p)
+                out.append(p)
+    return out
+
+
+def select_paramless_endpoints(surface: list[dict], *, root_url: str,
+                               cap: int) -> list[str]:
+    """URLs of mined endpoints that carry NO params yet (the hollow ones), ranked
+    sensitive-first, with the host root appended as a cheap baseline. Static
+    resources excluded. Capped at `cap` (root reserves one slot)."""
+    from urllib.parse import urlparse
+    seen: set[str] = set()
+    sensitive: list[str] = []
+    plain: list[str] = []
+    for ep in surface or []:
+        url = (ep or {}).get("url")
+        if not url or (ep or {}).get("params"):
+            continue
+        path = urlparse(url).path or "/"
+        if _is_static(path.lower(), ""):
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        (sensitive if is_sensitive(path) else plain).append(url)
+    ordered = sensitive + plain
+    if cap <= 0:
+        return []
+    if root_url and root_url not in seen:
+        ordered = ordered[:max(0, cap - 1)] + [root_url]
+    return ordered[:cap]
+
+
+def build_param_surface(endpoints: list[str], *, gate, runner_fn) -> list[dict]:
+    """Run arjun against each in-scope endpoint URL and re-matrix every discovered
+    param into real injection leads (xss/sqli/...). Out-of-scope URLs are skipped
+    fail-closed (no tool call). Returns surface lead dicts (case=param-discovery)."""
+    from urllib.parse import urlparse
+    out: list[dict] = []
+    for url in endpoints or []:
+        if not url or not gate.allows(url):
+            continue
+        try:
+            res = runner_fn("arjun", url)
+        except Exception:
+            continue
+        host = (urlparse(url).hostname or "").lower()
+        for p in _parse_arjun_params(getattr(res, "stdout", "") or ""):
+            sep = "&" if "?" in url else "?"
+            purl = f"{url}{sep}{p}=FUZZ"
+            ep = url_to_endpoint(purl)
+            for cls, param, tier, rank in endpoint_vuln_classes(ep):
+                out.append({"vuln_class": cls, "param": param, "url": purl,
+                            "tier": tier, "rank_boost": rank, "host": host,
+                            "method": "GET", "resource": "",
+                            "case": "param-discovery", "source": "param-discovery"})
+    return out
+
+
+def param_discovery_allowed(enabled: bool, policy_ok: bool, hosts_done: int,
+                            host_cap: int) -> bool:
+    """Run-level gate for default param-discovery: the feature flag, the ROE
+    policy gate for arjun, AND the per-run host cap (PARAM_DISCOVERY_HOST_CAP) —
+    so a wide-scope run can't fire arjun on hundreds of hosts."""
+    return bool(enabled and policy_ok and hosts_done < host_cap)
+
+
+def param_discovery_for_host(surface: list[dict], *, root_url: str, gate,
+                             runner_fn, allowed: bool, endpoint_cap: int) -> dict:
+    """Fix B composer: select hollow endpoints -> arjun -> re-matrix, with counts
+    for telemetry/health. `allowed` folds the policy-gate + feature-flag decision
+    (False -> no-op zeros, no tool call). endpoints_probed counts only in-scope
+    endpoints actually handed to arjun."""
+    if not allowed:
+        return {"surface": [], "endpoints_probed": 0, "params_found": 0}
+    eps = select_paramless_endpoints(surface, root_url=root_url, cap=endpoint_cap)
+    in_scope = [u for u in eps if gate.allows(u)]
+    leads = build_param_surface(in_scope, gate=gate, runner_fn=runner_fn)
+    params_found = len({(l["url"].split("?", 1)[0], l["param"]) for l in leads})
+    return {"surface": leads, "endpoints_probed": len(in_scope),
+            "params_found": params_found}
 
 
 def dispatch_param_discovery_stages(stages: list[dict], *, gate, runner_fn) -> list[dict]:

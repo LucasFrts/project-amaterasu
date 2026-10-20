@@ -131,7 +131,7 @@ def test_a_silent_driver_is_stalled_not_hung():
             self.stdout = self
         def __iter__(self):
             yield '{"event":"step","n":1,"input_tokens":10,"output_tokens":1}\n'
-            time.sleep(30)          # alive, but silent — no EOF
+            time.sleep(3)           # alive, but silent — no EOF (cap kills first)
             yield '{"event":"done","status":"completed","why":"never reached"}\n'
         def kill(self): self.killed = True
         def wait(self, timeout=None): return 0

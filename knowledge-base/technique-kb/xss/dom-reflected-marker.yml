@@ -1,0 +1,25 @@
+id: xss-dom-reflected-marker
+vuln_class: xss
+title: Client-rendered (DOM) reflected XSS via a search/query parameter
+tech_signature:
+  surface: [search, query, q, redirect, fragment, hash]
+  backend: [spa, angular, react, vue, client-render]
+injection_points:
+  - {in: query-param, field: "q|search|query|redirect|returnUrl"}
+  - {in: url-fragment, field: "*"}
+payloads:
+  - "<iframe src=\"javascript:alert(`MARKER`)\">"
+  - "<img src=x onerror=alert(`MARKER`)>"
+  - "javascript:alert(`MARKER`)"
+mutations: [url-encode, double-encode, case-toggle]
+oracle:
+  type: dom-render
+  signal: "injected marker executes in the rendered DOM (dialog fires / marker node present un-escaped) — not merely reflected in the server body"
+  detect: {marker_executes_in_dom: true}
+severity: medium
+impact_class: false
+waf_bypass: false
+chaining: []
+sources:
+  - {corpus: payloadsallthethings, ref: "XSS Injection/README.md"}
+  - {corpus: generic-technique, ref: "SPA client-render reflected class"}
