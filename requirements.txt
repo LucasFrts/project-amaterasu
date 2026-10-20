@@ -5,3 +5,7 @@ sentence-transformers>=3.0
 mcp>=1.0
 openai>=1.40
 cve-mcp-server @ git+https://github.com/mukul975/cve-mcp-server.git@d666bac3743574cecc98bcbf524558c2bf0d8e61
+
+# test runner: parallel execution (-n auto) + per-test hang guard
+pytest-xdist>=3.5
+pytest-timeout>=2.3
