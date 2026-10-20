@@ -13,9 +13,11 @@ import threading
 import time
 from typing import Callable
 
+import queue
+
 from amaterasu.agent.config import (ARSENAL_MCP_CALL_TIMEOUT, MCP_CALL_BUDGET,
                                      MCP_CALL_TIMEOUT, MCP_LOCK_WAIT,
-                                     MCP_RETRY_BACKOFF)
+                                     MCP_RETRY_BACKOFF, ARSENAL_SESSION_POOL_SIZE)
 
 
 class McpBusy(Exception):
@@ -45,6 +47,89 @@ def _resolve(token: str, env: dict) -> str | None:
 
     out = _UNRESOLVED.sub(sub, token)
     return None if has_unresolved else out
+
+
+class _SessionPool:
+    """A pool of N independent sessions behind ONE bridge entry, so a width>1 hunt
+    wave stops serializing a server's calls through a single session lock. Presents
+    the same surface the bridge uses on a session (`call_tool`, `list_tools`,
+    `close`, `_timeout`).
+
+    A `queue.Queue` gives backpressure: checkout blocks up to `MCP_LOCK_WAIT`, then
+    raises `McpBusy` (same class/semantics as the single-session lock-wait, so the
+    bridge's retry short-circuit is unchanged). A session that FAULTS (a timed-out
+    arsenal call leaves its stdio desynced — the late JSON-RPC reply would poison
+    the next caller) is NOT returned to the pool: it is closed and replaced by a
+    fresh session, so the pool stays N healthy sessions instead of degrading to N-1
+    under the very slow-tool case this exists to fix. size=1 is behaviorally a
+    single bare session."""
+
+    def __init__(self, spawn, argv: list[str], *, size: int, timeout: float):
+        self._spawn = spawn
+        self._argv = argv
+        self._timeout = timeout              # per-attempt ceiling the retry-budget reads
+        self._q: queue.Queue = queue.Queue(maxsize=max(1, size))
+        self._members: list = []
+        for _ in range(max(1, size)):
+            s = spawn(argv, timeout=timeout)
+            self._members.append(s)
+            self._q.put(s)
+
+    def _checkout(self):
+        try:
+            return self._q.get(timeout=MCP_LOCK_WAIT)
+        except queue.Empty:
+            raise McpBusy(f"MCP session pool busy: all {self._q.maxsize} sessions "
+                          f"in use past {MCP_LOCK_WAIT}s")
+
+    def _replace(self, dead) -> None:
+        """Close a faulted session and refill the pool with a fresh one. If the
+        respawn itself fails, the pool shrinks by one rather than re-queue a
+        poisoned session — a later call still has the other members."""
+        try:
+            if getattr(dead, "close", None) is not None:
+                dead.close()
+        except Exception:
+            pass
+        try:
+            self._members.remove(dead)
+        except ValueError:
+            pass
+        try:
+            fresh = self._spawn(self._argv, timeout=self._timeout)
+            self._members.append(fresh)
+            self._q.put(fresh)
+        except Exception:
+            pass
+
+    def call_tool(self, tool: str, args: dict) -> str:
+        sess = self._checkout()
+        try:
+            result = sess.call_tool(tool, args)
+        except Exception:
+            self._replace(sess)              # poisoned stdio — do not re-queue
+            raise
+        self._q.put(sess)
+        return result
+
+    def list_tools(self):
+        sess = self._checkout()
+        try:
+            tools = sess.list_tools()
+        except Exception:
+            self._replace(sess)
+            raise
+        self._q.put(sess)
+        return tools
+
+    def close(self) -> None:
+        for s in list(self._members):
+            if getattr(s, "close", None) is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        self._members.clear()
 
 
 class McpStdioSession:
@@ -190,8 +275,13 @@ class McpBridge:
                 _log.warning(f"mcp_bridge: skipping '{name}' (unresolved env/command)")
                 continue
             timeout = ARSENAL_MCP_CALL_TIMEOUT if name == "arsenal" else MCP_CALL_TIMEOUT
+            # Arsenal is hit concurrently by a width>1 wave and holds the lock for a
+            # whole slow tool call; give it a pool of independent sessions. Every
+            # other server stays a pool of 1 (behavior identical to a bare session).
+            pool_size = ARSENAL_SESSION_POOL_SIZE if name == "arsenal" else 1
             try:
-                session = self._spawn(resolved, timeout=timeout)
+                session = _SessionPool(self._spawn, resolved,
+                                       size=pool_size, timeout=timeout)
                 tools = session.list_tools()
             except Exception as exc:                  # spawn/list failed -> skip
                 _log.warning(f"mcp_bridge: skipping '{name}' ({exc})")
