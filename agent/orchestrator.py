@@ -580,6 +580,33 @@ def _lead_to_item(lead, *, app_title: str = "") -> dict:
     return item
 
 
+def _lead_is_exempt(item: dict) -> bool:
+    """Whether a lead is exempt from the unreachable-streak + quota demotion.
+    ONLY a config-gated-off source lead qualifies: it is unreachable by
+    construction (the feature is OFF, no attacker toggle). A `reachable` source
+    lead is NOT exempt — if it is genuinely transport-blocked the streak/demotion
+    must still fire (final-review: keying on source_grounded alone over-exempted
+    reachable analog/own-source leads and suppressed the dead-host detector)."""
+    return bool(item.get("source_grounded")) and item.get("sub_type") == "gated_off"
+
+
+def _merge_hypotheses(existing: list[dict], new: list[dict]) -> list[dict]:
+    """Append `new` source-grounded hypotheses to `existing`, deduped by
+    (vuln_class, evidence.file, evidence.line, host). Idempotent so a report
+    re-run on resume does not grow duplicate hypothesis entries (final-review)."""
+    def _key(h):
+        ev = h.get("evidence") or {}
+        return (h.get("vuln_class"), ev.get("file"), ev.get("line"), h.get("host"))
+    out = list(existing or [])
+    seen = {_key(h) for h in out}
+    for h in new or []:
+        k = _key(h)
+        if k not in seen:
+            seen.add(k)
+            out.append(h)
+    return out
+
+
 def _next_unreachable(prev: int, *, surface_reached: bool,
                       source_grounded: bool = False) -> int:
     """Consecutive hunts whose verdict never reached the surface. A hunt that reached
@@ -2487,7 +2514,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
                 unreachable = _next_unreachable(
                     unreachable, surface_reached=_reached,
-                    source_grounded=bool((p.get("item") or {}).get("source_grounded")))
+                    source_grounded=_lead_is_exempt(p.get("item") or {}))
                 # pentest-playbook "3-attempt rule": counted per SURFACE (host +
                 # vuln_class), not per exact lead key — Worklist's one-shot-per-key
                 # dedup means a given key can only ever pass through this merge
@@ -2739,8 +2766,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         if _hyps:
             for _h in {h["host"] for h in _hyps if h.get("host")}:
                 _sd = apex.subdomain(_h)
-                _existing = _sd.state.setdefault("hypotheses", [])
-                _existing.extend(h for h in _hyps if h.get("host") == _h)
+                _sd.state["hypotheses"] = _merge_hypotheses(
+                    _sd.state.get("hypotheses", []),
+                    [h for h in _hyps if h.get("host") == _h])
                 _sd.save()
             _rp = apex.dir / "report.md"
             _prev = _rp.read_text(encoding="utf-8") if _rp.exists() else ""

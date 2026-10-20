@@ -49,7 +49,9 @@ _GUARD_RE = re.compile(
 
 # Feature-flag / experimental / config gate idioms → captured flag name.
 _GATE_RES = (
-    re.compile(r"\b(config\.\w+)"),
+    # config.X only when it is an `if (config.X)` GUARD, not a mere nearby ref
+    # (the bare pattern falsely gated every route near any config.* read).
+    re.compile(r"\bif\b[^={]*\b(config\.\w+)"),
     re.compile(r"\b(?:feature|flags?|toggles?)\.(\w+)", re.IGNORECASE),
     re.compile(r"\b(experimental\w*)", re.IGNORECASE),
     re.compile(r"\bisEnabled\(\s*['\"](\w+)['\"]"),
@@ -64,7 +66,7 @@ SINK_PATTERNS: dict[str, list[re.Pattern]] = {
         r"urlopen|open|fetch|exchange)\s*\(", re.IGNORECASE)],
     "rce": [re.compile(r"\b(?:eval|Function|vm\.runIn\w+|Runtime\.getRuntime|"
                        r"ProcessBuilder)\b\s*\(")],
-    "cmdi": [re.compile(r"\b(?:child_process|exec|execSync|execFile|spawn|"
+    "command-injection": [re.compile(r"\b(?:child_process|exec|execSync|execFile|spawn|"
                         r"os\.system|subprocess\.\w+|popen|Popen)\b\s*\(")],
     "deserialization": [re.compile(r"\b(?:pickle\.loads|yaml\.load|unserialize|"
                                    r"readObject|Marshal\.load|ObjectInputStream)\b")],
