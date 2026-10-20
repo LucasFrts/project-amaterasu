@@ -1211,6 +1211,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         recon_strategist_enabled: bool = False,
         payload_forge: bool = True,
         sandbox: bool = False,
+        mock: bool = False,
         # battery: the deterministic pre-hunt exploit battery (seed-only/zero-LLM
         # by default). battery_send_fn mirrors reachability_send_fn — injected
         # seam so --mock/tests run it offline; None -> the real egress send_fn.
@@ -2002,7 +2003,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # names, clone+mine it, fold its route/sink leads (urls target the REAL
         # host). Once per host; skipped under --sandbox; fail-open. Reading an
         # analog is a source read -> record source_read=True provenance.
-        if not sandbox and sd.state.get("fingerprint") and not sd.state.get("_analog_done"):
+        if (not sandbox and not mock and "hunt" in (phases or [])
+                and sd.state.get("fingerprint") and not sd.state.get("_analog_done")):
             try:
                 from amaterasu.agent.analog_precise import analog_precise_surface
                 from amaterasu.agent.targeturl import loopback_host_egress as _lb
@@ -2025,7 +2027,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # (no GitHub search, no network). business-logic hypotheses -> report;
         # scenario classes -> suspected (dispatch -> logic_hunt persona). Skipped
         # under --sandbox; budget-bounded; fail-open.
-        if (not sandbox and _strategy_calls < 1
+        if (not sandbox and not mock and "hunt" in (phases or []) and _strategy_calls < 1
                 and not sd.state.get("_strategy_done") and sd.state.get("fingerprint")):
             try:
                 from amaterasu.agent.analog_strategist import (strategy_brief,
@@ -3452,6 +3454,7 @@ def main(argv: list[str] | None = None) -> int:
                    payload_forge=(args.payload_forge == "on"),
                    battery=(getattr(args, "battery", "on") == "on"),
                    sandbox=bool(getattr(args, "sandbox", False)),
+                   mock=bool(getattr(args, "mock", False)),
                    dead_tools=dead_tools,
                    senior_provider=senior_provider, senior_model=args.senior_model,
                    verify_fn=verify_fn)
