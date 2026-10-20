@@ -34,6 +34,7 @@ from amaterasu.agent import session as session_mod
 from amaterasu.agent import impact_validation
 from amaterasu.agent import xss_probe
 from amaterasu.agent import validate_drain
+from amaterasu.agent import race_validation
 from amaterasu.agent import triage as triage_mod
 from amaterasu.agent import evidence as evidence_mod
 from amaterasu.agent.vector_feeder import propose_classes
@@ -264,7 +265,8 @@ def _hunt_body(item: dict, *, carry: str | None = None,
 
 def _validate_body(cand: dict, impact: dict | None = None,
                    xss_evidence: dict | None = None,
-                   battery_evidence: dict | None = None) -> str:
+                   battery_evidence: dict | None = None,
+                   race_evidence: dict | None = None) -> str:
     base = (f"Validate this candidate against the 7-Question Gate: {cand}. "
             "Re-test flaky signals. Return JSON "
             '{"confirmed": bool, "severity": str, "poc": str}.')
@@ -306,6 +308,13 @@ def _validate_body(cand: dict, impact: dict | None = None,
             "A strong battery oracle is deterministic proof this class fires here. "
             "Confirm if it supports the candidate, and use the remaining budget to "
             "escalate impact / chaining BEYOND what the oracle already proved.")
+    if isinstance(race_evidence, dict):
+        v = race_evidence.get("verdict") or {}
+        block += (
+            "\nDETERMINISTIC RACE BURST (read-only concurrency probe — ground truth):\n"
+            f"  {v.get('why', '')}\n"
+            "Confirm ONLY if this shows a genuine race window (confidence=strong); a "
+            "no-signal or null burst is grounds to REJECT a race claim.")
     return base + block if block else base
 
 
@@ -364,10 +373,30 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                       detail={"reflected": xss_evidence.get("reflected"),
                               "escaped": xss_evidence.get("escaped"),
                               "probe_url": xss_evidence.get("probe_url")})
+    race_evidence = None
+    # Same attributable-skip pattern. A race/anti-automation candidate otherwise has
+    # no deterministic evidence (impact_validation is authz-only), so it died at
+    # `detect`; the read-only burst (confirm=False, never mutates) gives the gate
+    # ground truth for a concurrency race.
+    _race_skip = race_validation.skip_reason(cand, send_fn=replay_send_fn)
+    elog.subsystem("race_validation", host=sub["host"], phase="validate",
+                   vuln_class=str(cand.get("vuln_class") or "")[:80],
+                   ran=_race_skip is None, skipped=_race_skip or "")
+    if _race_skip is None:
+        race_evidence = race_validation.race_check(cand, scope_gate=gate,
+                                                   send_fn=replay_send_fn)
+        if race_evidence is not None:
+            _v = race_evidence.get("verdict") or {}
+            elog.emit("race_check", host=sub["host"], phase="validate", parent=parent,
+                      detail={"vuln_class": cand.get("vuln_class"),
+                              "confidence": _v.get("confidence"),
+                              "successes": _v.get("successes"),
+                              "signal": _v.get("signal")})
     battery_evidence = battery_evidence or cand.get("battery_evidence")
     vres = run_agent("validate",
                      _validate_body(cand, impact=impact, xss_evidence=xss_evidence,
-                                    battery_evidence=battery_evidence),
+                                    battery_evidence=battery_evidence,
+                                    race_evidence=race_evidence),
                      in_scope, provider=provider, model=pick("validate"),
                      thinking=think("validate"), max_turns=VALIDATE_MAX_TURNS)
     vdata = vres["data"] if isinstance(vres["data"], dict) else {}

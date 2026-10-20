@@ -1697,3 +1697,23 @@ def test_strix_exploit_skips_cleanly_with_no_triaged_candidate(tmp_path):
     types = [r["type"] for r in records]
     assert "strix_exploit_skipped" in types
     assert "strix_exploit_done" not in types  # never actually invoked strix
+
+
+# ---------------------------------------------------------------------------
+# Slice 2: race-burst evidence block in the 7-Q gate body
+# ---------------------------------------------------------------------------
+from amaterasu.agent.orchestrator import _validate_body
+
+
+def test_validate_body_includes_race_block_on_signal():
+    cand = {"vuln_class": "race", "url": "https://h/x"}
+    race = {"ran": True, "verdict": {"confidence": "strong", "signal": True,
+                                     "why": "5/20 concurrent burst requests succeeded"}}
+    body = _validate_body(cand, race_evidence=race)
+    assert "DETERMINISTIC RACE BURST" in body
+    assert "5/20 concurrent burst requests succeeded" in body
+
+
+def test_validate_body_omits_race_when_none():
+    cand = {"vuln_class": "race", "url": "https://h/x"}
+    assert "RACE BURST" not in _validate_body(cand, race_evidence=None)
