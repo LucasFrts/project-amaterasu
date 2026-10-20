@@ -2088,8 +2088,33 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     loc = (f" {ev.get('file')}:{ev.get('line')}"
                            if ev.get("file") else "")
                     return f"{it.get('resource') or it.get('url')} [{it.get('vuln_class')}]{loc}"
-                _summary = "; ".join(_src_line(it) for it in _srcs[:12])
                 _sector = detect_sector(sd.state.get("fingerprint", {}), context_text)
+                # A precise analog that RESOLVED (catalog hit) is authoritative even
+                # if mining yielded 0 surface items — do not niche-search then
+                # (builder-check #1: _srcs-empty alone would fire niche on a
+                # resolved-but-empty precise analog, wasting egress + adding noise).
+                from amaterasu.agent.analog_precise import _pick_product
+                from amaterasu.agent.analog_catalog import resolve_repo as _rr
+                _precise_resolvable = _pick_product(sd.state.get("fingerprint", {}), _rr)[1] is not None
+                if _srcs:
+                    # own-source / precise-analog in hand -> ground on it.
+                    _summary = "; ".join(_src_line(it) for it in _srcs[:12])
+                elif _precise_resolvable:
+                    _summary = ""          # precise analog is the authority; no niche
+                else:
+                    # truly bespoke target (no precise analog): GitHub niche search —
+                    # UNAUTH over egress, clones+mines same-niche OSS into a digest
+                    # that grounds the brief. Summary-only (never surface leads);
+                    # reading a niche analog is a source read.
+                    from amaterasu.agent.analog_search import niche_source_summary
+                    from amaterasu.agent.targeturl import loopback_host_egress as _nlb
+                    _nbase = _host_seed_url(sub["host"])
+                    _summary = niche_source_summary(
+                        sd.state.get("fingerprint", {}), _sector, sub["host"],
+                        cache_dir=_analog_cache_dir(), egress=egress, sandbox=sandbox,
+                        loopback_fn=lambda: _nlb(_nbase), elog=elog)
+                    if _summary:
+                        elog.subsystem("source_provenance", source_read=True)
 
                 def _strat_run(body, _ip=in_scope):
                     r = run_agent("analog_strategist", body, _ip,
