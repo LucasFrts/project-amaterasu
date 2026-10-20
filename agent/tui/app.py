@@ -160,7 +160,7 @@ class CockpitApp(App):
         if new_events:
             self._refresh_activity(records)
             self._refresh_thinking_view(records)
-            self._refresh_findings(records)
+            self._refresh_findings(full)
             self._refresh_hosts(full)
             self._refresh_cost(full)
 
@@ -276,6 +276,9 @@ class CockpitApp(App):
         self._open_evidence(event.list_view.index)
 
     def _open_evidence(self, idx: int | None) -> None:
+        # Invariant: _activity_refs length always equals the Activity ListView
+        # row count -- both are built from the same tool_runs[-200:] slice in
+        # _refresh_activity, so a future edit to one slice must update the other.
         if idx is None or idx >= len(self._activity_refs):
             return
         ref = self._activity_refs[idx]

@@ -1196,6 +1196,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                        "crawl": bool(crawl_anon) or bool(seed_surface),
                                        "egress": egress, "model": model,
                                        "provider": type(provider).__name__})
+    if copilot_control.operator_paused(apex.dir):
+        copilot_control.set_holder(apex.dir, "agent")
+        elog.emit("pause_cleared", detail={"reason": "stale operator-hold reset at session_start"})
     if seed_surface:
         # Seed surface is produced OUTSIDE run() (--crawl deep crawl + JS mining
         # in main()), so without this the whole pre-run harvest is invisible to
@@ -1741,15 +1744,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             print(f"cve_analyst {sub['host']}: "
                   f"{[(c.get('cve_id'), c.get('verdict')) for c in definitive]}")
 
-    copilot_control.pause_wait(apex.dir, sleep_fn=time.sleep,
-                                emit_fn=lambda t: elog.emit(t, phase="hunt"))
-
     # Steering: drain operator directives at the hunt boundary. Each pending
     # directive whose seed_host is in scope bumps that host's suspected classes
     # (so the existing ranking/dispatch picks it up first — no separate dispatch
     # path, existing budgets still bound it). Out-of-scope directives are
     # consumed + logged as rejected, never dispatched (fail-closed).
     if "hunt" in phases:
+        copilot_control.pause_wait(apex.dir, sleep_fn=time.sleep,
+                                    emit_fn=lambda t: elog.emit(t, phase="hunt"))
         from amaterasu.agent import directives as directives_mod
         for d in directives_mod.pending(apex.dir):
             host = d.get("seed_host")

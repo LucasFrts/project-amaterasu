@@ -226,6 +226,70 @@ def test_pause_gate_wired_into_run(tmp_path, monkeypatch):
     assert "emit_fn" in kw and callable(kw["emit_fn"])
 
 
+def test_stale_operator_pause_does_not_wedge_a_fresh_headless_run(tmp_path, monkeypatch):
+    # Regression for the real hang: an operator pauses via the cockpit
+    # (copilot_control.set_holder(apex_dir, "operator")) then kills the run
+    # without resuming -- copilot-control.json is left holding "operator".
+    # A LATER, fully headless run on the same apex must not wedge on that
+    # leftover file. session_start is expected to reset a stale operator-hold
+    # back to "agent" before the hunt-boundary pause_wait is ever reached.
+    # Reuses the test_run_mock_end_to_end harness setup (offline fakes for
+    # recon/provider/run_memory) and injects a sleep_fn (via orchestrator's
+    # hardcoded time.sleep) that RAISES on first call -- if the pause gate
+    # ever actually blocks, this test fails loudly instead of hanging.
+    from amaterasu.agent import copilot_control
+
+    apex_dir = tmp_path / "t.com"
+    copilot_control.set_holder(apex_dir, "operator")
+    assert copilot_control.operator_paused(apex_dir) is True
+
+    def _raising_sleep(_seconds):
+        raise AssertionError("pause_wait slept -- stale operator-hold was not cleared")
+
+    monkeypatch.setattr("amaterasu.agent.orchestrator.time.sleep", _raising_sleep)
+
+    class _SpyStore:
+        def add(self, records):
+            pass
+
+    class _SpyWriter:
+        def __init__(self, store):
+            self.store = store
+
+    monkeypatch.setattr(
+        "amaterasu.agent.orchestrator.build_run_memory",
+        lambda apex_dir, run_id: (_SpyStore(), _SpyWriter(_SpyStore())))
+
+    def runner_fn(tool, target):
+        if tool == "subfinder":
+            return _Res("api.t.com\n")
+        return _Res("")
+
+    def query_fn(text):
+        return [_Hit("CVE-1", "watchstack", 0, ["lfi"])]
+
+    provider = FakeProvider([
+        '```json\n[{"vuln_class":"lfi","signal":"seeded","confidence":0.5,"evidence":""}]\n```',
+        '```json\n[{"vuln_class":"lfi","url":"https://api.t.com/x","poc":"curl https://api.t.com/x","request":"GET /x HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
+        '```json\n{"confirmed":true,"severity":"high","poc":"curl https://api.t.com/x"}\n```',
+        '```json\n{"summary":"1 confirmed"}\n```',
+    ])
+
+    seed_surface = [{"url": "https://api.t.com/x", "param": "f", "vuln_class": "lfi", "impact_tier": 0}]
+
+    from amaterasu.agent import orchestrator as _orch
+    monkeypatch.setattr(_orch, "HUNT_WAVE_WIDTH", 1)
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[],
+               base=tmp_path, provider=provider, runner_fn=runner_fn,
+               query_fn=query_fn, seed_surface=seed_surface, max_hunts=4)
+
+    # Run completed all the way to report without the raising sleep_fn ever
+    # firing -- proving session_start cleared the stale operator-hold before
+    # the hunt-boundary pause_wait saw it.
+    assert apex.state["phase"] == "report"
+    assert copilot_control.operator_paused(apex.dir) is False
+
+
 def test_run_emits_session_and_phase_events(tmp_path):
     from amaterasu.agent.orchestrator import run
     from amaterasu.agent.provider import FakeProvider
