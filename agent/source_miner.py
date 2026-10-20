@@ -198,7 +198,7 @@ from urllib.parse import urljoin  # noqa: E402
 from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes  # noqa: E402
 from amaterasu.agent.js_api_miner import _as_base  # noqa: E402
 
-_SINK_RANK_BOOST = 60   # source-proven sink ranks ahead of URL-shape guesses
+_SINK_RANK_BOOST = 3    # top of the endpoint-matrix rank scale (seed rank_boost feeds make_lead *0.25)
 
 
 def _sub_type(gated_by) -> str:

@@ -564,6 +564,22 @@ def _next_no_progress(prev: int, *, raw: bool, cand_gain: bool, pivots: int, pro
     return prev + 1
 
 
+def _lead_to_item(lead, *, app_title: str = "") -> dict:
+    """Build the hunt `item` dict from a worklist Lead, carrying source-grounded
+    metadata (evidence / gated_by / sub_type / source_grounded) stashed on the
+    lead's `seed`. Without this lift the Lead->item rebuild silently drops the
+    grey-box fields, so the SOURCE EVIDENCE hunt-body line and the reachability
+    exemption never fire on a real run (only in a hand-built-item unit test)."""
+    item = {"url": lead.url, "host": lead.host, "param": lead.param,
+            "vuln_class": lead.vuln_class, "seed": lead.seed, "case": lead.case,
+            "app": app_title}
+    meta = lead.seed or {}
+    if meta.get("source_grounded"):
+        item.update(source_grounded=True, evidence=meta.get("evidence"),
+                    gated_by=meta.get("gated_by"), sub_type=meta.get("sub_type"))
+    return item
+
+
 def _next_unreachable(prev: int, *, surface_reached: bool,
                       source_grounded: bool = False) -> int:
     """Consecutive hunts whose verdict never reached the surface. A hunt that reached
@@ -1947,7 +1963,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         cve_seeds = _confirmed_cve_seeds(sd.state.get("definitive_cves", []), sub["host"])
         if seeded:
             seeded = rank_surface(seeded)   # always rank — budget is spent best-first
-            raw_items = cve_seeds + [{**s, "seed": None, "case": "seed"} for s in seeded]
+            # A source-grounded lead keeps its own surface dict as `seed` so its
+            # evidence/gated_by/sub_type survive the Lead->item rebuild (see
+            # _lead_to_item) and drive the exemption; others carry no seed.
+            raw_items = cve_seeds + [
+                {**s, "seed": s if s.get("source_grounded") else None, "case": "seed"}
+                for s in seeded]
             # UNION (design §6): don't discard triage's suspected classes just because
             # the host has mined surface. Append the top suspected host-leads, deduped
             # by the Worklist key — ranking + budget decide order, not an `elif`.
@@ -2313,10 +2334,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # MAIN THREAD: prepare each lead (analyst intel, carry, on_lap, snapshots).
             prepared = []
             for lead in wave:
-                item = {"url": lead.url, "host": lead.host, "param": lead.param,
-                        "vuln_class": lead.vuln_class, "seed": lead.seed, "case": lead.case,
-                        "app": (sd.state.get("fingerprint", {}).get("server", {}) or {})
-                               .get("title", "")}
+                item = _lead_to_item(
+                    lead,
+                    app_title=(sd.state.get("fingerprint", {}).get("server", {}) or {})
+                              .get("title", ""))
                 key = worklist.key(lead)
                 if sd.is_tested(key) or "hunt" not in phases:
                     continue

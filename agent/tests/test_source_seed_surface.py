@@ -84,3 +84,37 @@ def test_argparse_source_flags():
     b = p.parse_args(["apex.com", "--scope", "s"])
     assert b.source_dir is None
     assert b.sandbox is False
+
+
+# ── Task 3 fix: source metadata must survive Lead -> item rebuild (threading bug) ──
+from amaterasu.agent import pivots as _pivots
+
+
+def _source_surface_item():
+    return {"url": "https://x.com/exp", "host": "x.com", "param": "",
+            "vuln_class": "ssrf", "impact_tier": 1, "rank_boost": 3,
+            "method": "POST", "resource": "/exp", "case": "source",
+            "source": "source_miner", "source_grounded": True, "sub_type": "gated_off",
+            "gated_by": "config.experimental",
+            "evidence": {"file": "r.js", "line": 2, "snippet": "axios.get(url)"}}
+
+
+def test_lead_to_item_carries_source_metadata():
+    s = _source_surface_item()
+    lead = _pivots.make_lead(url=s["url"], host=s["host"], param=s["param"],
+                             vuln_class=s["vuln_class"], seed=s, case="seed")
+    item = orch._lead_to_item(lead)
+    assert item["source_grounded"] is True
+    assert item["evidence"]["file"] == "r.js"
+    assert item["gated_by"] == "config.experimental"
+    assert item["sub_type"] == "gated_off"
+    # and _hunt_body built from THIS item injects the evidence line
+    assert "SOURCE EVIDENCE" in orch._hunt_body(item)
+
+
+def test_lead_to_item_plain_lead_has_no_source_keys():
+    lead = _pivots.make_lead(url="https://x.com/u", host="x.com", param="id",
+                             vuln_class="idor", seed=None, case="seed")
+    item = orch._lead_to_item(lead)
+    assert "source_grounded" not in item
+    assert "evidence" not in item
