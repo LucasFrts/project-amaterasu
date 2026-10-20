@@ -1,0 +1,23 @@
+id: idor-sequential-object-ref
+vuln_class: idor
+title: IDOR via a predictable/sequential object reference in a REST path or param
+tech_signature:
+  surface: [id, user, order, basket, account, document, invoice, rest, api]
+  backend: []
+injection_points:
+  - {in: path-segment, field: "/{id}|/{uuid}|/{num}"}
+  - {in: query-param, field: "id|user|uid|orderId|basketId|docId"}
+payloads:
+  - "<other-user-object-id>"
+  - "<own-id -/+ 1>"
+mutations: []
+oracle:
+  type: data-exfil-match
+  signal: "another principal's object is returned to the requester (fields belonging to a different owner), confirmed by cross-account replay"
+  detect: {other_owner_fields_present: true, status_in: [200]}
+severity: high
+impact_class: true
+waf_bypass: false
+chaining: []
+sources:
+  - {corpus: generic-technique, ref: "sequential object reference class"}
