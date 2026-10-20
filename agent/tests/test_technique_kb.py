@@ -102,3 +102,24 @@ def test_render_block_contains_oracle_and_injection():
     block = tk.render_technique_block([_SQLI])
     assert "json-body" in block and "logged in" in block
     assert tk.render_technique_block([]) == ""
+
+
+# ---- Task 3: seed_payloads (forge-shaped) ----
+
+from amaterasu.agent.payload_forge import _ORACLE_TYPES as _FORGE_ORACLE_TYPES  # noqa: E402
+
+
+def test_seed_payloads_forge_shaped():
+    scen = tk.seed_payloads("sqli", {"server": {"tech": ["sqlite"]}},
+                            lead={"url": "https://x/rest/user/login"})
+    assert scen, "expected >=1 seeded scenario for a KB-covered class"
+    for s in scen:
+        assert str(s["oracle"]["expect"]).strip()
+        assert s["oracle"]["type"] in _FORGE_ORACLE_TYPES
+        assert isinstance(s["kb_oracle"], dict) and s["kb_oracle"].get("type")
+        assert isinstance(s["payload"], str) and s["payload"].strip()
+
+
+def test_seed_payloads_unknown_class_empty():
+    assert tk.seed_payloads("totally-unknown-class", {}) == []
+    assert tk.seed_payloads("", {}) == []

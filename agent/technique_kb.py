@@ -180,3 +180,34 @@ def render_technique_block(techs: list[dict]) -> str:
         return "\n".join(lines)
     except Exception:
         return ""
+
+
+def seed_payloads(vuln_class: str, fingerprint: dict, *,
+                  lead: dict | None = None) -> list[dict]:
+    """Deterministic forge-shaped scenarios for a KB-covered class.
+
+    Each scenario satisfies payload_forge.validate_scenarios (string `payload`
+    + `oracle.expect` + `oracle.type` in forge's vocabulary) AND carries the full
+    typed KB oracle under `kb_oracle` for the prompt block + 7-Q gate. Unknown
+    class -> []. Never raises."""
+    try:
+        out: list[dict] = []
+        for t in lookup(vuln_class, fingerprint, lead=lead):
+            orc = t.get("oracle") or {}
+            ip = (t.get("injection_points") or [{}])[0]
+            inj = f"{ip.get('in', '?')}:{ip.get('field', '*')}" if isinstance(ip, dict) else "*"
+            for p in t.get("payloads") or []:
+                if not (isinstance(p, str) and p.strip()):
+                    continue
+                out.append({
+                    "payload": p,
+                    "injection_point": inj,
+                    "oracle": {"type": shim_oracle_type(orc.get("type", "")),
+                               "expect": str(orc.get("signal", "")).strip() or "observable effect"},
+                    "kb_oracle": dict(orc),
+                    "mutations": list(t.get("mutations") or []),
+                    "source": "technique-kb",
+                })
+        return out
+    except Exception:
+        return []
