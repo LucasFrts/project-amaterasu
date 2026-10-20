@@ -13,8 +13,7 @@ def test_promote_skips_already_hunted():
     hunted = {("u1", None, "sqli")}
     calls = []
     r = promote_strix_leads(leads, already_hunted=hunted, cap=5,
-                            rehunt_fn=lambda L: calls.append(L["url"]),
-                            candidates_before_fn=lambda: 0)
+                            rehunt_fn=lambda L: calls.append(L["url"]) or {})
     assert calls == ["u2"] and r["rehunted"] == 1 and r["seeded"] == 2
 
 
@@ -23,22 +22,18 @@ def test_promote_respects_cap_ranked_by_severity():
              _lead("u3", "xss", "high")]
     calls = []
     promote_strix_leads(leads, already_hunted=set(), cap=2,
-                        rehunt_fn=lambda L: calls.append(L["url"]),
-                        candidates_before_fn=lambda: 0)
+                        rehunt_fn=lambda L: calls.append(L["url"]) or {})
     assert calls == ["u2", "u3"]            # critical, then high; low dropped by cap
 
 
-def test_promote_only_counts_candidates_from_rehunt():
-    state = {"n": 0}
-
-    def rehunt(L):
-        state["n"] = 1                       # the re-hunt promoted one candidate
-    r = promote_strix_leads([_lead("u1", "sqli")], already_hunted=set(), cap=5,
-                            rehunt_fn=rehunt, candidates_before_fn=lambda: state["n"])
-    assert r["candidates"] == 1
+def test_promote_totals_rehunt_counts():
+    r = promote_strix_leads([_lead("u1", "sqli"), _lead("u2", "rce")],
+                            already_hunted=set(), cap=5,
+                            rehunt_fn=lambda L: {"candidates": 1, "confirmed": 1})
+    assert r["rehunted"] == 2 and r["candidates"] == 2 and r["confirmed"] == 2
 
 
 def test_promote_none_rehunt_fn_is_noop():
     r = promote_strix_leads([_lead("u1", "sqli")], already_hunted=set(), cap=5,
-                            rehunt_fn=None, candidates_before_fn=lambda: 0)
-    assert r["rehunted"] == 0 and r["candidates"] == 0
+                            rehunt_fn=None)
+    assert r["rehunted"] == 0 and r["candidates"] == 0 and r["confirmed"] == 0

@@ -19,35 +19,72 @@ def _lead_key(lead: dict) -> tuple:
     return (lead.get("url"), lead.get("param"), lead.get("vuln_class"))
 
 
+def promote_hunt_result(
+    hres: dict,
+    item: dict,
+    *,
+    sd,
+    gate_fn: Callable[[dict], dict],
+    validate_fn: Callable[[dict], bool] | None = None,
+    normalize_fn: Callable[[str], str] | None = None,
+    is_consult_fn: Callable[[dict], bool] | None = None,
+) -> dict[str, int]:
+    """Turn one native re-hunt result (`hres`) into a gated candidate on `sd`,
+    reusing the REAL evidence gate + validator by injection (never the hunt loop's
+    closure). Mirrors the core promote path of orchestrator._process_hunt_result
+    (gate → add_candidate → validate), minus the loop-only bookkeeping (off-lead,
+    probe-memory, verify lever, forced-consult). SAFETY: the candidate's evidence
+    comes from the native hunt in `hres`, gated by `gate_fn` (the real
+    evidence.gate) — a strix self-report is never added here. A hypothesis verdict
+    stays a hypothesis. Returns {"candidates": n_added, "confirmed": n_validated}."""
+    data = hres.get("data") if isinstance(hres, dict) else None
+    cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+    out = {"candidates": 0, "confirmed": 0}
+    for cand in cands:
+        if not isinstance(cand, dict):
+            continue
+        if is_consult_fn is not None and is_consult_fn(cand):
+            continue
+        if normalize_fn is not None:
+            cand["vuln_class"] = normalize_fn(cand.get("vuln_class") or "")
+        g = gate_fn(cand)
+        if g.get("verdict") == "hypothesis":
+            sd.add_hypothesis(cand, g)
+            continue
+        cand["evidence_source"] = g.get("evidence_source")
+        sd.add_candidate(cand)
+        out["candidates"] += 1
+        if validate_fn is not None and validate_fn(cand):
+            out["confirmed"] += 1
+    return out
+
+
 def promote_strix_leads(
     leads: list[dict[str, Any]],
     *,
     already_hunted: set,
     cap: int,
-    rehunt_fn: Callable[[dict], None] | None,
-    candidates_before_fn: Callable[[], int],
+    rehunt_fn: Callable[[dict], dict | None] | None,
     severity_rank: dict | None = None,
 ) -> dict[str, int]:
     """Re-hunt up to `cap` strix leads not already hunted this run, ranked by strix
-    severity, and count how many new candidates the re-hunt produced.
+    severity, and total the candidates/confirmed the re-hunt produced.
 
     - A lead whose (url, param, vuln_class) is in `already_hunted` is skipped — the
       native wave already covered it; strix's value is the NEW surface.
-    - `rehunt_fn(lead)` drives one native re-hunt+merge (candidates land as a side
-      effect, same as the main wave). `None` => no-op (mock/tests/no-provider).
-    - `candidates_before_fn()` reads the current candidate count so new candidates
-      are attributed to the re-hunt, never to strix's own report.
-    Returns {"seeded": n, "rehunted": k, "candidates": c}."""
+    - `rehunt_fn(lead) -> {"candidates": n, "confirmed": n}` drives ONE native
+      re-hunt+promote and returns its precise counts (see promote_hunt_result).
+      `None` => no-op seeding only (mock / tests / no-provider).
+    Returns {"seeded": n, "rehunted": k, "candidates": c, "confirmed": c}."""
     rank = severity_rank or _SEVERITY_RANK
-    counts = {"seeded": len(leads), "rehunted": 0, "candidates": 0}
+    counts = {"seeded": len(leads), "rehunted": 0, "candidates": 0, "confirmed": 0}
     if rehunt_fn is None:
         return counts
     fresh = [L for L in leads if _lead_key(L) not in already_hunted]
     fresh.sort(key=lambda L: rank.get(str(L.get("severity") or "").lower(), 99))
     for lead in fresh[:max(0, cap)]:
-        before = candidates_before_fn()
-        rehunt_fn(lead)
-        after = candidates_before_fn()
+        r = rehunt_fn(lead) or {}
         counts["rehunted"] += 1
-        counts["candidates"] += max(0, after - before)
+        counts["candidates"] += int(r.get("candidates", 0) or 0)
+        counts["confirmed"] += int(r.get("confirmed", 0) or 0)
     return counts

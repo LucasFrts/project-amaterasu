@@ -2643,6 +2643,56 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         _sd = apex.subdomain(apex_host)
                         _counts = ingest_strix_run(_m.group(1), _sd, gate)
                         elog.emit("strix_exploit_ingested", phase="strix_exploit", detail=_counts)
+                        # Promotion (2026-10-19): seed strix findings as native leads
+                        # and bounded-re-hunt them, so a REAL request/response can
+                        # promote a finding (evidence.gate -> candidate -> validate).
+                        # The strix report itself is never a candidate — only the
+                        # native hunt's evidence is. --mock/no-provider -> seed only.
+                        from amaterasu.agent.strix_integration import strix_surface_leads
+                        from amaterasu.agent import strix_promote as _sp
+                        from amaterasu.agent.config import STRIX_REHUNT_CAP
+                        from amaterasu.agent.provider import FakeProvider as _FakeProv
+                        _leads = strix_surface_leads(_m.group(1), gate)
+                        if _leads:
+                            _sd.add_surface(_leads)
+                            _ssub = {"host": apex_host}
+                            def _strix_rehunt(_lead):
+                                _item = {"url": _lead.get("url"), "param": _lead.get("param"),
+                                         "vuln_class": _lead.get("vuln_class"),
+                                         "case": "seed", "seed": _lead.get("seed")}
+                                _laps = {"n": 0}
+                                def _ol(_carry, _i, _s=_laps):
+                                    _s["n"] += 1
+                                    return _s["n"] < 3
+                                _hres = _hunt_one_lead(
+                                    _item, on_lap=_ol, resumed=False, host_mem=[],
+                                    session=None, briefing="", in_scope=in_scope,
+                                    provider=provider, model=pick("hunt", case="seed"),
+                                    max_turns=hunt_max_turns(case="seed"),
+                                    thinking=think("hunt", case="seed"),
+                                    compaction=compaction, scenarios=None,
+                                    confirmed=list(_sd.state.get("confirmed") or []))
+                                def _gate_fn(_c):
+                                    _pc = _proof_check if _c.get("vuln_class") in PROOF_REQUIRED else None
+                                    return evidence_mod.gate(_c, gate.allows, proof_check=_pc)
+                                def _validate_fn(_c):
+                                    return bool(_validate_candidate(
+                                        _c, sub=_ssub, parent=None, in_scope=in_scope,
+                                        gate=gate,
+                                        provider=_judgment_provider(senior_provider, provider),
+                                        pick=pick, think=think, elog=elog, sd=_sd,
+                                        strategist=strategist, identities=[],
+                                        replay_send_fn=None))
+                                return _sp.promote_hunt_result(
+                                    _hres, _item, sd=_sd, gate_fn=_gate_fn,
+                                    validate_fn=(_validate_fn if "validate" in phases else None),
+                                    normalize_fn=normalize_vuln_class,
+                                    is_consult_fn=consult_mod.is_consult)
+                            _rehunt = None if isinstance(provider, _FakeProv) else _strix_rehunt
+                            _pc = _sp.promote_strix_leads(
+                                _leads, already_hunted=set(_sd.state.get("tested") or []),
+                                cap=STRIX_REHUNT_CAP, rehunt_fn=_rehunt)
+                            elog.emit("strix_promoted", phase="strix_exploit", detail=_pc)
 
     if strategist is not None:
         strategist.distill(confirmed_count=len(apex.state.get("confirmed", [])),
