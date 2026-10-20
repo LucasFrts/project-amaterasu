@@ -65,3 +65,65 @@ def test_missing_rg_fails_open():
 def test_empty_dir(tmp_path):
     cat = mine_source(tmp_path)
     assert cat == {"routes": [], "sinks": [], "authz_gaps": []}
+
+
+# ── Task 2: source_catalog_to_surface ─────────────────────────────────────────
+from amaterasu.agent.source_miner import source_catalog_to_surface
+from amaterasu.agent.js_api_miner import catalog_to_surface
+
+_PARITY_KEYS = {"url", "host", "param", "vuln_class", "impact_tier",
+                "rank_boost", "method", "resource", "case", "source"}
+_ADDED_KEYS = {"evidence", "gated_by", "source_grounded", "sub_type"}
+
+
+def test_surface_shape_parity():
+    cat = {"routes": [{"path": "/proxy", "method": "POST", "file": "a.js",
+                       "line": 3, "gated_by": None}],
+           "sinks": [{"file": "a.js", "line": 4, "vuln_class": "ssrf",
+                      "param": "url", "nearest_route": "/proxy",
+                      "snippet": "axios.get(req.query.url)"}],
+           "authz_gaps": []}
+    # reference keys from the js_api_miner producer
+    ref = catalog_to_surface([{"path": "/proxy", "method": "POST"}], "x.com")[0]
+    surface, class_only = source_catalog_to_surface(cat, "x.com")
+    assert surface, "expected at least one surface item"
+    for it in surface:
+        assert _PARITY_KEYS <= set(it), f"missing parity keys: {_PARITY_KEYS - set(it)}"
+        assert _ADDED_KEYS <= set(it), f"missing added keys: {_ADDED_KEYS - set(it)}"
+        assert it["source_grounded"] is True
+    assert _PARITY_KEYS <= set(ref)  # sanity: reference really has them
+
+
+def test_gated_route_subtype():
+    cat = {"routes": [
+        {"path": "/exp/install", "method": "POST", "file": "r.js", "line": 2,
+         "gated_by": "config.experimental"},
+        {"path": "/user/avatar", "method": "GET", "file": "r.js", "line": 9,
+         "gated_by": None}],
+        "sinks": [], "authz_gaps": []}
+    surface, _ = source_catalog_to_surface(cat, "x.com")
+    by_path = {it["resource"]: it for it in surface}
+    assert by_path["/exp/install"]["sub_type"] == "gated_off"
+    assert by_path["/exp/install"]["gated_by"] == "config.experimental"
+    assert by_path["/user/avatar"]["sub_type"] == "reachable"
+
+
+def test_class_only_sink():
+    cat = {"routes": [], "authz_gaps": [],
+           "sinks": [{"file": "util.js", "line": 10, "vuln_class": "rce",
+                      "param": "", "nearest_route": None,
+                      "snippet": "eval(data)"}]}
+    surface, class_only = source_catalog_to_surface(cat, "x.com")
+    assert not surface, f"class-only sink must not emit a surface item: {surface}"
+    assert any(c["vuln_class"] == "rce" for c in class_only)
+    assert all("url" not in c for c in class_only)
+
+
+def test_url_builds_against_base():
+    cat = {"routes": [{"path": "/api/x", "method": "GET", "file": "a.js",
+                       "line": 1, "gated_by": None}],
+           "sinks": [], "authz_gaps": []}
+    surface, _ = source_catalog_to_surface(cat, "localhost",
+                                           base_url="http://localhost:3000")
+    assert surface[0]["url"].startswith("http://localhost:3000/")
+    assert "/api/x" in surface[0]["url"]

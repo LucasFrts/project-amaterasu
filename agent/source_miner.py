@@ -190,3 +190,102 @@ def mine_source(source_dir, *, scan_fn=None) -> dict:
     for r in routes:
         r.pop("_guarded", None)
     return {"routes": routes, "sinks": sinks, "authz_gaps": authz_gaps}
+
+
+# ── catalog -> hunt surface (mirrors js_api_miner.catalog_to_surface) ──────────
+from urllib.parse import urljoin  # noqa: E402
+
+from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes  # noqa: E402
+from amaterasu.agent.js_api_miner import _as_base  # noqa: E402
+
+_SINK_RANK_BOOST = 60   # source-proven sink ranks ahead of URL-shape guesses
+
+
+def _sub_type(gated_by) -> str:
+    """A route behind a server-side config/feature gate is treated as config-off
+    (`gated_off`) — a hypothesis with no attacker toggle; anything else is
+    `reachable` (the live hunt can demonstrate a PoC with the right auth/param)."""
+    return "gated_off" if gated_by else "reachable"
+
+
+def source_catalog_to_surface(catalog: dict, host: str, *,
+                              base_url: str | None = None):
+    """Mined source catalog -> (surface_items, class_only_suspected).
+
+    surface_items carry the js_api_miner.catalog_to_surface field set plus
+    `evidence:{file,line,snippet}`, `gated_by`, `source_grounded:True`,
+    `sub_type`. Sinks with no enclosing route become class-only `suspected`
+    entries (for triage.merge_suspected), never surface items with a bogus url."""
+    base = _as_base(base_url or host)
+    routes = (catalog or {}).get("routes") or []
+    sinks = (catalog or {}).get("sinks") or []
+    authz_gaps = (catalog or {}).get("authz_gaps") or []
+
+    # Dedup routes by (method, path); authz-gap routes merge in (they carry the
+    # same shape). Keep a path -> route index for sink attachment.
+    seen_routes: dict[tuple, dict] = {}
+    for r in list(routes) + list(authz_gaps):
+        seen_routes.setdefault((r.get("method", "GET"), r.get("path")), r)
+    route_by_path = {r.get("path"): r for r in seen_routes.values()}
+
+    out: list[dict] = []
+    seen_items: set[tuple] = set()
+
+    def _emit(url, param, vuln_class, tier, rank, method, resource, route):
+        gated_by = (route or {}).get("gated_by")
+        key = (url, param or "", vuln_class)
+        if key in seen_items:
+            return
+        seen_items.add(key)
+        out.append({
+            "url": url, "host": host, "param": param or "",
+            "vuln_class": normalize_vuln_class(vuln_class),
+            "impact_tier": tier, "rank_boost": rank,
+            "method": method, "resource": resource,
+            "case": "source", "source": "source_miner",
+            "evidence": {"file": (route or {}).get("file"),
+                         "line": (route or {}).get("line"),
+                         "snippet": (route or {}).get("snippet", "")},
+            "gated_by": gated_by, "source_grounded": True,
+            "sub_type": _sub_type(gated_by)})
+
+    # 1. Every route -> URL-shape vuln-class fan-out (carries route evidence).
+    for (method, path), r in seen_routes.items():
+        url = urljoin(base + "/", (path or "").lstrip("/"))
+        ep = {"method": method, "path": path, "params": [],
+              "sensitive": None, "resource": path}
+        for cls, param, tier, rank in endpoint_vuln_classes(ep):
+            _emit(url, param, cls, tier, rank, method, path, r)
+
+    # 2. Sinks WITH an enclosing route -> a source-proven lead for that class,
+    #    evidence = the sink line (overrides the route-evidence item on key).
+    class_only: list[dict] = []
+    for s in sinks:
+        nr = s.get("nearest_route")
+        if nr and nr in route_by_path:
+            r = route_by_path[nr]
+            url = urljoin(base + "/", (nr or "").lstrip("/"))
+            key = (url, s.get("param", "") or "", normalize_vuln_class(s["vuln_class"]))
+            seen_items.discard(key)   # let the sink-evidence item win over route-shape
+            gated_by = r.get("gated_by")
+            seen_items.add(key)
+            out.append({
+                "url": url, "host": host, "param": s.get("param", "") or "",
+                "vuln_class": normalize_vuln_class(s["vuln_class"]),
+                "impact_tier": 1, "rank_boost": _SINK_RANK_BOOST,
+                "method": r.get("method", "GET"), "resource": nr,
+                "case": "source", "source": "source_miner",
+                "evidence": {"file": s.get("file"), "line": s.get("line"),
+                             "snippet": s.get("snippet", "")},
+                "gated_by": gated_by, "source_grounded": True,
+                "sub_type": _sub_type(gated_by)})
+        else:
+            # 3. class-only: a sink with no route -> suspected merge, no url.
+            class_only.append({
+                "vuln_class": normalize_vuln_class(s["vuln_class"]),
+                "signal": s.get("snippet", ""), "confidence": 0.5,
+                "evidence": f"{s.get('file')}:{s.get('line')}"})
+
+    print(f"source matrix: {len(seen_routes)} routes + {len(sinks)} sinks "
+          f"-> {len(out)} leads, {len(class_only)} class-only")
+    return out, class_only
