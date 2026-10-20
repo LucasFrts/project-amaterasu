@@ -18,7 +18,6 @@ import os
 import urllib.parse
 import urllib.request
 
-_PROXY = os.environ.get("AMATERASU_BROWSER_PROXY", "http://127.0.0.1:8888")
 
 # fp tech tokens worth turning into a niche query (skip generic infra nouns).
 _SKIP_TECH = {"ruby", "python", "php", "java", "node", "nodejs", "go", "nginx",
@@ -52,8 +51,9 @@ def _gh_repo_search(query: str, *, k: int = 3, egress: str = "proxy",
                     timeout: int = 20) -> list[dict]:  # pragma: no cover - network seam
     """UNAUTH GitHub repo search over the egress proxy. NO Authorization header.
     Returns [{full_name, default_branch, stars}]. Any failure -> []."""
+    proxy = os.environ.get("AMATERASU_BROWSER_PROXY", "http://127.0.0.1:8888")  # call-time, parity w/ clone_analog
     opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": _PROXY, "https": _PROXY}))
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     req = _search_request(query, k)
     try:
         with opener.open(req, timeout=timeout) as r:
@@ -71,6 +71,9 @@ def _gh_repo_search(query: str, *, k: int = 3, egress: str = "proxy",
 def search_niche(fp, sector, *, k: int = 3, api_fn=_gh_repo_search, egress: str = "proxy",
                  loopback_fn=None, exclude: set[str] | None = None,
                  sandbox: bool = False) -> list[dict]:
+    # NB: loopback_fn is accepted for caller symmetry but intentionally NOT consulted
+    # for the skip decision — egress=="off" hard-skips regardless of loopback (a
+    # github fetch is third-party, never bare-IP). It is threaded to clone_analog.
     """fingerprint + sector -> top-K same-niche repos as [{org_repo, ref}] ranked
     by stars. UNAUTH, egress-routed; skipped under --egress off (non-loopback);
     fail-open -> []."""
