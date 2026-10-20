@@ -133,6 +133,26 @@ def _hunt_body(item: dict, *, carry: str | None = None,
     if seed:
         seed_line = (f"TRIAGE LEAD (start here): class={seed.get('vuln_class')} "
                      f"signal={seed.get('signal')!r} evidence={seed.get('evidence')!r}. ")
+    source_line = ""
+    _ev = item.get("evidence")
+    if isinstance(_ev, dict) and _ev.get("file"):
+        _loc = f"{_ev.get('file')}:{_ev.get('line')}"
+        _snip = (_ev.get("snippet") or "").strip()
+        _gated = item.get("gated_by")
+        if item.get("sub_type") == "gated_off":
+            _guidance = (
+                f"This route is gated by `{_gated}` (server config/flag, OFF by "
+                "default) and has no attacker-controlled toggle: the live probe will "
+                "404/block. Do NOT treat that as a dead end — record a source-grounded "
+                "HYPOTHESIS with this evidence (no live PoC is possible without enabling "
+                "the flag), then move on. ")
+        else:
+            _hint = (f" It is gated by `{_gated}` — find the privilege/param that "
+                     "reaches it." if _gated else "")
+            _guidance = (
+                "This lead came from reading the target's source — the sink is real. "
+                f"Find the auth/param that reaches it and demonstrate a live PoC.{_hint} ")
+        source_line = (f"SOURCE EVIDENCE ({_loc}): {_snip!r}. {_guidance}")
     carry_line = ""
     if carry:
         carry_line = (f"PRIOR PROGRESS (your own carry-forward from the last session) "
@@ -181,7 +201,7 @@ def _hunt_body(item: dict, *, carry: str | None = None,
             technique_block +
             (briefing + "\n" if briefing else "") +
             objective_line +
-            f"{app_line}{seed_line}{carry_line}"
+            f"{app_line}{seed_line}{source_line}{carry_line}"
             + pull_line +
             "Send requests with whatever HTTP tool is available: mcp__burp if "
             "present, otherwise mcp__replay__replay (pass a raw-string body) or a "
@@ -556,11 +576,64 @@ def _next_no_progress(prev: int, *, raw: bool, cand_gain: bool, pivots: int, pro
     return prev + 1
 
 
-def _next_unreachable(prev: int, *, surface_reached: bool) -> int:
+def _lead_to_item(lead, *, app_title: str = "") -> dict:
+    """Build the hunt `item` dict from a worklist Lead, carrying source-grounded
+    metadata (evidence / gated_by / sub_type / source_grounded) stashed on the
+    lead's `seed`. Without this lift the Lead->item rebuild silently drops the
+    grey-box fields, so the SOURCE EVIDENCE hunt-body line and the reachability
+    exemption never fire on a real run (only in a hand-built-item unit test)."""
+    item = {"url": lead.url, "host": lead.host, "param": lead.param,
+            "vuln_class": lead.vuln_class, "seed": lead.seed, "case": lead.case,
+            "app": app_title}
+    meta = lead.seed or {}
+    if meta.get("source_grounded"):
+        item.update(source_grounded=True, evidence=meta.get("evidence"),
+                    gated_by=meta.get("gated_by"), sub_type=meta.get("sub_type"))
+    return item
+
+
+def _lead_is_exempt(item: dict) -> bool:
+    """Whether a lead is exempt from the unreachable-streak + quota demotion.
+    ONLY a config-gated-off source lead qualifies: it is unreachable by
+    construction (the feature is OFF, no attacker toggle). A `reachable` source
+    lead is NOT exempt — if it is genuinely transport-blocked the streak/demotion
+    must still fire (final-review: keying on source_grounded alone over-exempted
+    reachable analog/own-source leads and suppressed the dead-host detector)."""
+    return bool(item.get("source_grounded")) and item.get("sub_type") == "gated_off"
+
+
+def _merge_hypotheses(existing: list[dict], new: list[dict]) -> list[dict]:
+    """Append `new` source-grounded hypotheses to `existing`, deduped by
+    (vuln_class, evidence.file, evidence.line, host). Idempotent so a report
+    re-run on resume does not grow duplicate hypothesis entries (final-review)."""
+    def _key(h):
+        ev = h.get("evidence") or {}
+        return (h.get("vuln_class"), ev.get("file"), ev.get("line"), h.get("host"))
+    out = list(existing or [])
+    seen = {_key(h) for h in out}
+    for h in new or []:
+        k = _key(h)
+        if k not in seen:
+            seen.add(k)
+            out.append(h)
+    return out
+
+
+def _next_unreachable(prev: int, *, surface_reached: bool,
+                      source_grounded: bool = False) -> int:
     """Consecutive hunts whose verdict never reached the surface. A hunt that reached
     it resets the streak; UNREACHABLE_SURFACE_CAP consecutive misses mean the
-    transport to this host is blocked, not that the leads are bad."""
-    return 0 if surface_reached else prev + 1
+    transport to this host is blocked, not that the leads are bad.
+
+    A `source_grounded` miss is EXEMPT: a config/flag-gated source lead looks
+    unreachable by construction (the feature is OFF), so counting it would burn the
+    streak — and, via the demotion that keys off the streak, starve the very host
+    it was mined for. Such a miss leaves the streak unchanged."""
+    if surface_reached:
+        return 0
+    if source_grounded:
+        return prev
+    return prev + 1
 
 
 def _verdict_reasoning(verdict: dict, hres: dict, *, why_stopped: str,
@@ -1929,7 +2002,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         cve_seeds = _confirmed_cve_seeds(sd.state.get("definitive_cves", []), sub["host"])
         if seeded:
             seeded = rank_surface(seeded)   # always rank — budget is spent best-first
-            raw_items = cve_seeds + [{**s, "seed": None, "case": "seed"} for s in seeded]
+            # A source-grounded lead keeps its own surface dict as `seed` so its
+            # evidence/gated_by/sub_type survive the Lead->item rebuild (see
+            # _lead_to_item) and drive the exemption; others carry no seed.
+            raw_items = cve_seeds + [
+                {**s, "seed": s if s.get("source_grounded") else None, "case": "seed"}
+                for s in seeded]
             # UNION (design §6): don't discard triage's suspected classes just because
             # the host has mined surface. Append the top suspected host-leads, deduped
             # by the Worklist key — ranking + budget decide order, not an `elif`.
@@ -2295,10 +2373,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # MAIN THREAD: prepare each lead (analyst intel, carry, on_lap, snapshots).
             prepared = []
             for lead in wave:
-                item = {"url": lead.url, "host": lead.host, "param": lead.param,
-                        "vuln_class": lead.vuln_class, "seed": lead.seed, "case": lead.case,
-                        "app": (sd.state.get("fingerprint", {}).get("server", {}) or {})
-                               .get("title", "")}
+                item = _lead_to_item(
+                    lead,
+                    app_title=(sd.state.get("fingerprint", {}).get("server", {}) or {})
+                              .get("title", ""))
                 key = worklist.key(lead)
                 if sd.is_tested(key) or "hunt" not in phases:
                     continue
@@ -2446,7 +2524,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 no_progress, _outcome, _reached = _process_hunt_result(
                     hres, p["item"], p["key"], p["key"], p["cands_before"],
                     p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
-                unreachable = _next_unreachable(unreachable, surface_reached=_reached)
+                unreachable = _next_unreachable(
+                    unreachable, surface_reached=_reached,
+                    source_grounded=_lead_is_exempt(p.get("item") or {}))
                 # pentest-playbook "3-attempt rule": counted per SURFACE (host +
                 # vuln_class), not per exact lead key — Worklist's one-shot-per-key
                 # dedup means a given key can only ever pass through this merge
@@ -2690,11 +2770,78 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # lose them and never write an error notice as the report body.
             (apex.dir / "report.md").write_text(
                 rres["raw"] or _fallback_report(apex.state), encoding="utf-8")
+        # Source-grounded hypotheses (config-gated, unconfirmed) are appended to
+        # whichever report body was written — they must surface even when there
+        # are zero confirmed findings. Persist them to each host's state too (the
+        # auditable record, same as strix hypotheses).
+        _hyps = _source_hypotheses(apex)
+        if _hyps:
+            for _h in {h["host"] for h in _hyps if h.get("host")}:
+                _sd = apex.subdomain(_h)
+                _sd.state["hypotheses"] = _merge_hypotheses(
+                    _sd.state.get("hypotheses", []),
+                    [h for h in _hyps if h.get("host") == _h])
+                _sd.save()
+            _rp = apex.dir / "report.md"
+            _prev = _rp.read_text(encoding="utf-8") if _rp.exists() else ""
+            _rp.write_text(_prev + _render_hypotheses_block(_hyps), encoding="utf-8")
     apex.save()
     elog.stop_heartbeat()
     reason = "budget_exhausted" if hunts >= max_hunts and unhunted else "done"
     elog.emit("session_end", detail={"reason": reason, "unhunted": unhunted})
     return apex
+
+
+def _source_hypotheses(apex) -> list[dict]:
+    """Collect config-gated (sub_type=gated_off) source leads as unconfirmed
+    source-grounded hypotheses. A gated_off lead has no attacker-reachable toggle,
+    so it can never yield a live PoC — by CLAUDE.md it is never a confirmed
+    finding, but its `file:line` evidence is a real, reportable hypothesis
+    (mirrors how strix findings land as hypotheses, never auto-confirmed). Pure +
+    deterministic: read from each host's surface, never promotes anything."""
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for s in apex.state.get("subdomains", []):
+        host = s.get("host")
+        try:
+            sd = apex.subdomain(host)
+        except Exception:
+            continue
+        for it in sd.state.get("surface", []):
+            if not (it.get("source_grounded") and it.get("sub_type") == "gated_off"):
+                continue
+            ev = it.get("evidence") or {}
+            key = (host, it.get("vuln_class"), ev.get("file"), ev.get("line"))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"vuln_class": it.get("vuln_class"), "host": host,
+                        "url": it.get("url"), "gated_by": it.get("gated_by"),
+                        "source": "source_miner", "confirmed": False,
+                        "evidence": {"file": ev.get("file"), "line": ev.get("line"),
+                                     "snippet": ev.get("snippet", "")}})
+    return out
+
+
+def _render_hypotheses_block(hyps: list[dict]) -> str:
+    """Deterministic markdown block for source-grounded hypotheses (no LLM). Empty
+    list -> empty string (nothing appended to the report)."""
+    if not hyps:
+        return ""
+    lines = ["", "## Source-grounded hypotheses (unconfirmed)", "",
+             "Found by reading the target's source. These are gated behind a "
+             "server-side config/flag with no attacker-controlled toggle, so no "
+             "live PoC is possible without enabling the flag — reported as "
+             "hypotheses, NOT confirmed findings.", ""]
+    for h in hyps:
+        ev = h.get("evidence") or {}
+        loc = f"{ev.get('file')}:{ev.get('line')}"
+        lines.append(
+            f"- **{h.get('vuln_class')}** on `{h.get('host')}` "
+            f"({h.get('url')}) — gated by `{h.get('gated_by')}` — evidence "
+            f"`{loc}`: `{(ev.get('snippet') or '').strip()}`")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _fallback_report(state: dict) -> str:
@@ -2855,6 +3002,18 @@ def _build_parser() -> argparse.ArgumentParser:
                         "per-hunt context blow-up (docs/bounded-hunt-context.md Part B). "
                         "Default off.")
     p.add_argument("--mock", action="store_true")
+    p.add_argument("--source-dir", default=None,
+                   help="local path to the target's source tree (grey-box). Read "
+                        "deterministically for gated routes / dangerous sinks / "
+                        "authz-gap routes, folded into the hunt worklist with "
+                        "file:line evidence. Always-on when given; an INPUT only "
+                        "(never agent-reachable). Ignored under --sandbox.")
+    p.add_argument("--sandbox", action="store_true",
+                   help="BLIND benchmark mode: refuse to read any target source "
+                        "even if --source-dir is given (and skip the analog agents). "
+                        "Used to measure the tool's honest black-box impact against a "
+                        "target we own the source for (e.g. Juice Shop). Records "
+                        "source_read=false provenance for the eval to assert.")
     p.add_argument("--out-dir", default=None,
                    help="parent dir for engagement state (default: targets/). "
                         "Nest under a program folder, e.g. --out-dir targets/snapchat "
@@ -3145,6 +3304,16 @@ def main(argv: list[str] | None = None) -> int:
         js_seed, js_libs_seed = _js_catalog_seed_surface(args.apex, apex_dir=apex_dir_resolved)
         if js_seed:
             crawl_seed = (crawl_seed or []) + js_seed
+    # Grey-box Capability A (always-on when --source-dir given; skipped by --sandbox).
+    # Emits the source_read provenance event for the eval invariant either way.
+    from amaterasu.agent.telemetry import EventLog as _EventLog
+    _src_elog = _EventLog(apex_dir_resolved)
+    source_seed = _source_seed_surface(
+        getattr(args, "source_dir", None), args.apex,
+        base_url=getattr(args, "target_base", None),
+        sandbox=bool(getattr(args, "sandbox", False)), elog=_src_elog)
+    if source_seed:
+        crawl_seed = (crawl_seed or []) + source_seed
     try:
         apex = run(args.apex, in_scope=in_scope, out_scope=out_scope, base=out_base, provider=provider,
                    runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
@@ -3618,6 +3787,43 @@ def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None,
           f"{len(res.get('catalog', []))} endpoints, {len(surface)} surface items, "
           f"api hosts: {', '.join(res.get('hosts', [])) or '(none)'}")
     return surface or None, (res.get("js_libs") or {})
+
+
+def _source_seed_surface(source_dir, host, *, base_url=None, sandbox=False,
+                         mine_fn=None, convert_fn=None, elog=None):
+    """Grey-box Capability A seam: read a local source tree and return ranked hunt
+    surface items (gated routes, source-proven sinks, authz-gap routes) carrying
+    `file:line` evidence. Folds into the same `seed_surface` worklist as the crawl
+    and JS seeds.
+
+    `--sandbox` (BLIND benchmark) and a falsy `source_dir` both skip resolution —
+    no source byte is read — and the run's `source_read` provenance is False. Any
+    reading at all sets it True. Records one `source_provenance` event when `elog`
+    is given, so the eval can assert the black-box/grey-box invariant from the run
+    (not a filesystem-containment check). Fail-open: any miner error -> None."""
+    read = bool(source_dir) and not sandbox
+    if elog is not None:
+        try:
+            elog.subsystem("source_provenance", source_read=read)
+        except Exception:
+            pass
+    if not read:
+        return None
+    mine = mine_fn or (lambda d, **k: __import__(
+        "amaterasu.agent.source_miner", fromlist=["mine_source"]).mine_source(d))
+    convert = convert_fn or (lambda c, h, **k: __import__(
+        "amaterasu.agent.source_miner",
+        fromlist=["source_catalog_to_surface"]).source_catalog_to_surface(
+            c, h, base_url=k.get("base_url")))
+    try:
+        catalog = mine(source_dir)
+        surface, _class_only = convert(catalog, host, base_url=base_url)
+    except Exception as exc:
+        print(f"source-miner: reading {source_dir!r} failed ({exc!r}); "
+              "fingerprint surface only")
+        return None
+    print(f"source-miner: {source_dir} -> {len(surface)} source leads")
+    return surface or None
 
 
 def _anon_nav_seed(host, *, apex_dir, in_scope, out_scope, provider,
