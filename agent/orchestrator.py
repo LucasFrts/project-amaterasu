@@ -2033,11 +2033,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 from amaterasu.agent.sector import detect_sector
                 _srcs = [it for it in sd.state.get("surface", [])
                          if it.get("source") in ("source_miner", "analog-precise")]
-                _summary = "; ".join(
-                    f"{it.get('resource') or it.get('url')} [{it.get('vuln_class')}] "
-                    f"{(it.get('evidence') or {}).get('file')}:"
-                    f"{(it.get('evidence') or {}).get('line')}"
-                    for it in _srcs[:12])
+                def _src_line(it):
+                    ev = it.get("evidence") or {}
+                    loc = (f" {ev.get('file')}:{ev.get('line')}"
+                           if ev.get("file") else "")
+                    return f"{it.get('resource') or it.get('url')} [{it.get('vuln_class')}]{loc}"
+                _summary = "; ".join(_src_line(it) for it in _srcs[:12])
                 _sector = detect_sector(sd.state.get("fingerprint", {}), context_text)
 
                 def _strat_run(body, _ip=in_scope):
@@ -2046,6 +2047,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                   model=pick("report"), thinking=think("report"))
                     return (r or {}).get("raw", "")
 
+                # Count the ATTEMPT, not the success: a degraded model that
+                # returns prose (strategy_brief -> None) must still consume the
+                # one-call-per-run budget, else the block re-fires on every host.
+                _strategy_calls += 1
                 _brief = strategy_brief(sd.state.get("fingerprint", {}), _sector,
                                         _summary, sub["host"], run_fn=_strat_run,
                                         sandbox=sandbox, budget_ok=True, elog=elog)
@@ -2053,7 +2058,6 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     apply_strategy_brief(_brief, sd.state, sub["host"],
                                          merge_suspected_fn=triage_mod.merge_suspected,
                                          merge_hypotheses_fn=_merge_hypotheses)
-                    _strategy_calls += 1
             except Exception as _sexc:
                 elog.emit("subsystem", host=sub["host"], phase="hunt",
                           detail={"name": "analog_strategist_error",

@@ -50,3 +50,30 @@ def test_apply_routes_hypotheses_and_scenarios():
     classes = {s["vuln_class"] for s in state["suspected"]}
     assert "idor" in classes
     assert "not-a-class" not in classes
+
+
+def test_multiple_bl_hypotheses_not_collapsed():
+    from amaterasu.agent.orchestrator import _merge_hypotheses
+    from amaterasu.agent.triage import merge_suspected
+    brief = {"internal_model": "m", "scenarios": [],
+             "business_logic_hypotheses": [
+                 {"title": "neg qty refund", "why": "a", "evidence": "cart.js:1"},
+                 {"title": "coupon stack", "why": "b", "evidence": "promo.js:2"},
+                 {"title": "tenant skip", "why": "c", "evidence": "auth.js:3"}]}
+    state = {"suspected": [], "hypotheses": []}
+    apply_strategy_brief(brief, state, "x.com",
+                         merge_suspected_fn=merge_suspected,
+                         merge_hypotheses_fn=_merge_hypotheses)
+    assert len(state["hypotheses"]) == 3, "BL hypotheses collapsed"
+
+
+def test_editorialized_class_admitted():
+    from amaterasu.agent.orchestrator import _merge_hypotheses
+    from amaterasu.agent.triage import merge_suspected
+    brief = {"internal_model": "m", "business_logic_hypotheses": [],
+             "scenarios": [{"title": "t", "why": "w", "vuln_class": "SQL Injection"}]}
+    state = {"suspected": [], "hypotheses": []}
+    apply_strategy_brief(brief, state, "x.com",
+                         merge_suspected_fn=merge_suspected,
+                         merge_hypotheses_fn=_merge_hypotheses)
+    assert any(s["vuln_class"] == "sqli" for s in state["suspected"]), state["suspected"]

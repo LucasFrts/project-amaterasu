@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import json
 
-from amaterasu.agent.vuln_catalog import normalize_vuln_class, _canonical_set
+from amaterasu.agent.vuln_catalog import (normalize_vuln_class, coerce_vuln_class,
+                                          _canonical_set)
 
 
 def _parse_json(raw: str) -> dict | None:
@@ -68,9 +69,13 @@ def strategy_brief(fp, sector, source_summary, host, *, run_fn,
 
 
 def _admit_class(c: str) -> str | None:
-    """A scenario's vuln_class, canonicalized, if it is a real class we can hunt
-    (incl. business-logic); else None (drop junk the LLM invented)."""
-    canon = normalize_vuln_class(c or "")
+    """A scenario's vuln_class if it is a real class we can hunt (incl.
+    business-logic); else None (drop junk the LLM invented). Uses
+    `coerce_vuln_class` (for routing/selection) so an editorialized string like
+    'SQL Injection' or 'idor (cross-tenant)' is admitted as its canonical token,
+    while a genuinely unknown token still passes through unrecognized and is
+    dropped."""
+    canon = coerce_vuln_class(c or "")
     if not canon:
         return None
     if canon == "business-logic" or canon in _canonical_set():
@@ -86,11 +91,15 @@ def apply_strategy_brief(brief: dict, sd_state: dict, host: str, *,
     if not brief:
         return
     hyps = []
-    for h in brief.get("business_logic_hypotheses") or []:
+    for i, h in enumerate(brief.get("business_logic_hypotheses") or []):
+        # Distinct evidence discriminator per hypothesis: _merge_hypotheses dedups
+        # on (vuln_class, evidence.file, evidence.line, host); without a per-item
+        # file/line every BL hypothesis shares one key and all but one collapse.
+        title = (h.get("title") or f"hypothesis-{i}").strip()
         hyps.append({"vuln_class": "business-logic", "host": host,
                      "source": "analog-strategist", "confirmed": False,
-                     "evidence": {"file": None, "line": None,
-                                  "snippet": f"{h.get('title','')}: {h.get('why','')} "
+                     "evidence": {"file": f"strategy:{title}", "line": i,
+                                  "snippet": f"{title}: {h.get('why','')} "
                                              f"[{h.get('evidence','')}]"}})
     if hyps:
         sd_state["hypotheses"] = merge_hypotheses_fn(sd_state.get("hypotheses", []), hyps)
