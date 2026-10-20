@@ -96,3 +96,20 @@ def test_load_state_absent(tmp_path: Path) -> None:
     source = EventSource(path, from_session_start=False)
     assert source.load_state(tmp_path / "nonexistent-apex") == {}
     assert source.load_host_states(tmp_path / "nonexistent-apex") == []
+
+
+def test_load_host_states_realistic_dict_subdomains(tmp_path: Path) -> None:
+    # Real schema (agent/orchestrator.py, agent/blackboard.py): subdomains
+    # is a list of dicts with a "host" key, not bare strings.
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir()
+    (apex_dir / "state.json").write_text(
+        json.dumps({"subdomains": [{"host": "api.t.com", "live": True}]})
+    )
+    host_dir = apex_dir / "api.t.com"
+    host_dir.mkdir()
+    (host_dir / "state.json").write_text(json.dumps({"phase": "hunt"}))
+
+    path = tmp_path / "events.jsonl"
+    source = EventSource(path, from_session_start=False)
+    assert source.load_host_states(apex_dir) == [{"phase": "hunt"}]

@@ -45,7 +45,12 @@ def read_new_lines(path: Path, last_size: int) -> tuple[list[str], int]:
         complete_chunk = chunk[: last_newline + 1]
 
     new_size = last_size + len(complete_chunk)
-    lines = complete_chunk.decode("utf-8").splitlines(keepends=True)
+    # Split on the literal JSONL delimiter only (b"\n"), never
+    # str.splitlines(), which also treats \r, \v, \f etc. as separators and
+    # would mis-split a JSON value containing a bare \r.
+    decoded = complete_chunk.decode("utf-8")
+    parts = decoded.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
     return lines, new_size
 
 
@@ -121,8 +126,12 @@ class EventSource:
     def load_host_states(self, apex_dir: Path) -> list[dict]:
         """Read each subdomain's per-host `state.json`, if present.
 
-        Host names come from the apex `state.json`'s `subdomains` list.
-        Defensive throughout: any failure yields `[]` rather than raising.
+        Host names come from the apex `state.json`'s `subdomains` list. Per
+        the real schema used throughout the codebase (e.g.
+        `agent/orchestrator.py`, `agent/blackboard.py`), each entry is a
+        dict with a `"host"` key; a bare hostname string is also accepted
+        defensively. Any other shape is skipped. Any failure yields `[]`
+        rather than raising.
         """
         apex_state = self.load_state(apex_dir)
         subdomains = apex_state.get("subdomains")
@@ -130,8 +139,14 @@ class EventSource:
             return []
 
         host_states: list[dict] = []
-        for host in subdomains:
-            if not isinstance(host, str):
+        for entry in subdomains:
+            if isinstance(entry, dict):
+                host = entry.get("host")
+            elif isinstance(entry, str):
+                host = entry
+            else:
+                host = None
+            if not host:
                 continue
             host_state_path = Path(apex_dir) / host / "state.json"
             try:
