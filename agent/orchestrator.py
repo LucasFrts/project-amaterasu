@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
@@ -18,6 +19,7 @@ from amaterasu.agent import auth_hunt as auth_hunt_mod
 from amaterasu.agent import api_version as api_version_mod
 from amaterasu.agent import browser_transport as browser_transport_mod
 from amaterasu.agent import consult as consult_mod
+from amaterasu.agent import copilot_control
 from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent import cve_analyst as cve_analyst_mod
 from amaterasu.agent import cve_match as cve_match_mod
@@ -1738,6 +1740,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             sd.save()          # persist the checkpoint so resume skips this host
             print(f"cve_analyst {sub['host']}: "
                   f"{[(c.get('cve_id'), c.get('verdict')) for c in definitive]}")
+
+    copilot_control.pause_wait(apex.dir, sleep_fn=time.sleep,
+                                emit_fn=lambda t: elog.emit(t, phase="hunt"))
 
     # Steering: drain operator directives at the hunt boundary. Each pending
     # directive whose seed_host is in scope bumps that host's suspected classes
