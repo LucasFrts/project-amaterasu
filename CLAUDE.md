@@ -228,14 +228,15 @@ human should run X" as a next step, it cannot call X itself.
 scanner comes up empty) so it stays documentation-only, not wired into any
 one class's playbook list.
 
-**Known dead capability (flagged 2026-10-18, not yet wired):**
+**Race-condition primitive (wired 2026-10-18, `197e6fe`):**
 `agent/replay.py`'s `burst()`/`cross_burst()`/`_race_verdict()` are a fully
-in-process, scope/egress-gated race-condition primitive — tested, but never
-called from `auth_hunt.py` or `orchestrator.py`. This is the right-shaped fix
-for race-condition coverage (deterministic, no external tool, no separate
-confirm step needed for a bounded read burst) and should be wired before
-reaching for `h1-race` as the default; it just hasn't been threaded into the
-hunt loop yet.
+in-process, scope/egress-gated race-condition primitive. They are now wired into
+the hunt loop: `orchestrator.py`'s auth_hunt phase (~line 2554) passes
+`confirm=True` + a `_burst_fn` into `replay.sweep()`, so the cross-account
+authz-replay sweep fires the bounded race burst (previously `sweep()` was called
+bare, so `confirm` defaulted False and `burst_fn` None — the destructive gate
+silently refused every POST/PUT/DELETE/PATCH and no burst ever ran). This is the
+deterministic, no-external-tool race-condition path — preferred over `h1-race`.
 
 ## Layout Notes
 
