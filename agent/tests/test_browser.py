@@ -69,6 +69,7 @@ def test_up_cli_launches_egress_proxied_headful_when_clean(monkeypatch, capsys):
     monkeypatch.setattr(B, "_default_browser_ip_fn", lambda apex, apex_dir, pats: "203.0.113.9")
     spawned = {}
     monkeypatch.setattr(B, "_SPAWN_FN", lambda argv: spawned.setdefault("argv", argv))
+    monkeypatch.setattr(B, "_wait_for_cdp_ready", lambda port, **kw: True)  # no 20s poll
     rc = B.main(["up", "t.com", "--port", "9333"])
     assert rc == 0
     argv = spawned["argv"]
@@ -96,6 +97,7 @@ def test_up_cli_override_launches_despite_leak(monkeypatch):
     monkeypatch.setattr(B, "_default_browser_ip_fn", lambda apex, apex_dir, pats: "198.51.100.1")
     spawned = {}
     monkeypatch.setattr(B, "_SPAWN_FN", lambda argv: spawned.setdefault("argv", argv))
+    monkeypatch.setattr(B, "_wait_for_cdp_ready", lambda port, **kw: True)  # no 20s poll
     rc = B.main(["up", "t.com", "--i-know-egress-leaks"])
     assert rc == 0
     assert "argv" in spawned
