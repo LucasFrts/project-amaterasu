@@ -30,6 +30,16 @@ def _collapse_segment(seg: str) -> str:
     return seg
 
 
+def _endpoint_template(url: str) -> str:
+    """Endpoint TEMPLATE for coverage accounting: host + path with volatile id segments
+    collapsed; query dropped. Two URLs that differ only by an id share one template."""
+    try:
+        p = _urlsplit(url)
+    except Exception:
+        return url                 # fail-open: an unparseable url is its own template
+    return p.netloc + "/".join(_collapse_segment(s) for s in p.path.split("/"))
+
+
 def _cluster_normalize(url: str, param: str, vuln_class: str) -> str:
     """Endpoint-TEMPLATE x class fingerprint for near-duplicate dedup: host + path with
     volatile segments collapsed + sorted query param NAMES (values dropped) + the
@@ -112,6 +122,10 @@ class Worklist:
         self._queued: set[str] = set()
         self._heap: list[Lead] = []
         self._served: dict[str, int] = {}   # vuln_class -> leads already given
+        # vuln_class -> {endpoint template: serves}. Counts (not a bare set) so a
+        # deferred lead in pop_wave can be un-recorded without clearing a template
+        # another lead still holds. Distinct templates = len() of the inner dict.
+        self._served_eps: dict[str, dict[str, int]] = {}
         self._diversity = diversity
         for lead in seeds:
             self.push(lead)
@@ -124,8 +138,35 @@ class Worklist:
         return (config.COVERAGE_SLOTS_HIGH_VALUE
                 if canon in config.HIGH_VALUE_CLASSES else 1)
 
+    def _endpoint_allowance(self, vc: str) -> int:
+        """Distinct endpoint templates a class may serve in the coverage phase. The
+        generic floor bucket gets COVERAGE_ENDPOINTS_GENERIC; every other class gets
+        COVERAGE_ENDPOINTS_PER_CLASS, or its HIGH_VALUE slot count if that is larger."""
+        if normalize_vuln_class(vc) == "generic":
+            return config.COVERAGE_ENDPOINTS_GENERIC
+        return max(config.COVERAGE_ENDPOINTS_PER_CLASS, self._allowance(vc))
+
     def _covered(self, vc: str) -> bool:
-        return self._served.get(vc, 0) >= self._allowance(vc)
+        return len(self._served_eps.get(vc, {})) >= self._endpoint_allowance(vc)
+
+    def _record(self, lead: Lead) -> None:
+        """Charge a served lead to its class and to its endpoint template."""
+        vc = lead.vuln_class
+        self._served[vc] = self._served.get(vc, 0) + 1
+        eps = self._served_eps.setdefault(vc, {})
+        t = _endpoint_template(lead.url)
+        eps[t] = eps.get(t, 0) + 1
+
+    def _unrecord(self, lead: Lead) -> None:
+        """Undo _record for a lead returned unhunted to the heap (pop_wave deferral)."""
+        vc = lead.vuln_class
+        self._served[vc] = max(0, self._served.get(vc, 0) - 1)
+        eps = self._served_eps.get(vc, {})
+        t = _endpoint_template(lead.url)
+        if t in eps:
+            eps[t] -= 1
+            if eps[t] <= 0:
+                del eps[t]
 
     def key(self, lead: Lead) -> str:
         return f"{lead.url}|{lead.param}|{lead.vuln_class}"
@@ -179,25 +220,34 @@ class Worklist:
             chosen = min(exempt, key=lambda l: l.priority)
             self._heap = [l for l in self._heap if l is not chosen]   # identity-safe
             heapq.heapify(self._heap)
-            self._served[chosen.vuln_class] = self._served.get(chosen.vuln_class, 0) + 1
+            self._record(chosen)
             return chosen
-        # COVERAGE PHASE: while any class is under its allowance (PB2a: HIGH_VALUE_
-        # CLASSES get COVERAGE_SLOTS_HIGH_VALUE slots, others 1), pop the BEST
-        # remaining lead of an uncovered class. Else fall through to best-first depth.
-        unserved = [l for l in self._heap if not self._covered(l.vuln_class)]
+        # COVERAGE PHASE: while any class is under its endpoint allowance (see
+        # _endpoint_allowance), pop the BEST remaining lead of an uncovered class whose
+        # endpoint template has not yet been served for that class — each distinct route
+        # of a class earns its own slot. Else fall through to best-first depth.
+        unserved = [l for l in self._heap
+                    if not self._covered(l.vuln_class)
+                    and _endpoint_template(l.url)
+                    not in self._served_eps.get(l.vuln_class, {})]
         if not unserved:
             lead = heapq.heappop(self._heap)
-            self._served[lead.vuln_class] = self._served.get(lead.vuln_class, 0) + 1
+            self._record(lead)
             return lead
         # always-on baseline is the LOWEST coverage tier: serve every real
         # (non-baseline) unserved class before any baseline class, so a real
         # low-impact seeded lead is never starved by a speculative baseline probe.
         real_unserved = [l for l in unserved
                          if l.case not in config.BASELINE_COVERAGE_CASES]
-        chosen = min(real_unserved or unserved, key=lambda l: l.priority)
+        pool = real_unserved or unserved
+        # Breadth first: a class with no served route yet beats an extra route of a class
+        # already served, so every class still gets its first slot before any class
+        # deepens (the Spec 3 invariant). Extra per-endpoint routes come after.
+        fresh = [l for l in pool if self._served.get(l.vuln_class, 0) == 0]
+        chosen = min(fresh or pool, key=lambda l: l.priority)
         self._heap = [l for l in self._heap if l is not chosen]   # identity-safe
         heapq.heapify(self._heap)
-        self._served[chosen.vuln_class] = self._served.get(chosen.vuln_class, 0) + 1
+        self._record(chosen)
         return chosen
 
     def pop_wave(self, width: int) -> list["Lead"]:
@@ -218,7 +268,7 @@ class Worklist:
                 # this lead is going back to the heap UNHUNTED — undo the coverage
                 # slot pop() just charged to its class, else deferrals silently exhaust
                 # a high-value class's allowance (PB2a reserve leak).
-                self._served[vc] = max(0, self._served.get(vc, 0) - 1)
+                self._unrecord(lead)
                 deferred.append(lead)      # same class this wave — serve it later
                 continue
             if deferred and lead.case in config.BASELINE_COVERAGE_CASES:
@@ -227,7 +277,7 @@ class Worklist:
                 # instead of the heap) — don't let a lowest-tier baseline lead jump
                 # the queue ahead of it. End the wave short; the deferred real lead
                 # is visible again (and served) on the next pop_wave/pop call.
-                self._served[vc] = max(0, self._served.get(vc, 0) - 1)
+                self._unrecord(lead)
                 deferred.append(lead)
                 break
             seen_classes.add(vc)

@@ -132,6 +132,14 @@ BASELINE_COVERAGE_CASES = {"always_on"}
 HIGH_VALUE_CLASSES = frozenset({"xss", "sqli", "idor", "ssrf", "rce", "auth-bypass"})
 COVERAGE_SLOTS_HIGH_VALUE = 3
 
+# Distinct endpoint TEMPLATES a class may serve in the coverage phase (pivots.Worklist
+# _endpoint_allowance). Each route of a class earns its own bounded slot instead of the
+# whole class sharing one. The generic floor bucket (un-classified REST collections,
+# where IDOR/BOLA live) gets a larger cap, still bounded so near-zero-priority generic
+# leads cannot starve real classes.
+COVERAGE_ENDPOINTS_PER_CLASS = 3
+COVERAGE_ENDPOINTS_GENERIC = 6
+
 TRIAGE_MAX_TURNS = 3            # fast triage agent — low turn budget (cut from
                                   # 8: triage was spending its full budget doing
                                   # hunt-style path enumeration instead of a

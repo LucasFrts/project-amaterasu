@@ -1774,7 +1774,7 @@ def test_lateral_discovery_fires_once_per_surface_after_attempt_cap(monkeypatch,
     # but they all count toward the SAME surface bucket under the fix. The
     # host also seeds its always-on baseline leads (cors/security-misconfig/
     # host-header/info-disclosure), which interleave before the lfi leads;
-    # max_hunts=7 is tuned to stop the run right at the 3rd lfi close (the
+    # max_hunts=5 is tuned to stop the run right at the 3rd lfi close (the
     # trip point) and before any lateral-pivot children get a chance to run
     # (those pivot leads carry vuln_class="" and would otherwise legitimately
     # trip their OWN surface's cap too, muddying this assertion).
@@ -1786,7 +1786,7 @@ def test_lateral_discovery_fires_once_per_surface_after_attempt_cap(monkeypatch,
 
     run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
         provider=_EmptyReplyProvider(), runner_fn=runner_fn, query_fn=lambda t: [],
-        seed_surface=seed_surface, max_hunts=7, phases=["recon", "hunt"])
+        seed_surface=seed_surface, max_hunts=5, phases=["recon", "hunt"])
 
     assert len(calls) == 1, (
         f"expected lateral_discovery to fire exactly once (at LEAD_ATTEMPT_CAP "

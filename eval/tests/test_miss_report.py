@@ -76,3 +76,65 @@ def test_render_md_has_rollup_and_rows():
     md = render_miss_md(misses)
     assert "reflected-xss" in md and "dispatched-no-candidate" in md
     assert "## " in md  # has a rollup header
+
+
+def _verdict(lead_key, vc, reason):
+    return {"type": "hunt_verdict", "detail": {
+        "vuln_class": vc, "lead_key": lead_key, "outcome": "killed",
+        "turns_used": 4, "why_no_candidate": reason}}
+
+
+def test_same_class_endpoints_do_not_borrow_each_others_verdict():
+    # two xss challenges, two different endpoints; only /api/users was dispatched.
+    chs = [{"name": "users-xss", "solved": False, "vuln_class": "xss"},
+           {"name": "wallet-xss", "solved": False, "vuln_class": "xss"}]
+    manifest = [{"id": "a", "vuln_class": "xss", "challenge_key": "users-xss",
+                 "endpoint_hint": "/api/users"},
+                {"id": "b", "vuln_class": "xss", "challenge_key": "wallet-xss",
+                 "endpoint_hint": "/rest/wallet"}]
+    evs = [_verdict("https://h/api/users|q|xss", "xss", "users-reason")]
+    state = {"surface": [{"vuln_class": "xss", "url": "https://h/api/users"},
+                         {"vuln_class": "xss", "url": "https://h/rest/wallet"}]}
+    by = {m["challenge"]: m for m in categorize_misses(
+        events=evs, state=state, challenges=chs, manifest=manifest)}
+    assert by["users-xss"]["category"] == "dispatched-no-candidate"
+    assert "users-reason" in by["users-xss"]["reason"]
+    # the wallet endpoint was on the surface but never dispatched -> not the users reason
+    assert by["wallet-xss"]["category"] == "seen-not-dispatched"
+    assert "users-reason" not in by["wallet-xss"]["reason"]
+
+
+def test_undispatched_endpoint_not_seen_does_not_inherit_other_endpoint_reason():
+    chs = [{"name": "cards-sqli", "solved": False, "vuln_class": "sqli"}]
+    manifest = [{"id": "c", "vuln_class": "sqli", "challenge_key": "cards-sqli",
+                 "endpoint_hint": "/api/cards"}]
+    evs = [_verdict("https://h/rest/login|q|sqli", "sqli", "login-sanitized")]
+    state = {"surface": [{"vuln_class": "sqli", "url": "https://h/rest/login"}]}
+    m = categorize_misses(events=evs, state=state, challenges=chs, manifest=manifest)[0]
+    assert m["category"] == "not-seen"
+    assert "login-sanitized" not in m["reason"]
+
+
+def test_endpoint_hint_drives_categorization_when_present_in_manifest_only():
+    # no manifest -> class-only behaviour is unchanged (back-compat)
+    chs = [{"name": "users-xss", "solved": False, "vuln_class": "xss"}]
+    evs = [_verdict("https://h/rest/wallet|q|xss", "xss", "wallet-reason")]
+    state = {"surface": [{"vuln_class": "xss", "url": "https://h/rest/wallet"}]}
+    no_manifest = categorize_misses(events=evs, state=state, challenges=chs)[0]
+    assert no_manifest["category"] == "dispatched-no-candidate"
+    assert "wallet-reason" in no_manifest["reason"]
+
+
+def test_rendered_rows_no_longer_identical_across_endpoints():
+    chs = [{"name": "a-xss", "solved": False, "vuln_class": "xss"},
+           {"name": "b-xss", "solved": False, "vuln_class": "xss"}]
+    manifest = [{"challenge_key": "a-xss", "endpoint_hint": "/api/a"},
+                {"challenge_key": "b-xss", "endpoint_hint": "/api/b"}]
+    evs = [_verdict("https://h/api/a|q|xss", "xss", "reason-a"),
+           _verdict("https://h/api/b|q|xss", "xss", "reason-b")]
+    state = {"surface": [{"vuln_class": "xss", "url": "https://h/api/a"},
+                         {"vuln_class": "xss", "url": "https://h/api/b"}]}
+    misses = categorize_misses(events=evs, state=state, challenges=chs, manifest=manifest)
+    reasons = {m["challenge"]: m["reason"] for m in misses}
+    assert "reason-a" in reasons["a-xss"] and "reason-b" in reasons["b-xss"]
+    assert reasons["a-xss"] != reasons["b-xss"]
