@@ -49,7 +49,9 @@ from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (auth_hunt_turns, AUTH_HUNT_COMPACT,
                                      compute_auth_hunt_budget, compute_hunt_budget,
-                                     CRAWL_UNAUTH_MAX_PAGES, IMPACT_CLASSES, LEAD_ATTEMPT_CAP,
+                                     CRAWL_UNAUTH_MAX_PAGES, CVE_PRO_ON_SIGNAL,
+                                     cve_analyst_model,
+                                     IMPACT_CLASSES, LEAD_ATTEMPT_CAP,
                                      MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, OPTIONAL_PHASES, PHASES, PROOF_REQUIRED,
@@ -1889,7 +1891,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             _cve_analyst_hosts_ran += 1
             playbook = tool_playbook_mod.format_playbook(
                 tool_playbook_mod.recommend_tools(fp))
-            analyst_model = pick("cve_analyst") if model else MODEL_MID
+            analyst_model = cve_analyst_model(has_cve_lead=bool(candidates),
+                                               on_signal=CVE_PRO_ON_SIGNAL, override=model)
             # confirm is not a parameter of run(); pass False (safe default: no
             # destructive/aggressive tool calls from the analyst).
             definitive = cve_analyst_mod.run_cve_analyst(

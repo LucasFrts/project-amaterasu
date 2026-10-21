@@ -577,6 +577,21 @@ def triage_model_for(*, signal_score: float, in_top: bool,
     return MODEL_CHEAP
 
 
+# ── S5: cve_analyst signal tiering ───────────────────────────────────────────
+CVE_PRO_ON_SIGNAL = False   # flag; False = cve_analyst always MODEL_MID (today)
+
+
+def cve_analyst_model(*, has_cve_lead: bool, on_signal: bool, override: str | None) -> str:
+    """Model id for cve_analyst. override (from --model) always wins. on_signal off ->
+    MODEL_MID (unchanged). on_signal on -> MODEL_MID when a real matched-CVE lead exists,
+    else MODEL_CHEAP."""
+    if override:
+        return override
+    if not on_signal:
+        return MODEL_MID
+    return MODEL_MID if has_cve_lead else MODEL_CHEAP
+
+
 def hunt_max_turns(*, case: str | None = None, seed: dict | None = None) -> int:
     """Per-hunt internal-turn budget. Bounds the context blow-up of a hunt
     session by giving weak leads fewer turns and real leads the full budget.
