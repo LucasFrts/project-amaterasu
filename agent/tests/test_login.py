@@ -276,3 +276,25 @@ def test_gate_is_required_keyword(tmp_path):
     with pytest.raises(TypeError):
         L.seed_sessions(tmp_path, BASE, {"users": [USER_A]}, DESC,
                         send_fn=_ok_send(), save_fn=lambda d, c: None)
+
+
+def test_docs_example_credentials_parse_through_real_login_path():
+    """docs/credentials.example.json is the operator template. It must stay valid
+    through the same normalize -> login_descriptor -> build_login_request ->
+    extract_auth path the seeder uses, so the documented recipe cannot drift."""
+    import json as _json
+    from pathlib import Path as _Path
+    from amaterasu.agent import credentials as cred_mod
+    example = _Path(__file__).resolve().parents[2] / "docs" / "credentials.example.json"
+    store = cred_mod.normalize(_json.loads(example.read_text(encoding="utf-8")))
+    desc = cred_mod.login_descriptor(store)
+    assert desc is not None
+    method, url, headers, body = L.build_login_request(
+        desc, "https://api.example.test", store["users"][0])
+    assert method == "POST" and url == "https://api.example.test/api/auth/login"
+    assert _json.loads(body)["email"] == store["users"][0]["username"]
+    auth = L.extract_auth(desc, {
+        "status": 200, "headers": {},
+        "body": _json.dumps({"data": {"accessToken": "TOK"}})})
+    assert auth["headers"] == {"Authorization": "Bearer TOK"}
+    assert auth["cookies"] == {}

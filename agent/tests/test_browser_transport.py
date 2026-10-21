@@ -94,3 +94,26 @@ def test_send_fn_browser_eval_error_is_refused():
                                    navigate_fn=cdp.navigate_fn, eval_fn=cdp.eval_fn)
     r = send("GET", "https://x.test/api/1", {"Cookie": "stripchat_com_sessionId=SESS-A"}, None)
     assert r["status"] == 0 and r["refused"] == "browser-eval-error"
+
+
+def test_make_routed_send_fn_no_header_identities_returns_browser_unchanged():
+    browser = lambda m, u, h, b: {"status": 200, "body": "B"}
+    assert bt.make_routed_send_fn(browser, lambda *a: {"status": 1}, []) is browser
+
+
+def test_make_routed_send_fn_routes_header_only_identity_raw_and_rest_browser():
+    calls = []
+    browser = lambda m, u, h, b: calls.append("browser") or {"status": 200, "body": "B"}
+    raw = lambda m, u, h, b: calls.append("raw") or {"status": 200, "body": "R"}
+    send = bt.make_routed_send_fn(browser, raw,
+                                  [{"Authorization": "Bearer T1", "X-Tenant": "t"}])
+    # full header set of the header-only identity (name case-insensitive) -> raw
+    r = send("GET", "https://x.test/a", {"authorization": "Bearer T1", "X-Tenant": "t"}, None)
+    assert r["body"] == "R"
+    # a cookie request carries no matching header -> browser, unchanged
+    r = send("GET", "https://x.test/a", {"Cookie": "sid=1"}, None)
+    assert r["body"] == "B"
+    # partial header match is NOT the identity -> browser (fail toward the existing path)
+    r = send("GET", "https://x.test/a", {"Authorization": "Bearer T1"}, None)
+    assert r["body"] == "B"
+    assert calls == ["raw", "browser", "browser"]

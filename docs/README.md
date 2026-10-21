@@ -7,7 +7,9 @@ live under `superpowers/`:
 - `superpowers/plans/*.md` — the ordered implementation plan produced from a spec.
 
 Operational notes live directly under `docs/` (egress bring-up, bounded-hunt
-context, browser spike). This index groups the designs by subsystem so the newer
+context, browser spike).
+Operator guides: `login-descriptor.md` (pointing amaterasu at a target's login
+flow, with `credentials.example.json` as a worked template). This index groups the designs by subsystem so the newer
 overlays are discoverable from one place.
 
 ## Subsystem map

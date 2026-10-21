@@ -71,3 +71,42 @@ def test_build_auth_send_fn_refuses_colliding_routing_keys(tmp_path):
     r = send("GET", "https://x.test/api/z", {"Cookie": "other_cookie=SHARED-KEY"}, None)
     assert r["status"] == 0 and r["refused"] == "no-identity-context"
     assert cdp.nav == [] and cdp.evals == []
+
+
+def _write_header_only_ctx(tmp_path, name, token):
+    session_mod.save(tmp_path, {"name": name, "origin_apex": "x.test", "cookies": {},
+                                "headers": {"Authorization": f"Bearer {token}"},
+                                "probe_url": f"https://x.test/api/{name}"})
+
+
+def test_header_only_identity_is_not_dropped_and_routes_raw(tmp_path):
+    """A cookieless bearer identity used to be `continue`d (silently excluded from
+    auth_hunt). It must now reach the raw transport, while the cookie identity keeps
+    the browser path."""
+    _write_ctx(tmp_path, "userA", "SESS-A")
+    _write_header_only_ctx(tmp_path, "tokenB", "TOK-B")
+    backends = {"userA": _FakeBackend("A", 7001), "userB": _FakeBackend("B", 7002)}
+    factory = types.SimpleNamespace(backend=lambda c: backends[c])
+    cdp = _CDP({7001: '{"status":200,"body":"A","headers":{}}'})
+    raw_calls = []
+
+    def raw(method, url, headers, body):
+        raw_calls.append(headers)
+        return {"status": 200, "headers": {}, "body": "RAW"}
+
+    send = o.build_auth_send_fn(tmp_path, ["userA", "tokenB"], factory, warm=True,
+                                navigate_fn=cdp.navigate_fn, eval_fn=cdp.eval_fn,
+                                raw_send_fn=raw)
+    r = send("GET", "https://x.test/api/t", {"Authorization": "Bearer TOK-B"}, None)
+    assert r == {"status": 200, "headers": {}, "body": "RAW"}
+    assert raw_calls == [{"Authorization": "Bearer TOK-B"}]
+    assert cdp.evals == [], "a header-only identity must never reach the browser"
+    r = send("GET", "https://x.test/api/z", {"Cookie": "stripchat_com_sessionId=SESS-A"}, None)
+    assert r["body"] == "A" and [p for p, _ in cdp.evals] == [7001]
+
+
+def test_header_only_sessions_detection(tmp_path):
+    _write_ctx(tmp_path, "userA", "SESS-A")
+    _write_header_only_ctx(tmp_path, "tokenB", "TOK-B")
+    assert o._header_only_sessions(tmp_path, ["userA", "tokenB"]) == ["tokenB"]
+    assert o._header_only_sessions(tmp_path, []) == []

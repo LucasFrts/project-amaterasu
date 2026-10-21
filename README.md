@@ -180,6 +180,8 @@ python3 -m amaterasu.agent.orchestrator <apex> --scope <program-dir> \
 - `--mock` runs the whole flow offline with fakes — verify the wiring without
   spending tokens or touching the network.
 - `--egress` selects the traffic path (see [Egress](#egress)).
+- Authenticated sessions: seeded from `targets/<apex>/credentials.json`. See
+  [`docs/login-descriptor.md`](docs/login-descriptor.md) for the login descriptor.
 
 ### Retrieval (the knowledge base)
 

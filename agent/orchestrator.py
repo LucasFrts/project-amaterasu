@@ -3773,11 +3773,25 @@ def main(argv: list[str] | None = None) -> int:
     if (not args.mock and not getattr(args, "no_seed_session", False)
             and _seed_egress_allowed(eff_egress)):
         from amaterasu.agent.telemetry import EventLog as _SeedEventLog
+        _seed_elog = _SeedEventLog(apex_dir_resolved)
         _seeded = _maybe_seed_session(args, apex_dir_resolved, in_scope, out_scope,
-                                      elog=_SeedEventLog(apex_dir_resolved))
+                                      elog=_seed_elog)
         if _seeded:
             print(f"session seed: logged in {len(_seeded)} user(s) from credentials.json "
                   f"-> {', '.join(_seeded)}")
+            _hdr_only = _header_only_sessions(apex_dir_resolved, _seeded)
+            if _hdr_only:
+                _transport = _resolve_auth_transport(args)
+                _route = ("raw transport fallback for these identities (the browser "
+                          "transport cannot route a cookieless session)"
+                          if _transport == "browser"
+                          else "raw transport (already selected)")
+                print(f"session seed: header-only session(s) {', '.join(_hdr_only)} "
+                      f"(no cookies; bearer/header auth) -> {_route}")
+                _seed_elog.emit("session_header_only",
+                                detail={"names": _hdr_only, "count": len(_hdr_only),
+                                        "transport": _transport,
+                                        "raw_fallback": True})
         elif _seeded == []:
             print("session seed: no session written (see session_seed_failed in events.jsonl); "
                   "auth_hunt will be skipped")
@@ -3991,8 +4005,24 @@ def _egress_probe_runner(send_fn):
     return run
 
 
+def _header_only_sessions(apex_dir, ctx_names) -> list[str]:
+    """Names of saved AuthContexts that carry auth HEADERS but no cookies (bearer-token
+    logins). The browser transport cannot route these by cookie; they need the raw
+    transport (per-identity fallback in build_auth_send_fn)."""
+    out = []
+    for name in ctx_names or []:
+        try:
+            ctx = session_mod.load(apex_dir, name) or {}
+        except Exception:
+            continue
+        if not any((ctx.get("cookies") or {}).values()) and any(
+                (ctx.get("headers") or {}).values()):
+            out.append(name)
+    return out
+
+
 def build_auth_send_fn(apex_dir, ctx_names, factory, *, warm=True,
-                       navigate_fn=None, eval_fn=None):
+                       navigate_fn=None, eval_fn=None, raw_send_fn=None):
     """Inject each identity's AuthContext cookies into its per-context Chrome jar (via
     CDP Storage.setCookies), then return a cookie-routed send_fn that drives raw CDP
     (Page.navigate + Runtime.evaluate the in-page fetch) against that context's debug
@@ -4004,19 +4034,25 @@ def build_auth_send_fn(apex_dir, ctx_names, factory, *, warm=True,
     injectable seams for tests."""
     ports_by_cookie = {}
     colliding_keys = set()
+    header_identities: list[dict] = []
     for name in ctx_names or []:
         try:
             ctx = session_mod.load(apex_dir, name)
             if not ctx:
+                continue
+            key = browser_transport_mod.identity_cookie_value(ctx)
+            if not key:
+                # Header-only identity: no cookie to route by, so it needs no browser
+                # context. Fall back to the raw transport for its requests (matched by
+                # header below), never drop it.
+                if ctx.get("headers"):
+                    header_identities.append(dict(ctx.get("headers") or {}))
                 continue
             be = factory.backend(name)
             if warm:
                 apex = (ctx.get("origin_apex") or "").strip().lower()
                 if apex:
                     be.set_cookies(ctx.get("cookies") or {}, "." + apex)
-            key = browser_transport_mod.identity_cookie_value(ctx)
-            if not key:
-                continue
             if key in ports_by_cookie or key in colliding_keys:
                 # Two identities routing on the same key is ambiguous: sending a
                 # request as either would silently execute as the WRONG identity.
@@ -4029,8 +4065,14 @@ def build_auth_send_fn(apex_dir, ctx_names, factory, *, warm=True,
             ports_by_cookie[key] = be.port
         except Exception as exc:
             print(f"build_auth_send_fn: context {name!r} failed ({exc!r}); skipped")
-    return browser_transport_mod.make_browser_send_fn(
+    browser_send = browser_transport_mod.make_browser_send_fn(
         ports_by_cookie, navigate_fn=navigate_fn, eval_fn=eval_fn)
+    if not header_identities:
+        return browser_send
+    if raw_send_fn is None:
+        raw_send_fn = replay_mod.build_send_fn()
+    return browser_transport_mod.make_routed_send_fn(
+        browser_send, raw_send_fn, header_identities)
 
 
 def _auth_live_contexts(apex_dir, ctx_names, *, send_fn=None):  # pragma: no cover - thin live wrapper

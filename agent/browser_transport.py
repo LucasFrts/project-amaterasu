@@ -119,3 +119,32 @@ def make_browser_send_fn(ports_by_cookie: dict, *, navigate_fn=None, eval_fn=Non
         return {"status": int(data.get("status", 0)), "headers": {},
                 "body": str(data.get("body", "") or "")}
     return send_fn
+
+
+def make_routed_send_fn(browser_send_fn, raw_send_fn, header_identities):
+    """Per-identity transport split for header-only (cookieless bearer) identities.
+
+    The browser transport routes by Cookie value, so an identity with no cookies has no
+    routing key and can never reach the browser. `header_identities` is a list of
+    {header: value} dicts, one per such identity. A request carrying EVERY header of one
+    of those identities (exact name+value match, case-insensitive name) is sent via
+    `raw_send_fn`; all other requests keep the browser path unchanged, so cookie-based
+    identities are not affected. An empty list returns `browser_send_fn` untouched."""
+    idents = [
+        {str(k).lower(): str(v) for k, v in (h or {}).items() if k and v}
+        for h in (header_identities or [])
+    ]
+    idents = [h for h in idents if h]
+    if not idents:
+        return browser_send_fn
+
+    def _matches(headers, ident):
+        have = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+        return all(have.get(k) == v for k, v in ident.items())
+
+    def send_fn(method, url, headers, body):
+        for ident in idents:
+            if _matches(headers, ident):
+                return raw_send_fn(method, url, headers, body)
+        return browser_send_fn(method, url, headers, body)
+    return send_fn
