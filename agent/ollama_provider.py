@@ -26,8 +26,9 @@ import urllib.request
 from types import SimpleNamespace
 
 from amaterasu.agent.config import (LOCAL_DEAD_CONSECUTIVE_CAP, MODEL_CHEAP,
-                                    OLLAMA_API_TIMEOUT, OLLAMA_CTX_SAFETY_MARGIN,
-                                    OLLAMA_NUM_CTX, OLLAMA_NUM_PREDICT, llm_cost_usd)
+                                    MODEL_HAIKU_FALLBACK, OLLAMA_API_TIMEOUT,
+                                    OLLAMA_CTX_SAFETY_MARGIN, OLLAMA_NUM_CTX,
+                                    OLLAMA_NUM_PREDICT, llm_cost_usd)
 from amaterasu.agent.deepseek.agent_loop import run_loop
 
 
@@ -223,11 +224,33 @@ class _OllamaCaller:
 
 
 class HybridProvider(_OllamaCaller):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, alternate_fallback: bool = False,
+                haiku_delegate=None, haiku_model: str = MODEL_HAIKU_FALLBACK,
+                **kwargs):
         super().__init__(*args, **kwargs)
         # Consecutive cheap-tier calls that fell back from a dead local model.
         self._local_dead_streak = 0
         self._local_health_warned = False
+        # Opt-in only (default OFF) — every existing call site (e.g.
+        # orchestrator.py's single HybridProvider(ds, base_url=..., model=...)
+        # construction) is unaffected and keeps today's single-DeepSeek-fallback
+        # behavior byte-identical. Set True by a caller (explore_bot's own
+        # HybridProvider instance) that wants the operator-decided
+        # deepseek-flash/haiku alternation once the breaker latches — see
+        # docs/superpowers/specs/2026-10-21-qwen-active-exploration-bots-design.md,
+        # "Decisions" (Circuit-breaker fallback).
+        self._alternate_fallback = alternate_fallback
+        self._haiku_model = haiku_model
+        # Lazily constructed only if alternation is actually requested, so a
+        # non-opted-in instance never touches ClaudeCodeProvider/the claude CLI.
+        if alternate_fallback and haiku_delegate is None:
+            from amaterasu.agent.provider import ClaudeCodeProvider
+            haiku_delegate = ClaudeCodeProvider(event_log=self._event_log)
+        self._haiku_delegate = haiku_delegate
+        # Toggles which fallback delegate serves the next post-latch call —
+        # incremented only while alternation is active, so the sequence is
+        # deterministic (deepseek, haiku, deepseek, haiku, ...).
+        self._fallback_alt_toggle = 0
 
     def _emit_provider_health(self) -> None:
         """Loud, run-visible alarm that the local tier is dead and every cheap
@@ -270,13 +293,21 @@ class HybridProvider(_OllamaCaller):
                 reason = "empty"
             except Exception:
                 reason = "exception"   # any failure -> DeepSeek, no retry
-        self._record("deepseek", reason)
         if reason in ("empty", "exception"):   # a cheap-tier local failure, not a tier skip
             self._local_dead_streak += 1
-            if (self._local_dead_streak >= LOCAL_DEAD_CONSECUTIVE_CAP
-                    and not self._local_health_warned):
+            latched = self._local_dead_streak >= LOCAL_DEAD_CONSECUTIVE_CAP
+            if latched and not self._local_health_warned:
                 self._emit_provider_health()
                 self._local_health_warned = True
+            if latched and self._alternate_fallback:
+                use_haiku = self._fallback_alt_toggle % 2 == 1
+                self._fallback_alt_toggle += 1
+                if use_haiku:
+                    self._record("haiku", reason)
+                    return self._haiku_delegate.complete(
+                        prompt, model=self._haiku_model, max_turns=max_turns,
+                        timeout=timeout, tools_on=tools_on, thinking=thinking)
+        self._record("deepseek", reason)
         return self._deepseek.complete(prompt, model=model, max_turns=max_turns,
                                        timeout=timeout, tools_on=tools_on,
                                        thinking=thinking)

@@ -438,6 +438,12 @@ OLLAMA_CTX_SAFETY_MARGIN = 4096
 # OOM'd/absent Ollama (every call billed to DeepSeek) is visible in a live run,
 # not just in the eval health report.
 LOCAL_DEAD_CONSECUTIVE_CAP = 3
+# Haiku model id used as the alternate fallback delegate once HybridProvider's
+# breaker has latched, for callers that opt into alternate_fallback=True (see
+# docs/superpowers/specs/2026-10-21-qwen-active-exploration-bots-design.md,
+# "Decisions"). Matches the existing claude-haiku-4-5-20251001 id already used
+# by agent/roles/recon.md and agent/roles/report.md.
+MODEL_HAIKU_FALLBACK = "claude-haiku-4-5-20251001"
 
 # Back-compat aliases (existing imports of MODEL_* keep working; values now DeepSeek).
 MODEL_CHEAP = DS_FLASH

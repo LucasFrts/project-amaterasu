@@ -4,7 +4,8 @@ import json
 
 from amaterasu.agent.deepseek.provider import DeepSeekProvider
 from amaterasu.agent.ollama_provider import HybridProvider, OllamaProvider, local_health_check
-from amaterasu.agent.config import OLLAMA_NUM_CTX, OLLAMA_NUM_PREDICT
+from amaterasu.agent.config import (LOCAL_DEAD_CONSECUTIVE_CAP, OLLAMA_NUM_CTX,
+                                    OLLAMA_NUM_PREDICT)
 
 
 class _FakePost:
@@ -414,6 +415,78 @@ class _Elog:
 
 def _subsystems(elog):
     return [e["detail"] for e in elog.events if e["type"] == "subsystem"]
+
+
+class _FakeDelegate:
+    """Minimal LLMProvider-shaped fake for a fallback delegate (deepseek or
+    haiku) — records every complete() call and returns a canned, labeled
+    string so a test can tell which delegate actually served a given call."""
+    def __init__(self, label):
+        self.label = label
+        self.calls = []
+
+    def complete(self, prompt, *, model, max_turns=40, timeout=600,
+                tools_on=False, thinking=None):
+        self.calls.append({"prompt": prompt, "model": model})
+        return f'```json\n{{"served_by": "{self.label}"}}\n```'
+
+
+def _trip_breaker(p, *, n=3):
+    """Drive n consecutive local-dead cheap-tier calls so the breaker latches
+    (matches LOCAL_DEAD_CONSECUTIVE_CAP == 3) before the test's own assertions."""
+    for _ in range(n):
+        p.complete("warm up", model="deepseek-v4-flash", max_turns=5, timeout=30)
+
+
+def test_hybrid_provider_alternates_fallback_after_breaker_trips():
+    """Operator decision (2026-10-21 qwen-active-exploration-bots design):
+    once the breaker has latched, successive MODEL_CHEAP calls alternate
+    between a deepseek-flash-backed delegate and a claude-haiku-backed
+    delegate, instead of always re-hitting the same DeepSeek delegate."""
+    elog = _Elog()
+    ollama_post = _FakePost(raise_exc=ConnectionError("refused"))
+    ds_client = _FakeOllamaClient([_Msg(content='```json\n{"ignored": true}\n```')] * 10)
+    ds = _deepseek(client=ds_client)
+    haiku = _FakeDelegate("haiku")
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       post_fn=ollama_post, event_log=elog,
+                       alternate_fallback=True, haiku_delegate=haiku)
+    _trip_breaker(p)   # 3 consecutive failures -> breaker latched
+    assert p._local_dead_streak >= LOCAL_DEAD_CONSECUTIVE_CAP
+
+    p.complete("post-latch call A", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    p.complete("post-latch call B", model="deepseek-v4-flash", max_turns=5, timeout=30)
+
+    served = [s["served"] for s in _subsystems(elog) if s["name"] == "provider_hybrid"]
+    post_latch_served = served[3:5]   # the two calls made AFTER _trip_breaker
+    assert len(post_latch_served) == 2
+    assert post_latch_served[0] != post_latch_served[1], (
+        "the two post-latch calls must NOT both resolve to the same fallback delegate")
+    assert set(post_latch_served) == {"deepseek", "haiku"}
+    assert len(haiku.calls) == 1
+
+
+def test_hybrid_provider_default_fallback_unaffected_by_breaker_latch():
+    """Non-opted-in callers (every existing HybridProvider construction site)
+    must see byte-identical behavior to before this change: every fallback,
+    latched or not, always resolves to the single wrapped DeepSeekProvider."""
+    elog = _Elog()
+    ollama_post = _FakePost(raise_exc=ConnectionError("refused"))
+    ds_client = _FakeOllamaClient(
+        [_Msg(content='```json\n{"fallback": true}\n```')] * 10)
+    ds = _deepseek(client=ds_client)
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       post_fn=ollama_post, event_log=elog)   # no alternate_fallback kwarg
+    _trip_breaker(p)
+    assert p._local_dead_streak >= LOCAL_DEAD_CONSECUTIVE_CAP
+
+    out_a = p.complete("post-latch call A", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    out_b = p.complete("post-latch call B", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    assert '"fallback": true' in out_a
+    assert '"fallback": true' in out_b
+
+    served = [s["served"] for s in _subsystems(elog) if s["name"] == "provider_hybrid"]
+    assert served == ["deepseek"] * 5
 
 
 def test_ollama_logs_single_model_once_when_phase_model_differs():
