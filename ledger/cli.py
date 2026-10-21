@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 from pathlib import Path
 
 from amaterasu.ledger.store import (
@@ -75,8 +76,11 @@ def main(argv: list[str] | None = None) -> None:
         for r in records:
             print(f"{r['id']}\t{r['program']}\t{r['vuln_class']}\t{r['status']}")
     elif args.command == "stale":
-        for r in stale_records(records, days=args.days):
-            print(f"{r['id']}\t{r['program']}\t{r['vuln_class']}")
+        now = datetime.now(timezone.utc)
+        for r in stale_records(records, days=args.days, now=now):
+            last_at = datetime.fromisoformat(r["history"][-1]["at"])
+            age_days = (now - last_at).days
+            print(f"{r['id']}\t{r['program']}\t{r['vuln_class']}\t{age_days}d")
 
 
 if __name__ == "__main__":
