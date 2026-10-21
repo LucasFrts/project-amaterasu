@@ -3105,6 +3105,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             # (identity=None), so gating transport on captured sessions left them dark on
             # session-less targets. impact_validation still self-skips when _ids is empty.
             _send = replay_mod.build_send_fn()
+            # S4 (flag, read at call time): split a lower cap onto non-impact
+            # residuals so the drain spends fewer validator calls there; impact-class
+            # residuals (the reason the drain exists) always keep the full DRAIN_CAP.
+            # Flag off -> no extra kwargs, byte-identical to the pre-S4 single cap.
+            _drain_extra = (
+                {"nonimpact_cap": validate_drain.DRAIN_CAP_NONIMPACT,
+                 "is_impact_fn": lambda c: _is_impact(c.get("vuln_class"))}
+                if validate_drain.DRAIN_GATE else {})
             try:
                 _dres = validate_drain.drain(
                     _residual, confirmed=apex.state.get("confirmed", []),
@@ -3114,7 +3122,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         pick=pick, think=think, elog=elog, sd=_sd,
                         strategist=strategist, identities=_ids, replay_send_fn=_send)),
                     is_dupe_fn=is_duplicate_finding, rank_fn=validate_drain.rank_candidates,
-                    cap=validate_drain.DRAIN_CAP)
+                    cap=validate_drain.DRAIN_CAP, **_drain_extra)
                 elog.subsystem("validate_drain", host=_sub["host"], phase="validate",
                                ran=True, **_dres)
                 _sd.save()
