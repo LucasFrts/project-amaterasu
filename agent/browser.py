@@ -24,6 +24,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from amaterasu.agent import session as _session
+from amaterasu.agent.login_config import load as _login_config_load
 from amaterasu.arsenal.egress.config import EGRESS_IP_ECHO_URL, HAPROXY_PINNED_PORT
 
 CDP_MCP_PIN = "chrome-devtools-mcp@1.5.0"
@@ -387,6 +388,30 @@ def capture_session(network_requests: list[dict], *, name: str, origin_apex: str
                 headers[k] = v
     return {"name": name, "origin_apex": origin_apex, "cookies": cookies,
             "headers": headers, "created_at": created_at, "note": note}
+
+
+def _hand_set_live_marker(apex_dir: Path, ctx: dict) -> tuple[str, str] | None:
+    """An operator-set live_marker as (value, source). session.json (per-session,
+    tagged source='manual') beats login.json. Derived markers are tagged
+    source='derived' and never count as an override on the next capture."""
+    prior = _session.load(apex_dir, ctx["name"]) if ctx.get("name") else None
+    if prior and prior.get("live_marker") and prior.get("live_marker_source") in (None, "manual"):
+        return prior["live_marker"], "manual"
+    cfg = _login_config_load(apex_dir)
+    if cfg and cfg.get("live_marker"):
+        return cfg["live_marker"], "login"
+    return None
+
+
+def apply_live_marker(ctx: dict, *, apex_dir: Path, derived_candidates: list[str]) -> dict:
+    """Stamp ctx['live_marker'] (hand-set override, else the derived candidate)."""
+    from amaterasu.agent import live_marker as _lm
+    hand = _hand_set_live_marker(Path(apex_dir), ctx)
+    marker = _lm.pick_live_marker(derived_candidates, override=hand[0] if hand else None)
+    out = dict(ctx)
+    out["live_marker"] = marker
+    out["live_marker_source"] = hand[1] if hand else ("derived" if marker else "none")
+    return out
 
 
 def save_capture(apex_dir: Path, ctx: dict) -> Path:
@@ -772,6 +797,10 @@ def main(argv: list[str] | None = None) -> int:
         requests = _default_extract_fn(args.port)
         ctx = capture_session(requests, name=args.name, origin_apex=args.apex,
                               cdp_cookies=cdp_cookies, note=args.note, created_at=_now_fn())
+        from amaterasu.agent import live_marker as _lm
+        derived = cdp_eval(args.port, _lm.derive_marker_js())
+        ctx = apply_live_marker(ctx, apex_dir=apex_dir,
+                                derived_candidates=derived if isinstance(derived, list) else [])
         p = save_capture(apex_dir, ctx)
         n_ck, n_hd = len(ctx["cookies"]), len(ctx["headers"])
         print(f"saved session: {p} ({n_ck} cookies, {n_hd} headers)")

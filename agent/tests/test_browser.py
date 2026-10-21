@@ -247,3 +247,36 @@ def test_browser_proxy_env_override_still_wins(monkeypatch):
     assert B.BROWSER_PROXY_URL == "http://127.0.0.1:9999"
     monkeypatch.delenv("AMATERASU_BROWSER_PROXY", raising=False)
     importlib.reload(B)
+
+
+# --- live_marker derivation wiring (authed-session automation §4) ---------------
+from amaterasu.agent import browser as _B, login_config as _LC, session as _S
+
+
+def test_capture_session_live_marker_from_override(tmp_path):
+    _LC.save(tmp_path, {"live_marker": "MyAccount#42"})
+    ctx = _B.capture_session([], name="userA", origin_apex="t.com")
+    ctx = _B.apply_live_marker(ctx, apex_dir=tmp_path, derived_candidates=["Log out"])
+    assert ctx["live_marker"] == "MyAccount#42"
+
+
+def test_capture_session_live_marker_from_derived(tmp_path):
+    ctx = _B.capture_session([], name="userA", origin_apex="t.com")
+    ctx = _B.apply_live_marker(ctx, apex_dir=tmp_path, derived_candidates=["", "Sign out"])
+    assert ctx["live_marker"] == "Sign out"
+
+
+def test_session_json_hand_set_marker_overrides_derived(tmp_path):
+    _S.save(tmp_path, {"name": "userA", "origin_apex": "t.com",
+                       "live_marker": "Hand#7", "live_marker_source": "manual"})
+    ctx = _B.capture_session([], name="userA", origin_apex="t.com")
+    ctx = _B.apply_live_marker(ctx, apex_dir=tmp_path, derived_candidates=["Sign out"])
+    assert ctx["live_marker"] == "Hand#7"
+
+
+def test_previously_derived_marker_in_session_json_is_not_an_override(tmp_path):
+    _S.save(tmp_path, {"name": "userA", "origin_apex": "t.com",
+                       "live_marker": "Old", "live_marker_source": "derived"})
+    ctx = _B.capture_session([], name="userA", origin_apex="t.com")
+    ctx = _B.apply_live_marker(ctx, apex_dir=tmp_path, derived_candidates=["Sign out"])
+    assert ctx["live_marker"] == "Sign out"
