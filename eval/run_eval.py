@@ -93,9 +93,8 @@ def source_lead_count(state) -> int:
     return total
 
 
-def _compute_misses(*, events, state, challenges, manifest=None):
-    return categorize_misses(events=events, state=state, challenges=challenges,
-                             manifest=manifest)
+def _compute_misses(*, events, state, challenges):
+    return categorize_misses(events=events, state=state, challenges=challenges)
 
 
 def _write_misses(misses, out_dir, date, target):
@@ -142,8 +141,7 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
     sc["greybox"] = greybox
     write_scorecard(sc, out_dir, date)
     try:
-        _misses = _compute_misses(events=events, state=state, challenges=challenges,
-                                  manifest=manifest)
+        _misses = _compute_misses(events=events, state=state, challenges=challenges)
         _write_misses(_misses, out_dir, date, "juice-shop")
     except Exception as exc:   # a report bug must NEVER fail a measured run
         print(f"miss report failed ({exc}) — scorecard already written")
@@ -275,8 +273,14 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
         # cards). Each flips ONE knob so a same-sha A/B isolates its impact-rate delta.
         if verify == "on":
             argv += ["--verify", "on"]
-        if senior_provider != "none":
-            argv += ["--senior-provider", senior_provider]
+        # Always pass --senior-provider explicitly, even for the "none" sentinel.
+        # The orchestrator CLI's own --senior-provider default is "claude-code"
+        # (Opus) -- omitting the flag here would silently fall back to THAT
+        # default rather than the harness's intended DeepSeek-only "none",
+        # inverting the sentinel. (Root-caused 2026-10-21 via cost_report after
+        # a "DeepSeek-only" eval run came back $24.86 instead of ~$5-6 because
+        # validate+report had been secretly running on Opus.)
+        argv += ["--senior-provider", senior_provider]
         env = dict(os.environ)
         if thin_skills == "on":
             env["AMATERASU_THIN_SKILLS"] = "1"   # read by personas.build_context

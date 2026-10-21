@@ -291,8 +291,16 @@ def test_default_pipeline_threads_swarm_ablation_arms(tmp_path, monkeypatch):
     assert argv[argv.index("--senior-provider") + 1] == "claude-code"
     assert captured["env"].get("AMATERASU_THIN_SKILLS") == "1"
 
-    # default: no arm flags, no thin-skills env
+    # default: no --verify flag (orchestrator's own default is already "off"),
+    # no thin-skills env. --senior-provider MUST be passed explicitly as "none"
+    # even though that's the eval harness's own sentinel default — the
+    # orchestrator CLI's own --senior-provider default is "claude-code" (Opus),
+    # so omitting the flag silently inverts the harness's "off" sentinel into
+    # "route validate/report/senior-consult to paid Opus". See
+    # eval/tests/test_run_eval_senior_provider_sentinel.py for the regression
+    # test written against this exact bug.
     run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path)()
     argv = captured["argv"]
-    assert "--verify" not in argv and "--senior-provider" not in argv
+    assert "--verify" not in argv
+    assert argv[argv.index("--senior-provider") + 1] == "none"
     assert "AMATERASU_THIN_SKILLS" not in (captured["env"] or {})
