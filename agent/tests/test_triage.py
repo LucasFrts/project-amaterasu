@@ -195,6 +195,126 @@ def test_run_triage_batch_provider_exception_falls_back_to_deterministic():
     assert any(s["vuln_class"] == "ssrf" for s in out["a.t.com"])
 
 
+# --- js-heavy-route (Lightpanda endpoint-liveness) wiring tests -----------
+
+class _FakeProbeBackend:
+    """Minimal BrowserBackend stub for endpoint_liveness_batch wiring tests."""
+    def __init__(self, dom_by_url=None):
+        self.dom_by_url = dom_by_url or {}
+        self.navigated = []
+        self.closed = False
+        self._current = None
+
+    def navigate(self, url):
+        self.navigated.append(url)
+        self._current = url
+
+    def snapshot_dom(self):
+        return self.dom_by_url.get(self._current, "")
+
+    def evaluate(self, script):
+        return False
+
+    def current_url(self):
+        return self._current or ""
+
+    def click(self, uid):
+        raise NotImplementedError
+
+    def set_cookies(self, cookies, domain):
+        return 0
+
+    def observe_network(self, since=None):
+        return []
+
+    def get_request(self, ref):
+        return {}
+
+    def close(self):
+        self.closed = True
+
+
+def _probe_factory(backend):
+    calls = {"n": 0}
+
+    def factory():
+        calls["n"] += 1
+        return backend
+    factory.calls = calls
+    return factory
+
+
+def test_run_triage_probes_js_heavy_routes_when_fp_flagged_spa():
+    fp = {"server": {"tech": ["nginx"], "cve": [], "is_spa": True},
+          "client": {}, "js": {"endpoints": ["https://h.test/a", "https://h.test/b"]}}
+    backend = _FakeProbeBackend(dom_by_url={
+        "https://h.test/a": "A\n" + "z" * 100,
+        "https://h.test/b": "B\n" + "z" * 100,
+    })
+    factory = _probe_factory(backend)
+    provider = FakeProvider(['[]'])
+    out = run_triage("h.test", fp, in_scope=["*.h.test"], provider=provider,
+                     backend_factory=factory)
+    assert factory.calls["n"] == 1        # one shared probe session
+    hints = [s for s in out if s["vuln_class"] == "js-heavy-route"]
+    assert hints, "expected a js-heavy-route advisory signal"
+    assert hints[0]["confidence"] < 0.5    # weak/advisory, never the loudest signal
+
+
+def test_run_triage_skips_js_heavy_probe_when_fp_not_flagged_spa():
+    fp = {"server": {"tech": ["nginx"], "cve": [], "is_spa": False},
+          "client": {}, "js": {"endpoints": ["https://h.test/a", "https://h.test/b"]}}
+    backend = _FakeProbeBackend()
+    factory = _probe_factory(backend)
+    provider = FakeProvider(['[]'])
+    out = run_triage("h.test", fp, in_scope=["*.h.test"], provider=provider,
+                     backend_factory=factory)
+    assert factory.calls["n"] == 0
+    assert not [s for s in out if s["vuln_class"] == "js-heavy-route"]
+
+
+def test_run_triage_skips_js_heavy_probe_with_fewer_than_two_endpoints():
+    fp = {"server": {"tech": ["nginx"], "cve": [], "is_spa": True},
+          "client": {}, "js": {"endpoints": ["https://h.test/a"]}}
+    factory = _probe_factory(_FakeProbeBackend())
+    provider = FakeProvider(['[]'])
+    run_triage("h.test", fp, in_scope=["*.h.test"], provider=provider,
+              backend_factory=factory)
+    assert factory.calls["n"] == 0
+
+
+def test_run_triage_js_heavy_probe_failure_degrades_without_crashing():
+    fp = {"server": {"tech": ["nginx"], "cve": [], "is_spa": True},
+          "client": {}, "js": {"endpoints": ["https://h.test/a", "https://h.test/b"]}}
+    def factory():
+        raise RuntimeError("no quota")
+    provider = FakeProvider(['[]'])
+    out = run_triage("h.test", fp, in_scope=["*.h.test"], provider=provider,
+                     backend_factory=factory)
+    assert not [s for s in out if s["vuln_class"] == "js-heavy-route"]
+    assert any(s["vuln_class"] == "ssrf" for s in out)   # rest of triage unaffected
+
+
+def test_run_triage_batch_probes_js_heavy_routes_per_host():
+    fp_a = {"server": {"tech": ["nginx"], "cve": [], "is_spa": True},
+            "client": {}, "js": {"endpoints": ["https://a.t.com/x", "https://a.t.com/y"]}}
+    fp_b = {"server": {"tech": ["nginx"], "cve": [], "is_spa": False},
+            "client": {}, "js": {"endpoints": ["https://b.t.com/x", "https://b.t.com/y"]}}
+    backend = _FakeProbeBackend(dom_by_url={
+        "https://a.t.com/x": "X\n" + "z" * 100,
+        "https://a.t.com/y": "Y\n" + "z" * 100,
+    })
+    factory = _probe_factory(backend)
+    provider = FakeProvider(['[]'])
+    out = run_triage_batch(
+        [{"host": "a.t.com", "fp": fp_a, "cve_leads": ""},
+         {"host": "b.t.com", "fp": fp_b, "cve_leads": ""}],
+        in_scope=["*.t.com"], provider=provider, backend_factory=factory)
+    assert factory.calls["n"] == 1   # only a.t.com (is_spa) triggers a probe session
+    assert any(s["vuln_class"] == "js-heavy-route" for s in out["a.t.com"])
+    assert not any(s["vuln_class"] == "js-heavy-route" for s in out["b.t.com"])
+
+
 def test_run_triage_batch_uses_batch_max_turns():
     from amaterasu.agent.config import TRIAGE_BATCH_MAX_TURNS
     fp = {"server": {"tech": ["nginx"], "cve": []}, "client": {}, "js": {}}

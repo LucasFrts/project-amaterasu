@@ -42,6 +42,50 @@ def load_env(path: Path = ENV_FILE) -> None:
 
 TARGETS_DIR = _PKG / "targets"
 
+# --- Lightpanda (default browser backend) ---
+# Lightpanda Cloud is the default CDP backend (agent/browser_backend.py,
+# get_browser_backend()) — headless, no graphical rendering, ~9x faster/16x
+# lighter than Chrome per vendor benchmarks. Free tier = LIGHTPANDA_FREE_HOURS
+# browser-hours/month; lightpanda_quota.py tracks local usage against this cap
+# and the factory falls back to CDPBackend (chrome-devtools-mcp) once hit —
+# Lightpanda Cloud itself also enforces the real limit server-side (a session
+# refusal), this local tracker just avoids paying for that failed attempt and
+# gives one proactive warning near the ceiling.
+#
+# NOTE: these env-derived values are read LIVE (os.environ.get), not frozen at
+# import time, the same way DEEPSEEK_API_KEY is handled in deepseek/provider.py
+# — most of this module's own submodules import config.py (and therefore
+# evaluate it) before main() calls load_env(), so a frozen `X = os.environ.get(...)`
+# here would almost always see an empty environment.
+LIGHTPANDA_WARN_PCT = 0.9          # warn once past 90% of the monthly pool
+LIGHTPANDA_STATE_FILE = TARGETS_DIR / ".lightpanda_usage.json"
+
+
+def lightpanda_token() -> str:
+    load_env()
+    return os.environ.get("LPD_TOKEN", "")
+
+
+def lightpanda_region() -> str:
+    load_env()
+    return os.environ.get("LIGHTPANDA_REGION", "euwest")
+
+
+def lightpanda_free_hours() -> float:
+    load_env()
+    return float(os.environ.get("LIGHTPANDA_FREE_HOURS", "10"))
+
+
+def lightpanda_ws_url(token: str = "", region: str = "") -> str:
+    """The CDP websocket endpoint for Lightpanda Cloud. Raises if no token is
+    configured (callers must treat that as "Lightpanda unavailable", not crash
+    the hunt — see get_browser_backend())."""
+    token = token or lightpanda_token()
+    region = region or lightpanda_region()
+    if not token:
+        raise RuntimeError("LPD_TOKEN not set — generate one at console.lightpanda.io")
+    return f"wss://{region}.cloud.lightpanda.io/ws?token={token}&browser=lightpanda"
+
 # --- Reasoning-layer memory (Slice 1) ---
 RUN_MEMORY_DIRNAME = "run-memory"
 TARGET_MEMORY_DIRNAME = "memory"

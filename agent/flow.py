@@ -158,7 +158,7 @@ def _cmd_record(args) -> int:
         return subprocess.Popen(argv)
 
     def backend_fn(port):
-        return browser_backend.CDPBackend(live=True)
+        return browser_backend.get_browser_backend(live=True)
 
     def driver_fn(task, cdp_port):
         return browser_use_sidecar.run_task(task, cdp_port=cdp_port, model=args.model)

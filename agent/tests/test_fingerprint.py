@@ -106,6 +106,108 @@ def test_collect_skips_fuzz_on_locked_status():
     assert fp["js"]["endpoints"] == []
 
 
+class _FakeBackend:
+    """Minimal BrowserBackend stub for spa_detector wiring tests."""
+    def __init__(self, dom="", evaluate_fn=None, fail=False):
+        self.dom, self.fail = dom, fail
+        self.evaluate_fn = evaluate_fn or (lambda s: False)
+        self.closed = False
+
+    def navigate(self, url):
+        if self.fail:
+            raise RuntimeError("nav failed")
+
+    def snapshot_dom(self):
+        return self.dom
+
+    def evaluate(self, script):
+        return self.evaluate_fn(script)
+
+    def current_url(self):
+        return ""
+
+    def click(self, uid):
+        raise NotImplementedError
+
+    def set_cookies(self, cookies, domain):
+        return 0
+
+    def observe_network(self, since=None):
+        return []
+
+    def get_request(self, ref):
+        return {}
+
+    def close(self):
+        self.closed = True
+
+
+def _spa_factory(backend):
+    calls = {"n": 0}
+
+    def factory():
+        calls["n"] += 1
+        return backend
+    factory.calls = calls
+    return factory
+
+
+def test_collect_probes_spa_on_thin_200_body_with_no_known_framework():
+    import json as _j
+    # thin body (content_length small), 200, no client framework in tech
+    hx = {"status_code": 200, "title": "", "tech": [], "content_length": 40}
+    backend = _FakeBackend(dom="My App\nLoading...",
+                           evaluate_fn=lambda s: "__NEXT_DATA__" in s)
+    factory = _spa_factory(backend)
+    fp = collect("h", runner_fn=_runner({"httpx-fp": _j.dumps(hx)}),
+                 in_scope_fn=lambda u: True, backend_factory=factory)
+    assert factory.calls["n"] == 1
+    assert fp["server"]["title"] == "My App"          # filled from the probe (was empty)
+    assert "next.js" in fp["server"]["tech"]           # framework hint appended
+    assert backend.closed is True
+
+
+def test_collect_skips_spa_probe_when_framework_already_detected():
+    import json as _j
+    hx = {"status_code": 200, "title": "", "tech": ["React"], "content_length": 10}
+    backend = _FakeBackend(dom="Should not be read")
+    factory = _spa_factory(backend)
+    collect("h", runner_fn=_runner({"httpx-fp": _j.dumps(hx)}),
+           in_scope_fn=lambda u: True, backend_factory=factory)
+    assert factory.calls["n"] == 0    # React already known -> no probe, no quota burned
+
+
+def test_collect_skips_spa_probe_when_body_not_thin():
+    import json as _j
+    hx = {"status_code": 200, "title": "Home", "tech": [], "content_length": 50000}
+    backend = _FakeBackend(dom="irrelevant")
+    factory = _spa_factory(backend)
+    collect("h", runner_fn=_runner({"httpx-fp": _j.dumps(hx)}),
+           in_scope_fn=lambda u: True, backend_factory=factory)
+    assert factory.calls["n"] == 0    # body is large -> not a thin SPA-shell candidate
+
+
+def test_collect_skips_spa_probe_when_content_length_missing():
+    import json as _j
+    hx = {"status_code": 200, "title": "Home", "tech": []}   # no content_length field at all
+    backend = _FakeBackend(dom="irrelevant")
+    factory = _spa_factory(backend)
+    collect("h", runner_fn=_runner({"httpx-fp": _j.dumps(hx)}),
+           in_scope_fn=lambda u: True, backend_factory=factory)
+    assert factory.calls["n"] == 0    # unknown length -> don't guess, don't probe
+
+
+def test_collect_spa_probe_failure_degrades_without_crashing():
+    import json as _j
+    hx = {"status_code": 200, "title": "", "tech": [], "content_length": 10}
+    backend = _FakeBackend(dom="", fail=True)
+    factory = _spa_factory(backend)
+    fp = collect("h", runner_fn=_runner({"httpx-fp": _j.dumps(hx)}),
+                 in_scope_fn=lambda u: True, backend_factory=factory)
+    assert fp["server"]["title"] == ""                 # stayed empty, no crash
+    assert fp["server"]["tech"] == []
+
+
 def test_flat_tech_merges_all():
     fp = {"server": {"tech": ["nginx"], "webserver": "nginx"},
           "client": {"frameworks": [{"name": "react", "version": "18"}], "libs": ["lodash"]},

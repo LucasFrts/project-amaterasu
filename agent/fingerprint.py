@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import re
 
+from amaterasu.agent.browser_backend import get_browser_backend
+from amaterasu.agent.lightpanda_probe import spa_detector
 from amaterasu.agent.targeturl import target_url
 
 _CVE = re.compile(r"(CVE-\d{4}-\d{3,7})", re.I)
@@ -166,7 +168,22 @@ def _ffuf_urls(target: str, text: str, in_scope_fn) -> list[str]:
     return out
 
 
-def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict:
+def _thin_body(hx: dict) -> bool:
+    """A suspiciously thin/empty 200 body — classic SPA shell. Defensive: a
+    missing/non-numeric content_length (older httpx builds, or a probe that
+    didn't request it) means we don't know, so we don't guess — not thin,
+    no spa_detector call, no quota burned."""
+    cl = hx.get("content_length")
+    if cl is None:
+        return False
+    try:
+        return int(cl) < 600
+    except (TypeError, ValueError):
+        return False
+
+
+def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False,
+           backend_factory=get_browser_backend) -> dict:
     """Build the fingerprint dict for one host using runner_fn(tool, target).
 
     httpx-fp returns JSON (tech/webserver/cdn/headers/status). Status gates the
@@ -205,10 +222,32 @@ def collect(host: str, *, runner_fn, in_scope_fn, fuzz_ok: bool = False) -> dict
     tech = list(tech) + [t for t in _server_framework_tokens(
         headers_all if isinstance(headers_all, dict) else {}, tech) if t not in tech]
 
+    # SPA probe (SP-Lightpanda Phase 2): a thin/empty 200 body with no client
+    # framework already fingerprinted from headers is the classic SPA-shell
+    # case — one cheap browser round-trip decides whether it's really a
+    # client-rendered app before anything escalates to the vision-LLM
+    # amaterasu-explore agent. Gated tightly (status==200, thin body, no
+    # known framework) so normal hosts never burn Lightpanda quota. Wrapped
+    # defensively even though spa_detector already fails safe on its own —
+    # same belt-and-suspenders style as the leaklens call below.
+    is_spa = False
+    if status == "200" and not frameworks and _thin_body(hx):
+        try:
+            spa = spa_detector(host, backend_factory=backend_factory)
+        except Exception:
+            spa = {"is_spa": False, "title": "", "framework_hint": None}
+        is_spa = bool(spa.get("is_spa"))
+        if is_spa:
+            if not title:
+                title = spa.get("title") or title
+            hint = spa.get("framework_hint")
+            if hint and hint not in tech:
+                tech = list(tech) + [hint]
+
     server = {"tech": tech, "versions": _versions(tech, webserver), "cve": cve,
               "waf": _waf(tech + [webserver, cdn] + [str(v) for v in headers.values()]),
               "cdn": cdn, "webserver": webserver, "headers": headers, "status": status,
-              "title": title}
+              "title": title, "is_spa": is_spa}
 
     eps, maps, secrets = [], [], []
     if status in DEEP_JS_OK:
