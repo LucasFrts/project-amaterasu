@@ -10,12 +10,13 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.widgets import DataTable, Footer, Header, Static
 
 from amaterasu.agent import config, telemetry
 
-_COLUMNS = ("apex", "phase", "subdomains", "findings", "last activity")
+_COLUMNS = ("apex", "mode", "phase", "subdomains", "findings", "last activity")
 
 # Apex name fragments that mark a target as a local sandbox/benchmark (no real
 # egress cover needed — it's not a live program). Substring match, case-insensitive.
@@ -79,13 +80,20 @@ def _subdomain_cell(row: dict) -> str:
     return f"{total} ({live} live" + (f" · {tier_part}" if tier_part else "") + ")"
 
 
-def _apex_cell(apex: str) -> str:
-    return f"[sandbox] {apex}" if is_sandbox_apex(apex) else apex
+def _mode_cell(apex: str) -> Text:
+    """A loud, impossible-to-miss badge — a text prefix on the apex column
+    wasn't visible enough (operator feedback), so this is its own column with
+    an inverted-color background instead of relying on color alone."""
+    if is_sandbox_apex(apex):
+        return Text(" SANDBOX ", style="bold white on red3")
+    return Text("live", style="dim")
 
 
-def format_row(row: dict) -> tuple[str, ...]:
-    """Cells for DataTable.add_row, in _COLUMNS order, all strings."""
-    return (_apex_cell(str(row.get("apex", ""))), str(row.get("phase", "?")), _subdomain_cell(row),
+def format_row(row: dict) -> tuple:
+    """Cells for DataTable.add_row, in _COLUMNS order. All plain strings
+    except `mode`, which is a styled rich.text.Text badge."""
+    apex = str(row.get("apex", ""))
+    return (apex, _mode_cell(apex), str(row.get("phase", "?")), _subdomain_cell(row),
             str(row.get("finding_count", 0)), str(row.get("last_activity", "")))
 
 
