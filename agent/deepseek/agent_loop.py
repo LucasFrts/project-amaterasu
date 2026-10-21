@@ -36,6 +36,7 @@ def run_loop(create_fn: Callable[[list], object], executor, messages: list, *,
             usage_sink.append(u)
         tool_calls = getattr(msg, "tool_calls", None)
         if tool_calls:
+            wall_hit = False
             if thoughts_sink is not None:
                 thoughts_sink.append({
                     "text": (msg.content or "")[:400],
@@ -53,6 +54,14 @@ def run_loop(create_fn: Callable[[list], object], executor, messages: list, *,
                 result = executor.execute(tc.function.name, args)
                 messages.append({"role": "tool", "tool_call_id": tc.id,
                                  "content": result})
+                # Wall-clock is checked after EACH tool call, not only at the top of the
+                # turn: one slow call (or a batch of calls in one turn) must not run past
+                # the budget before the next check. Breach -> harvest path below.
+                if time.monotonic() - start > timeout:
+                    wall_hit = True
+                    break
+            if wall_hit:
+                break
             # Context-window guard (see OLLAMA_CTX_SAFETY_MARGIN): this turn's OWN
             # prompt already sits within the margin of the model's real ceiling —
             # transcript growth is monotonic, so the NEXT turn's (bigger) prompt

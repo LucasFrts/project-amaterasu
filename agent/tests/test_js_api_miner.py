@@ -155,12 +155,37 @@ def test_catalog_to_surface_builds_blackboard_items():
     # Should have business-logic (money mutation is tier-1), and idor
     keys = {(s["vuln_class"], s["param"]) for s in items}
     assert ("business-logic", "") in keys   # state + sensitive, no params -> money mutation
-    assert all(s["url"] == "https://stripchat.com/users/{id}/payouts/settings" for s in items)
+    # The {id} template is concretized before dispatch (FIX 5): no captured instances, so
+    # each (class, param) fans out to the micro-range ids 1..JS_CATALOG_ID_FALLBACK_RANGE.
+    from amaterasu.agent.config import JS_CATALOG_ID_FALLBACK_RANGE
+    urls = {s["url"] for s in items}
+    assert urls == {f"https://stripchat.com/users/{i}/payouts/settings"
+                    for i in range(1, JS_CATALOG_ID_FALLBACK_RANGE + 1)}
+    assert all(s["seed"] == {"concretized": True, "id_source": "micro_range",
+                             "concretized_id": s["url"].rsplit("/", 3)[1]} for s in items)
     assert all(s["case"] == "js-catalog" and s["source"] == "js_api_miner" for s in items)
 
 
 def test_catalog_to_surface_empty_is_empty():
     assert M.catalog_to_surface([], "x.com") == []
+
+
+def test_catalog_to_surface_concretizes_id_template():
+    # FIX 5: a templated {id} catalog path becomes concrete leads before dispatch.
+    cat = [{"method": "GET", "path": "/rest/basket/{id}", "sensitive": False, "params": []}]
+    micro = M.catalog_to_surface(cat, "t.com", base_url="https://t.com")
+    assert micro and all("{" not in s["url"] for s in micro)
+    assert {s["url"] for s in micro} == {f"https://t.com/rest/basket/{i}" for i in (1, 2, 3)}
+    assert all(s["seed"] == {"concretized": True, "id_source": "micro_range",
+                             "concretized_id": s["url"].rsplit("/", 1)[1]} for s in micro)
+    assert all(s["seed"]["concretized_id"] == s["url"].rsplit("/", 1)[1] for s in micro)
+    # a captured instance at the same template -> the real id, not the micro-range
+    inst = [{"method": "GET", "path": "/rest/basket/:id",
+             "url": "https://t.com/rest/basket/4", "params": []}]
+    known = M.catalog_to_surface(cat, "t.com", base_url="https://t.com", instances=inst)
+    assert {s["url"] for s in known} == {"https://t.com/rest/basket/4"}
+    assert all(s["seed"]["id_source"] == "known" for s in known)
+    assert all(s["seed"]["concretized_id"] == "4" == s["url"].rsplit("/", 1)[1] for s in known)
 
 
 def test_catalog_to_surface_honors_full_base_url():

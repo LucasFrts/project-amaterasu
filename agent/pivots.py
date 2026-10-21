@@ -11,6 +11,7 @@ from typing import Callable
 from urllib.parse import urlparse as _urlparse, parse_qs as _parse_qs, urlsplit as _urlsplit
 
 from amaterasu.agent import config
+from amaterasu.agent import lead_concretize as _lead_concretize
 from amaterasu.agent.vuln_catalog import normalize_vuln_class
 
 
@@ -40,18 +41,25 @@ def _endpoint_template(url: str) -> str:
     return p.netloc + "/".join(_collapse_segment(s) for s in p.path.split("/"))
 
 
-def _cluster_normalize(url: str, param: str, vuln_class: str) -> str:
+def _cluster_normalize(url: str, param: str, vuln_class: str, *,
+                       concretized_id: str | None = None) -> str:
     """Endpoint-TEMPLATE x class fingerprint for near-duplicate dedup: host + path with
     volatile segments collapsed + sorted query param NAMES (values dropped) + the
     lead's injection param + the canonical vuln class. Two leads with this same
-    fingerprint are one bug surface and need only one representative hunt."""
+    fingerprint are one bug surface and need only one representative hunt.
+
+    A concretized lead's id (`concretized_id`) is folded in: distinct ids (basket/1 vs
+    basket/2) are distinct variants and must not collapse, while the SAME id pushed twice
+    (resumed run, two producers agreeing) still collapses to one."""
     try:
         p = _urlsplit(url)
     except Exception:
-        return f"{url}|{param}|{vuln_class}"   # fail-open: never drop on a parse error
+        key = f"{url}|{param}|{vuln_class}"   # fail-open: never drop on a parse error
+        return f"{key}|id={concretized_id}" if concretized_id is not None else key
     path = "/".join(_collapse_segment(s) for s in p.path.split("/"))
     names = ",".join(sorted(_parse_qs(p.query).keys()))
-    return f"{p.netloc}{path}?{names}|{param}|{normalize_vuln_class(vuln_class)}"
+    key = f"{p.netloc}{path}?{names}|{param}|{normalize_vuln_class(vuln_class)}"
+    return f"{key}|id={concretized_id}" if concretized_id is not None else key
 
 
 def _looks_like_url(url: str) -> bool:
@@ -108,7 +116,8 @@ class Worklist:
     def __init__(self, seeds: list[Lead], *, is_tested: Callable[[str], bool],
                  in_scope: Callable[[str], bool], diversity: bool = True,
                  canonicalize: Callable[[str], str] | None = None,
-                 cluster: bool | None = None):
+                 cluster: bool | None = None,
+                 concretize: Callable[[str, str], list[str]] | None = None):
         self._is_tested = is_tested
         self._in_scope = in_scope
         # #4: collapse near-duplicate leads (endpoint TEMPLATE x class) to one hunt.
@@ -119,6 +128,9 @@ class Worklist:
         # does not serve, and an uncorrected guess costs a whole hunt to 404. Runs
         # before dedup so two spellings of one route collapse to a single lead.
         self._canonicalize = canonicalize
+        # FIX 5 fail-safe (agent/lead_concretize.py): expands any `{id}`-templated lead
+        # into concrete variants before it can be queued. None -> pre-fix behavior.
+        self._concretize = concretize
         self._queued: set[str] = set()
         self._heap: list[Lead] = []
         self._served: dict[str, int] = {}   # vuln_class -> leads already given
@@ -183,6 +195,26 @@ class Worklist:
                 lead = replace(lead, url=fixed)
         if not _looks_like_url(lead.url):
             return False
+        if self._concretize is not None and _lead_concretize.has_placeholder(lead.url):
+            # FIX 5 fail-safe: a templated `{id}` url never reaches the heap. Each
+            # concrete variant runs through the single-lead path, so depth cap / scope /
+            # dedup / cluster all apply per variant.
+            try:
+                variants = self._concretize(lead.url, lead.host) or []
+            except Exception:
+                return self._push_one(lead)   # fail-open: today's behavior
+            accepted = False
+            for u in variants:
+                # Stamp the concrete id so the cluster key keeps each variant distinct.
+                cid = _lead_concretize.diff_id(lead.url, u)
+                new_seed = {**(lead.seed or {}), "concretized": True,
+                            "concretized_id": cid}
+                if self._push_one(replace(lead, url=u, seed=new_seed)):
+                    accepted = True
+            return accepted
+        return self._push_one(lead)
+
+    def _push_one(self, lead: Lead) -> bool:
         if lead.depth > config.PIVOT_DEPTH_CAP:
             return False
         if not self._in_scope(lead.host):
@@ -195,7 +227,10 @@ class Worklist:
             # template x class x injection param is one bug surface (the first-seen
             # lead is the representative hunt). Exact-key dedup above still persists
             # across runs via is_tested; this is the in-run breadth collapse.
-            ck = _cluster_normalize(lead.url, lead.param, lead.vuln_class)
+            cid = ((lead.seed or {}).get("concretized_id")
+                   if isinstance(lead.seed, dict) else None)
+            ck = _cluster_normalize(lead.url, lead.param, lead.vuln_class,
+                                    concretized_id=cid)
             if ck in self._clusters:
                 return False
             self._clusters.add(ck)

@@ -252,3 +252,38 @@ def test_run_loop_deadline_breaks_unterminating_tool_chain():
     # Without the deadline check, the loop would run all 200 turns (~4s+).
     assert calls["n"] < 50, f"deadline did not bound the loop: {calls['n']} turns"
     assert elapsed < 2.0
+
+
+class _SlowExecutor:
+    """Executor double: call number `slow_at` sleeps past the wall budget."""
+    def __init__(self, slow_at=None, sleep_s=0.1):
+        self.n, self.slow_at, self.sleep_s = 0, slow_at, sleep_s
+    def execute(self, name, args):
+        self.n += 1
+        if self.n == self.slow_at:
+            time.sleep(self.sleep_s)
+        return "ok"
+
+
+def test_wall_clock_checked_between_tool_calls_not_just_per_turn():
+    """One slow tool call must reach the harvest path without issuing another model turn."""
+    turns = {"n": 0}
+    def create(m):
+        turns["n"] += 1
+        return _Msg(tool_calls=[_TC("c", "shell", '{"command": "curl https://api.t.com/"}')])
+    harvested = []
+    out = run_loop(create, _SlowExecutor(slow_at=1, sleep_s=0.1), messages=[{"role": "user", "content": "go"}],
+                   max_turns=50, timeout=0.02,
+                   harvest_fn=lambda m: (harvested.append(1), _Msg(content="[]"))[1])
+    assert turns["n"] == 1                       # no second model turn after the breach
+    assert harvested == [1]                      # went straight to the harvest path
+    assert out == "[]"
+
+
+def test_multiple_tool_calls_in_one_turn_still_bounded():
+    """A 3-call batch whose 2nd call breaches the budget must not run the 3rd call."""
+    ex = _SlowExecutor(slow_at=2, sleep_s=0.1)
+    tool_calls = [_TC(f"c{i}", "shell", '{"command": "curl https://api.t.com/"}') for i in range(3)]
+    run_loop(lambda m: _Msg(tool_calls=tool_calls), ex,
+             messages=[{"role": "user", "content": "go"}], max_turns=5, timeout=0.05)
+    assert ex.n == 2

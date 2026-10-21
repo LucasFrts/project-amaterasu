@@ -101,7 +101,8 @@ def test_js_catalog_seed_surface_seeds_and_persists(tmp_path):
     seed, libs = _js_catalog_seed_surface("t.com", apex_dir=tmp_path, fetch_fn=_fake_fetch(bodies))
     assert seed and seed[0]["source"] == "js_api_miner"
     assert seed[0]["vuln_class"] == "business-logic" and seed[0]["impact_tier"] == 1
-    assert seed[0]["url"] == "https://t.com/users/{id}/payouts/settings"
+    # FIX 5: the templated {id} is concretized before dispatch (micro-range, no captures).
+    assert seed[0]["url"] == "https://t.com/users/1/payouts/settings"
     assert libs == {}
     # catalog persisted under recon/ for the report + later runs
     saved = json.loads((tmp_path / "recon" / "api_catalog.json").read_text())
@@ -132,7 +133,7 @@ def test_js_catalog_seed_surface_honors_target_base(tmp_path, monkeypatch):
     }
     seed, libs = _js_catalog_seed_surface("localhost", apex_dir=tmp_path, fetch_fn=_fake_fetch(bodies))
     assert seed and seed[0]["source"] == "js_api_miner"
-    assert seed[0]["url"] == "http://localhost:3000/rest/products/{id}/reviews"
+    assert seed[0]["url"] == "http://localhost:3000/rest/products/1/reviews"  # FIX 5 micro-range
 
 
 def test_js_catalog_seed_surface_returns_js_libs(tmp_path):

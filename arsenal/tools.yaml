@@ -20,6 +20,7 @@
 tools:
   # ── Recon: subdomain enumeration ────────────────────────────────────────────
   - name: subfinder
+    timeout: 90           # external backstop; tool bounds itself via -max-time 1 -timeout 15
     category: recon
     engine: kali
     # -timeout/-max-time bound it so a slow/blocked source can't hang the recon
@@ -91,6 +92,7 @@ tools:
     avoid_when: "Active DNS brute-force is noisy and slow; skip on a host that already has WAF/CDN blocking everything, or when passive sources already gave a wide surface."
 
   - name: amass
+    timeout: 240          # passive enum spans many sources sequentially; no internal bound flag
     category: recon
     engine: kali
     invoke: "amass enum -passive -d {target}"
@@ -185,6 +187,7 @@ tools:
     avoid_when: "Not for content/vuln discovery; it only does DNS resolution and record lookups."
 
   - name: naabu
+    timeout: 120          # port scan only; explicit so ARSENAL_TOOL_DEFAULT_TIMEOUT_S changes cannot retune it
     category: probe
     engine: kali
     invoke: "naabu -host {target} -silent"
@@ -209,6 +212,7 @@ tools:
         expect: { format: lines }
 
   - name: nmap
+    timeout: 200          # -sV version probes on filtered ports can exceed 120s
     category: probe
     engine: kali
     invoke: "nmap -Pn -n -sV -T4 {target}"
@@ -234,6 +238,7 @@ tools:
 
   # ── Crawl: URL / endpoint discovery ─────────────────────────────────────────
   - name: katana
+    timeout: 180          # legit ~150s runs observed (project memory); 180 leaves headroom
     category: crawl
     engine: kali
     # Browser headers (see httpx): a bare crawler gets 403/406 from Cloudflare
@@ -342,6 +347,7 @@ tools:
         expect: { format: lines }
 
   - name: gobuster
+    timeout: 180          # dir mode over common.txt; no explicit thread tuning
     category: fuzz
     engine: kali
     invoke: "gobuster dir -u {target} -w /root/wordlists/SecLists/Discovery/Web-Content/common.txt -q"
@@ -355,6 +361,7 @@ tools:
     avoid_when: "Same risk class as ffuf: noisy, rate-limit aware on WAF'd targets, confirm scope first."
 
   - name: dirsearch
+    timeout: 180          # -e php,html,js,json,bak,zip over common.txt; can exceed 120s
     category: fuzz
     engine: kali
     invoke: "dirsearch -u {target} -e php,html,js,json,bak,zip -q"
@@ -440,6 +447,9 @@ tools:
     category: sqli
     engine: kali
     invoke: "sqlmap -u {target} --batch --level 2 --risk 2"
+    timeout: 90          # was unbounded; well under HUNT_TIMEOUT=600 and the
+                          # smallest hunt turn cap (HUNT_ROOT_MAX_TURNS=10) so
+                          # one call can never by itself exhaust a lead's budget
     target_arg: target
     scope_required: true
     safety: active

@@ -102,7 +102,7 @@ def _reg(extra=None):
 def test_proxy_egress_passes_proxy_env_to_exec():
     seen = {}
 
-    def fake_exec(parts, *, container=None, env=None):
+    def fake_exec(parts, *, container=None, env=None, timeout=None):
         seen["parts"], seen["container"], seen["env"] = parts, container, env
         return 0, "ok", ""
 
@@ -125,7 +125,7 @@ def test_raw_syn_tool_blocked_on_proxy_egress():
 def test_direct_raw_syn_routes_to_scan_container():
     seen = {}
 
-    def fake_exec(parts, *, container=None, env=None):
+    def fake_exec(parts, *, container=None, env=None, timeout=None):
         seen["container"] = container
         return 0, "", ""
 
@@ -144,7 +144,7 @@ def test_host_env_passthrough_forwards_declared_vars_to_exec(monkeypatch):
     monkeypatch.delenv("AMATERASU_ABSENT_TEST_VAR", raising=False)
     seen = {}
 
-    def fake_exec(parts, *, container=None, env=None):
+    def fake_exec(parts, *, container=None, env=None, timeout=None):
         seen["env"] = env
         return 0, "", ""
 
@@ -164,7 +164,7 @@ def test_host_env_passthrough_forwards_declared_vars_to_exec(monkeypatch):
 def test_no_host_env_passthrough_leaves_env_untouched():
     seen = {}
 
-    def fake_exec(parts, *, container=None, env=None):
+    def fake_exec(parts, *, container=None, env=None, timeout=None):
         seen["env"] = env
         return 0, "", ""
 
@@ -243,3 +243,53 @@ def test_run_container_agent_aborts_before_waiting_on_the_tool_if_bridge_fails(m
     assert exit_code != 0
     assert killed == [True]
     assert "egress bridge failed" in err
+
+
+# ── FIX 7: per-tool wall-clock cap ────────────────────────────────────────────
+
+def test_sqlmap_has_explicit_low_timeout():
+    from amaterasu.arsenal.registry import index_by_name, load_registry
+    tools = load_registry()
+    assert index_by_name(tools)["sqlmap"]["timeout"] <= 120
+
+
+def test_known_slow_recon_tools_have_explicit_timeouts():
+    # Known-slow recon tools must not fall to the implicit 120s default
+    # (ARSENAL_TOOL_DEFAULT_TIMEOUT_S). katana's legit runtime is ~150s (project memory),
+    # so its explicit cap sits in [150, 300]: headroom, but never near the 420s transport
+    # backstop.
+    from amaterasu.arsenal.registry import index_by_name, load_registry
+    idx = index_by_name(load_registry())
+    for name in ("katana", "amass", "nmap", "naabu", "subfinder", "dirsearch", "gobuster"):
+        assert "timeout" in idx[name], f"{name} relies on the implicit default timeout"
+    assert 150 <= idx["katana"]["timeout"] <= 300
+
+
+def test_run_tool_applies_default_timeout_when_tool_has_none():
+    from amaterasu.agent.config import ARSENAL_TOOL_DEFAULT_TIMEOUT_S
+    seen = {}
+    def fake_exec(parts, *, container=None, env=None, timeout=None):
+        seen["timeout"] = timeout
+        return 0, "", ""
+    reg = [{"name": "nuclei", "category": "vuln-scan", "engine": "kali",
+            "invoke": "nuclei -u {target} -silent", "target_arg": "target",
+            "scope_required": True, "safety": "passive", "output": "lines",
+            "when_to_use": "x", "what_for": "y", "avoid_when": "z"}]   # no timeout: key
+    run_tool("nuclei", "https://x.in-scope.com", scope_file="ignored", registry=reg,
+             scope_check=lambda target, sf: True, exec_fn=fake_exec, egress="proxy")
+    assert seen["timeout"] == ARSENAL_TOOL_DEFAULT_TIMEOUT_S
+    assert seen["timeout"] is not None
+
+
+def test_run_tool_per_tool_override_wins_over_default():
+    seen = {}
+    def fake_exec(parts, *, container=None, env=None, timeout=None):
+        seen["timeout"] = timeout
+        return 0, "", ""
+    reg = [{"name": "nuclei", "category": "vuln-scan", "engine": "kali",
+            "invoke": "nuclei -u {target} -silent", "target_arg": "target",
+            "scope_required": True, "safety": "passive", "output": "lines",
+            "timeout": 300, "when_to_use": "x", "what_for": "y", "avoid_when": "z"}]
+    run_tool("nuclei", "https://x.in-scope.com", scope_file="ignored", registry=reg,
+             scope_check=lambda target, sf: True, exec_fn=fake_exec, egress="proxy")
+    assert seen["timeout"] == 300

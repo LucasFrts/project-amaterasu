@@ -204,6 +204,23 @@ def load_instances(apex_dir, context: str) -> list[dict]:
     return out
 
 
+def all_instances(apex_dir) -> list[dict]:
+    """Every auth-context's persisted instances for one apex, in `instances_to_endpoints`
+    shape (`{method, path, url, params}`). Pivot-time callers have no live `contexts`
+    list, so this globs `replay/*/instances.jsonl` instead of `load_instances(apex, ctx)`
+    per context. Host is irrelevant (the lookup is method+path+params). Fail-open:
+    an unreadable file contributes nothing."""
+    out: list[dict] = []
+    for p in sorted(Path(apex_dir, "replay").glob("*/instances.jsonl")):
+        try:
+            out.extend(instances_to_endpoints(
+                [_json.loads(line) for line in p.read_text(encoding="utf-8").splitlines()
+                 if line.strip()]))
+        except Exception:
+            continue
+    return out
+
+
 _EP_KEY_RE = re.compile(r'^(\S+) (\S+) \((.*)\)$')
 
 

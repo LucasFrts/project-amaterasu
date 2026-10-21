@@ -21,6 +21,7 @@ from amaterasu.agent import browser_transport as browser_transport_mod
 from amaterasu.agent import consult as consult_mod
 from amaterasu.agent import copilot_control
 from amaterasu.agent import crawl as crawl_mod
+from amaterasu.agent import lead_concretize as lead_concretize_mod
 from amaterasu.agent import cve_analyst as cve_analyst_mod
 from amaterasu.agent import cve_match as cve_match_mod
 from amaterasu.agent import msf_match as msf_match_mod
@@ -72,6 +73,8 @@ from amaterasu.agent.config import (auth_hunt_turns, AUTH_HUNT_COMPACT,
                                      VALIDATE_MAX_TURNS,
                                      PRIMITIVE_DEDUP_ENABLED, PRIMITIVE_FANOUT_CAP,
                                      HUNT_LAP_MAX_TURNS, HUNT_WAVE_WIDTH, HUNT_WAVE_CAP,
+                                     HUNT_EARLY_CUT_AFTER_TURNS, HUNT_EARLY_CUT_ENABLED,
+                                     LEAD_CONCRETIZE_ENABLED,
                                      HUNT_WAVE_WIDTH_ARM_B, HUNT_WAVE_WALL_S,
                                      director_budget, hunt_max_turns,
                                      converter_lead_lap_cap,
@@ -150,7 +153,10 @@ def _hunt_body(item: dict, *, carry: str | None = None,
                     "libraries. ")
     seed = item.get("seed")
     seed_line = ""
-    if seed:
+    # A concretized-id tag (js_api_miner / lead_concretize) is routing metadata, not a
+    # triage lead: it has no class/signal to start from, so it must not render an empty
+    # "TRIAGE LEAD" block.
+    if seed and not seed.get("concretized"):
         seed_line = (f"TRIAGE LEAD (start here): class={seed.get('vuln_class')} "
                      f"signal={seed.get('signal')!r} evidence={seed.get('evidence')!r}. ")
     source_line = ""
@@ -663,6 +669,10 @@ def _lead_outcome(data, made_progress, *, cands_after, cands_before, no_progress
         return ("continue", "agent_continue")
     if isinstance(data, dict) and data.get("status") == "killed":
         return ("killed", str(data.get("kill_reason") or "agent_killed"))
+    if isinstance(data, dict) and data.get("kill_reason") == "surface_unreached_early_cut":
+        # FIX 6: the deterministic first-checkpoint cut (hunt_runner.run_hunt). Still a
+        # budget-closed capped lead, but the reason is distinct from a full-budget miss.
+        return ("capped", "surface_unreached_early_cut")
     if not had_reply:
         # No completion at all: a rate limit, a dropped connection, an exhausted
         # balance. Scoring that as a hunt result burned three real Juice Shop
@@ -720,6 +730,14 @@ def _next_no_progress(prev: int, *, raw: bool, cand_gain: bool, pivots: int, pro
     if raw or cand_gain or pivots or probed:
         return 0
     return prev + 1
+
+
+def _carry_seed(s: dict) -> dict | None:
+    """The seed a raw surface item should carry into its Lead: the full surface dict when
+    it is source-grounded (so evidence/gated_by/sub_type survive the Lead->item rebuild,
+    see _lead_to_item), else whatever seed the item already had (e.g. a concretized-id tag
+    from js_api_miner) — never hard-nulled."""
+    return s if s.get("source_grounded") else s.get("seed")
 
 
 def _lead_to_item(lead, *, app_title: str = "") -> dict:
@@ -1136,7 +1154,8 @@ def _hunt_one_lead(item, *, on_lap, resumed, host_mem, session, briefing,
         lap_turns=HUNT_LAP_MAX_TURNS, compaction=compaction,
         vuln_class=_vc, on_lap=on_lap, thinking=thinking, lead_lap_cap=lead_lap_cap,
         dedicated=_dedicated, role=_route.persona,
-        skill_budget=(SKILL_BUDGET_CHARS_DEDICATED if _dedicated else None))
+        skill_budget=(SKILL_BUDGET_CHARS_DEDICATED if _dedicated else None),
+        early_cut_after=(HUNT_EARLY_CUT_AFTER_TURNS if HUNT_EARLY_CUT_ENABLED else None))
 
 
 def _battery_result_row(r: dict) -> dict:
@@ -2341,9 +2360,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             seeded = rank_surface(seeded)   # always rank — budget is spent best-first
             # A source-grounded lead keeps its own surface dict as `seed` so its
             # evidence/gated_by/sub_type survive the Lead->item rebuild (see
-            # _lead_to_item) and drive the exemption; others carry no seed.
+            # _lead_to_item) and drive the exemption; others keep whatever seed they
+            # already carry (e.g. a concretized-id tag, see _carry_seed).
             raw_items = cve_seeds + [
-                {**s, "seed": s if s.get("source_grounded") else None, "case": "seed"}
+                {**s, "seed": _carry_seed(s), "case": "seed"}
                 for s in seeded]
             # UNION (design §6): don't discard triage's suspected classes just because
             # the host has mined surface. Append the top suspected host-leads, deduped
@@ -2408,10 +2428,19 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # serves; without this the hunter's invented `/api/front/v1/...` leads 404
         # before a single payload is sent. Empty catalog -> no-op.
         _cat_paths = api_version_mod.catalog_paths(apex.dir)
+        # FIX 5 fail-safe: expand any templated `{id}` lead before it is queued. Id source
+        # is the merged captured instances across every auth context (host-agnostic).
+        # The kill switch off -> None -> byte-identical pre-fix Worklist.
+        _concretize_fn = (
+            (lambda u, _h: lead_concretize_mod.concretize(
+                u, known_ids=lead_concretize_mod.known_ids_for(
+                    u, crawl_mod.all_instances(apex.dir))))
+            if LEAD_CONCRETIZE_ENABLED else None)
         worklist = pivots_mod.Worklist(
             seed_leads, is_tested=sd.is_tested, in_scope=gate.allows,
             canonicalize=(lambda u: api_version_mod.canonicalize_api_version(u, _cat_paths))
-            if _cat_paths else None)
+            if _cat_paths else None,
+            concretize=_concretize_fn)
 
         for _pl in pending.drain(sub["host"]):
             worklist.push(_pl)   # scope-gated by push

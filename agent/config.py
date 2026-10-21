@@ -205,6 +205,12 @@ ARSENAL_MCP_CALL_TIMEOUT = 420  # arsenal's own per-tool exec cap already reache
                                 # guaranteed-identical timeout (observed live: 273s
                                 # wasted per call, exactly 90*3 + backoff). 420s clears
                                 # the largest configured per-tool timeout with margin.
+ARSENAL_TOOL_DEFAULT_TIMEOUT_S = 120   # hard per-tool-subprocess wall cap when
+                                        # tools.yaml sets none — replaces today's
+                                        # implicit "no timeout at all" default.
+                                        # < ARSENAL_MCP_CALL_TIMEOUT (420) so the
+                                        # runner's own bound fires first and the
+                                        # transport-level 420s is pure backstop.
 
 # SP2 deep-crawl budgets (deterministic; never LLM). See the SP2 design spec §4.
 # Per-run page cap = min(CAP, max(FLOOR, PER_HOST * hosts_in_scope)) — caller computes.
@@ -323,6 +329,12 @@ def director_budget(n_hosts: int) -> int:
     return max(1, math.ceil(max(0, n_hosts) / 3))
 
 HUNT_LAP_MAX_TURNS = 10           # turns per lap when compaction is on
+# FIX 6: early-cut a lead whose first checkpoint shows no surface. Deterministic
+# (not self-report-gated): a lap-0 reply with no reachable surface ends the lead.
+HUNT_EARLY_CUT_AFTER_TURNS = 5     # deep-dive recommends ~4-5; 5 chosen (odd
+                                    # middle of the range, matches the one
+                                    # surf=True capped example's t=10/2 laps)
+HUNT_EARLY_CUT_ENABLED = True       # kill switch
 # A hunt whose verdict reports surface_reached=False tested nothing: a 404 guess, a
 # WAF-blocked payload, a dead host. On the 2026-09-01 stripchat run 32 of 40 verdicts
 # looked like that and the run still spent its whole budget, ending with 1330 leads
@@ -352,6 +364,21 @@ LEAD_ABSENT_STATUSES = frozenset({404, 410})
 # the exact-URL dedup applies.
 HUNT_LEAD_CLUSTER = True
 
+# --- FIX 5: concretize templated {id} leads before dispatch -----------------
+JS_CATALOG_ID_FALLBACK_RANGE = 3   # no known id observed -> try ids 1..N (Juice-
+                                    # Shop-shaped small-integer resources are the
+                                    # common case; bounded so a template never
+                                    # fans out into more than N leads)
+KNOWN_ID_MAX_PER_LEAD = 2           # cap on DISTINCT known ids substituted per
+                                    # template (an IDOR check wants >= 2 distinct
+                                    # concrete ids to prove cross-access; capped
+                                    # so a template with many captured instances
+                                    # doesn't fan out unboundedly)
+LEAD_CONCRETIZE_ENABLED = True      # kill switch; False restores byte-identical
+                                    # pre-fix behavior (never strips the
+                                    # placeholder) — escape hatch for a
+                                    # regression, not a tuning knob
+
 # #2 token reuse: a hunt reuses a cached auth token (agent.session token store) instead
 # of re-authenticating — the 2026-10-17 run spent ~18% of its shells (121 curls) on
 # re-login. At hunt dispatch the effective session is resolved from the store (a cached
@@ -366,6 +393,9 @@ HUNT_LEAD_LAP_CAP = 10            # hard ceiling on laps a single promising lead
                                   # (progress-gated); a stall still dies at
                                   # NO_PROGRESS_CAP, so this spends turns only on
                                   # leads the LLM says are paying off.
+# FIX 7: a lead's cumulative lap wall-clock may not exceed one HUNT_TIMEOUT worth,
+# however many laps it took (a slow tool call inside a small-turn lap still counts).
+HUNT_LEAD_WALL_CAP_S = HUNT_TIMEOUT
 
 # --- Depth/width A/B (2026-10-19 depth-ab experiment) ------------------------
 # Arm A = the current default behavior (the baseline control: wave width 4, no

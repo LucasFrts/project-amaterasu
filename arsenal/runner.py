@@ -337,10 +337,11 @@ def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
                           scope_ok=True, ran=True,
                           timed_out=bool(run_info.get("timed_out")),
                           graceful=run_info.get("graceful"))
-    # Per-tool timeout override (tools.yaml `timeout:`), passed only when set so
-    # exec_fn fakes without a timeout kwarg stay compatible. Slow scanners (nuclei)
-    # get a longer cap than the global default.
-    extra = {"timeout": tool["timeout"]} if tool.get("timeout") else {}
+    # Per-tool wall-clock cap: the tools.yaml `timeout:` when set (nuclei gets a longer
+    # one), else ARSENAL_TOOL_DEFAULT_TIMEOUT_S. Previously a tool with no `timeout:`
+    # ran with NO subprocess bound at all (sqlmap's 420s overrun).
+    from amaterasu.agent.config import ARSENAL_TOOL_DEFAULT_TIMEOUT_S
+    extra = {"timeout": tool.get("timeout") or ARSENAL_TOOL_DEFAULT_TIMEOUT_S}
     exit_code, out, err = exec_fn(plan.argv, container=container,
                                   env=env, **extra)
     return ToolResult(tool_name, target, cmd_str, exit_code, stdout=out, stderr=err,

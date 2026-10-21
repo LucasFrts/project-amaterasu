@@ -22,6 +22,7 @@ import re
 from collections.abc import Iterable
 from urllib.parse import urljoin, urlparse
 
+from amaterasu.agent import config, lead_concretize
 from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, is_sensitive
 
 # service-definition forms the bundlers emit:
@@ -230,12 +231,31 @@ def mine_site(html: str, base: str, *, body_fn) -> dict:
 
 # ── catalog -> ranked hunt surface ────────────────────────────────────────────
 
-def catalog_to_surface(catalog: list[dict], host: str, *, base_url: str | None = None) -> list[dict]:
+def _concrete_variants(url: str, instances, *,
+                      method: str) -> list[tuple[str, str | None, str | None]]:
+    """`[(url, id_source, concretized_id)]`. A templated `{id}` url expands to one concrete
+    url per id (`lead_concretize`): `id_source` is "known" (captured id) or "micro_range"
+    (fallback), `concretized_id` the id value itself. A url with no placeholder, or the
+    kill switch off, passes through unchanged with `id_source=None` (the byte-identical
+    pre-fix path)."""
+    if not config.LEAD_CONCRETIZE_ENABLED or not lead_concretize.has_placeholder(url):
+        return [(url, None, None)]
+    known = lead_concretize.known_ids_for(url, instances or [], method=method)
+    src = "known" if known else "micro_range"
+    return [(u, src, idv) for u, idv in
+            lead_concretize.concretize_with_ids(url, known_ids=known)]
+
+
+def catalog_to_surface(catalog: list[dict], host: str, *, base_url: str | None = None,
+                       instances: list[dict] | None = None) -> list[dict]:
     """Convert a mined catalog into ranked hunt surface items via the shared matrix.
     One item per (vuln_class, param) the endpoint exposes (capped per endpoint), so an
-    endpoint's full vuln-class SET is hunted, not one class. The `{id}` template stays
-    in the url (the hunter resolves it). URLs build against `base_url` (a full
-    scheme://host[:port]); when omitted, `host` yields the internet default https://."""
+    endpoint's full vuln-class SET is hunted, not one class. A templated `{id}` url is
+    concretized here, before dispatch (`lead_concretize`): one item per captured id from
+    `instances` (`crawl.instances_to_endpoints` shape), else one per micro-range id. Each
+    concretized item carries `seed={"concretized": True, "id_source": known|micro_range}`.
+    URLs build against `base_url` (a full scheme://host[:port]); when omitted, `host`
+    yields the internet default https://."""
     base = _as_base(base_url or host)
     out: list[dict] = []
     for e in catalog or []:
@@ -244,11 +264,17 @@ def catalog_to_surface(catalog: list[dict], host: str, *, base_url: str | None =
         method = (e.get("method") or "GET").upper()
         ep = {"method": method, "path": path, "params": e.get("params") or [],
               "sensitive": e.get("sensitive"), "resource": path}
+        variants = _concrete_variants(url, instances, method=method)
         for cls, param, tier, rank in endpoint_vuln_classes(ep):
-            out.append({"url": url, "host": host, "param": param,
+            for vurl, src, idv in variants:
+                item = {"url": vurl, "host": host, "param": param,
                         "vuln_class": cls, "impact_tier": tier, "rank_boost": rank,
                         "method": method, "resource": path,
-                        "case": "js-catalog", "source": "js_api_miner"})
+                        "case": "js-catalog", "source": "js_api_miner"}
+                if src is not None:
+                    item["seed"] = {"concretized": True, "id_source": src,
+                                    "concretized_id": idv}
+                out.append(item)
     print(f"js-catalog matrix: {len(catalog or [])} endpoints -> {len(out)} leads")
     return out
 

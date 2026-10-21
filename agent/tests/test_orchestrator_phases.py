@@ -250,7 +250,13 @@ def test_compaction_chains_hunt_laps_then_confirms(monkeypatch, tmp_path):
         # payload_smith (ssrf is a PAYLOAD_CLASSES member -> forge dispatches once
         # before the first hunt lap; empty scenarios keeps the lap-chain untouched).
         'pf ```json\n[]\n```',
-        'lap1 ```json\n{"status":"continue","carry_forward":"reached /api, ssrf next"}\n```',
+        # FIX 6 early cut ends a first-checkpoint 'continue' with no reachable surface. This
+        # lap really reached /api: the production-shaped reply is {status, carry_forward}
+        # only, so the outcome evidence lives in the prose wrapping the JSON (`raw`), which
+        # reply_surface_reached scans.
+        'lap1 sent GET /api — it returned HTTP/1.1 200 OK with a JSON user list; '
+        'trying ssrf param next. ```json\n'
+        '{"status":"continue","carry_forward":"reached /api, ssrf next"}\n```',
         'lap2 ```json\n[{"vuln_class":"ssrf","url":"https://api.t.com/","poc":"p","request":"GET / HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
         'v ```json\n{"confirmed": true, "severity": "high", "poc": "GET https://api.t.com/?u=x"}\n```',
         'r ```json\n{}\n```',
