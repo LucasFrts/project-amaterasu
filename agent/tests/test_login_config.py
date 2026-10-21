@@ -18,5 +18,19 @@ def test_normalize_fills_defaults_and_drops_unknown_keys():
     n = LC.normalize({"login_url": "https://x/login", "bogus": "y"})
     assert set(n.keys()) == {"login_url", "user_selector", "pass_selector",
                               "submit_selector", "credential_label",
-                              "live_marker", "probe_url"}
+                              "live_marker", "probe_url", "opener_selector"}
     assert n["login_url"] == "https://x/login"
+
+
+def test_normalize_includes_opener_selector_key():
+    assert LC.normalize({"opener_selector": "#login-btn"})["opener_selector"] == "#login-btn"
+
+
+def test_normalize_defaults_opener_selector_to_empty_string():
+    assert LC.normalize({})["opener_selector"] == ""
+
+
+def test_load_round_trips_opener_selector(tmp_path):
+    d = tmp_path / "t.com"
+    LC.save(d, {"opener_selector": "#x"})
+    assert LC.load(d)["opener_selector"] == "#x"

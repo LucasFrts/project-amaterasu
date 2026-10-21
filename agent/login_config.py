@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 _KEYS = ("login_url", "user_selector", "pass_selector", "submit_selector",
-         "credential_label", "live_marker", "probe_url")
+         "credential_label", "live_marker", "probe_url", "opener_selector")
 
 
 def path(apex_dir: Path) -> Path:

@@ -8,6 +8,7 @@ and a critical human_needed event is emitted. Never a false "all good" -- a sess
 that fails after the refresh is never reported live."""
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -18,6 +19,14 @@ from amaterasu.agent import session as session_mod
 
 _REFRESH_PORT = 9445  # distinct from the operator login Chrome's default 9333
 _WS_WAIT_S = 20.0
+
+
+def _headless_refresh_enabled() -> bool:
+    """Shared gate for the headless self-heal. AMATERASU_SESSION_REFRESH_HEADLESS=0
+    skips it outright (for a Cloudflare-walled target a headless navigation cannot
+    render the page, so the self-heal is wasted). Default '1' keeps today's behavior
+    for every target."""
+    return os.environ.get("AMATERASU_SESSION_REFRESH_HEADLESS", "1") != "0"
 
 
 def resolve_probe_url(apex_dir: Path | None, ctx: dict) -> str:
@@ -47,7 +56,12 @@ def ensure_fresh(apex_dir: Path, ctx: dict, *, probe_fn, refresh_fn, elog=None) 
 
     refresh_fn(ctx) may return the refreshed AuthContext dict; the re-probe then uses
     that dict (the in-memory ctx would still carry the stale cookies). Returning
-    None keeps the original ctx for the re-probe."""
+    None keeps the original ctx for the re-probe.
+
+    When AMATERASU_SESSION_REFRESH_HEADLESS=0 the headless self-heal is skipped outright
+    (refresh_fn returns ctx unchanged, not attempted-then-failed). The human_needed event
+    then carries reason "cf_headless_refresh_disabled" instead of "token_dead", so
+    events.jsonl distinguishes "never tried" from "tried and failed"."""
     if probe_fn(ctx):
         return "live"
     refreshed = refresh_fn(ctx)
@@ -58,9 +72,10 @@ def ensure_fresh(apex_dir: Path, ctx: dict, *, probe_fn, refresh_fn, elog=None) 
                       detail={"reason": "stale_cookie"})
         return "refreshed"
     copilot_control.set_holder(apex_dir, "operator")
+    reason = "token_dead" if _headless_refresh_enabled() else "cf_headless_refresh_disabled"
     if elog is not None:
         elog.emit("human_needed", phase="session_refresh",
-                  detail={"reason": "token_dead", "severity": "critical",
+                  detail={"reason": reason, "severity": "critical",
                           "action": "run: browser.py up <apex> --login, resolve "
                                     "CAPTCHA/2FA, then capture"})
     return "human_needed"
@@ -110,6 +125,8 @@ def build_refresh_fn(apex: str, apex_dir: Path, *, navigate_fn=None,
     nav = navigate_fn or _headless_fetch_cookies
 
     def refresh(ctx: dict) -> dict:
+        if not _headless_refresh_enabled():
+            return ctx  # skipped outright; ensure_fresh's re-probe fails -> human_needed
         target = refresh_target(Path(apex_dir), ctx, explicit=probe_url)
         raw = nav(target, apex, Path(apex_dir))
         fresh = browser._cookies_from_cdp(raw or [], apex)

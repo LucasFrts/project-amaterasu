@@ -326,6 +326,12 @@ class _CDPPage:  # pragma: no cover - integration (validated by live auth_hunt)
             return None
         return res.get("result", {}).get("value")
 
+    def insert_text(self, text: str) -> None:
+        """Input.insertText: types `text` into the focused element as real input
+        (React-visible), unlike assigning .value. _send is the generic raw CDP call."""
+        self._ensure()
+        self._send("Input.insertText", {"text": text})
+
     def close(self) -> None:
         if self._ws is not None:
             try:
@@ -357,6 +363,16 @@ def cdp_eval(port: int, expression: str):  # pragma: no cover - integration
     return _page_conn(port).evaluate(expression)
 
 
+def cdp_focus_and_insert_text(port: int, selector: str, text: str) -> bool:  # pragma: no cover - integration
+    """Focus+select the field at `selector`, then Input.insertText `text` into it.
+    Returns False (and types nothing) if the field is not on the page."""
+    conn = _page_conn(port)
+    if not conn.evaluate(_cdp_focus_and_clear_js(selector)):
+        return False
+    conn.insert_text(text)
+    return True
+
+
 def cdp_close_page(port: int) -> None:  # pragma: no cover - integration
     c = _PAGE_CONNS.pop(port, None)
     if c is not None:
@@ -365,13 +381,19 @@ def cdp_close_page(port: int) -> None:  # pragma: no cover - integration
 
 def capture_session(network_requests: list[dict], *, name: str, origin_apex: str,
                     cdp_cookies: list | None = None,
-                    note: str = "", created_at: str = "") -> dict:
+                    note: str = "", created_at: str = "",
+                    login_cfg: dict | None = None) -> dict:
     """Build a Slice-1 AuthContext from the browser session. Cookies come from two
     sources, both in-scope-filtered: CDP Storage.getCookies (the reliable source —
     present even when the operator logged in before this attach, and includes
     HttpOnly cookies) and the `Cookie:` header of any buffered in-scope requests.
     Auth/CSRF come from Authorization / X-CSRF* request headers. Out-of-scope hosts
-    are ignored entirely (a token for another apex is never captured)."""
+    are ignored entirely (a token for another apex is never captured).
+
+    `login_cfg` (the apex's login.json, read by the caller) contributes `probe_url`
+    and `credential_label` so `session doctor` probes the real authed endpoint, not
+    the apex homepage. An out-of-scope probe_url is silently dropped (capture is not
+    a hard gate; the session.probe_url apex fallback applies)."""
     cookies: dict = _cookies_from_cdp(cdp_cookies or [], origin_apex)
     headers: dict = {}
     for req in network_requests or []:
@@ -386,14 +408,30 @@ def capture_session(network_requests: list[dict], *, name: str, origin_apex: str
             kl = str(k).lower()
             if kl == "authorization" or kl.startswith(_CSRF_PREFIXES):
                 headers[k] = v
-    return {"name": name, "origin_apex": origin_apex, "cookies": cookies,
-            "headers": headers, "created_at": created_at, "note": note}
+    out = {"name": name, "origin_apex": origin_apex, "cookies": cookies,
+           "headers": headers, "created_at": created_at, "note": note}
+    # login.json -> session.json merge (FIX E). apply_live_marker runs separately in
+    # the capture handler and only touches live_marker/live_marker_source, so the
+    # two never interact.
+    if login_cfg:
+        pu = (login_cfg.get("probe_url") or "").strip()
+        if pu and _in_scope_host(urlparse(pu).hostname or "", origin_apex):
+            out["probe_url"] = pu
+        if login_cfg.get("credential_label"):
+            out["credential_label"] = login_cfg["credential_label"]
+    return out
 
 
 def _hand_set_live_marker(apex_dir: Path, ctx: dict) -> tuple[str, str] | None:
     """An operator-set live_marker as (value, source). session.json (per-session,
     tagged source='manual') beats login.json. Derived markers are tagged
-    source='derived' and never count as an override on the next capture."""
+    source='derived' and never count as an override on the next capture.
+
+    KNOWN RISK (documented, not changed; see the login-fixes spec, judgment call 1):
+    the prior manual marker is inherited unconditionally, so re-capturing a DIFFERENT
+    real account under the same --name silently keeps the old account's marker and
+    yields a false STALE. Workflow rule: reuse --name per real-world identity, never
+    recycle a name across accounts."""
     prior = _session.load(apex_dir, ctx["name"]) if ctx.get("name") else None
     if prior and prior.get("live_marker") and prior.get("live_marker_source") in (None, "manual"):
         return prior["live_marker"], "manual"
@@ -652,6 +690,24 @@ def _default_spawn(argv: list[str]):
 _SPAWN_FN = _default_spawn   # injectable for tests
 
 
+def _wait_for_cdp_ready(port: int, *, tries: int = 40, interval: float = 0.5,
+                        urlopen_fn=None) -> bool:
+    """Poll the login Chrome's CDP endpoint until it answers (FIX A). Spawn returns
+    before Chrome opens its port, so the first CDP call would otherwise hit
+    ConnectionRefused. Bounded: `tries` attempts, `interval` seconds apart."""
+    import time
+    opener = urlopen_fn or urllib.request.urlopen
+    for attempt in range(tries):
+        try:
+            opener(f"http://127.0.0.1:{port}/json/version", timeout=2)  # noqa: S310
+            return True
+        except OSError:  # URLError / ConnectionRefused / TimeoutError are all OSError
+            pass
+        if attempt < tries - 1:
+            time.sleep(interval)
+    return False
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 # ── login pre-fill (authed-session automation §1) ─────────────────────────────
@@ -705,7 +761,68 @@ def build_fill_js(user_selector: str, pass_selector: str, username: str, passwor
 }})()"""
 
 
+# Login-trigger matcher (FIX C). Regex SOURCE strings, interpolated into the page JS
+# (not compiled in Python). Word-bounded so a substring inside unrelated text does not
+# match, and combined with a short-text bound + visible-only check in the JS.
+LOGIN_TRIGGER_PATTERNS: list[str] = [
+    r"\blog ?in\b", r"\bsign ?in\b", r"\bentrar\b", r"\bfazer login\b",
+    r"\biniciar sesi[oó]n\b", r"\bconnexion\b", r"\banmelden\b", r"\baccedi\b",
+    r"\binloggen\b",
+]
+# Elements whose text matches any of these are never clicked, even if a login
+# pattern also matches (defensive: a "Sign up" button is not the login trigger).
+SIGNUP_EXCLUDE_PATTERNS: list[str] = [
+    r"\bsign ?up\b", r"\bregister\b", r"\bcriar conta\b", r"\bcadastr",
+    r"\binscreve", r"\bs'inscrire\b", r"\bregistrieren\b",
+]
+_MAX_OPENER_TEXT = 40          # chars; mirrors the short()-style bound in live_marker
+_PREFILL_OPENER_SETTLE_S = 2.5  # wait after an opener click before re-detecting fields
+
+
+def find_login_opener_js(patterns: list[str] = LOGIN_TRIGGER_PATTERNS,
+                         exclude: list[str] = SIGNUP_EXCLUDE_PATTERNS) -> str:
+    """JS expression: click the first VISIBLE, short, login-looking control (DOM
+    order) that does not look like a sign-up control. Returns true iff it clicked."""
+    inc, exc = _json.dumps(list(patterns)), _json.dumps(list(exclude))
+    return f"""(() => {{
+  const inc = {inc}.map(p => new RegExp(p, 'i'));
+  const exc = {exc}.map(p => new RegExp(p, 'i'));
+  const cands = Array.from(document.querySelectorAll('a, button, [role=button], [role=link]'));
+  for (const el of cands) {{
+    if (el.offsetParent === null) continue;
+    const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (!t || t.length > {_MAX_OPENER_TEXT}) continue;
+    if (exc.some(r => r.test(t))) continue;
+    if (inc.some(r => r.test(t))) {{ el.click(); return true; }}
+  }}
+  return false;
+}})()"""
+
+
+def _selector_opener_js(selector: str) -> str:
+    """JS expression: click the element matching the operator's explicit opener_selector."""
+    return (f"(() => {{ const el = document.querySelector({_json.dumps(selector)}); "
+            f"if (el) {{ el.click(); return true; }} return false; }})()")
+
+
+def _cdp_focus_and_clear_js(selector: str) -> str:
+    """JS: focus the field and select its existing text, so the following
+    Input.insertText replaces it. Never assigns .value (React-unsafe)."""
+    return f"""(() => {{
+  const el = document.querySelector({_json.dumps(selector)});
+  if (!el) return false;
+  el.focus();
+  if (typeof el.select === 'function') el.select();
+  return true;
+}})()"""
+
+
+def _has_password_field(inputs: list[dict]) -> bool:
+    return any(e.get("type") == "password" for e in inputs or [])
+
+
 def _prefill_login(port: int, apex_dir: Path, *, explicit: bool) -> None:  # pragma: no cover - integration
+    import time
     from amaterasu.agent import credentials, login_config
     cfg = login_config.load(apex_dir)
     if cfg is None:
@@ -713,7 +830,19 @@ def _prefill_login(port: int, apex_dir: Path, *, explicit: bool) -> None:  # pra
             print(f"--login: no login.json under {apex_dir}; nothing to pre-fill")
         return
     cdp_navigate(port, cfg["login_url"])
+    # Operator-set opener_selector is honored first (explicit intent beats the matcher).
+    clicked = False
+    if cfg.get("opener_selector"):
+        clicked = bool(cdp_eval(port, _selector_opener_js(cfg["opener_selector"])))
+        if clicked:
+            time.sleep(_PREFILL_OPENER_SETTLE_S)
     inputs = cdp_eval(port, detect_login_fields_js()) or []
+    # Deterministic i18n opener: only when no password field is visible yet, so a
+    # login form that is already on the page is never clicked for no reason.
+    if not clicked and not _has_password_field(inputs):
+        if cdp_eval(port, find_login_opener_js()):
+            time.sleep(_PREFILL_OPENER_SETTLE_S)
+            inputs = cdp_eval(port, detect_login_fields_js()) or []
     user = credentials.pick(credentials.load(apex_dir), cfg.get("credential_label") or None)
     if user is None:
         print("login pre-fill skipped: credentials.json has no users")
@@ -723,10 +852,40 @@ def _prefill_login(port: int, apex_dir: Path, *, explicit: bool) -> None:  # pra
     if not (sels["user_selector"] and sels["pass_selector"]):
         print("login pre-fill skipped: could not find username/password fields")
         return
-    cdp_eval(port, build_fill_js(sels["user_selector"], sels["pass_selector"],
-                                 user["username"], user["password"]))
+    # React-safe fill (FIX D): focus, then CDP Input.insertText (real key-input path).
+    if cdp_focus_and_insert_text(port, sels["user_selector"], user["username"]) is False:
+        print("login pre-fill skipped: username field not focusable")
+        return
+    if cdp_focus_and_insert_text(port, sels["pass_selector"], user["password"]) is False:
+        print("login pre-fill skipped: password field not focusable")
+        return
     print(f"pre-filled login as '{user['label'] or user['username']}' -- "
           f"solve CAPTCHA/2FA and click submit yourself")
+
+
+def _do_capture(apex_dir: Path, apex: str, port: int, name: str, note: str) -> int:
+    """Shared body of `capture` and `up --capture-on` (FIX G). Reads the operator's
+    HEADFUL login Chrome at `port`. Do not redirect identity derivation through a
+    headless render: a CF-walled page is unreadable headless (see session_refresh)."""
+    from amaterasu.agent import login_config
+    cdp_cookies = _default_cookies_fn(port)
+    requests = _default_extract_fn(port)
+    # login.json -> session.json (FIX E). Re-capture under the same --name fully
+    # overwrites session.json, so a stale hand-edited probe_url is replaced here.
+    ctx = capture_session(requests, name=name, origin_apex=apex,
+                          cdp_cookies=cdp_cookies, note=note, created_at=_now_fn(),
+                          login_cfg=login_config.load(apex_dir))
+    from amaterasu.agent import live_marker as _lm
+    derived = cdp_eval(port, _lm.derive_marker_js())
+    ctx = apply_live_marker(ctx, apex_dir=apex_dir,
+                            derived_candidates=derived if isinstance(derived, list) else [])
+    p = save_capture(apex_dir, ctx)
+    n_ck, n_hd = len(ctx["cookies"]), len(ctx["headers"])
+    print(f"saved session: {p} ({n_ck} cookies, {n_hd} headers)")
+    if not n_ck and not n_hd:
+        print("WARNING: no in-scope cookies/headers captured — is the browser "
+              "logged in and did you exercise an authenticated request?")
+    return 0
 
 
 def _scope_patterns(apex_dir: Path, apex: str) -> list[str]:
@@ -750,6 +909,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="launch even if the browser egress leaks the host IP (debug only)")
     up.add_argument("--login", action="store_true",
                     help="pre-fill login.json credentials (auto-runs whenever login.json exists)")
+    up.add_argument("--capture-on", default=None, metavar="NAME",
+                    help="after you log in, press Enter here to capture the session as NAME "
+                         "from this live Chrome (same as the capture subcommand)")
 
     cap = sub.add_parser("capture", help="save the operator's logged-in session")
     cap.add_argument("apex")
@@ -789,25 +951,29 @@ def main(argv: list[str] | None = None) -> int:
               f"click into the authenticated area, then in another shell:\n"
               f"    python3 -m amaterasu.agent.browser capture {args.apex} "
               f"--name userA --port {args.port}")
-        _prefill_login(args.port, apex_dir, explicit=args.login)
+        # Prefill is a convenience: the CDP port may lag the spawn, and a prefill
+        # failure must never turn a successfully launched Chrome into a traceback.
+        if _wait_for_cdp_ready(args.port):
+            try:
+                _prefill_login(args.port, apex_dir, explicit=args.login)
+            except Exception as exc:  # noqa: BLE001 - convenience path, stay non-fatal
+                print(f"login pre-fill failed (non-fatal): {exc}")
+        else:
+            print("login Chrome did not open its CDP port within the wait window; "
+                  "skipping prefill (you can still capture once it's up)")
+        if args.capture_on:
+            try:
+                input("press Enter once you're logged in and have clicked into the "
+                      "authenticated area: ")
+            except EOFError:
+                print("no input received; capture skipped")
+                return 1
+            return _do_capture(apex_dir, args.apex, args.port, args.capture_on,
+                               "assisted capture")
         return 0
 
     if args.cmd == "capture":
-        cdp_cookies = _default_cookies_fn(args.port)
-        requests = _default_extract_fn(args.port)
-        ctx = capture_session(requests, name=args.name, origin_apex=args.apex,
-                              cdp_cookies=cdp_cookies, note=args.note, created_at=_now_fn())
-        from amaterasu.agent import live_marker as _lm
-        derived = cdp_eval(args.port, _lm.derive_marker_js())
-        ctx = apply_live_marker(ctx, apex_dir=apex_dir,
-                                derived_candidates=derived if isinstance(derived, list) else [])
-        p = save_capture(apex_dir, ctx)
-        n_ck, n_hd = len(ctx["cookies"]), len(ctx["headers"])
-        print(f"saved session: {p} ({n_ck} cookies, {n_hd} headers)")
-        if not n_ck and not n_hd:
-            print("WARNING: no in-scope cookies/headers captured — is the browser "
-                  "logged in and did you exercise an authenticated request?")
-        return 0
+        return _do_capture(apex_dir, args.apex, args.port, args.name, args.note)
 
     return 1
 
