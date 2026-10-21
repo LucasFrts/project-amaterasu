@@ -53,6 +53,16 @@ def extract_json(text: str):
     return None
 
 
+def _assemble_prompt(context: str, in_scope: list[str], role: str, body: str) -> str:
+    """Assemble the full prompt with the STATIC part (context + ROE) as a
+    byte-identical leading prefix, so an upstream prompt-cache can reuse it
+    across calls that share role/vuln_class/in_scope. role+body is the
+    variable tail."""
+    static_part = ((context + "\n\n") if context else "") + build_roe(in_scope)
+    variable_part = "\n# ROLE: " + role + "\n" + body
+    return static_part + variable_part
+
+
 def run_agent(role: str, body: str, in_scope: list[str], *, provider,
               model: str = DEFAULT_MODEL, max_turns: int = 40,
               timeout: int = HUNT_TIMEOUT, vuln_class=None, thinking=None,
@@ -62,8 +72,7 @@ def run_agent(role: str, body: str, in_scope: list[str], *, provider,
     # its full role context, not just a one-word label.
     context = build_context(role, vuln_class, dedicated=dedicated,
                             skill_budget=skill_budget)
-    prompt = ((context + "\n\n") if context else "") + \
-        build_roe(in_scope) + "\n# ROLE: " + role + "\n" + body
+    prompt = _assemble_prompt(context, in_scope, role, body)
     # Prefer complete_ex so the provider's num_turns reaches the verdict as
     # `turns_used`. A provider with only complete() (e.g. an inline test double)
     # still works — turns_used degrades to None.
