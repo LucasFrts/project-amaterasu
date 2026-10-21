@@ -20,6 +20,8 @@ from amaterasu.agent import api_version as api_version_mod
 from amaterasu.agent import browser_transport as browser_transport_mod
 from amaterasu.agent import consult as consult_mod
 from amaterasu.agent import copilot_control
+from amaterasu.agent import runlock
+from amaterasu.agent import session_refresh
 from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent import cve_analyst as cve_analyst_mod
 from amaterasu.agent import cve_match as cve_match_mod
@@ -1123,6 +1125,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         auth_transport: str = "browser", always_on: bool = True,
         recon_strategist_enabled: bool = False,
         payload_forge: bool = True,
+        notifier=None,
+        session_refresh_probe_fn=None,
+        session_refresh_refresh_fn=None,
         # battery: the deterministic pre-hunt exploit battery (seed-only/zero-LLM
         # by default). battery_send_fn mirrors reachability_send_fn — injected
         # seam so --mock/tests run it offline; None -> the real egress send_fn.
@@ -1169,7 +1174,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     if roe_text:
         apex.state["roe_text"] = roe_text
 
-    elog = event_log or EventLog(apex.dir)
+    elog = event_log or EventLog(apex.dir, notifier=notifier)
     if session:
         elog.set_scrub(session)
     os.environ["AMATERASU_EVENTS_FILE"] = str(apex.dir / "events.jsonl")  # arsenal audit sink
@@ -1196,9 +1201,23 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                        "crawl": bool(crawl_anon) or bool(seed_surface),
                                        "egress": egress, "model": model,
                                        "provider": type(provider).__name__})
+    runlock.write(apex.dir)
     if copilot_control.operator_paused(apex.dir):
         copilot_control.set_holder(apex.dir, "agent")
         elog.emit("pause_cleared", detail={"reason": "stale operator-hold reset at session_start"})
+    if session:
+        # Authed-session preflight: a live session is a no-op; a stale cookie is
+        # self-healed by one headless refresh; a still-dead token holds the pause-gate
+        # and emits a critical human_needed. A refresh rewrites the session file, so
+        # the run adopts the refreshed AuthContext for the rest of the run.
+        probe_fn = session_refresh_probe_fn or session_refresh.build_probe_fn(apex_dir=apex.dir)
+        refresh_fn = session_refresh_refresh_fn or session_refresh.build_refresh_fn(
+            apex_host, apex.dir)
+        outcome = session_refresh.ensure_fresh(apex.dir, session, probe_fn=probe_fn,
+                                               refresh_fn=refresh_fn, elog=elog)
+        if outcome == "refreshed":
+            session = session_mod.load(apex.dir, session.get("name", "")) or session
+            elog.set_scrub(session)
     if seed_surface:
         # Seed surface is produced OUTSIDE run() (--crawl deep crawl + JS mining
         # in main()), so without this the whole pre-run harvest is invisible to
@@ -2511,6 +2530,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     # budget (compute_auth_hunt_budget) isolates it from unauth churn.
     if "auth_hunt" in phases:
         _set_phase("auth_hunt")
+        copilot_control.pause_wait(apex.dir, sleep_fn=time.sleep,
+                                   emit_fn=lambda t: elog.emit(t, phase="auth_hunt"))
         ctx_names = session_mod.list_sessions(apex.dir)
         transport = auth_transport
         capture_factory = crawl_mod.live_capture_factory(
@@ -2605,6 +2626,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     # own "fully-verified" claim directly.
     if "strix_exploit" in phases:
         _set_phase("strix_exploit")
+        copilot_control.pause_wait(apex.dir, sleep_fn=time.sleep,
+                                   emit_fn=lambda t: elog.emit(t, phase="strix_exploit"))
         _already_triaged = bool(apex.state.get("confirmed")) or any(
             apex.subdomain(s["host"]).state.get("hypotheses")
             or apex.subdomain(s["host"]).state.get("candidates")
@@ -2667,6 +2690,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     apex.save()
     elog.stop_heartbeat()
     reason = "budget_exhausted" if hunts >= max_hunts and unhunted else "done"
+    runlock.clear(apex.dir)
     elog.emit("session_end", detail={"reason": reason, "unhunted": unhunted})
     return apex
 
@@ -3068,7 +3092,12 @@ def main(argv: list[str] | None = None) -> int:
         if js_seed:
             crawl_seed = (crawl_seed or []) + js_seed
     try:
+        from amaterasu.agent.notify import LinuxNotifier, NullNotifier
+        notifier = NullNotifier() if args.mock else LinuxNotifier()
         apex = run(args.apex, in_scope=in_scope, out_scope=out_scope, base=out_base, provider=provider,
+                   notifier=notifier,
+                   # --mock stays offline: no live probe / headless refresh of the session.
+                   session_refresh_probe_fn=(lambda ctx: True) if args.mock else None,
                    runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
                    model=args.model, phases=phases, tier=args.tier,
                    fingerprint_workers=args.fingerprint_workers,

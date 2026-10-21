@@ -25,6 +25,7 @@ def test_static_session_seeds_token_store(tmp_path):
           query_fn=lambda t: [], seed_surface=_seed(tmp_path),
           phases=["recon", "hunt"], max_hunts=20, always_on=False,
           payload_forge=False, session=sess,
+          session_refresh_probe_fn=lambda ctx: True,  # no live egress probe in a unit test
           reachability_send_fn=lambda *a, **k: {"status": 200, "headers": {}, "body": ""})
     rec = session_mod.get_token(tmp_path / "t.com", "a.t.com", "u1")
     assert rec is not None and rec["headers"]["Authorization"] == "Bearer STATIC"
