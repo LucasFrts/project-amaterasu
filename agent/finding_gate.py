@@ -127,3 +127,98 @@ def is_duplicate_finding(cand: dict, confirmed: list[dict]) -> bool:
     if not sig[1]:
         return False
     return any(finding_signature(c) == sig for c in confirmed or [])
+
+
+# A small, generic, regex-detected marker for a known bypass/exploitation technique.
+# Each pattern is independent — a candidate matches at most one (first match wins);
+# unmatched -> None (never participates in primitive-matching, see primitive_signature).
+_BYPASS_SIGNATURES: list[tuple[str, "re.Pattern"]] = [
+    ("poison-null-byte", re.compile(r"%00|%2500|\x00")),
+    ("path-traversal",   re.compile(r"\.\.(?:%2f|%252f|/|\\)")),
+    ("sql-quote-break",  re.compile(r"'\s*(or|and)\s*'?1'?\s*=\s*'?1|union\s+select", re.I)),
+    ("ssti-delimiter",   re.compile(r"\{\{.*?\}\}|\$\{.*?\}")),
+    ("xxe-entity",       re.compile(r"<!entity", re.I)),
+    ("crlf-injection",   re.compile(r"\r\n|%0d%0a", re.I)),
+]
+
+
+def detect_bypass_signature(cand: dict) -> str | None:
+    """Name of the known bypass technique present in this candidate's PoC/request
+    text, or None if none of the catalog matches. Deliberately conservative: a
+    candidate with no recognized marker never participates in primitive-matching
+    (see primitive_signature) — unknown-technique candidates fall back to the
+    existing exact-endpoint gate only, never silently merged."""
+    text = (str(cand.get("poc") or "") + " " + str(cand.get("request") or "") + " "
+            + str(cand.get("url") or ""))
+    for name, pat in _BYPASS_SIGNATURES:
+        if pat.search(text):
+            return name
+    return None
+
+
+def _parent_path(path: str) -> str:
+    """Endpoint path with its last segment dropped. '/ftp/x.bak' -> '/ftp';
+    '/ftp' (no second segment) -> '' (so a bare directory listing deliberately does
+    NOT share a parent with '/ftp/<file>' — trades a small amount of recall for zero
+    extra over-merge risk)."""
+    if "/" not in path.strip("/"):
+        return ""
+    return path.rstrip("/").rsplit("/", 1)[0]
+
+
+def primitive_signature(cand: dict) -> tuple[str, str, str] | None:
+    """(family, bypass_signature, parent_path), or None when no bypass signature is
+    detected or no parent path exists. None means 'this candidate does not participate
+    in primitive-matching' — callers must treat None as never-equal, not as a wildcard."""
+    sig = detect_bypass_signature(cand)
+    if not sig:
+        return None
+    cls = canonical_finding_class(cand.get("vuln_class", ""))
+    family = _FAMILY.get(cls, cls)
+    parent = _parent_path(finding_endpoint(cand))
+    if not parent:
+        return None
+    return (family, sig, parent)
+
+
+def find_primitive_match(cand: dict, confirmed: list[dict]) -> dict | None:
+    """The first already-confirmed finding sharing cand's primitive_signature, or None."""
+    sig = primitive_signature(cand)
+    if sig is None:
+        return None
+    for f in confirmed or []:
+        if primitive_signature(f) == sig:
+            return f
+    return None
+
+
+def count_primitive_fanouts(sig: tuple, confirmed: list[dict]) -> int:
+    """How many already-confirmed findings are fan-out echoes of this exact
+    primitive signature (excludes the canonical itself)."""
+    return sum(1 for f in confirmed or []
+               if f.get("_primitive_fanout") and primitive_signature(f) == sig)
+
+
+def probe_alive(cand: dict, *, scope_gate, send_fn) -> bool:
+    """Cheap deterministic re-probe of cand's OWN PoC request — not a judgment call,
+    just 'did this exact resource come back looking alive'. A primitive-technique match
+    says nothing about whether THIS specific resource exists; this stops a dead/404
+    instance from being promoted on the strength of a sibling's confirmed verdict.
+    send_fn is the replay_send_fn threaded into _validate_candidate. Any missing send_fn,
+    non-idempotent method, or send error returns False (fail toward the unchanged
+    real-validate path, not toward a free promotion)."""
+    from amaterasu.agent import replay as replay_mod
+    url = str(cand.get("url") or cand.get("endpoint") or "").strip()
+    if not url or send_fn is None:
+        return False
+    method = str(cand.get("method") or "GET").strip().upper()
+    if method not in ("GET", "HEAD"):
+        # a non-idempotent PoC can't be safely re-probed read-only; fall through
+        return False
+    instance = {"method": method, "url": url, "headers": {}, "body": None}
+    try:
+        rec = replay_mod.replay(instance, identity=None, scope_gate=scope_gate,
+                                send_fn=send_fn, confirm=False)
+        return replay_mod._is_success(rec)
+    except Exception:
+        return False

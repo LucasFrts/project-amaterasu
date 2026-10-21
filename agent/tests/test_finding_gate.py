@@ -50,3 +50,56 @@ def test_distinct_families_same_endpoint_not_duplicate():
     confirmed = [{"vuln_class": "sqli", "poc": "POST /rest/user/login body sqli HTTP/1.1"}]
     csrf = {"vuln_class": "csrf", "poc": "POST /rest/user/login no csrf token HTTP/1.1"}
     assert is_duplicate_finding(csrf, confirmed) is False
+
+
+# --- primitive layer (pre-validate, same technique on a sibling resource) ----
+
+from amaterasu.agent.finding_gate import (_parent_path, detect_bypass_signature,  # noqa: E402
+                                          find_primitive_match, primitive_signature)
+
+
+def test_detect_bypass_signature_finds_null_byte_and_none_for_plain_get():
+    assert detect_bypass_signature(
+        {"poc": "GET /ftp/a.md.bak%2500.md HTTP/1.1"}) == "poison-null-byte"
+    assert detect_bypass_signature(
+        {"poc": "GET /ftp/a.md%00.jpg HTTP/1.1"}) == "poison-null-byte"
+    assert detect_bypass_signature({"poc": "GET /foo HTTP/1.1"}) is None
+
+
+def test_parent_path_drops_last_segment():
+    assert _parent_path("/ftp/package.json.bak%2500.md") == "/ftp"
+    assert _parent_path("/ftp") == ""
+
+
+def test_primitive_signature_is_none_without_a_bypass_marker():
+    assert primitive_signature({"vuln_class": "info-disclosure",
+                                "poc": "GET /ftp/readme.md HTTP/1.1"}) is None
+
+
+def test_primitive_match_collapses_sibling_files_under_same_parent():
+    canon = {"vuln_class": "info-disclosure",
+             "poc": "GET /ftp/package.json.bak%2500.md HTTP/1.1"}
+    sibling = {"vuln_class": "info-disclosure",
+               "poc": "GET /ftp/encrypt.pyc%2500.md HTTP/1.1"}
+    assert find_primitive_match(sibling, [canon]) is canon
+
+
+def test_primitive_match_does_not_collapse_distinct_endpoints_same_first_segment():
+    confirmed = [{"vuln_class": "sqli",
+                  "poc": "GET /rest/products/search?q=' union select 1 HTTP/1.1"}]
+    other = {"vuln_class": "sqli",
+             "poc": "POST /rest/user/login body ' union select 1 HTTP/1.1"}
+    assert find_primitive_match(other, confirmed) is None
+
+
+def test_primitive_match_does_not_cross_families_under_same_parent():
+    confirmed = [{"vuln_class": "info-disclosure",
+                  "poc": "GET /ftp/a%2500.md HTTP/1.1"}]
+    csrf = {"vuln_class": "csrf", "poc": "GET /ftp/b%2500.md HTTP/1.1"}
+    assert find_primitive_match(csrf, confirmed) is None
+
+
+def test_no_marker_candidates_never_match_each_other():
+    confirmed = [{"vuln_class": "idor", "poc": "GET /rest/users/1 HTTP/1.1"}]
+    other = {"vuln_class": "idor", "poc": "GET /rest/users/2 HTTP/1.1"}
+    assert find_primitive_match(other, confirmed) is None

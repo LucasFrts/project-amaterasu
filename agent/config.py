@@ -261,6 +261,11 @@ HUNT_SUSPECTED_HI_MAX_TURNS = 26  # triage-suspected, confidence >= HUNT_CONF_CU
 # cost ~2x confirmed ones (which land at a median of ~5 turns). (Root cause of the
 # 2026-10-17 validate cost blow-up: $1.74, ~55% of the run.)
 VALIDATE_MAX_TURNS = 15           # gate re-check budget — chops the 19–41 turn reject tail
+# Pre-validate primitive dedup: a candidate that is the same technique on a sibling
+# resource (same family + bypass signature + parent path) as an already-confirmed
+# finding fans out the verdict without a validate LLM call. False = pre-fix behavior.
+PRIMITIVE_DEDUP_ENABLED = True
+PRIMITIVE_FANOUT_CAP = 5          # free (no-LLM) echoes per primitive before overflow-count
 HUNT_ENDPOINT_MAX_TURNS = 20      # a mined/crawled endpoint (js-catalog): a FOCUSED
                                   # probe, not a 40-turn full lead. Progress-gated laps
                                   # still extend one that shows a real signal, so a rich

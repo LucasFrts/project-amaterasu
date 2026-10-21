@@ -45,7 +45,9 @@ from amaterasu.agent import evidence as evidence_mod
 from amaterasu.agent.vector_feeder import propose_classes
 from amaterasu.agent.endpoint_matrix import endpoint_vuln_classes, url_to_endpoint
 from amaterasu.agent.finding_gate import (canonical_finding_class, finding_endpoint,
-                                          is_duplicate_finding)
+                                          is_duplicate_finding, find_primitive_match,
+                                          primitive_signature, count_primitive_fanouts,
+                                          probe_alive)
 from amaterasu.agent.vuln_catalog import always_on_leads, normalize_vuln_class
 from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent import wave as wave_mod
@@ -66,6 +68,7 @@ from amaterasu.agent.config import (auth_hunt_turns, AUTH_HUNT_COMPACT,
                                      SPECIALIZED_PER_HOST, TARGETS_DIR,
                                      TRIAGE_PRO_HOST_CAP, TRIAGE_BATCH_SIZE, HUNT_COMPACTION,
                                      VALIDATE_MAX_TURNS,
+                                     PRIMITIVE_DEDUP_ENABLED, PRIMITIVE_FANOUT_CAP,
                                      HUNT_LAP_MAX_TURNS, HUNT_WAVE_WIDTH, HUNT_WAVE_CAP,
                                      HUNT_WAVE_WIDTH_ARM_B, HUNT_WAVE_WALL_S,
                                      director_budget, hunt_max_turns,
@@ -387,6 +390,56 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
         if isinstance(cand, dict):
             cand["_validated"] = True   # resolved — do not re-drain it next run
         return False
+    if PRIMITIVE_DEDUP_ENABLED:
+        # Second, narrower layer: the same technique (family + bypass signature +
+        # parent path) on a sibling resource as an already-confirmed finding. The
+        # verdict fans out with no validate LLM call, but only after a scope audit
+        # and a read-only reachability probe of this candidate's own PoC.
+        _match = find_primitive_match(cand, _confirmed)
+        if _match is not None and scope_audit(str(cand.get("poc") or "") + " "
+                                              + str(cand.get("url") or ""), gate):
+            # cand's own PoC touches an out-of-scope host (layer 3, CLAUDE.md) —
+            # never fan this one out. Fall through to the unchanged real-validate
+            # path below, which enforces the identical touched_out check on its
+            # own output and will refuse to promote it there too.
+            _match = None
+        if _match is not None and not probe_alive(cand, scope_gate=gate,
+                                                   send_fn=replay_send_fn):
+            # Technique matches, but THIS resource doesn't reply alive (404/
+            # refused/etc) — the primitive doesn't prove this instance exists.
+            # Fall through to the real validate call instead of either promoting
+            # a dead resource or silently discarding it.
+            _match = None
+        if _match is not None:
+            _sig = primitive_signature(cand)
+            if count_primitive_fanouts(_sig, _confirmed) >= PRIMITIVE_FANOUT_CAP:
+                # Cap reached: do NOT silently drop the instance (that would
+                # reproduce the under-counting risk for per-resource scoring).
+                # Record it as overflow on the canonical finding instead; still
+                # zero LLM cost.
+                _match["_primitive_fanout_overflow"] = _match.get("_primitive_fanout_overflow", 0) + 1
+                sd.save()
+                elog.emit("finding_deduped", host=sub["host"], phase="validate", parent=parent,
+                          detail={"vuln_class": canonical_finding_class(cand.get("vuln_class", "")),
+                                  "confirmed": False, "reason": "primitive_fanout_capped",
+                                  "endpoint": finding_endpoint(cand),
+                                  "canonical_endpoint": finding_endpoint(_match)})
+                if isinstance(cand, dict):
+                    cand["_validated"] = True
+                return False
+            echo = {"vuln_class": _match.get("vuln_class"),
+                    "severity": _match.get("severity", "unknown"),
+                    "poc": cand.get("poc"), "evidence": cand.get("evidence", ""),
+                    "_primitive_of": _match.get("poc"), "_primitive_fanout": True}
+            added = sd.confirm(echo)
+            elog.emit("primitive_fanout", host=sub["host"], phase="validate", parent=parent,
+                      detail={"vuln_class": echo["vuln_class"], "confirmed": added,
+                              "primitive_signature": list(_sig),
+                              "endpoint": finding_endpoint(cand),
+                              "canonical_endpoint": finding_endpoint(_match)})
+            if isinstance(cand, dict):
+                cand["_validated"] = True
+            return added
     theory = getattr(strategist, "current_theory", None) if strategist else None
     impact = None
     # Record the subsystem on EVERY candidate, including the skips. Grading it by
