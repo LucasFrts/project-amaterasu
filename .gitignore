@@ -28,6 +28,7 @@ knowledge-base/watchstack-cve/_failures.jsonl
 # RAG vector index (rebuildable via `python -m amaterasu.rag.build ingest`)
 rag/chroma/
 rag/skill-manifest.json
+rag/corpus-manifest.json
 
 # Arsenal generated inventory (rebuild via python3 -m amaterasu.arsenal.extract)
 arsenal/raw_inventory.json

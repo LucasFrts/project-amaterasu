@@ -53,6 +53,18 @@ class Subdomain:
         self.state["fingerprint"] = fp
         self.save()
 
+    def get_fingerprint(self) -> dict:
+        return self.state.get("fingerprint") or {}
+
+    def get_suspected(self) -> list:
+        return self.state.get("suspected") or []
+
+    def get_battery(self) -> dict:
+        return self.state.get("battery") or {}
+
+    def get_scenarios(self, key: str) -> list:
+        return (self.state.get("payload_scenarios") or {}).get(key) or []
+
     def set_suspected(self, items: list[dict]) -> None:
         self.state["suspected"] = items
         self.save()
@@ -132,6 +144,9 @@ class Apex:
     def set_phase(self, phase: str) -> None:
         self.state["phase"] = phase
         self.save()
+
+    def get_phase(self) -> str:
+        return self.state.get("phase") or "init"
 
     def add_subdomain(self, host: str, live: bool, tech: list[str], tier: str = "core") -> None:
         if any(s["host"] == host for s in self.state["subdomains"]):

@@ -50,8 +50,9 @@ def main(argv: list[str] | None = None) -> None:
         n = ingest_corpus(Embedder(), store, limit=args.limit)
         print(f"Ingested {n} chunks. Index: {store.stats()['chunks']} total.")
         if args.limit is None:        # only a COMPLETE ingest yields a valid manifest
-            from amaterasu.rag.manifest import write_manifest
+            from amaterasu.rag.manifest import write_corpus_manifest, write_manifest
             write_manifest()
+            write_corpus_manifest()
         return
 
     if args.command == "query":

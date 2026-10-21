@@ -32,13 +32,17 @@ def _stores():
 
 
 @mcp.tool()
-def recall(query: str, k: int = RECALL_K) -> list[dict]:
+def recall(query: str, k: int = RECALL_K, app_fingerprint: str = "") -> list[dict]:
     """Semantic recall over RunMemory + TargetMemory for the current run/target.
-    Returns compact nearest-first rows; a `stale` flag marks a durable hit whose
-    app fingerprint has moved on. Empty list when memory is absent."""
+    Returns compact nearest-first rows; a `stale` flag marks a durable (target-tier)
+    hit whose app fingerprint has moved on. Pass `app_fingerprint` — the current
+    host's fingerprint string (the value under state `fingerprint.app_fingerprint`) —
+    to activate target-tier staleness; omit it and staleness is simply never flagged
+    (durable hits are still returned, run-tier hits are never stale). Empty list when
+    memory is absent."""
     run_store, target_store = _stores()
-    # Slice-2: thread current_app_fingerprint from the live fingerprint so target-tier staleness activates.
-    return _recall(query, run_store=run_store, target_store=target_store, k=k)
+    return _recall(query, run_store=run_store, target_store=target_store, k=k,
+                   current_app_fingerprint=app_fingerprint)
 
 
 if __name__ == "__main__":

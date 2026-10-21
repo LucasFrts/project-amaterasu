@@ -25,7 +25,7 @@ Spring Boot Actuator `/actuator/heapdump` exposed = heap dump with all secrets i
 - **`/actuator/shutdown`** — POST → shuts down the application (Critical availability impact)
 - **H2 Console (`/h2-console`)** — in-memory DB admin UI → SQL query execution → potential RCE via `CREATE ALIAS` trick
 - **SpEL injection** — Spring Expression Language in template fields, `@Value` annotations, SpEL-processed request params → RCE
-- **Spring4Shell CVE-2022-22965** — Spring Framework < 5.3.18 + Tomcat → RCE via data binding
+- **Spring4Shell CVE-2022-22965** — Spring Framework < 5.3.18 + Tomcat → RCE via data binding _(NVD-verified 2026-10-21: still accurate — Spring MVC/WebFlux on JDK 9+, Tomcat WAR deploy, RCE via data binding, CVSS 9.8, CISA KEV; also fixed in 5.2.20 on the 5.2.x branch.)_
 
 ---
 
