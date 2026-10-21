@@ -208,8 +208,19 @@ def _hunt_body(item: dict, *, carry: str | None = None,
     _fp = fingerprint if fingerprint is not None else (item.get("fingerprint") or {})
     _tech = tkb.render_technique_block(tkb.lookup(_vc, _fp, lead=item))
     _rec = tkb.recommend_tools(_vc)
-    technique_block = (_tech + (f"\n- RECOMMENDED TOOL (run it): {', '.join(_rec)}\n"
-                                if _rec else "\n")) if _tech else ""
+    technique_block = (_tech + "\n") if _tech else ""
+    # 1b: the run-it directive is independent of a Technique-KB match.
+    rec_line = (f"- RECOMMENDED TOOL (run it): {', '.join(_rec)}\n" if _rec else "")
+    # 1: the matching per-tool playbooks (INVOKE/CONFIRM recipes) for this class.
+    # Fail-open: any error degrades to no playbook section.
+    try:
+        _playbooks = tool_playbook_mod.render_playbooks(_vc, _fp)
+    except Exception:
+        _playbooks = ""
+    playbook_section = (
+        "\n# TOOL PLAYBOOKS (drive the matching tool to CONFIRM — reflection/detection "
+        "is not the finish line):\n" + _playbooks + "\n") if _playbooks else ""
+    technique_block += rec_line + playbook_section
     return (session_block +
             _confirmed_brief(confirmed) +
             pf.render_block(scenarios or []) +
@@ -226,14 +237,20 @@ def _hunt_body(item: dict, *, carry: str | None = None,
             "at the edge, not by the app — it is NOT evidence the endpoint exists "
             "or that this vuln class applies; keep probing for a real app response "
             "before reporting a finding or surface_reached. "
-            "RETURN THE MOMENT YOU HAVE ONE CONFIRMED PoC. As soon as a single "
-            "request demonstrates the bug (SQLi returns extra rows or a schema, IDOR "
-            "returns another user's data, XSS reflects your payload unescaped, an "
-            "auth check is bypassed), STOP and return that ONE finding with its exact "
-            "request+response as proof. Do NOT keep extracting more data, escalating "
-            "impact, or hunting other classes before you return — one proven, "
-            "in-scope PoC IS a finding, and a hunt that ends without returning its "
-            "proof scores nothing. If you have a real signal but need more turns to "
+            "RETURN THE MOMENT YOU HAVE ONE CONFIRMED PoC. One confirmed PoC = a single "
+            "decisive request/observation that DEMONSTRATES this class's impact: for "
+            "XSS / DOM-XSS that is OBSERVED EXECUTION in a browser (a benign marker, "
+            "e.g. document.title, read back via evaluate_script), NOT mere unescaped "
+            "reflection; for read-impact classes (SQLi, IDOR, auth-bypass, "
+            "info-disclosure) it is one record, row, or schema that proves the read. "
+            "A reflected-but-not-executed XSS and an injectable-but-not-dumped SQLi are "
+            "leads, not finished PoCs — take the ONE decisive step that demonstrates "
+            "impact, then STOP and return that ONE finding with its exact "
+            "request+response as proof. Do NOT over-extract (one proof, not a full "
+            "dump), wander to other classes or endpoints, or hunt beyond this lead — "
+            "one proven, in-scope PoC IS a finding, and a hunt that ends without "
+            "returning its proof scores nothing. If you have a real signal but need "
+            "more turns to "
             'reach first proof, return {"status":"continue","carry_forward":"<what '
             'you confirmed, what is left, the next request>"} to earn a fresh turn '
             "budget instead of stopping empty. "

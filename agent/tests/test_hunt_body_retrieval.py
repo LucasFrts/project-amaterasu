@@ -9,9 +9,9 @@ def _item():
 def test_no_probe_memory_dump():
     body = _hunt_body(_item(),
                       probe_memory=[{"param": "url", "vuln_class": "ssrf",
-                                     "observed": "reflected", "verdict": "weak"}])
+                                     "observed": "ZZPROBEMEMTOKEN", "verdict": "weak"}])
     assert "ALREADY PROBED ON THIS HOST" not in body
-    assert "reflected" not in body            # the probe_memory content is gone
+    assert "ZZPROBEMEMTOKEN" not in body     # the probe_memory content is gone
 
 
 def test_pull_directive_and_carry_present():

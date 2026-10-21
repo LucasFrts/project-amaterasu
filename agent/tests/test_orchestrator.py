@@ -861,7 +861,10 @@ def test_hunt_prompt_carries_only_current_query_intel_not_full_run_history(tmp_p
         seed_surface=seed_surface, max_hunts=4, phases=["recon", "hunt"],
         always_on=False)
 
-    hunt_prompts = [c for c in provider.calls if "# ROLE: hunt\n# THIS LEAD:" in c]
+    # The hunt body may carry a TOOL PLAYBOOKS / RECOMMENDED TOOL section ahead of
+    # THIS LEAD (spec placement: after the Technique-KB block), so match both headers.
+    hunt_prompts = [c for c in provider.calls
+                    if "# ROLE: hunt\n" in c and "# THIS LEAD:" in c]
     assert len(hunt_prompts) == 2
     # Retrieval-first (slice-2 t4): the hunt prompt no longer dumps raw intel at
     # all — the hunter pulls it via mcp__rag__rag_search instead. So neither

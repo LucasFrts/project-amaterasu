@@ -255,6 +255,12 @@ def render_playbooks(vuln_class, fp: dict | None = None, *, char_budget: int = 2
     tools = playbooks_for(vuln_class, fp)
     if not tools:
         return ""
+    # Client-side classes: the in-browser execution recipe (chrome) is the decisive
+    # confirmer, so render it first — otherwise the CLI scanners' sections consume the
+    # char_budget and the chrome CONFIRM (observed-execution bar) is trimmed away.
+    cls = (vuln_class or "").strip().lower()
+    if cls in CLIENT_SIDE_CLASSES and "chrome" in tools:
+        tools = ["chrome"] + [t for t in tools if t != "chrome"]
     blocks: list[str] = []
     used = 0
     for tool in tools:
