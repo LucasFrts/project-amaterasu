@@ -1,14 +1,5 @@
 import { evidenceUrl } from '../api'
-
-const TYPE_COLOR = {
-  decision: 'text-cyan-400', finding: 'text-emerald-400',
-  error: 'text-red-400', limit_hit: 'text-amber-400', loop_detected: 'text-amber-400',
-  phase_change: 'text-violet-400', heartbeat: 'text-slate-600',
-  session_start: 'text-slate-400', session_end: 'text-slate-400',
-  tool_run: 'text-sky-400', tool_call: 'text-indigo-400', consult: 'text-amber-300',
-  llm_call: 'text-fuchsia-400', pivot: 'text-teal-400', hypothesis: 'text-cyan-300',
-  evidence: 'text-emerald-300', directive_consumed: 'text-slate-400',
-}
+import { getColor } from '../eventDisplay'
 
 // An llm_call: model, token in/out, cost (deepseek reports no cost -> "—"), turns.
 function LlmCall({ d }) {
@@ -112,7 +103,7 @@ export default function Timeline({ events, apex }) {
             {hb
               ? <span className="text-slate-600 text-[11px]">♥ heartbeat{e.host ? ` · ${e.host}` : ''}</span>
               : <>
-                  <span className={TYPE_COLOR[e.type] || 'text-slate-300'}>{e.type}</span>{' '}
+                  <span className={getColor(e.type)}>{e.type}</span>{' '}
                   {e.host && <span className="text-slate-400">{e.host}</span>}{' '}
                   <Body type={e.type} d={e.detail || {}} apex={apex} />
                 </>}

@@ -1,5 +1,7 @@
 // Pure: turn a selected card/node (+ context) into a human narrative. No React,
 // no fetch. All inputs already live in events — nothing is invented.
+import { toolRunLabel, findingLabel } from './eventDisplay'
+
 const ROLLUP = new Set(['tool_run', 'tool_call', 'llm_call', 'reasoning'])
 
 // Turn an llm_call's detail.thoughts (per-turn reasoning/text + tool calls)
@@ -62,7 +64,7 @@ export function explain(node, { neighbors = {}, subEvents } = {}) {
       if (d.reason) lines.push(d.reason)
       break
     case 'tool_run':
-      if (d.tool) lines.push(`${d.tool} → exit ${d.exit}`)
+      if (d.tool) lines.push(toolRunLabel(d))
       break
     case 'llm_call':
       pushThoughts(d, lines, quotes)
@@ -85,7 +87,7 @@ function headlineFor(node, d) {
     case 'host': return node.host || node.label || ''
     case 'recon': return 'Recon iniciado'
     case 'domains': return node.label || 'Domínios listados'
-    case 'finding': return `${d.vuln_class || 'finding'} ${d.confirmed ? '✓' : '?'}`
+    case 'finding': return findingLabel(d)
     default: return node.label || node.type || ''
   }
 }
