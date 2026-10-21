@@ -2632,7 +2632,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             apex.subdomain(s["host"]).state.get("hypotheses")
             or apex.subdomain(s["host"]).state.get("candidates")
             for s in apex.state.get("subdomains", []))
-        if not _already_triaged:
+        from amaterasu.agent.provider import FakeProvider
+        _strix_mock = isinstance(provider, FakeProvider)
+        if _strix_mock:
+            # --mock never touches the real strix sandbox container (it would
+            # block in wait_for_sandbox_container); mirror the triage gate.
+            elog.emit("strix_exploit_skipped", phase="strix_exploit",
+                      detail={"reason": "mock"})
+        elif not _already_triaged:
             elog.emit("strix_exploit_skipped", phase="strix_exploit",
                       detail={"reason": "no_triaged_candidate_yet"})
         else:
