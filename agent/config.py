@@ -114,8 +114,19 @@ def dedicated_skill_budget(*, slim: bool) -> int:
     return min(SKILL_BUDGET_CHARS_DEDICATED, HUNT_SKILL_FIT_CAP)
 
 
-PHASES = ["recon", "fingerprint", "triage", "battery", "cve_analyst", "hunt",
-          "auth_hunt", "strix_exploit", "validate", "report"]
+PHASES = ["recon", "fingerprint", "triage", "battery", "explore_bot", "cve_analyst",
+          "hunt", "auth_hunt", "strix_exploit", "validate", "report"]
+# explore_bot (Task 8): a cheap, qwen-driven active-exploration mini-bot
+# (agent/explore_bot.py) that wanders a few screens then attempts one
+# create->view->edit flow, looking for business-logic abuse a deterministic
+# scanner wouldn't notice. Runs AFTER battery (both are pre-hunt signal
+# producers — battery's is deterministic/seed-only, this one is LLM-driven)
+# and BEFORE cve_analyst/hunt, so its surface/suspected output is visible to
+# them, same ordering rationale as battery itself. Default-on: its outputs
+# are purely advisory (low-confidence `suspected` entries + normally-shaped
+# `surface` entries), never auto-confirmed, and a bad host is swallowed by
+# the dispatch try/except — same safety posture as every other optional-
+# signal phase (see orchestrator.py's "explore_bot" dispatch block).
 # strix_exploit (SP-C): commands strix against already-triaged candidates, between
 # auth_hunt and validate so its own hypotheses still get the same validate-phase
 # re-check as every native one, in the same run. Default-on (2026-10-18): it only
@@ -616,6 +627,12 @@ OLLAMA_CTX_SAFETY_MARGIN = 4096
 # OOM'd/absent Ollama (every call billed to DeepSeek) is visible in a live run,
 # not just in the eval health report.
 LOCAL_DEAD_CONSECUTIVE_CAP = 3
+# Haiku model id used as the alternate fallback delegate once HybridProvider's
+# breaker has latched, for callers that opt into alternate_fallback=True (see
+# docs/superpowers/specs/2026-10-21-qwen-active-exploration-bots-design.md,
+# "Decisions"). Matches the existing claude-haiku-4-5-20251001 id already used
+# by agent/roles/recon.md and agent/roles/report.md.
+MODEL_HAIKU_FALLBACK = "claude-haiku-4-5-20251001"
 
 # Back-compat aliases (existing imports of MODEL_* keep working; values now DeepSeek).
 MODEL_CHEAP = DS_FLASH

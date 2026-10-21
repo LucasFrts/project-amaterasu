@@ -1,0 +1,347 @@
+"""Perceive-think-act loop (Track 1): capture, analyze, act, and run_loop.
+
+`_capture` snapshots what the browser currently shows: URL, DOM text, and a
+tail of recent network activity. It fails safe in the same style as
+lightpanda_probe.py: each backend call has its own try/except and degrades to
+an empty value, and nothing is ever raised into the caller.
+
+`_analyze` is the single LLM judgment call: given a `Capture` + the hunt goal
++ a bounded tail of prior-step history, it asks the model for exactly one
+next `Decision` as fenced JSON (same "ONE action as JSON, nothing else"
+convention as `copilot.decide_action` — see that function for the style
+model). Any provider exception, unparseable reply, or a reply missing a
+required field degrades to a clean stop `Decision`; nothing is ever raised
+into the caller.
+"""
+from __future__ import annotations
+
+import random
+import time
+from dataclasses import dataclass, field
+
+from amaterasu.agent.browser_backend import get_browser_backend
+from amaterasu.agent.config import MODEL_CHEAP
+from amaterasu.agent.crawl import normalize_path
+from amaterasu.agent.dispatch import extract_json
+from amaterasu.agent.targeturl import target_url
+
+
+@dataclass
+class Capture:
+    url: str
+    dom: str
+    network_tail: list[dict]
+    step_index: int
+
+
+def _capture(backend, *, step_index: int, since=None) -> Capture:
+    try:
+        url = backend.current_url()
+    except Exception:
+        url = ""
+    try:
+        dom = backend.snapshot_dom()
+    except Exception:
+        dom = ""
+    try:
+        network_tail = backend.observe_network(since=since)
+    except Exception:
+        network_tail = []
+    return Capture(url=url, dom=dom, network_tail=network_tail, step_index=step_index)
+
+
+_ACTIONS = ("click", "type", "navigate", "submit", "wait", "stop")
+_HISTORY_TAIL = 8
+
+
+@dataclass
+class Decision:
+    action: str
+    target: str | None
+    value: str | None
+    rationale: str
+    confidence: float
+    new_knowledge: list[str]
+
+
+def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, model: str) -> Decision:
+    tail = (history or [])[-_HISTORY_TAIL:]
+    prompt = (
+        "You are hunting one goal in a web application, one step at a time. "
+        "Return ONE next decision as JSON, nothing else. Schema: "
+        '{"action":"click|type|navigate|submit|wait|stop", '
+        '"target":"<uid or selector, if applicable>", '
+        '"value":"<text to type/submit, if applicable>", '
+        '"rationale":"<one line>", "confidence":<0.0-1.0>, '
+        '"new_knowledge":["<fact learned this step, if any>"]}. '
+        'Use "stop" when the goal is met or you are stuck. '
+        "Choosing to navigate to an adjacent or intermediate in-scope screen "
+        "instead of the most direct path toward the goal is a legitimate "
+        "decision, not a failure to find the shortest route -- non-linear "
+        "navigation is a valid option when it helps you learn the app or "
+        "reach the goal another way.\n\n"
+        f"GOAL: {goal}\n\n"
+        f"CURRENT URL: {capture.url}\n\n"
+        f"CURRENT DOM:\n{capture.dom}\n\n"
+        f"RECENT HISTORY (last {_HISTORY_TAIL} steps):\n{tail}\n"
+    )
+    try:
+        text = provider.complete(prompt, model=model or "", max_turns=1,
+                                 timeout=120, tools_on=False)
+        decision = extract_json(text)
+    except Exception:
+        return Decision(action="stop", target=None, value=None,
+                        rationale="provider-error", confidence=0.0,
+                        new_knowledge=[])
+    if not isinstance(decision, dict):
+        return Decision(action="stop", target=None, value=None,
+                        rationale="unparseable reply", confidence=0.0,
+                        new_knowledge=[])
+    if ("action" not in decision or "rationale" not in decision
+            or "confidence" not in decision):
+        return Decision(action="stop", target=None, value=None,
+                        rationale="invalid decision: missing required field",
+                        confidence=0.0, new_knowledge=[])
+    if decision.get("action") not in _ACTIONS:
+        return Decision(action="stop", target=None, value=None,
+                        rationale="invalid action", confidence=0.0,
+                        new_knowledge=[])
+    return Decision(
+        action=decision["action"],
+        target=decision.get("target"),
+        value=decision.get("value"),
+        rationale=decision["rationale"],
+        confidence=decision["confidence"],
+        new_knowledge=decision.get("new_knowledge") or [],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Act stage: scope gate, timing jitter, wander tracking, rate/cooldown.
+#
+# Every action the hunter decides to take is funneled through `_act`, which
+# enforces three deterministic safety layers before any backend call:
+#   1. scope gate — a navigate/submit whose target resolves off-scope is
+#      refused outright, never touching the backend (fail-closed: a gate
+#      that raises is treated as a refusal, never as an accidental allow).
+#   2. timing jitter — `_act` calls `jitter_fn()` to get a human-plausible
+#      delay in seconds, then itself does `time.sleep(...)` on it before
+#      dispatching, so every executed action actually pauses first instead
+#      of looking machine-paced. `jitter_fn` (e.g. `default_jitter`) is a
+#      pure function returning seconds; it never sleeps itself — `_act` is
+#      the single place that owns the real `time.sleep` call.
+#   3. rate tracker — a per-endpoint hit counter (K_HAMMER hits per
+#      T_HAMMER-second window) refuses to hammer the same normalized
+#      endpoint, independent of scope.
+#
+# "wait"/"stop" are deliberate no-ops: no backend call, acted=False, and
+# blocked_reason=None (None means "nothing to do", distinct from an actual
+# refusal, which always names a reason string).
+# ---------------------------------------------------------------------------
+
+K_HAMMER = 3
+T_HAMMER = 300.0
+
+_NAVIGATE_LIKE = ("navigate", "submit")
+_NOOP_ACTIONS = ("wait", "stop")
+
+
+def default_jitter() -> float:
+    """Returns a human-plausible pause length in seconds. Pure function —
+    it does NOT sleep itself; `_act` is what calls `time.sleep()` on the
+    value this returns. Conservative starting distribution: usually a short
+    2-6s beat, with roughly a 1-in-6 chance of a longer 20-45s "reading
+    pause"."""
+    if random.randint(1, 6) == 1:
+        return random.uniform(20, 45)
+    return random.uniform(2, 6)
+
+
+@dataclass
+class RateTracker:
+    """In-memory per-endpoint hit counter. Not thread-safe, not persisted —
+    one instance per hunt session, by design (SP per Global Constraints)."""
+    k: int = K_HAMMER
+    window_s: float = T_HAMMER
+    now_fn: callable = field(default=time.monotonic)
+    _hits: dict = field(default_factory=dict)
+
+    def _prune(self, key: tuple) -> list:
+        now = self.now_fn()
+        remaining = [t for t in self._hits.get(key, []) if now - t < self.window_s]
+        self._hits[key] = remaining
+        return remaining
+
+    def allow(self, key: tuple) -> bool:
+        return len(self._prune(key)) < self.k
+
+    def record(self, key: tuple) -> None:
+        self._prune(key)
+        self._hits.setdefault(key, []).append(self.now_fn())
+
+
+def _rate_key(action: str, target: str | None) -> tuple:
+    return (action, normalize_path(target) if target else "")
+
+
+def _act(decision: Decision, backend, *, scope_gate, jitter_fn, rate_tracker,
+         wander_state: dict) -> dict:
+    # `wander_state` is an accepted-but-unused forward-compat hook: a later
+    # task wires wander/exploration tracking through it. It is intentionally
+    # inert here, not a silently dropped parameter.
+    action = decision.action
+    target = decision.target
+
+    if action in _NOOP_ACTIONS:
+        return {"acted": False, "blocked_reason": None, "result": None}
+
+    if action in _NAVIGATE_LIKE and target:
+        try:
+            allowed = scope_gate.allows(target)
+        except Exception:
+            allowed = False
+        if not allowed:
+            return {"acted": False, "blocked_reason": "out-of-scope", "result": None}
+
+    key = _rate_key(action, target)
+    if not rate_tracker.allow(key):
+        return {"acted": False, "blocked_reason": "rate-limited", "result": None}
+
+    time.sleep(jitter_fn())
+
+    try:
+        if action == "navigate":
+            result = backend.navigate(target)
+        elif action == "click":
+            result = backend.click(target)
+        elif action == "type":
+            result = backend.fill(target, decision.value)
+        elif action == "submit":
+            result = backend.click(target)
+        else:
+            return {"acted": False, "blocked_reason": f"unknown action: {action}",
+                    "result": None}
+    except Exception as exc:
+        return {"acted": False, "blocked_reason": f"backend error: {exc}",
+                "result": None}
+
+    rate_tracker.record(key)
+    return {"acted": True, "blocked_reason": None, "result": result}
+
+
+# ---------------------------------------------------------------------------
+# run_loop(): the full capture -> analyze -> decide -> act primitive, with
+# stopping conditions. This is the capstone that ties Tasks 2-4 together.
+#
+# Exit conditions (first one hit wins):
+#   - the model decides "stop"              -> status "completed"
+#   - `no_progress_limit` consecutive steps
+#     with empty new_knowledge              -> status "stopped"
+#   - `max_iterations` steps run out         -> status "stopped"
+#   - the backend fails to open              -> status "error" (steps == [])
+#
+# `backend.close()` always runs (success, stop, no-progress, max-iterations,
+# or an exception escaping the loop body), via try/finally; the close call
+# itself is guarded so a close failure never masks the loop's real result.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class LoopResult:
+    status: str            # "completed" | "stopped" | "blocked" | "error"
+    steps: list[dict]
+    knowledge: list[str]
+    cost_usd: float
+    why: str
+
+
+def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHEAP,
+             backend_factory=get_browser_backend, max_iterations: int = 25,
+             no_progress_limit: int = 4, jitter_fn=None, rate_tracker=None,
+             auth_ctx: dict | None = None, event_log=None) -> LoopResult:
+    if jitter_fn is None:
+        jitter_fn = default_jitter
+    if rate_tracker is None:
+        rate_tracker = RateTracker()
+
+    try:
+        backend = backend_factory()
+    except Exception as exc:
+        return LoopResult(status="error", steps=[], knowledge=[], cost_usd=0.0,
+                           why=f"backend open failed: {exc}")
+
+    if auth_ctx:
+        try:
+            backend.set_cookies(auth_ctx.get("cookies") or {},
+                                 auth_ctx.get("domain", ""))
+        except Exception:
+            pass  # best-effort identity injection; never blocks the loop
+
+    try:
+        backend.navigate(target_url(host))
+    except Exception:
+        pass  # best-effort initial navigation; never blocks the loop
+
+    history: list[dict] = []
+    steps: list[dict] = []
+    knowledge: list[str] = []
+    cost_usd = 0.0
+    no_progress = 0
+    status = "stopped"
+    why = f"reached max_iterations={max_iterations}"
+
+    try:
+        for i in range(max_iterations):
+            capture = _capture(backend, step_index=i)
+            decision = _analyze(capture, goal=goal, history=history,
+                                 provider=provider, model=model_tier)
+            # TODO(cost tracking): no step-level cost API exists below this
+            # layer yet beyond the provider's own last-call attribute; sum
+            # that if present, else 0.0 is an acceptable v1 default.
+            cost_usd += getattr(provider, "last_cost_usd", 0.0) or 0.0
+
+            if decision.action == "stop":
+                step = {"capture_summary": capture.url, "decision": decision,
+                        "acted": False, "blocked_reason": None}
+                steps.append(step)
+                history.append(step)
+                status = "completed"
+                why = "model decided to stop"
+                break
+
+            act_result = _act(decision, backend, scope_gate=scope_gate,
+                               jitter_fn=jitter_fn, rate_tracker=rate_tracker,
+                               wander_state={})
+            step = {
+                "capture_summary": capture.url,
+                "decision": decision,
+                "acted": act_result["acted"],
+                "blocked_reason": act_result["blocked_reason"],
+            }
+            steps.append(step)
+            history.append(step)
+
+            new_facts = decision.new_knowledge or []
+            for fact in new_facts:
+                if fact not in knowledge:
+                    knowledge.append(fact)
+
+            if new_facts:
+                no_progress = 0
+            else:
+                no_progress += 1
+                if no_progress >= no_progress_limit:
+                    status = "stopped"
+                    why = f"no new knowledge for {no_progress_limit} steps"
+                    break
+        else:
+            status = "stopped"
+            why = f"reached max_iterations={max_iterations}"
+    finally:
+        try:
+            backend.close()
+        except Exception:
+            pass
+
+    return LoopResult(status=status, steps=steps, knowledge=knowledge,
+                       cost_usd=cost_usd, why=why)

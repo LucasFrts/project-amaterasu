@@ -2011,6 +2011,72 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         n_battery = _battery_phase(apex, in_scope=in_scope, send_fn=bsend, elog=elog)
         print(f"battery: ran on {n_battery} host(s)")
 
+    # explore_bot (Task 8): cheap, qwen-driven active exploration (agent/explore_bot.py)
+    # — wanders a few screens then attempts one create->view->edit flow, looking
+    # for business-logic abuse. Runs AFTER battery (both pre-hunt signal
+    # producers) and BEFORE cve_analyst/hunt so its surface/suspected output is
+    # visible to them. Uses a DEDICATED HybridProvider instance — never the
+    # run's shared `provider`, which may be a wholly different backend — built
+    # with alternate_fallback=True HARDCODED. This is the operator's decision
+    # (docs/superpowers/specs/2026-10-21-qwen-active-exploration-bots-design.md,
+    # "Decisions" — Circuit-breaker fallback), scoped specifically to
+    # explore_bot's own calls, not a pipeline-wide default; it is NOT exposed as
+    # a CLI flag and never defaults to False here. Under --mock (FakeProvider),
+    # skip the real HybridProvider construction entirely and hand explore_bot
+    # the injected FakeProvider directly, so tests/--mock stay offline. One
+    # host's exploration failure is swallowed — never aborts the run.
+    if "explore_bot" in phases:
+        _set_phase("explore_bot")
+        from amaterasu.agent import explore_bot as explore_bot_mod
+        from amaterasu.agent.provider import FakeProvider as _FakeProviderCls
+        _explore_mock = isinstance(provider, _FakeProviderCls)
+        if _explore_mock:
+            explore_provider = provider
+            # Keep --mock/tests fully offline. Whether a REAL CDPBackend()
+            # construction succeeds here is environment-dependent (it quietly
+            # succeeds in any sandbox where chrome-devtools-mcp is reachable),
+            # and when it does, run_loop proceeds to call provider.complete()
+            # for real — silently consuming a FakeProvider test's tightly
+            # scripted response queue out of order and corrupting unrelated
+            # call-order assertions elsewhere in the pipeline. Force a backend
+            # that always fails fast instead, same deterministic-offline
+            # promise every other --mock/test seam in this file already makes.
+            def _explore_backend_factory():
+                raise RuntimeError("explore_bot backend disabled under --mock")
+        else:
+            from amaterasu.agent.config import OLLAMA_BASE_URL, OLLAMA_MODEL
+            from amaterasu.agent.deepseek.provider import DeepSeekProvider
+            from amaterasu.agent.ollama_provider import HybridProvider
+            _explore_ds = DeepSeekProvider(in_scope, event_log=elog)
+            explore_provider = HybridProvider(
+                _explore_ds, base_url=OLLAMA_BASE_URL, model=OLLAMA_MODEL,
+                alternate_fallback=True)
+            from amaterasu.agent.browser_backend import get_browser_backend as _explore_backend_factory
+        n_explore_bot = 0
+        for sub in apex.state["subdomains"]:
+            sd = apex.subdomain(sub["host"])
+            # Liveness/surface gate: same signal cve_analyst's dispatch already
+            # uses to skip a host (sd.state["fingerprint"] unset/empty) -- a host
+            # with no fingerprint has no confirmed live surface to spend a real
+            # browser-driven LLM loop on. Without this, a wide-scope target means
+            # an unbounded number of real multi-iteration explore_host() runs.
+            if not sd.state.get("fingerprint"):
+                continue
+            try:
+                result = explore_bot_mod.explore_host(
+                    sub["host"], scope_gate=gate, provider=explore_provider,
+                    sd=sd, event_log=elog, backend_factory=_explore_backend_factory)
+            except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
+                elog.emit("explore_bot_error", host=sub["host"], phase="explore_bot",
+                          detail={"error": repr(exc)})
+                continue
+            n_explore_bot += 1
+            elog.subsystem("explore_bot", host=sub["host"], phase="explore_bot",
+                           status=result.get("status"),
+                           surface_added=result.get("surface_added", 0),
+                           suspected_added=result.get("suspected_added", 0))
+        print(f"explore_bot: ran on {n_explore_bot} host(s)")
+
     # cve_analyst: tool-enabled confirmation of the deterministic CVE candidates +
     # the tool playbook -> definitive CVEs (confirmed ones seed the hunt).
     # Task 2.3 (SP-D): hosts cve_analyst actually ran on (non-empty candidates/
