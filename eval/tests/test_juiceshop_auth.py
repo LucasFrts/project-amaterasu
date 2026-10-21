@@ -45,7 +45,7 @@ def test_login_without_token_raises():
 
 def test_build_context_shape():
     ctx = ja.build_context("u1", "http://localhost:3000", "JWT")
-    assert ctx == {
+    assert {k: ctx[k] for k in ("name", "origin_apex", "probe_url", "cookies", "headers")} == {
         "name": "u1", "origin_apex": "localhost",
         "probe_url": "http://localhost:3000/rest/user/whoami",
         "cookies": {"token": "JWT"},

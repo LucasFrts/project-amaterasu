@@ -36,7 +36,17 @@ def normalize(store: dict) -> dict:
     for u in users:
         u = u or {}
         out.append({k: str(u.get(k, "") or "") for k in _USER_KEYS})
-    return {"users": out}
+    res = {"users": out}
+    login = (store or {}).get("login")
+    if isinstance(login, dict):
+        res["login"] = login   # optional Tier-1 login descriptor, passed through untouched
+    return res
+
+
+def login_descriptor(store: dict) -> dict | None:
+    """The optional `login` block (agent/login.py Tier-1 descriptor), or None."""
+    login = normalize(store).get("login")
+    return login if isinstance(login, dict) and login else None
 
 
 def validate(store: dict) -> list[str]:

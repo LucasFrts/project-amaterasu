@@ -11,7 +11,17 @@ import json
 import urllib.request
 from pathlib import Path
 
+from amaterasu.agent import login as login_mod
 from amaterasu.agent import session as session_mod
+
+# Juice Shop's login shape as DATA for the generic Tier-1 seeder (agent/login.py).
+JUICE_SHOP_LOGIN = {
+    "method": "POST", "path": "/rest/user/login", "content": "json",
+    "fields": {"username": "email", "password": "password"}, "extra": {},
+    "token": {"from": "json", "path": "authentication.token",
+              "as_header": "Authorization: Bearer {token}", "as_cookie": "token"},
+    "probe_path": "/rest/user/whoami",
+}
 
 
 def _default_http_post(url: str, payload: dict) -> dict:
@@ -22,15 +32,20 @@ def _default_http_post(url: str, payload: dict) -> dict:
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
-def register_and_login(base: str, email: str, password: str, *, http_post) -> str:
-    """Register (tolerating an already-exists failure), then log in. Return the JWT.
-    Raises if login yields no token — a dead context must fail loudly, never seed."""
+def _register(base: str, email: str, password: str, *, http_post) -> None:
+    """Register (tolerating an already-exists failure). Eval-only write."""
     try:
         http_post(f"{base}/api/Users",
                   {"email": email, "password": password, "passwordRepeat": password,
                    "securityQuestion": {"id": 1}, "securityAnswer": "eval"})
     except Exception:
         pass   # user already exists (DB persisted across a soft reset) — login gates
+
+
+def register_and_login(base: str, email: str, password: str, *, http_post) -> str:
+    """Register (tolerating an already-exists failure), then log in. Return the JWT.
+    Raises if login yields no token — a dead context must fail loudly, never seed."""
+    _register(base, email, password, http_post=http_post)
     body = http_post(f"{base}/rest/user/login", {"email": email, "password": password})
     token = ((body or {}).get("authentication") or {}).get("token")
     if not token:
@@ -39,19 +54,36 @@ def register_and_login(base: str, email: str, password: str, *, http_post) -> st
 
 
 def build_context(name: str, base: str, token: str) -> dict:
-    return {"name": name, "origin_apex": "localhost",
-            "probe_url": f"{base}/rest/user/whoami",
-            "cookies": {"token": token},
-            "headers": {"Authorization": f"Bearer {token}"}}
+    """Juice Shop AuthContext via the shared Tier-1 shape (agent/login.build_context)."""
+    return login_mod.build_context(
+        name, "localhost", JUICE_SHOP_LOGIN, base,
+        {"cookies": {"token": token}, "headers": {"Authorization": f"Bearer {token}"}})
+
+
+def _json_send(http_post):
+    """Adapt the eval's http_post(url, payload)->dict to the seeder's send_fn seam."""
+    def send(method, url, headers, body):
+        try:
+            payload = json.loads(body) if body else {}
+            return {"status": 200, "headers": {}, "body": json.dumps(http_post(url, payload))}
+        except Exception as exc:  # noqa: BLE001 - surfaced as a refused send
+            return {"status": 0, "headers": {}, "body": "",
+                    "refused": f"send-error:{type(exc).__name__}"}
+    return send
 
 
 def seed_contexts(apex_dir, base, users, *, http_post=_default_http_post,
                   save_fn=session_mod.save) -> list[str]:
     """Provision each (name, email, password) user and persist its AuthContext under
-    `apex_dir/sessions`. Returns the seeded context names, in order."""
-    names: list[str] = []
-    for name, email, password in users:
-        token = register_and_login(base, email, password, http_post=http_post)
-        save_fn(Path(apex_dir), build_context(name, base, token))
-        names.append(name)
+    `apex_dir/sessions`. Returns the seeded context names, in order. Registration is
+    the eval's own write; the login + context build is the shared seeder's. Raises if
+    any user fails to seed — a partial eval context set must never run."""
+    for _name, email, password in users:
+        _register(base, email, password, http_post=http_post)
+    store = {"users": [{"label": n, "username": e, "password": p} for n, e, p in users]}
+    names = login_mod.seed_sessions(
+        apex_dir, base, store, JUICE_SHOP_LOGIN, send_fn=_json_send(http_post),
+        save_fn=save_fn, origin_apex="localhost")
+    if len(names) != len(users):
+        raise RuntimeError(f"Juice Shop auth seeding incomplete: {len(names)}/{len(users)} contexts")
     return names

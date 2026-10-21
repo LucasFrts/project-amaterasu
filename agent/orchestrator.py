@@ -33,6 +33,9 @@ from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import replay as replay_mod
 from amaterasu.agent import host_budget as host_budget_mod
 from amaterasu.agent import session as session_mod
+from amaterasu.agent import credentials as credentials_mod
+from amaterasu.agent import login as login_mod
+from amaterasu.agent import targeturl as targeturl_mod
 from amaterasu.agent import impact_validation
 from amaterasu.agent import xss_probe
 from amaterasu.agent import validate_drain
@@ -743,6 +746,33 @@ def _verdict_reasoning(verdict: dict, hres: dict, *, why_stopped: str,
         "why_no_candidate": str(v.get("kill_reason") or v.get("reason") or ""),
         "why_stopped": why_stopped,
     }
+
+
+def _maybe_seed_session(args, apex_dir, in_scope, out_scope, *, elog=None):
+    """Auto-engaged Tier-1 session seed (agent/login.py). Engaged only when not --mock,
+    not --no-seed-session, the credentials vault is valid (>=2 users with user+pass),
+    and sessions/ is empty (never clobbers a captured session). Returns the seeded
+    context names, or None when not engaged."""
+    if getattr(args, "mock", False) or getattr(args, "no_seed_session", False):
+        return None
+    store = credentials_mod.load(apex_dir)
+    if credentials_mod.validate(store) or session_mod.list_sessions(apex_dir):
+        return None
+    override = getattr(args, "login_descriptor", None)
+    if override:
+        try:
+            desc = login_mod.load_descriptor_file(override)
+        except (OSError, ValueError) as exc:
+            desc = None
+            if elog is not None:
+                elog.emit("session_seed_failed",
+                          detail={"reason": f"login descriptor unreadable: {type(exc).__name__}"})
+    else:
+        desc = credentials_mod.login_descriptor(store)
+    return login_mod.seed_sessions(
+        apex_dir, targeturl_mod.target_url(args.apex), store, desc,
+        send_fn=replay_mod.build_send_fn(), save_fn=session_mod.save,
+        gate=ScopeGate(in_scope, out_scope or []), elog=elog)
 
 
 def _host_seed_url(host: str) -> str:
@@ -3462,6 +3492,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--session", default=None,
                    help="name of a saved AuthContext (targets/<apex>/sessions/<name>.json) "
                         "to hunt authenticated; unset = unauthenticated.")
+    p.add_argument("--no-seed-session", dest="no_seed_session", action="store_true",
+                   help="skip auto-seeding an authenticated session from credentials.json "
+                        "(Tier-1 HTTP login). Seeding is on by default when the vault has "
+                        ">=2 users, a login descriptor, and sessions/ is empty.")
+    p.add_argument("--login-descriptor", dest="login_descriptor", default=None,
+                   help="JSON file overriding the credentials.json login descriptor for "
+                        "the Tier-1 session seed.")
     p.add_argument("--crawl", action="store_true",
                    help="SP2 deep-crawl: drive the browser (egress-proxied, persistent "
                         "per-apex profile) to harvest the real authenticated endpoints and "
@@ -3723,6 +3760,19 @@ def main(argv: list[str] | None = None) -> int:
             args.apex, in_scope=in_scope, out_scope=out_scope,
             apex_dir=apex_dir_resolved, provider=provider, sess=sess,
             browser_driver=args.browser_driver)
+    # Tier-1 authenticated session seed (agent/login.py): valid creds + empty sessions/
+    # -> log in over HTTP and write AuthContexts so auth_hunt engages. Login only; scope
+    # gate fail-closed; a failure is a loud session_seed_failed event, never an abort.
+    if not args.mock and not getattr(args, "no_seed_session", False):
+        from amaterasu.agent.telemetry import EventLog as _SeedEventLog
+        _seeded = _maybe_seed_session(args, apex_dir_resolved, in_scope, out_scope,
+                                      elog=_SeedEventLog(apex_dir_resolved))
+        if _seeded:
+            print(f"session seed: logged in {len(_seeded)} user(s) from credentials.json "
+                  f"-> {', '.join(_seeded)}")
+        elif _seeded == []:
+            print("session seed: no session written (see session_seed_failed in events.jsonl); "
+                  "auth_hunt will be skipped")
     # JS-bundle API-catalog mining (default-on): fetch the site's bundles, mine the
     # endpoint templates, seed them money/PII-first. Off with --no-js-mine or under
     # --mock. Skipped when egress is off (no bare-IP fetch) EXCEPT for a loopback
