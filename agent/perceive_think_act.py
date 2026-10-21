@@ -15,8 +15,11 @@ into the caller.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import random
+import time
+from dataclasses import dataclass, field
 
+from amaterasu.agent.crawl import normalize_path
 from amaterasu.agent.dispatch import extract_json
 
 
@@ -108,3 +111,107 @@ def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, mode
         confidence=decision["confidence"],
         new_knowledge=decision.get("new_knowledge") or [],
     )
+
+
+# ---------------------------------------------------------------------------
+# Act stage: scope gate, timing jitter, wander tracking, rate/cooldown.
+#
+# Every action the hunter decides to take is funneled through `_act`, which
+# enforces three deterministic safety layers before any backend call:
+#   1. scope gate — a navigate/submit whose target resolves off-scope is
+#      refused outright, never touching the backend (fail-closed: a gate
+#      that raises is treated as a refusal, never as an accidental allow).
+#   2. timing jitter — every executed action sleeps a human-plausible
+#      interval first, so traffic doesn't look machine-paced.
+#   3. rate tracker — a per-endpoint hit counter (K_HAMMER hits per
+#      T_HAMMER-second window) refuses to hammer the same normalized
+#      endpoint, independent of scope.
+#
+# "wait"/"stop" are deliberate no-ops: no backend call, acted=False, and
+# blocked_reason=None (None means "nothing to do", distinct from an actual
+# refusal, which always names a reason string).
+# ---------------------------------------------------------------------------
+
+K_HAMMER = 3
+T_HAMMER = 300.0
+
+_NAVIGATE_LIKE = ("navigate", "submit")
+_NOOP_ACTIONS = ("wait", "stop")
+
+
+def default_jitter() -> float:
+    """A human-plausible pause before an action. Conservative starting
+    distribution: usually a short 2-6s beat, with roughly a 1-in-6 chance of
+    a longer 20-45s "reading pause"."""
+    if random.randint(1, 6) == 1:
+        return random.uniform(20, 45)
+    return random.uniform(2, 6)
+
+
+@dataclass
+class RateTracker:
+    """In-memory per-endpoint hit counter. Not thread-safe, not persisted —
+    one instance per hunt session, by design (SP per Global Constraints)."""
+    k: int = K_HAMMER
+    window_s: float = T_HAMMER
+    now_fn: callable = field(default=time.monotonic)
+    _hits: dict = field(default_factory=dict)
+
+    def _prune(self, key: tuple) -> list:
+        now = self.now_fn()
+        remaining = [t for t in self._hits.get(key, []) if now - t < self.window_s]
+        self._hits[key] = remaining
+        return remaining
+
+    def allow(self, key: tuple) -> bool:
+        return len(self._prune(key)) < self.k
+
+    def record(self, key: tuple) -> None:
+        self._prune(key)
+        self._hits.setdefault(key, []).append(self.now_fn())
+
+
+def _rate_key(action: str, target: str | None) -> tuple:
+    return (action, normalize_path(target) if target else "")
+
+
+def _act(decision: Decision, backend, *, scope_gate, jitter_fn, rate_tracker,
+         wander_state: dict) -> dict:
+    action = decision.action
+    target = decision.target
+
+    if action in _NOOP_ACTIONS:
+        return {"acted": False, "blocked_reason": None, "result": None}
+
+    if action in _NAVIGATE_LIKE and target:
+        try:
+            allowed = scope_gate.allows(target)
+        except Exception:
+            allowed = False
+        if not allowed:
+            return {"acted": False, "blocked_reason": "out-of-scope", "result": None}
+
+    key = _rate_key(action, target)
+    if not rate_tracker.allow(key):
+        return {"acted": False, "blocked_reason": "rate-limited", "result": None}
+
+    jitter_fn()
+
+    try:
+        if action == "navigate":
+            result = backend.navigate(target)
+        elif action == "click":
+            result = backend.click(target)
+        elif action == "type":
+            result = backend.fill(target, decision.value)
+        elif action == "submit":
+            result = backend.click(target)
+        else:
+            return {"acted": False, "blocked_reason": f"unknown action: {action}",
+                    "result": None}
+    except Exception as exc:
+        return {"acted": False, "blocked_reason": f"backend error: {exc}",
+                "result": None}
+
+    rate_tracker.record(key)
+    return {"acted": True, "blocked_reason": None, "result": result}

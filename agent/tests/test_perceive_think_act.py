@@ -1,4 +1,12 @@
-from amaterasu.agent.perceive_think_act import Capture, Decision, _analyze, _capture
+from amaterasu.agent.perceive_think_act import (
+    Capture,
+    Decision,
+    RateTracker,
+    _act,
+    _analyze,
+    _capture,
+    default_jitter,
+)
 
 
 class _FakeBackend:
@@ -146,3 +154,151 @@ def test_analyze_bounds_history_tail_in_prompt():
              model="ds-flash")
     assert "'step': 0}" not in provider.last_prompt
     assert "'step': 19}" in provider.last_prompt
+
+
+class _FakeGate:
+    def __init__(self, allowed=True):
+        self._allowed = allowed
+        self.calls = []
+
+    def allows(self, host_or_url):
+        self.calls.append(host_or_url)
+        return self._allowed
+
+
+class _ActBackend:
+    def __init__(self, fail=(), call_log=None):
+        self._fail = set(fail)
+        self.calls = []
+        self.call_log = call_log if call_log is not None else []
+
+    def navigate(self, url):
+        self.calls.append(("navigate", url))
+        self.call_log.append("navigate")
+        if "navigate" in self._fail:
+            raise RuntimeError("backend boom")
+
+    def click(self, uid):
+        self.calls.append(("click", uid))
+        self.call_log.append("click")
+        if "click" in self._fail:
+            raise RuntimeError("backend boom")
+
+    def fill(self, uid, value):
+        self.calls.append(("fill", uid, value))
+        self.call_log.append("fill")
+        if "fill" in self._fail:
+            raise RuntimeError("backend boom")
+
+
+def _nav_decision(target="https://x.test/a"):
+    return Decision(action="navigate", target=target, value=None,
+                    rationale="go", confidence=0.9, new_knowledge=[])
+
+
+def test_act_blocks_out_of_scope_navigate():
+    gate = _FakeGate(allowed=False)
+    backend = _ActBackend()
+    result = _act(_nav_decision(), backend, scope_gate=gate, jitter_fn=lambda: 0,
+                   rate_tracker=RateTracker(), wander_state={})
+    assert result["acted"] is False
+    assert result["blocked_reason"] == "out-of-scope"
+    assert backend.calls == []
+
+
+def test_act_executes_in_scope_navigate_and_sleeps():
+    gate = _FakeGate(allowed=True)
+    call_log = []
+    backend = _ActBackend(call_log=call_log)
+
+    def jitter_fn():
+        call_log.append("jitter")
+        return 0
+
+    result = _act(_nav_decision("https://x.test/b"), backend, scope_gate=gate,
+                   jitter_fn=jitter_fn, rate_tracker=RateTracker(), wander_state={})
+    assert result["acted"] is True
+    assert ("navigate", "https://x.test/b") in backend.calls
+    assert call_log.index("jitter") < call_log.index("navigate")
+
+
+def test_act_type_action_calls_fill():
+    gate = _FakeGate(allowed=True)
+    backend = _ActBackend()
+    decision = Decision(action="type", target="uid1", value="hello",
+                        rationale="fill it", confidence=0.7, new_knowledge=[])
+    result = _act(decision, backend, scope_gate=gate, jitter_fn=lambda: 0,
+                   rate_tracker=RateTracker(), wander_state={})
+    assert result["acted"] is True
+    assert ("fill", "uid1", "hello") in backend.calls
+
+
+def test_act_backend_exception_is_a_failed_step_not_a_raise():
+    gate = _FakeGate(allowed=True)
+    backend = _ActBackend(fail={"navigate"})
+    result = _act(_nav_decision(), backend, scope_gate=gate, jitter_fn=lambda: 0,
+                   rate_tracker=RateTracker(), wander_state={})
+    assert result["acted"] is False
+    assert result["blocked_reason"] is not None
+    assert "backend boom" in result["blocked_reason"]
+
+
+def test_act_wait_and_stop_are_noops_not_refusals():
+    gate = _FakeGate(allowed=True)
+    backend = _ActBackend()
+    for action in ("wait", "stop"):
+        decision = Decision(action=action, target=None, value=None,
+                            rationale="pause", confidence=0.5, new_knowledge=[])
+        result = _act(decision, backend, scope_gate=gate, jitter_fn=lambda: 0,
+                       rate_tracker=RateTracker(), wander_state={})
+        assert result["acted"] is False
+        assert result["blocked_reason"] is None
+    assert backend.calls == []
+
+
+def test_rate_tracker_blocks_4th_hit_in_window():
+    tracker = RateTracker(k=3, window_s=300)
+    key = ("navigate", "/a")
+    for _ in range(3):
+        tracker.record(key)
+    assert tracker.allow(key) is False
+    other_key = ("navigate", "/b")
+    assert tracker.allow(other_key) is True
+
+
+def test_rate_tracker_prunes_expired_hits():
+    now = [0.0]
+    tracker = RateTracker(k=3, window_s=300, now_fn=lambda: now[0])
+    key = ("navigate", "/a")
+    for _ in range(3):
+        tracker.record(key)
+    assert tracker.allow(key) is False
+    now[0] = 301.0
+    assert tracker.allow(key) is True
+
+
+def test_act_refuses_action_whose_endpoint_is_rate_limited():
+    gate = _FakeGate(allowed=True)
+    backend = _ActBackend()
+    tracker = RateTracker(k=3, window_s=300)
+    target = "https://x.test/limited"
+    key = ("navigate", target)
+    for _ in range(3):
+        tracker.record(key)
+    result = _act(_nav_decision(target), backend, scope_gate=gate, jitter_fn=lambda: 0,
+                   rate_tracker=tracker, wander_state={})
+    assert result["acted"] is False
+    assert result["blocked_reason"] is not None
+    assert "rate" in result["blocked_reason"].lower()
+    assert backend.calls == []
+
+
+def test_default_jitter_returns_float_in_expected_ranges():
+    import random
+
+    random.seed(1)
+    samples = [default_jitter() for _ in range(200)]
+    assert all(isinstance(s, float) for s in samples)
+    assert all(2 <= s <= 45 for s in samples)
+    assert any(s > 6 for s in samples)
+    assert any(s <= 6 for s in samples)
