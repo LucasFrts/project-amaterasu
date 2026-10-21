@@ -9,8 +9,8 @@ from pathlib import Path
 
 
 def analyze_run(events: list[dict]) -> dict:
-    cost_by_phase: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0})
-    cost_by_host: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0})
+    cost_by_phase: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0, "cache_hit_tokens": 0})
+    cost_by_host: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0, "cache_hit_tokens": 0})
     tool_freq: dict[str, dict] = defaultdict(lambda: {"count": 0, "duration_ms": 0})
     loop_incidents: list[dict] = []
     phase_fanout: Counter = Counter()
@@ -42,6 +42,7 @@ def analyze_run(events: list[dict]) -> dict:
                 b["input_tokens"] += d.get("input_tokens") or 0
                 b["output_tokens"] += d.get("output_tokens") or 0
                 b["calls"] += 1
+                b["cache_hit_tokens"] += d.get("cache_hit_tokens") or 0
         elif t in ("tool_call", "tool_run"):
             f = tool_freq[d.get("tool", "?")]
             f["count"] += 1
@@ -133,7 +134,8 @@ def health_section(records: list[dict]) -> list[str]:
 def _format(report: dict, records: list[dict] | None = None) -> str:
     lines = ["== cost by phase =="]
     for ph, v in sorted(report["cost_by_phase"].items(), key=lambda kv: kv[1]["cost_usd"], reverse=True):
-        lines.append(f"  {ph:14} ${v['cost_usd']:.4f}  in={v['input_tokens']} out={v['output_tokens']} calls={v['calls']}")
+        cache_pct = (v.get("cache_hit_tokens") or 0) / max(v["input_tokens"], 1) * 100
+        lines.append(f"  {ph:14} ${v['cost_usd']:.4f}  in={v['input_tokens']} out={v['output_tokens']} calls={v['calls']} cache_hit={cache_pct:.1f}%")
     lines.append("== tool frequency ==")
     for tool, v in sorted(report["tool_frequency"].items(), key=lambda kv: kv[1]["count"], reverse=True):
         lines.append(f"  {tool:18} {v['count']}x  {v['duration_ms']}ms")

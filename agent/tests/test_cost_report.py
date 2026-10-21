@@ -1,4 +1,4 @@
-from amaterasu.agent.cost_report import analyze_run
+from amaterasu.agent.cost_report import analyze_run, _format
 
 EVENTS = [
     {"type": "llm_call", "phase": "hunt", "host": "a.x", "detail": {"cost_usd": 0.02, "input_tokens": 100, "output_tokens": 50, "num_turns": 6}},
@@ -24,3 +24,14 @@ def test_analyze_run_aggregates():
     assert len(r["loop_incidents"]) == 1
     assert r["phase_fanout"]["hunt"] == 2
     assert r["top_calls"][0]["detail"]["cost_usd"] == 0.02
+
+
+def test_cost_report_shows_cache_pct():
+    events = [
+        {"type": "llm_call", "phase": "hunt", "host": "a.x",
+         "detail": {"cost_usd": 0.02, "input_tokens": 100, "output_tokens": 50,
+                    "num_turns": 6, "cache_hit_tokens": 80}},
+    ]
+    report = analyze_run(events)
+    formatted = _format(report)
+    assert "80%" in formatted or "80.0%" in formatted

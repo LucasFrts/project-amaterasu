@@ -440,15 +440,33 @@ LLM_PRICING_PER_1M = {
     DS_PRO:   (0.28, 0.42),
 }
 
+# USD price per 1M cache-hit input tokens — a cached prompt prefix is billed at a
+# steep discount off the normal input rate. Placeholders (~0.25x the input rate);
+# VERIFY against DeepSeek's current cache-hit price before trusting the dashboard
+# number.
+LLM_CACHE_HIT_PER_1M = {
+    DS_FLASH: 0.018,  # VERIFY against DeepSeek's current cache-hit price
+    DS_PRO:   0.07,   # VERIFY against DeepSeek's current cache-hit price
+}
 
-def llm_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float | None:
+
+def llm_cost_usd(model: str, input_tokens: int, output_tokens: int, *,
+                 cache_hit_tokens: int = 0) -> float | None:
     """Token cost in USD for a model, or None if the model isn't priced (so the
-    dashboard shows '—' rather than a misleading $0.0000)."""
+    dashboard shows '—' rather than a misleading $0.0000). `cache_hit_tokens` (a
+    subset of input_tokens) is priced at the cheaper cache-hit rate; the rest of
+    input_tokens stays at the normal input rate."""
     price = LLM_PRICING_PER_1M.get(model)
     if price is None:
         return None
     in_rate, out_rate = price
-    return (input_tokens or 0) / 1e6 * in_rate + (output_tokens or 0) / 1e6 * out_rate
+    input_tokens = input_tokens or 0
+    cache_hit_tokens = cache_hit_tokens or 0
+    cache_rate = LLM_CACHE_HIT_PER_1M.get(model, in_rate)
+    non_cached = max(input_tokens - cache_hit_tokens, 0)
+    return (cache_hit_tokens / 1e6 * cache_rate
+            + non_cached / 1e6 * in_rate
+            + (output_tokens or 0) / 1e6 * out_rate)
 
 # --- S1 flow capture (2026-09-08 spec) ---------------------------------------
 # A recorded flow is an ordered, value-carrying ledger of one business flow
