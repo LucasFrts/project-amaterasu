@@ -103,3 +103,58 @@ def test_no_marker_candidates_never_match_each_other():
     confirmed = [{"vuln_class": "idor", "poc": "GET /rest/users/1 HTTP/1.1"}]
     other = {"vuln_class": "idor", "poc": "GET /rest/users/2 HTTP/1.1"}
     assert find_primitive_match(other, confirmed) is None
+
+
+from amaterasu.agent.finding_gate import probe_alive  # noqa: E402
+from amaterasu.agent.scope_gate import ScopeGate  # noqa: E402
+
+_GATE = ScopeGate(["x.test"])
+
+
+def _send_fn_returning(status, body="", headers=None):
+    def send_fn(method, url, headers_, body_):
+        return {"status": status, "headers": headers or {}, "body": body}
+    return send_fn
+
+
+def test_probe_alive_true_for_2xx_with_real_body():
+    cand = {"method": "GET", "url": "http://x.test/ftp/package.json.bak"}
+    send_fn = _send_fn_returning(200, body="{\"name\": \"juice-shop\", \"version\": \"1.0.0\"}")
+    assert probe_alive(cand, scope_gate=_GATE, send_fn=send_fn) is True
+
+
+def test_probe_alive_false_for_200_but_empty_body():
+    # the exact shape the review flagged: a catch-all/empty 200 must NOT fan out.
+    cand = {"method": "GET", "url": "http://x.test/ftp/does-not-exist.bak"}
+    send_fn = _send_fn_returning(200, body="")
+    assert probe_alive(cand, scope_gate=_GATE, send_fn=send_fn) is False
+
+
+def test_probe_alive_false_for_200_with_trivial_json_stub():
+    cand = {"method": "GET", "url": "http://x.test/rest/admin/x"}
+    send_fn = _send_fn_returning(200, body="{}")
+    assert probe_alive(cand, scope_gate=_GATE, send_fn=send_fn) is False
+
+
+def test_probe_alive_true_for_3xx_with_nontrivial_body():
+    cand = {"method": "GET", "url": "http://x.test/ftp/"}
+    send_fn = _send_fn_returning(302, body="x" * 64)
+    assert probe_alive(cand, scope_gate=_GATE, send_fn=send_fn) is True
+
+
+def test_probe_alive_false_for_3xx_with_empty_redirect_stub():
+    cand = {"method": "GET", "url": "http://x.test/ftp/"}
+    send_fn = _send_fn_returning(302, body="")
+    assert probe_alive(cand, scope_gate=_GATE, send_fn=send_fn) is False
+
+
+def test_probe_alive_head_uses_content_length_header():
+    cand = {"method": "HEAD", "url": "http://x.test/ftp/package.json.bak"}
+    send_fn = _send_fn_returning(200, body="", headers={"Content-Length": "512"})
+    assert probe_alive(cand, scope_gate=_GATE, send_fn=send_fn) is True
+
+
+def test_probe_alive_head_false_without_content_length():
+    cand = {"method": "HEAD", "url": "http://x.test/ftp/does-not-exist.bak"}
+    send_fn = _send_fn_returning(200, body="")
+    assert probe_alive(cand, scope_gate=_GATE, send_fn=send_fn) is False

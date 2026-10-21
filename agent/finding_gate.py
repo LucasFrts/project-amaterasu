@@ -199,6 +199,41 @@ def count_primitive_fanouts(sig: tuple, confirmed: list[dict]) -> int:
                if f.get("_primitive_fanout") and primitive_signature(f) == sig)
 
 
+# Threshold for "this isn't an empty/stub body" in probe_alive, below. A bare 204/304,
+# a framework's empty res.send() on a dead-but-routed path, or a short JSON error
+# stub ("{}", "null", "Not Found") all land under ~10 bytes in this codebase's own
+# fixtures (/ftp/package.json.bak, /rest/admin/application-configuration — see
+# test_finding_gate.py). 32 bytes clears all of those while still passing through
+# any real exploit-read response (file contents, a directory listing, a JSON object
+# with actual fields) with room to spare. Not meant to catch a same-shape catch-all
+# page — see spec.md's "Not fully closed by this patch" note.
+_PROBE_MIN_BODY_BYTES = 32
+
+
+def _probe_response_alive(rec: dict, method: str) -> bool:
+    """2xx/3xx AND a non-trivially-sized body, per spec.md §3/§4 ("did this exact
+    resource come back looking alive"). A HEAD response has no body by HTTP semantics
+    even for a genuinely alive resource, so for HEAD the Content-Length response
+    header stands in for the body-size check instead of the (always-empty) body
+    string; a HEAD response with no/unparseable Content-Length fails closed (toward
+    the unchanged real-validate path, same fail-direction rule as every other branch
+    in probe_alive)."""
+    if not rec or rec.get("refused"):
+        return False
+    status = int(rec.get("status", 0) or 0)
+    if not (200 <= status < 400):
+        return False
+    if method == "HEAD":
+        headers = rec.get("headers") or {}
+        cl = next((v for k, v in headers.items() if k.lower() == "content-length"), None)
+        try:
+            return cl is not None and int(cl) >= _PROBE_MIN_BODY_BYTES
+        except (TypeError, ValueError):
+            return False
+    body = rec.get("body") or ""
+    return len(body) >= _PROBE_MIN_BODY_BYTES
+
+
 def probe_alive(cand: dict, *, scope_gate, send_fn) -> bool:
     """Cheap deterministic re-probe of cand's OWN PoC request — not a judgment call,
     just 'did this exact resource come back looking alive'. A primitive-technique match
@@ -219,6 +254,6 @@ def probe_alive(cand: dict, *, scope_gate, send_fn) -> bool:
     try:
         rec = replay_mod.replay(instance, identity=None, scope_gate=scope_gate,
                                 send_fn=send_fn, confirm=False)
-        return replay_mod._is_success(rec)
+        return _probe_response_alive(rec, method)
     except Exception:
         return False
