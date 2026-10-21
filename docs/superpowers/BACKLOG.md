@@ -67,6 +67,81 @@
 2. **Eval / target strategy bias to latest-version + grey-box.** Known-CVE repro on old versions (e.g. 8.17.3 CVE-2025-25012 open-redirect) is methodology-validation, NOT bounty-payable. Only latest-version 0-day hunting is bounty-relevant → eval + target selection should bias latest + grey-box.
 3. **A/B levers still UNMEASURED:** `--thin-skills` (S2) and `--verify` (S4). Baseline is now truthful (19.2% / 0 FP) so they can be measured cleanly.
 
+## 3b. 2026-10-21 brainstorm — 3 parallel design docs (awaiting plan/approval)
+
+Three new design-only docs, no code yet: `2026-10-21-perceive-think-act-loop-design.md`
+(shared capture→analyze→decide→act primitive), `2026-10-21-qwen-active-exploration-bots-design.md`
+(real-target active-exploration bots, qwen-driven, writes real data), `2026-10-21-agentic-parallelism-design.md`
+(pipeline-wide parallelism beyond the hunt-wave MCP fix, which turned out to already be shipped —
+see §2 item 1 above). Operator decisions already locked in the mini-bots doc: Ollama circuit-breaker
+fallback alternates `deepseek-flash`/`haiku` by default (not pause); bot-created resources are left
+in place at session end (no self-delete).
+
+**Gated on live measurement, not decidable from a design session** (do NOT guess these numbers —
+ship a conservative default, tune only after real runs produce data):
+- Mini-bots timing-jitter curve, wander budget (`N_WANDER`), hammer limit (`K_HAMMER`/`T_HAMMER`),
+  stopping-condition thresholds (`M`/`F`) — see the mini-bots doc's own backlog section.
+- Loop's stopping condition (max-iterations vs. no-new-information vs. both) — same shape of
+  gate, different doc.
+- Parallelism pool sizing / per-tool concurrency limits for the 3 newly-named falsely-serial
+  gaps (cve_analyst/auth_hunt/strix_exploit host loops, validate drain) — needs wall-clock
+  telemetry from a real multi-host run before sizing, not a guess.
+
+## 3c. 2026-10-21 — cross-program layer (Scout + Ledger + Hypothesis) — design in progress
+
+**Owner: bug-bounty-10.** NOT the hunt pipeline — a layer *above* the orchestrator,
+operating across programs/apexes, picked up because every apex under `targets/`
+either stalls mid-phase for months (snapchat: 14/396 hosts, halted 4mo) or reaches
+`report` with real confirmed findings that never get tracked to submission. Pinged
+amaterasu-98 for conflict check against today's 3 brainstorm docs (perceive-think-act /
+qwen-bots / agentic-parallelism) before writing the spec.
+
+- **`amaterasu/ledger/`** — per-program+class finding status (candidate→confirmed→
+  submitted→paid/rejected); stops a confirmed finding from rotting on disk unsubmitted.
+- **`amaterasu/scout/`** — ranks HackerOne programs (bounty $ × under-scanned signal)
+  via the already-wired `hackerone` MCP (`get_program_stats`/`search_disclosed_reports`),
+  standalone v1 command, manual review before launching a run.
+- **Hypothesis layer** — two new pre-run agents (broad: scope/history → where to focus;
+  specific: stack/fingerprint + RAG/CVE → which class) that seed the orchestrator's
+  `--phases`/hint before `state.json` exists. Deliberately pre-run, not inside the hunt
+  loop, to stay disjoint from `strategist.py` (mid-hunt) and the grey-box backlog item.
+
+Design doc: `docs/superpowers/specs/2026-10-21-scout-ledger-hypothesis-design.md` (next).
+
+## 3d. 2026-10-21 — architectural deepening backlog (orchestrator/dashboard/tui/battery/mcp scan)
+
+**Owner: this session.** Companion scan to the fingerprint-module deepening already
+in flight elsewhere (8 parsers / state.json lock, Opus plans → Haiku implements →
+Opus reviews). Scope: `agent/orchestrator.py`, `agent/strategist.py`, `dashboard/`,
+`agent/tui/`, `agent/battery/`, `agent/mcp/*` (excludes blackboard/fingerprint/CVE
+pipeline). `agent/battery/` and `agent/mcp/` came back clean — deliberately
+well-factored, no candidates forced. Report: `/tmp/architecture-review-20261021-185826.html`
+(ephemeral, not in repo).
+
+Working this top-down, same pattern as fingerprint: Opus plans → Haiku implements →
+Opus reviews, Strong candidates first.
+
+1. **Strong — collapse `run()` into named phases.** `agent/orchestrator.py:1111-2704`
+   (1593-line phase machine, 11 phases inline, 30+ kwargs). Extract `_phase_<name>(ctx, …)`
+   per phase; `run()` becomes a thin sequencer. Do first — foundational, #2 lives inside it.
+2. **Strong — give `_process_hunt_result` an honest interface.** `agent/orchestrator.py:2060-2253`,
+   closure nested in `run()`'s per-host loop; small declared signature but closes over
+   ~20 names invisibly (false-deep). Turn into a `HuntLeadProcessor`-shaped object with
+   named deps. Depends on #1 landing first (same function body).
+3. **Strong — one shared event-label module across the dashboard seam.** Event-type→
+   display-label logic duplicated 4x: `agent/graph.py:6-24` (`_label`, Python,
+   authoritative) vs `dashboard/frontend/src/components/nodes/NodeCard.jsx:17-34`,
+   `Timeline.jsx:78-95`, `explain.js:51-88` (3 independent JS copies, only a comment
+   enforces parity, no test checks it). Consolidate the 3 JS copies into one
+   `eventDisplay.js` module. Independent of #1/#2 — can run in parallel.
+4. **Worth exploring — share the events.jsonl tailing algorithm.** `dashboard/backend/main.py:107-145`
+   (`stream_events`, inline seek+tail) duplicates `agent/tui/datasource.py:18-54`
+   (`read_new_lines`, already pure + tested) — docstring admits the duplication.
+   Extract into a shared `agent/eventlog.py`.
+5. **Speculative — leave `Strategist.consult()` alone.** `agent/strategist.py:255-266`
+   is a one-line delegation, one caller shape — a hypothetical seam (1 adapter), not
+   a real one. Revisit only if a second distinct wrap-shape caller appears.
+
 ## Decisions
 
 - **STRIX** — diagnosed: 0 eval gain BY DESIGN (strix findings flow to `add_hypothesis` only, never validated/reported) and it can't reach a loopback target (no de-proxy). Verdict: keep strix opt-in, real-target only — NOT for eval. For strix to ever count toward eval impact, promote its findings into the re-hunt worklist (`strix_integration.py`).
