@@ -94,8 +94,19 @@ SKILLS_DIR = _PKG / "arsenal" / "skills"
 SKILL_BUDGET_CHARS = 6000          # cap inline skill text to bound prompt size
 SKILL_BUDGET_CHARS_DEDICATED = 18000   # a single-class (dedicated) agent gets its one
                                        # skill nearly whole, section-prioritized (Spec 5)
-PHASES = ["recon", "fingerprint", "triage", "battery", "cve_analyst", "hunt",
-          "auth_hunt", "strix_exploit", "validate", "report"]
+PHASES = ["recon", "fingerprint", "triage", "battery", "explore_bot", "cve_analyst",
+          "hunt", "auth_hunt", "strix_exploit", "validate", "report"]
+# explore_bot (Task 8): a cheap, qwen-driven active-exploration mini-bot
+# (agent/explore_bot.py) that wanders a few screens then attempts one
+# create->view->edit flow, looking for business-logic abuse a deterministic
+# scanner wouldn't notice. Runs AFTER battery (both are pre-hunt signal
+# producers — battery's is deterministic/seed-only, this one is LLM-driven)
+# and BEFORE cve_analyst/hunt, so its surface/suspected output is visible to
+# them, same ordering rationale as battery itself. Default-on: its outputs
+# are purely advisory (low-confidence `suspected` entries + normally-shaped
+# `surface` entries), never auto-confirmed, and a bad host is swallowed by
+# the dispatch try/except — same safety posture as every other optional-
+# signal phase (see orchestrator.py's "explore_bot" dispatch block).
 # strix_exploit (SP-C): commands strix against already-triaged candidates, between
 # auth_hunt and validate so its own hypotheses still get the same validate-phase
 # re-check as every native one, in the same run. Default-on (2026-10-18): it only

@@ -463,7 +463,13 @@ def test_per_phase_models_selected(monkeypatch, tmp_path):
     monkeypatch.setattr(_orch, "HUNT_WAVE_WIDTH", 1)
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-               max_hunts=5)        # model=None -> policy
+               max_hunts=5,        # model=None -> policy
+               # explore_bot is LLM-driven (unlike battery) and would consume
+               # this test's tightly-sized FakeProvider queue out of order —
+               # excluded here since this test is about per-phase model
+               # selection for triage/hunt/validate/report, not explore_bot.
+               phases=["recon", "fingerprint", "triage", "battery", "cve_analyst",
+                       "hunt", "auth_hunt", "strix_exploit", "validate", "report"])
     # call order: triage, payload_smith (forge), hunt, validate, report
     assert provider.models[0] == MODEL_CHEAP      # triage: bare nginx = weak signal (0.4 < cut)
     assert provider.models[1] == MODEL_MID        # payload_smith forge dispatch
@@ -483,7 +489,13 @@ def test_model_override_forces_uniform(tmp_path):
     provider = FakeProvider([])   # exhausted -> empty json everywhere
     apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-               model="claude-opus-4-8", max_hunts=3)
+               model="claude-opus-4-8", max_hunts=3,
+               # explore_bot intentionally pins its own calls to MODEL_CHEAP
+               # (agent/explore_bot.py, Task 6) regardless of a --model
+               # override — excluded here since this test is about the
+               # uniform-override policy for the rest of the pipeline.
+               phases=["recon", "fingerprint", "triage", "battery", "cve_analyst",
+                       "hunt", "auth_hunt", "strix_exploit", "validate", "report"])
     assert provider.models and all(m == "claude-opus-4-8" for m in provider.models)
 
 

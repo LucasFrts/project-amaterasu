@@ -163,7 +163,8 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
         argv = [sys.executable, "-m", "amaterasu.agent.orchestrator", "localhost",
                 "--scope", str(scope_file), "--egress", "off",
                 "--phases",
-                "recon,fingerprint,triage,cve_analyst,hunt,auth_hunt,strix_exploit,validate,report",
+                "recon,fingerprint,triage,explore_bot,cve_analyst,hunt,auth_hunt,"
+                "strix_exploit,validate,report",
                 "--auth-transport", "raw",
                 "--burp", "off",
                 "--target-base", "http://localhost:3000",
