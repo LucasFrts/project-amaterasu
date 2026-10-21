@@ -79,9 +79,13 @@ def _subdomain_cell(row: dict) -> str:
     return f"{total} ({live} live" + (f" · {tier_part}" if tier_part else "") + ")"
 
 
+def _apex_cell(apex: str) -> str:
+    return f"[sandbox] {apex}" if is_sandbox_apex(apex) else apex
+
+
 def format_row(row: dict) -> tuple[str, ...]:
     """Cells for DataTable.add_row, in _COLUMNS order, all strings."""
-    return (str(row.get("apex", "")), str(row.get("phase", "?")), _subdomain_cell(row),
+    return (_apex_cell(str(row.get("apex", ""))), str(row.get("phase", "?")), _subdomain_cell(row),
             str(row.get("finding_count", 0)), str(row.get("last_activity", "")))
 
 

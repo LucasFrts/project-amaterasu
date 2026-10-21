@@ -95,6 +95,16 @@ def test_launch_argv_for():
     assert "--egress" not in argv
 
 
+def test_format_row_tags_sandbox_apex_in_first_cell():
+    row = {"apex": "juiceshop", "phase": "hunt", "subdomain_count": 0}
+    assert P.format_row(row)[0] == "[sandbox] juiceshop"
+
+
+def test_format_row_leaves_real_apex_untagged():
+    row = {"apex": "acme.com", "phase": "hunt", "subdomain_count": 0}
+    assert P.format_row(row)[0] == "acme.com"
+
+
 def test_is_sandbox_apex_matches_known_markers():
     assert P.is_sandbox_apex("juiceshop")
     assert P.is_sandbox_apex("juice-shop.local")
