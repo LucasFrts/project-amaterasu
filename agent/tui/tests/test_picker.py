@@ -1,0 +1,95 @@
+import json
+
+from amaterasu.agent.tui import picker as P
+
+
+def _seed(tmp_path, apex, *, phase="hunt", subdomains=None, events=None):
+    d = tmp_path / apex
+    d.mkdir(parents=True)
+    state = {"name": apex, "phase": phase, "subdomains": subdomains or []}
+    (d / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    if events is not None:
+        (d / "events.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in events) + ("\n" if events else ""),
+            encoding="utf-8")
+    return d
+
+
+def test_scan_targets_empty_dir_returns_empty_list(tmp_path):
+    assert P.scan_targets(tmp_path) == []
+
+
+def test_scan_targets_missing_dir_returns_empty_list(tmp_path):
+    assert P.scan_targets(tmp_path / "nope") == []
+
+
+def test_scan_targets_lists_each_apex(tmp_path):
+    _seed(tmp_path, "a.com", phase="recon",
+          subdomains=[{"host": "a.com", "live": True}],
+          events=[{"type": "finding", "detail": {}, "ts": "2026-10-21T01:00:00Z"}])
+    _seed(tmp_path, "b.com", phase="hunt", subdomains=[])
+    rows = P.scan_targets(tmp_path)
+    assert {r["apex"] for r in rows} == {"a.com", "b.com"}
+    a = next(r for r in rows if r["apex"] == "a.com")
+    assert a["phase"] == "recon"
+    assert a["subdomain_count"] == 1
+    assert a["finding_count"] == 1
+    assert a["last_activity"] == "2026-10-21T01:00:00Z"
+
+
+def test_scan_targets_counts_live_and_tiers(tmp_path):
+    _seed(tmp_path, "a.com", subdomains=[
+        {"host": "x.a.com", "live": True, "tier": "core"},
+        {"host": "y.a.com", "live": True, "tier": "core"},
+        {"host": "z.a.com", "live": False, "tier": "wide"},
+    ])
+    a = P.scan_targets(tmp_path)[0]
+    assert a["subdomain_count"] == 3
+    assert a["live_count"] == 2
+    assert a["tier_counts"] == {"core": 2, "wide": 1}
+
+
+def test_scan_targets_skips_dir_without_state_json(tmp_path):
+    (tmp_path / "not-a-target").mkdir()
+    assert P.scan_targets(tmp_path) == []
+
+
+def test_scan_targets_skips_corrupt_state_json(tmp_path):
+    d = tmp_path / "broken.com"
+    d.mkdir()
+    (d / "state.json").write_text("{not json", encoding="utf-8")
+    assert P.scan_targets(tmp_path) == []
+
+
+def test_scan_targets_ignores_malformed_subdomain_entries(tmp_path):
+    _seed(tmp_path, "a.com", subdomains=["junk", None, {"host": "ok", "live": True}])
+    a = P.scan_targets(tmp_path)[0]
+    assert a["subdomain_count"] == 1 and a["live_count"] == 1
+
+
+def test_format_row_is_a_tuple_of_strings():
+    row = {"apex": "a.com", "phase": "hunt", "subdomain_count": 3, "live_count": 2,
+           "tier_counts": {"core": 3}, "finding_count": 1,
+           "last_activity": "2026-10-21T00:00:00Z"}
+    formatted = P.format_row(row)
+    assert formatted[0] == "a.com"
+    assert all(isinstance(c, str) for c in formatted)
+
+
+def test_format_row_subdomain_cell_shows_live_and_tier_breakdown():
+    cell = P.format_row({"apex": "a", "subdomain_count": 3, "live_count": 2,
+                         "tier_counts": {"core": 2, "wide": 1}})[2]
+    assert cell.startswith("3 (2 live")
+    assert "core:2" in cell and "wide:1" in cell
+
+
+def test_format_row_zero_subdomains_is_plain_zero():
+    assert P.format_row({"apex": "a", "subdomain_count": 0})[2] == "0"
+
+
+def test_launch_argv_for():
+    argv = P.launch_argv_for("a.com")
+    assert argv[:2] == ["python3", "-m"]
+    assert "amaterasu.agent.orchestrator" in argv
+    assert "a.com" in argv
+    assert "--scope" in argv
