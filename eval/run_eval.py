@@ -45,6 +45,38 @@ def assert_source_provenance(events, *, expect_read: bool) -> bool:
     return read
 
 
+def assert_llm_engaged(events) -> None:
+    """Honesty invariant, sibling of assert_source_provenance: a run whose LLM
+    provider hit an UNRECOVERABLE error (402 balance / 401-403 auth) BEFORE it ever
+    produced judgment is deterministic-only — every hunt/validate/report capped to
+    "" and the scorecard's confirmed/impact-rate is an artifact masquerading as a
+    result. Fail-loud BEFORE scoring so a drained-balance baseline never produces a
+    number (see project_juiceshop_402_invalid_run — limped to confirmed=0 twice).
+
+    Scope: trips only on a fatal `limit_hit` with NO successful `llm_call` before
+    it — the exact dead-on-arrival signature. A LATE fatal (e.g. a 402 at report
+    after real hunt judgment already ran, or under --provider hybrid where the
+    cheap tier is served by local ollama) does NOT trip it: that run has usable
+    findings and is scored normally. A soft turn-cap (fatal False) never trips it.
+    Keys on the DeepSeek fatal shape (provider.py:_emit_limit → detail.fatal);
+    the ClaudeCodeProvider path degrades to "" without a fatal flag and is not
+    covered here."""
+    saw_judgment = False
+    for e in events or []:
+        t = (e or {}).get("type")
+        if t == "llm_call":
+            saw_judgment = True          # at least one phase got real LLM output
+        elif t == "limit_hit":
+            d = (e or {}).get("detail") or {}
+            if d.get("fatal") and not saw_judgment:
+                reason = d.get("reason") or "fatal"
+                raise RuntimeError(
+                    f"LLM provider fatally exhausted ({reason}) before any judgment "
+                    "ran — the run is deterministic-only; aborting before scoring so "
+                    "a bogus confirmed=0 scorecard is never written. Fund the "
+                    "provider or use --provider ollama, then re-run.")
+
+
 def source_lead_count(state) -> int:
     """Number of source-miner surface leads across the run's state (source ==
     'source_miner'). Accepts a subdomain state with a top-level `surface`, or a
@@ -99,6 +131,9 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
     # arm must have read it. Fail-loud before scoring so a contaminated baseline
     # never produces a number.
     assert_source_provenance(events, expect_read=greybox)
+    # A fatally-exhausted provider (402/auth) means no real judgment ran — abort
+    # before scoring rather than write a misleading confirmed=0 scorecard.
+    assert_llm_engaged(events)
     score = score_run(manifest, state, events, challenges, report_text)
     sc = build_scorecard(score=score, events=events, target="juice-shop",
                          pipeline_sha=pipeline_sha, wall_seconds=wall)

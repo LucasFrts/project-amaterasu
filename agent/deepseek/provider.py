@@ -59,6 +59,15 @@ class DeepSeekProvider:
         self._bridge = None
         self.last_thoughts: list = []
         self.last_cost_usd = None
+        # Set to the fatal reason the first time an UNRECOVERABLE provider error
+        # (402 balance / 401-403 auth) is caught. Once latched, complete_ex returns
+        # "" immediately without touching the API — a drained account otherwise
+        # re-hits the same 402 on every lead/phase, burning ~20 round-trips, wall
+        # clock and a container slot for nothing. A soft turn-cap never latches.
+        # Deliberately permanent for the provider's lifetime (one instance per run):
+        # a drained/unauthorized account won't self-heal mid-run, so re-probing would
+        # just reintroduce the waste this prevents. A mid-run top-up takes a re-run.
+        self._fatal: str | None = None
         if mcp_config is not None:
             try:
                 with open(mcp_config) as f:
@@ -176,6 +185,9 @@ class DeepSeekProvider:
     def complete_ex(self, prompt: str, *, model: str, max_turns: int = 40,
                     timeout: int = 600, tools_on: bool = False,
                     thinking=None) -> tuple[str, int | None]:
+        if self._fatal is not None:
+            # Already latched on an unrecoverable error — short-circuit, no API call.
+            return "", None
         tools = self._executor.schemas()
         create_fn = self._make_create_fn(model, tools, thinking)
         # Tools-off variant for the forced-harvest call: an empty tools list makes
@@ -191,8 +203,13 @@ class DeepSeekProvider:
                             usage_sink=usage_sink, thoughts_sink=thoughts_sink,
                             harvest_fn=harvest_fn)
         except LimitHit as exc:
-            self._emit_limit(str(exc), fatal=getattr(exc, "fatal", False),
+            fatal = getattr(exc, "fatal", False)
+            self._emit_limit(str(exc), fatal=fatal,
                              reason=getattr(exc, "reason", ""))
+            if fatal:
+                # Latch so every later call short-circuits (above) instead of
+                # re-hitting the same unrecoverable error.
+                self._fatal = getattr(exc, "reason", "") or "fatal"
             return "", None
         self.last_thoughts = list(thoughts_sink)
         from amaterasu.agent.config import llm_cost_usd
