@@ -1,4 +1,4 @@
-"""Perceive + analyze stages for the perceive-think-act loop (Track 1).
+"""Perceive-think-act loop (Track 1): capture, analyze, act, and run_loop.
 
 `_capture` snapshots what the browser currently shows: URL, DOM text, and a
 tail of recent network activity. It fails safe in the same style as
@@ -19,6 +19,8 @@ import random
 import time
 from dataclasses import dataclass, field
 
+from amaterasu.agent.browser_backend import get_browser_backend
+from amaterasu.agent.config import MODEL_CHEAP
 from amaterasu.agent.crawl import normalize_path
 from amaterasu.agent.dispatch import extract_json
 
@@ -224,3 +226,116 @@ def _act(decision: Decision, backend, *, scope_gate, jitter_fn, rate_tracker,
 
     rate_tracker.record(key)
     return {"acted": True, "blocked_reason": None, "result": result}
+
+
+# ---------------------------------------------------------------------------
+# run_loop(): the full capture -> analyze -> decide -> act primitive, with
+# stopping conditions. This is the capstone that ties Tasks 2-4 together.
+#
+# Exit conditions (first one hit wins):
+#   - the model decides "stop"              -> status "completed"
+#   - `no_progress_limit` consecutive steps
+#     with empty new_knowledge              -> status "stopped"
+#   - `max_iterations` steps run out         -> status "stopped"
+#   - the backend fails to open              -> status "error" (steps == [])
+#
+# `backend.close()` always runs (success, stop, no-progress, max-iterations,
+# or an exception escaping the loop body), via try/finally; the close call
+# itself is guarded so a close failure never masks the loop's real result.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class LoopResult:
+    status: str            # "completed" | "stopped" | "blocked" | "error"
+    steps: list[dict]
+    knowledge: list[str]
+    cost_usd: float
+    why: str
+
+
+def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHEAP,
+             backend_factory=get_browser_backend, max_iterations: int = 25,
+             no_progress_limit: int = 4, jitter_fn=None, rate_tracker=None,
+             auth_ctx: dict | None = None, event_log=None) -> LoopResult:
+    if jitter_fn is None:
+        jitter_fn = default_jitter
+    if rate_tracker is None:
+        rate_tracker = RateTracker()
+
+    try:
+        backend = backend_factory()
+    except Exception as exc:
+        return LoopResult(status="error", steps=[], knowledge=[], cost_usd=0.0,
+                           why=f"backend open failed: {exc}")
+
+    if auth_ctx:
+        try:
+            backend.set_cookies(auth_ctx.get("cookies") or {},
+                                 auth_ctx.get("domain", ""))
+        except Exception:
+            pass  # best-effort identity injection; never blocks the loop
+
+    history: list[dict] = []
+    steps: list[dict] = []
+    knowledge: list[str] = []
+    cost_usd = 0.0
+    no_progress = 0
+    status = "stopped"
+    why = f"reached max_iterations={max_iterations}"
+
+    try:
+        for i in range(max_iterations):
+            capture = _capture(backend, step_index=i)
+            decision = _analyze(capture, goal=goal, history=history,
+                                 provider=provider, model=model_tier)
+            # TODO(cost tracking): no step-level cost API exists below this
+            # layer yet beyond the provider's own last-call attribute; sum
+            # that if present, else 0.0 is an acceptable v1 default.
+            cost_usd += getattr(provider, "last_cost_usd", 0.0) or 0.0
+
+            if decision.action == "stop":
+                step = {"capture_summary": capture.url, "decision": decision,
+                        "acted": False, "blocked_reason": None}
+                steps.append(step)
+                history.append(step)
+                status = "completed"
+                why = "model decided to stop"
+                break
+
+            act_result = _act(decision, backend, scope_gate=scope_gate,
+                               jitter_fn=jitter_fn, rate_tracker=rate_tracker,
+                               wander_state={})
+            step = {
+                "capture_summary": capture.url,
+                "decision": decision,
+                "acted": act_result["acted"],
+                "blocked_reason": act_result["blocked_reason"],
+            }
+            steps.append(step)
+            history.append(step)
+
+            new_facts = decision.new_knowledge or []
+            for fact in new_facts:
+                if fact not in knowledge:
+                    knowledge.append(fact)
+
+            if new_facts:
+                no_progress = 0
+            else:
+                no_progress += 1
+                if no_progress >= no_progress_limit:
+                    status = "stopped"
+                    why = f"no new knowledge for {no_progress_limit} steps"
+                    break
+        else:
+            status = "stopped"
+            why = f"reached max_iterations={max_iterations}"
+    finally:
+        try:
+            backend.close()
+        except Exception:
+            pass
+
+    return LoopResult(status=status, steps=steps, knowledge=knowledge,
+                       cost_usd=cost_usd, why=why)

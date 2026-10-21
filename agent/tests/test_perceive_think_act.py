@@ -1,11 +1,15 @@
+import json
+
 from amaterasu.agent.perceive_think_act import (
     Capture,
     Decision,
+    LoopResult,
     RateTracker,
     _act,
     _analyze,
     _capture,
     default_jitter,
+    run_loop,
 )
 
 
@@ -328,3 +332,172 @@ def test_default_jitter_returns_float_in_expected_ranges():
     assert all(2 <= s <= 45 for s in samples)
     assert any(s > 6 for s in samples)
     assert any(s <= 6 for s in samples)
+
+
+# ---------------------------------------------------------------------------
+# run_loop() — tying capture/analyze/act together + stopping conditions.
+# ---------------------------------------------------------------------------
+
+
+def _reply_for(action, new_knowledge=None, target=None):
+    return json.dumps({
+        "action": action,
+        "target": target,
+        "value": None,
+        "rationale": "r",
+        "confidence": 0.5,
+        "new_knowledge": new_knowledge or [],
+    })
+
+
+class _LoopBackend:
+    """A fake backend good enough for run_loop: tracks call order, never
+    fails, no-ops set_cookies/close unless spies are supplied."""
+
+    def __init__(self, url="https://x.test/a", on_close=None, on_set_cookies=None):
+        self._url = url
+        self.call_order = []
+        self._on_close = on_close
+        self._on_set_cookies = on_set_cookies
+
+    def current_url(self):
+        return self._url
+
+    def snapshot_dom(self):
+        return "<html>ok</html>"
+
+    def observe_network(self, since=None):
+        return []
+
+    def navigate(self, url):
+        self.call_order.append(("navigate", url))
+
+    def click(self, uid):
+        self.call_order.append(("click", uid))
+
+    def fill(self, uid, value):
+        self.call_order.append(("fill", uid, value))
+
+    def set_cookies(self, cookies, domain):
+        self.call_order.append(("set_cookies", cookies, domain))
+        if self._on_set_cookies:
+            self._on_set_cookies(cookies, domain)
+        return len(cookies)
+
+    def close(self):
+        self.call_order.append(("close",))
+        if self._on_close:
+            self._on_close()
+
+
+class _SequenceProvider:
+    """Returns one canned reply per call to complete(), in order; repeats the
+    last reply once exhausted."""
+
+    def __init__(self, replies):
+        self._replies = list(replies)
+        self.calls = 0
+
+    def complete(self, prompt, *, model, max_turns, timeout, tools_on):
+        reply = self._replies[min(self.calls, len(self._replies) - 1)]
+        self.calls += 1
+        return reply
+
+
+def _gate_allow_all():
+    return _FakeGate(allowed=True)
+
+
+def test_run_loop_stops_at_max_iterations():
+    provider = _SequenceProvider([_reply_for("click", new_knowledge=["fact"], target="uid")])
+    result = run_loop(
+        "x.test", "find bugs", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: _LoopBackend(), max_iterations=5,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+    )
+    assert isinstance(result, LoopResult)
+    assert len(result.steps) == 5
+    assert result.status == "stopped"
+
+
+def test_run_loop_stops_on_model_stop_decision():
+    provider = _SequenceProvider([
+        _reply_for("click", new_knowledge=["fact"], target="uid"),
+        _reply_for("stop"),
+    ])
+    result = run_loop(
+        "x.test", "find bugs", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: _LoopBackend(), max_iterations=25,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+    )
+    assert len(result.steps) == 2
+    assert result.status == "completed"
+
+
+def test_run_loop_stops_on_no_progress_streak():
+    provider = _SequenceProvider([_reply_for("click", new_knowledge=[], target="uid")])
+    result = run_loop(
+        "x.test", "find bugs", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: _LoopBackend(), max_iterations=25,
+        no_progress_limit=4, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+    )
+    assert len(result.steps) == 4
+    assert result.status == "stopped"
+    assert "no new knowledge" in result.why
+
+
+def test_run_loop_applies_auth_ctx_cookies_before_first_navigate():
+    backend = _LoopBackend()
+    provider = _SequenceProvider([_reply_for("navigate", target="https://x.test/b")])
+    run_loop(
+        "x.test", "find bugs", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: backend, max_iterations=1,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+        auth_ctx={"cookies": {"session": "abc"}, "domain": "x.test"},
+    )
+    kinds = [c[0] for c in backend.call_order]
+    assert "set_cookies" in kinds
+    assert kinds.index("set_cookies") < kinds.index("navigate")
+
+
+def test_run_loop_backend_open_failure_returns_error_status():
+    def _boom():
+        raise RuntimeError("no browser")
+
+    provider = _SequenceProvider([_reply_for("stop")])
+    result = run_loop(
+        "x.test", "find bugs", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=_boom, max_iterations=5,
+    )
+    assert result.status == "error"
+    assert result.steps == []
+
+
+def test_run_loop_always_closes_backend():
+    closed = []
+    backend = _LoopBackend(on_close=lambda: closed.append(True))
+    provider = _SequenceProvider([
+        _reply_for("click", new_knowledge=["a"], target="uid"),
+        _reply_for("stop"),
+    ])
+    run_loop(
+        "x.test", "find bugs", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: backend, max_iterations=25,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+    )
+    assert closed == [True]
+
+
+def test_run_loop_knowledge_is_the_union_of_all_steps():
+    provider = _SequenceProvider([
+        _reply_for("click", new_knowledge=["fact-1"], target="uid"),
+        _reply_for("click", new_knowledge=["fact-1", "fact-2"], target="uid"),
+        _reply_for("stop"),
+    ])
+    result = run_loop(
+        "x.test", "find bugs", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: _LoopBackend(), max_iterations=25,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+    )
+    assert set(result.knowledge) == {"fact-1", "fact-2"}
+    assert len(result.knowledge) == 2
