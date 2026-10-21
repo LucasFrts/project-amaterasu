@@ -23,6 +23,7 @@ from amaterasu.agent.browser_backend import get_browser_backend
 from amaterasu.agent.config import MODEL_CHEAP
 from amaterasu.agent.crawl import normalize_path
 from amaterasu.agent.dispatch import extract_json
+from amaterasu.agent.targeturl import target_url
 
 
 @dataclass
@@ -275,6 +276,11 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
                                  auth_ctx.get("domain", ""))
         except Exception:
             pass  # best-effort identity injection; never blocks the loop
+
+    try:
+        backend.navigate(target_url(host))
+    except Exception:
+        pass  # best-effort initial navigation; never blocks the loop
 
     history: list[dict] = []
     steps: list[dict] = []

@@ -364,6 +364,7 @@ class _LoopBackend:
         return self._url
 
     def snapshot_dom(self):
+        self.call_order.append(("snapshot_dom",))
         return "<html>ok</html>"
 
     def observe_network(self, since=None):
@@ -501,3 +502,34 @@ def test_run_loop_knowledge_is_the_union_of_all_steps():
     )
     assert set(result.knowledge) == {"fact-1", "fact-2"}
     assert len(result.knowledge) == 2
+
+
+def test_run_loop_navigates_to_host_before_first_capture():
+    backend = _LoopBackend()
+    provider = _SequenceProvider([_reply_for("stop")])
+    run_loop(
+        "x.test", "find bugs", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: backend, max_iterations=5,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+    )
+    kinds = [c[0] for c in backend.call_order]
+    assert ("navigate", "https://x.test") in backend.call_order
+    assert kinds.index("navigate") < kinds.index("snapshot_dom")
+
+
+def test_run_loop_navigate_failure_does_not_abort_run():
+    class _BoomNavBackend(_LoopBackend):
+        def navigate(self, url):
+            self.call_order.append(("navigate", url))
+            raise RuntimeError("navigate boom")
+
+    backend = _BoomNavBackend()
+    provider = _SequenceProvider([_reply_for("stop")])
+    result = run_loop(
+        "x.test", "find bugs", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: backend, max_iterations=5,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+    )
+    assert ("navigate", "https://x.test") in backend.call_order
+    assert result.status == "completed"
+    assert ("snapshot_dom",) in backend.call_order
