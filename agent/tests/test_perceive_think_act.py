@@ -206,6 +206,32 @@ def test_act_blocks_out_of_scope_navigate():
     assert backend.calls == []
 
 
+def test_act_blocks_out_of_scope_submit():
+    gate = _FakeGate(allowed=False)
+    backend = _ActBackend()
+    decision = Decision(action="submit", target="https://x.test/form-submit",
+                        value=None, rationale="submit it", confidence=0.6,
+                        new_knowledge=[])
+    result = _act(decision, backend, scope_gate=gate, jitter_fn=lambda: 0,
+                   rate_tracker=RateTracker(), wander_state={})
+    assert result["acted"] is False
+    assert result["blocked_reason"] == "out-of-scope"
+    assert backend.calls == []
+
+
+def test_act_scope_gate_exception_fails_closed():
+    class _RaisingGate:
+        def allows(self, host_or_url):
+            raise RuntimeError("gate boom")
+
+    backend = _ActBackend()
+    result = _act(_nav_decision(), backend, scope_gate=_RaisingGate(),
+                   jitter_fn=lambda: 0, rate_tracker=RateTracker(), wander_state={})
+    assert result["acted"] is False
+    assert result["blocked_reason"] == "out-of-scope"
+    assert backend.calls == []
+
+
 def test_act_executes_in_scope_navigate_and_sleeps():
     gate = _FakeGate(allowed=True)
     call_log = []

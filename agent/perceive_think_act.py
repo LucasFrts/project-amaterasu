@@ -121,8 +121,12 @@ def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, mode
 #   1. scope gate — a navigate/submit whose target resolves off-scope is
 #      refused outright, never touching the backend (fail-closed: a gate
 #      that raises is treated as a refusal, never as an accidental allow).
-#   2. timing jitter — every executed action sleeps a human-plausible
-#      interval first, so traffic doesn't look machine-paced.
+#   2. timing jitter — `_act` calls `jitter_fn()` to get a human-plausible
+#      delay in seconds, then itself does `time.sleep(...)` on it before
+#      dispatching, so every executed action actually pauses first instead
+#      of looking machine-paced. `jitter_fn` (e.g. `default_jitter`) is a
+#      pure function returning seconds; it never sleeps itself — `_act` is
+#      the single place that owns the real `time.sleep` call.
 #   3. rate tracker — a per-endpoint hit counter (K_HAMMER hits per
 #      T_HAMMER-second window) refuses to hammer the same normalized
 #      endpoint, independent of scope.
@@ -140,9 +144,11 @@ _NOOP_ACTIONS = ("wait", "stop")
 
 
 def default_jitter() -> float:
-    """A human-plausible pause before an action. Conservative starting
-    distribution: usually a short 2-6s beat, with roughly a 1-in-6 chance of
-    a longer 20-45s "reading pause"."""
+    """Returns a human-plausible pause length in seconds. Pure function —
+    it does NOT sleep itself; `_act` is what calls `time.sleep()` on the
+    value this returns. Conservative starting distribution: usually a short
+    2-6s beat, with roughly a 1-in-6 chance of a longer 20-45s "reading
+    pause"."""
     if random.randint(1, 6) == 1:
         return random.uniform(20, 45)
     return random.uniform(2, 6)
@@ -177,6 +183,9 @@ def _rate_key(action: str, target: str | None) -> tuple:
 
 def _act(decision: Decision, backend, *, scope_gate, jitter_fn, rate_tracker,
          wander_state: dict) -> dict:
+    # `wander_state` is an accepted-but-unused forward-compat hook: a later
+    # task wires wander/exploration tracking through it. It is intentionally
+    # inert here, not a silently dropped parameter.
     action = decision.action
     target = decision.target
 
@@ -195,7 +204,7 @@ def _act(decision: Decision, backend, *, scope_gate, jitter_fn, rate_tracker,
     if not rate_tracker.allow(key):
         return {"acted": False, "blocked_reason": "rate-limited", "result": None}
 
-    jitter_fn()
+    time.sleep(jitter_fn())
 
     try:
         if action == "navigate":
