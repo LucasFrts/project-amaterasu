@@ -1,0 +1,119 @@
+"""Session auto-refresh preflight (authed-session automation §3).
+
+Runs once at orchestrator session_start. A live session is a no-op. A stale cookie
+(the common Cloudflare rotation case) is self-healed by one headless warm-profile
+navigation on the same persistent profile and fixed egress, then re-probed. If the
+probe still fails, the token is treated as dead: the operator takes the pause-gate
+and a critical human_needed event is emitted. Never a false "all good" -- a session
+that fails after the refresh is never reported live."""
+from __future__ import annotations
+
+import subprocess
+import time
+from pathlib import Path
+from typing import Callable
+
+from amaterasu.agent import copilot_control, login_config
+from amaterasu.agent import session as session_mod
+
+_REFRESH_PORT = 9445  # distinct from the operator login Chrome's default 9333
+_WS_WAIT_S = 20.0
+
+
+def resolve_probe_url(apex_dir: Path | None, ctx: dict) -> str:
+    """Where the liveness probe reads: ctx probe_url, then login.json probe_url,
+    then the apex origin. (login_url is a login form, so it is never a probe target.)"""
+    if ctx.get("probe_url"):
+        return str(ctx["probe_url"]).strip()
+    if apex_dir is not None:
+        cfg = login_config.load(Path(apex_dir)) or {}
+        if cfg.get("probe_url"):
+            return cfg["probe_url"]
+    return session_mod.probe_url(ctx)
+
+
+def refresh_target(apex_dir: Path, ctx: dict, explicit: str | None = None) -> str:
+    """Where the headless refresh navigates: explicit arg, then login.json probe_url,
+    then ctx probe_url, then login.json login_url, then the apex origin."""
+    cfg = login_config.load(Path(apex_dir)) or {}
+    for cand in (explicit, cfg.get("probe_url"), ctx.get("probe_url"), cfg.get("login_url")):
+        if cand and str(cand).strip():
+            return str(cand).strip()
+    return session_mod.probe_url(ctx)
+
+
+def ensure_fresh(apex_dir: Path, ctx: dict, *, probe_fn, refresh_fn, elog=None) -> str:
+    """Returns 'live', 'refreshed', or 'human_needed'.
+
+    refresh_fn(ctx) may return the refreshed AuthContext dict; the re-probe then uses
+    that dict (the in-memory ctx would still carry the stale cookies). Returning
+    None keeps the original ctx for the re-probe."""
+    if probe_fn(ctx):
+        return "live"
+    refreshed = refresh_fn(ctx)
+    probe_ctx = refreshed if isinstance(refreshed, dict) else ctx
+    if probe_fn(probe_ctx):
+        if elog is not None:
+            elog.emit("session_refreshed", phase="session_refresh",
+                      detail={"reason": "stale_cookie"})
+        return "refreshed"
+    copilot_control.set_holder(apex_dir, "operator")
+    if elog is not None:
+        elog.emit("human_needed", phase="session_refresh",
+                  detail={"reason": "token_dead", "severity": "critical",
+                          "action": "run: browser.py up <apex> --login, resolve "
+                                    "CAPTCHA/2FA, then capture"})
+    return "human_needed"
+
+
+def build_probe_fn(runner_fn=None, *, apex_dir: Path | None = None) -> Callable[[dict], bool]:
+    """probe(ctx) -> bool through session.session_probe with the egress-proxied runner."""
+    runner = runner_fn or session_mod._default_runner()
+
+    def probe(ctx: dict) -> bool:
+        return session_mod.session_probe(
+            {**ctx, "probe_url": resolve_probe_url(apex_dir, ctx)}, runner)
+    return probe
+
+
+def _headless_fetch_cookies(url: str, apex: str, apex_dir: Path) -> list:  # pragma: no cover - real Chrome
+    """Launch the warm profile headless, navigate to `url`, return raw CDP cookies."""
+    from amaterasu.agent import browser
+    from amaterasu.agent.browser import _default_resolve_ws
+    pats = browser._scope_patterns(apex_dir, apex)
+    argv = browser.chrome_launch_argv(apex, apex_dir, pats, headless=True,
+                                      remote_debug_port=_REFRESH_PORT)
+    proc = subprocess.Popen(argv, start_new_session=True)
+    try:
+        deadline = time.monotonic() + _WS_WAIT_S
+        while True:
+            try:
+                _default_resolve_ws(_REFRESH_PORT)
+                break
+            except Exception:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("headless refresh Chrome did not open its CDP port")
+                time.sleep(0.5)
+        browser.cdp_navigate(_REFRESH_PORT, url)
+        return browser.cdp_get_cookies(_REFRESH_PORT)
+    finally:
+        browser.cdp_close_page(_REFRESH_PORT)
+        proc.terminate()
+
+
+def build_refresh_fn(apex: str, apex_dir: Path, *, navigate_fn=None,
+                     probe_url: str | None = None) -> Callable[[dict], dict]:
+    """refresh(ctx) -> refreshed ctx. Navigates to refresh_target(...), merges the
+    fresh in-scope cookies over the old ones, and rewrites sessions/<name>.json.
+    navigate_fn(url, apex, apex_dir) -> raw CDP cookie list (injectable for tests)."""
+    from amaterasu.agent import browser
+    nav = navigate_fn or _headless_fetch_cookies
+
+    def refresh(ctx: dict) -> dict:
+        target = refresh_target(Path(apex_dir), ctx, explicit=probe_url)
+        raw = nav(target, apex, Path(apex_dir))
+        fresh = browser._cookies_from_cdp(raw or [], apex)
+        new_ctx = {**ctx, "cookies": {**(ctx.get("cookies") or {}), **fresh}}
+        session_mod.save(Path(apex_dir), new_ctx)
+        return new_ctx
+    return refresh
