@@ -624,6 +624,21 @@ CONSULT_ROUND_CAP = 2             # reserved upper bound on message rounds per c
 IMPACT_CLASSES = frozenset({"rce", "ssrf", "auth-bypass", "mfa-bypass",
                             "account-takeover", "ato"})
 
+# ── S2: authed-hunt turn budget ──────────────────────────────────────────────
+AUTH_HUNT_COMPACT = False   # feature flag; False = today's behavior (full 40-turn budget)
+AUTH_HUNT_MAX_TURNS = 14    # per-item cap for NON-impact-class authed items when flag on
+
+
+def auth_hunt_turns(vuln_class: str | None, *, compact: bool) -> int:
+    """Per-item authed-hunt turn budget. compact off -> HUNT_MAX_TURNS (unchanged);
+    on -> HUNT_MAX_TURNS for IMPACT_CLASSES, else AUTH_HUNT_MAX_TURNS."""
+    if not compact:
+        return HUNT_MAX_TURNS
+    if vuln_class in IMPACT_CLASSES:
+        return HUNT_MAX_TURNS
+    return AUTH_HUNT_MAX_TURNS
+
+
 # --- Act/observe/decide hunt loop -------------------------------------------
 PIVOT_DEPTH_CAP = 2          # max hops a pivot chain may grow from an original seed
 PROBE_MEMORY_CAP = 20        # per-host ring of recent probe records injected into hunts

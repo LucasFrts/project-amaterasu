@@ -47,7 +47,8 @@ from amaterasu.agent.vuln_catalog import always_on_leads, normalize_vuln_class
 from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.blackboard import Apex
-from amaterasu.agent.config import (compute_auth_hunt_budget, compute_hunt_budget,
+from amaterasu.agent.config import (auth_hunt_turns, AUTH_HUNT_COMPACT,
+                                     compute_auth_hunt_budget, compute_hunt_budget,
                                      CRAWL_UNAUTH_MAX_PAGES, IMPACT_CLASSES, LEAD_ATTEMPT_CAP,
                                      MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
@@ -1277,6 +1278,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         param_discovery_enabled: bool = True,
         scanner_drive_enabled: bool = True,
         payload_forge: bool = True,
+        auth_hunt_compact: bool = AUTH_HUNT_COMPACT,
         sandbox: bool = False,
         mock: bool = False,
         # battery: the deterministic pre-hunt exploit battery (seed-only/zero-LLM
@@ -2961,6 +2963,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         if a_hunts >= auth_budget:
                             break
                         a_hunts += 1
+                        # S2 (flagged, default off): a lower per-item turn cap for
+                        # non-impact-class authed items. Flag off -> no max_turns
+                        # kwarg at all, byte-identical to pre-S2 behavior (run_agent
+                        # defaults to its own 40-turn budget).
+                        _dispatch_kw = {}
+                        if auth_hunt_compact:
+                            _dispatch_kw["max_turns"] = auth_hunt_turns(
+                                item.get("vuln_class"), compact=True)
                         hres = run_agent(
                             "auth_hunt",
                             _auth_hunt_body(item, live_ctxs,
@@ -2968,7 +2978,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                                       if strategist else "")),
                             in_scope,
                             provider=provider, model=pick("hunt", case=item.get("case")),
-                            vuln_class=item.get("vuln_class"), tools_on=True)
+                            vuln_class=item.get("vuln_class"), tools_on=True,
+                            **_dispatch_kw)
                         sd.mark_tested(_authed_key(item))
                         _record_auth_candidates(sd, sub["host"], item, hres, gate, elog)
                         mem_drain.drain()   # write-back: authed probes/candidates -> RunMemory
@@ -3464,6 +3475,11 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="deterministic seed-only exploit battery pre-hunt: sends "
                         "ready attack scenarios, confirms via code oracles, briefs "
                         "the hunt (default on)")
+    p.add_argument("--auth-hunt-compact", default="off", choices=["on", "off"],
+                   help="lower per-item turn cap (AUTH_HUNT_MAX_TURNS) for "
+                        "NON-impact-class authed items in the auth_hunt dispatch; "
+                        "impact-class items (IMPACT_CLASSES) always keep the full "
+                        "turn budget (default off = today's behavior unchanged)")
     return p
 
 
@@ -3716,6 +3732,7 @@ def main(argv: list[str] | None = None) -> int:
                    scanner_drive_enabled=(getattr(args, "scanner_drive", "on") == "on"),
                    payload_forge=(args.payload_forge == "on"),
                    battery=(getattr(args, "battery", "on") == "on"),
+                   auth_hunt_compact=(getattr(args, "auth_hunt_compact", "off") == "on"),
                    sandbox=bool(getattr(args, "sandbox", False)),
                    mock=bool(getattr(args, "mock", False)),
                    dead_tools=dead_tools,
