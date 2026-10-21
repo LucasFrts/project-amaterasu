@@ -29,3 +29,31 @@ def test_registry_has_memory_server():
 def test_recall_granted_to_hunt_tools():
     from amaterasu.agent.provider import DEFAULT_ALLOWED
     assert "mcp__memory__recall" in DEFAULT_ALLOWED
+
+
+def test_recall_tool_threads_app_fingerprint(monkeypatch):
+    captured = {}
+
+    def fake_recall(query, *, run_store, target_store=None, k=6,
+                    current_app_fingerprint=""):
+        captured["fp"] = current_app_fingerprint
+        return []
+
+    monkeypatch.setattr(srv, "_stores", lambda: (None, None))
+    monkeypatch.setattr(srv, "_recall", fake_recall)
+    srv.recall("q", app_fingerprint="v14")
+    assert captured["fp"] == "v14"
+
+
+def test_recall_tool_defaults_fingerprint_empty(monkeypatch):
+    captured = {}
+
+    def fake_recall(query, *, run_store, target_store=None, k=6,
+                    current_app_fingerprint=""):
+        captured["fp"] = current_app_fingerprint
+        return []
+
+    monkeypatch.setattr(srv, "_stores", lambda: (None, None))
+    monkeypatch.setattr(srv, "_recall", fake_recall)
+    srv.recall("q")
+    assert captured["fp"] == ""

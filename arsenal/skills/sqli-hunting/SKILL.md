@@ -376,19 +376,19 @@ The following real, verified bug-bounty / CVE / coordinated-disclosure cases ext
     - Subclass: NoSQL injection (MongoDB `$regex` operator) — pre-auth
     - Payload (Meteor DDP method call): `{"msg":"method","method":"getPasswordPolicy","params":[{"token":{"$regex":"^a"}}]}` — brute-force password-reset token character-by-character via response-time/boolean side-channel, then chain to admin password reset → RCE via integrations
     - Root cause: Meteor `methods` accepted raw object selectors; `getPasswordPolicy` did not validate that `token` was a string before passing it to Mongo `findOne`
-    - Year: 2021 — H1 private bounty paired with CVE-2021-22911
+    - Year: 2021 — H1 private bounty paired with CVE-2021-22911 _(NVD-verified 2026-10-21: still accurate — Rocket.Chat 3.11–3.13 unauthenticated NoSQL injection → potential RCE, CVSS 9.8.)_
 
 10. **Mongoose ORM — `$where` injection via `populate({match})` (CVE-2024-53900 + CVE-2025-23061)** ([GHSA-m7xq-9374-9rvx](https://github.com/advisories/GHSA-m7xq-9374-9rvx))
     - Subclass: NoSQL injection — ORM raw-operator bypass (Mongoose Node.js)
     - Payload: `Model.find().populate({path:'author', match:{$where:"sleep(5000) || true"}})` — attacker-controlled JSON forwarded into `populate({match})` reached MongoDB `$where`, executing arbitrary server-side JavaScript → blind exfil + DoS
     - Root cause: Mongoose < 8.8.3 did not strip `$where` inside `match` filters; developers assumed ORM-level safety
-    - Year: 2024 — reported via the Mongoose project / GitHub Security Lab IBB
+    - Year: 2024 — reported via the Mongoose project / GitHub Security Lab IBB _(NVD-verified 2026-10-21: CVE-2024-53900 accurate — Mongoose < 8.8.3, $where in match; but CVE-2025-23061 is the INCOMPLETE-fix follow-up — nested $where via populate() match, patched only in 8.9.5 — so the "< 8.8.3" ceiling above understates it. Fully patched version = 8.9.5.)_
 
 11. **Django — `QuerySet.values()` JSONField SQL Injection (CVE-2024-42005)** ([H1 #2646493](https://hackerone.com/reports/2646493) · [Commit](https://github.com/django/django/commit/c87bfaacf8fb84984243b5055dc70f97996cb115))
     - Subclass: ORM raw-fragment SQLi (Django ORM — column-alias injection)
     - Payload: `Item.objects.values('data__"); DROP TABLE x;--')` — a crafted JSON-path key (passed as `*args` from a request parameter) was used as a SQL column alias without escaping; `.values()` emitted `SELECT (data->>'…') AS "…"; DROP TABLE x;--"`
     - Root cause: Django emitted unquoted column aliases derived from user-supplied JSONField key strings; assumed alias values were always developer-controlled
-    - Year: 2024 — CVSS 9.8, reported by Eyal Gabay (EyalSec) through Django's HackerOne program → IBB award
+    - Year: 2024 — CVSS 7.3 (NVD; the frequently-cited 9.8 is inaccurate), reported by Eyal Gabay (EyalSec) through Django's HackerOne program → IBB award _(NVD-verified 2026-10-21: vuln accurate — Django 4.2 < 4.2.15 and 5.0 < 5.0.8, QuerySet.values()/values_list() JSONField column-alias SQLi, CWE-89; corrected CVSS 9.8 → 7.3 per NVD; patched in 4.2.15 / 5.0.8.)_
 
 12. **Mozilla — Boolean-based blind SQLi on `mozilla.social` invite endpoint** ([H1 #2209130](https://hackerone.com/reports/2209130))
     - Subclass: boolean-based blind SQLi on an authentication-adjacent endpoint
