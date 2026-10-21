@@ -33,6 +33,7 @@ from textual.widgets import (
 )
 
 from amaterasu.agent import config, cost_report, telemetry
+from amaterasu.agent.notify import format_alert
 from amaterasu.agent.tui import controls
 from amaterasu.agent.tui.datasource import EventSource
 from amaterasu.agent.tui.thinking import compose_thinking
@@ -58,6 +59,23 @@ def _fmt_phase_strip(phases: list[str], current: str | None) -> str:
     return "  ".join(parts) if parts else "(no phases)"
 
 
+_BANNER_TYPES = ("human_needed", "finding")
+
+
+def _alert_message_for(new_events: list[dict]) -> str | None:
+    """Banner text for the most recent alert-worthy event in a poll batch, else None.
+    Every human_needed shows a banner (critical or not); confirmed findings too.
+    Routine events never do. Desktop paging is a separate, stricter gate (notify)."""
+    message = None
+    for ev in new_events:
+        etype = ev.get("type")
+        if etype not in _BANNER_TYPES:
+            continue
+        title, body = format_alert(etype, ev.get("host"), ev.get("detail") or {})
+        message = f"{title}: {body}"
+    return message
+
+
 class CockpitApp(App):
     """Textual app attached to one live (or finished) hunt run."""
 
@@ -68,6 +86,8 @@ class CockpitApp(App):
     #thinking-banner { height: 1; color: $accent; }
     #error-banner { height: 1; color: $error; }
     #error-banner.hidden { display: none; }
+    #alert-banner { height: 1; color: $warning; }
+    #alert-banner.hidden { display: none; }
     #direct-form { height: auto; border: round $accent; padding: 0 1; }
     #direct-form.hidden { display: none; }
     """
@@ -112,6 +132,7 @@ class CockpitApp(App):
             yield LoadingIndicator(id="spinner")
         yield Static("idle", id="thinking-banner")
         yield Static("", id="error-banner", classes="hidden")
+        yield Static("", id="alert-banner", classes="hidden")
         with Vertical(id="direct-form", classes="hidden"):
             yield Label("Direct the hunt (seed_host required)")
             yield Input(placeholder="seed_host (required)", id="direct-host", disabled=True)
@@ -158,6 +179,9 @@ class CockpitApp(App):
             compose_thinking(records, phase=self.current_phase))
 
         if new_events:
+            alert = _alert_message_for(new_events)
+            if alert:
+                self._set_alert(alert)
             self._refresh_activity(records)
             self._refresh_thinking_view(records)
             self._refresh_findings(full)
@@ -297,6 +321,11 @@ class CockpitApp(App):
             return
         self.query_one("#thinking-body", Static).update(text)
         self.action_show_view("thinking-view")
+
+    def _set_alert(self, message: str) -> None:
+        banner = self.query_one("#alert-banner", Static)
+        banner.update(message)
+        banner.set_class(not message, "hidden")
 
     def _set_error(self, message: str) -> None:
         banner = self.query_one("#error-banner", Static)

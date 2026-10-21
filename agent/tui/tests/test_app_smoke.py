@@ -78,3 +78,48 @@ def test_cockpit_app_constructs(tmp_path):
     app = CockpitApp("demo", targets_dir=tmp_path)
     assert app.apex_dir == apex_dir
     assert app.events_path == apex_dir / "events.jsonl"
+
+
+# --- TUI alert banner (authed-session automation §5, tier 3) -------------------
+from amaterasu.agent.tui.app import _alert_message_for
+
+
+def test_alert_message_for_critical_human_needed():
+    msg = _alert_message_for([
+        {"type": "human_needed", "host": "h.example.com",
+         "detail": {"reason": "token_dead", "severity": "critical", "action": "run X"}},
+    ])
+    assert msg is not None and "token_dead" in msg
+
+
+def test_alert_message_for_non_critical_human_needed_still_shows_banner():
+    # Spec tier 3: non-critical alerts surface in the TUI even though they never page
+    # the desktop. Only the desktop bar is critical-only; the banner is not.
+    msg = _alert_message_for([
+        {"type": "human_needed", "detail": {"reason": "x", "severity": "info"}},
+    ])
+    assert msg is not None and "x" in msg
+
+
+def test_alert_message_for_finding():
+    msg = _alert_message_for([
+        {"type": "finding", "host": "h.example.com",
+         "detail": {"vuln_class": "sqli", "severity": "critical"}},
+    ])
+    assert msg is not None and "sqli" in msg
+
+
+def test_alert_message_for_routine_events_is_none():
+    msg = _alert_message_for([
+        {"type": "tool_run", "detail": {}},
+        {"type": "phase_change", "detail": {}},
+    ])
+    assert msg is None
+
+
+def test_alert_message_for_picks_last_alert_when_several():
+    msg = _alert_message_for([
+        {"type": "finding", "host": "a", "detail": {"vuln_class": "sqli"}},
+        {"type": "finding", "host": "b", "detail": {"vuln_class": "ssrf"}},
+    ])
+    assert "ssrf" in msg
