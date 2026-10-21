@@ -155,7 +155,7 @@ export function apply(ctx) {
 
   tool(
     "amaterasu_run",
-    "Run the amaterasu hunt pipeline for one apex within a scope. This is the single full_hunt capability (recon→fingerprint→triage→battery→explore_bot→cve_analyst→hunt→auth_hunt→strix_exploit→validate→report); use phases to run a cheap subset (e.g. \"recon,fingerprint,triage\"). scope[] is REQUIRED and fail-closed. Everything-on: provider=hybrid (Ollama+DeepSeek), recon_strategist, crawl (deep endpoint harvest), payload_forge, auth_transport, burp, tier=all. Set background=true to launch detached and get a pid+log, then poll amaterasu_status and read amaterasu_report/cost. Set mock=true for an offline dry-run. Run ONE apex at a time.",
+    "Run the amaterasu hunt pipeline for one apex within a scope. This is the single full_hunt capability (recon→fingerprint→triage→battery→explore_bot→cve_analyst→hunt→auth_hunt→strix_exploit→validate→report); use phases to run a cheap subset (e.g. \"recon,fingerprint,triage\"). scope[] is REQUIRED and fail-closed. Everything-on: provider=hybrid (Ollama+DeepSeek), recon_strategist, crawl (deep endpoint harvest), payload_forge, auth_transport, burp, tier=all. Set background=true to launch detached and get a pid+log, then poll amaterasu_status and read amaterasu_report/cost. Set mock=true for an offline dry-run.",
     {
       apex: { type: "string", required: true },
       scope: { type: "array", items: { type: "string" }, required: true },

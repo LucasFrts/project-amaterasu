@@ -21,7 +21,7 @@
 
 ## 2. Open work — real code value (priority order)
 
-1. **MCP arsenal session-pool redesign** — `HUNT_WAVE_WIDTH=4` shares ONE arsenal MCP session → live McpBusy contention (katana 150s; ~20% of JuiceShop wall lost to serialized tool timeouts). Highest-value gap, no code started. (`agent/mcp/arsenal_mcp_server.py`) · memory [[project_mcp_session_pool_contention]] · **OWNER: 9c (design, TASK 2).**
+1. ~~MCP arsenal session-pool redesign~~ — **FIXED 2026-10-19** (`789b04a`, `_SessionPool` in `agent/deepseek/mcp_bridge.py`). This item was stale (re-discovered as "still open" during the 2026-10-21 agentic-parallelism brainstorm before being re-verified fixed). Re-confirmed on `main`; `feat/cockpit-tui` doesn't have it yet. memory [[project_mcp_session_pool_contention]]
 2. **Strix egress iptables seal + strix_bridge loopback de-proxy** — strix runs **direct** (real-IP-capable), safe only because fenced to loopback/eval. Un-gating real targets blocked on this. (`arsenal/strix_bridge.py`, gated at `6623c41`) · memory [[project_strix_egress_ip_leak]]
 3. **Ollama VRAM contention root-fix** — local tier OOM-dead in-flow (peer bge-small embedders starve llama-server). Now *mitigated* (circuit-breaker latch `c1b2936` + health probe `efc89e6` + alarm `69fb30e`) so a dead local degrades cleanly to deepseek — but the hybrid local tier still effectively never fires. Needs GPU arbitration / shared embedder across the 4 peers. (`rag/embed.py`) · memory [[project_ollama_inflow_cuda_oom]]
 4. **cap-gap close** — capability gaps not closable via `--max-hunts`/directives; only lever is `SPECIALIZED_PER_HOST`. · memory [[project_capgap_close_via_directives]]
@@ -31,6 +31,35 @@
 8. **`no_specialist` drops impact-class leads** — RESOLVED (misdiagnosis: telemetry shows those leads were hunted + confirmed, no drop). Real cause was freeform/editorialized `vuln_class` defeating the exact-key lookups (skill_dir_for / routing_gate / tool_playbook) → FIXED `ebf8698` (coerce at the 3 lookup sites; `normalize_vuln_class` dedup passthrough untouched).
 9. **fingerprint → js-catalog consumption** — catalog mined (orchestrator recon-seed) but `fingerprint.py` doesn't read it. Minor. · memory [[project_juiceshop_402_invalid_run]]
 10. **Verification backlog** — code merged, live acceptance NOT run: arsenal-health-gate acceptance; endpoint-vuln-matrix Tier-B eval. · memories [[project_arsenal_health_gate_shipped]] [[project_endpoint_vuln_matrix]]
+
+## 2b. 2026-10-21 (late night) — flagged for later, not designed yet
+
+- **Multi-program parallelism** — the MCP tool description used to say "Run ONE apex
+  at a time" (now removed, since it contradicted the actual per-apex `runlock.py`
+  lock, which already supports different apexes running concurrently in principle).
+  But "the lock allows it" ≠ "the architecture handles it well" — we WILL need to run
+  against several different bug-bounty programs in parallel soon, and need to check
+  whether the pipeline actually holds up under that: known related risk surfaces
+  already seen tonight — MCP arsenal session pooling (fixed for width>1 within ONE
+  run, [[project_mcp_session_pool_contention]] — unclear if it scales across
+  SEPARATE apex runs sharing the same arsenal container), Ollama/local-model GPU
+  contention across concurrent sessions (already observed live tonight between
+  peer sessions, [[project_ollama_inflow_cuda_oom]]), egress proxy pool sizing
+  (`POOL_SIZE` in `arsenal/egress/config.py` — sized for one run's rotation, not
+  N concurrent programs), and `state.json`/`swarm_bus` concurrency safety across
+  apexes (not just within one apex's wave dispatch). Needs its own
+  brainstorm/design pass before committing to "yes, run N programs at once" —
+  don't just remove the warning and assume it's fine.
+- **Jailbreak / prompt-relaxation technique study** — operator asked to flag a
+  study of "phases and prompts for jailbreaking / agent relaxation" for the
+  backlog. Noted AS-IS, not yet scoped: the safe, already-adjacent reading is
+  jailbreak/prompt-injection as a TARGET vuln class (the repo already has an
+  `ai-llm-hunting` skill + prompt-injection coverage for hunting a target's own
+  AI/chatbot features) — if that's the intent, this is a natural extension of
+  existing hunting capability. A study aimed at loosening amaterasu's OWN
+  agent prompts/ROE restrictions is a different, much more sensitive thing and
+  was NOT what got built into this request — flag for the operator to disambiguate
+  before anyone scopes real work here.
 
 ## 3. New capability — needs a design/spec before building (top evolution candidates)
 
