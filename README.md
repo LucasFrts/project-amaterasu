@@ -62,9 +62,9 @@ external dependency (provider, blackboard, scope) is injectable, which is why
 ## The hunt pipeline
 
 ```
-scope ─▶ recon ─▶ fingerprint ─▶ triage ─▶ cve_analyst ─▶ hunt ─▶ auth_hunt ─▶ validate ─▶ report
- code    code     deterministic   LLM+code    LLM         LLM     LLM+code    LLM+code     LLM
- gate                                                                         (7-Q gate)
+scope ─▶ recon ─▶ fingerprint ─▶ triage ─▶ battery ─▶ cve_analyst ─▶ hunt ─▶ auth_hunt ─▶ strix_exploit ─▶ validate ─▶ report
+ code    code     deterministic   LLM+code    code       LLM           LLM     LLM+code    LLM (opt tool)   LLM+code     LLM
+ gate                                                                                                        (7-Q gate)
         └────────── reasoning overlay: Strategist + memory recall brief the hunter;
                     impact validation injects authz-replay EVIDENCE into the 7-Q gate ──────────┘
 ```
@@ -74,10 +74,14 @@ scope ─▶ recon ─▶ fingerprint ─▶ triage ─▶ cve_analyst ─▶ hu
   js endpoints/sourcemaps/secrets.
 - **triage**: deterministic tech→class signals + a fast analyst → ranked `suspected`
   vuln classes with evidence. Does **not** confirm.
+- **battery** (deterministic, zero-LLM): a pre-hunt exploit battery — SSRF/open-redirect/
+  CORS/host-header seed templates — injected as 7-Q-gate evidence.
 - **hunt**: top-N suspected classes per host, each a specialized hunt agent
   (persona + matching skill + tool + MCP) seeded with the triage signal.
 - **auth_hunt**: an authenticated pass over stateful surface — captures a session
   instance and drives own/cross/unauth authz replay (see the reasoning layer below).
+- **strix_exploit**: an optional-tool exploit pass over already-triaged candidates;
+  its findings land as scope-audited hypotheses, never auto-confirmed.
 - **validate**: every candidate runs the **7-Question Gate**; flaky signals are
   re-tested to kill false positives. Impact validation (`agent/impact_validation.py`)
   runs deterministic authz replay and injects the verdict as **EVIDENCE** into the

@@ -83,8 +83,11 @@ from amaterasu.eval.health_report import grade, render_health_md; from pathlib i
 print(render_health_md(grade(parse_events(Path('targets/<apex>/events.jsonl')))))"
 ```
 
-## Caveats (v1)
-- Reduced phase set: `recon,fingerprint,triage,hunt`, `--burp off`.
+## Caveats
+- The default run uses the **full canonical phase set** (`agent/config.py:PHASES`,
+  derived via `",".join(config.PHASES)` — never a hand-maintained literal, so this
+  harness can't silently drop a newly-added phase the way it did for `battery`
+  until 2026-10-20), with `--burp off` and `auth_hunt`/replay live (AuthContexts
+  are seeded over HTTP before every run — see `_seed_auth_contexts`).
 - `--egress off` alone suffices for localhost — loopback targets are exempt from
   the bare-IP refusal (safe because localhost traffic never leaves the host).
-- Add `auth_hunt`/`replay` + auth-gated challenges once v1 scores nonzero.

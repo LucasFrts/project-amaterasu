@@ -245,6 +245,52 @@ bare, so `confirm` defaulted False and `burst_fn` None — the destructive gate
 silently refused every POST/PUT/DELETE/PATCH and no burst ever ran). This is the
 deterministic, no-external-tool race-condition path — preferred over `h1-race`.
 
+**Known dead capabilities (flagged 2026-10-21, not yet wired):** found during a
+wiring audit that swept `agent/*.py` for feature-complete modules (own real
+`agent/tests/test_*.py`) with zero callers reachable from `orchestrator.py`'s
+`run()`, the CLI, or MCP registration:
+- `agent/xss_dom_oracle.py`'s `dom_marker_executed()` — a DOM-render XSS oracle
+  for client-rendered SPAs, distinct from the server-body oracle
+  (`xss_probe._executable_context`) that IS wired at `orchestrator.py:328`. Tested,
+  never called outside its own test file — client-side/DOM XSS confirmation has
+  no live path despite the implementation existing.
+- `agent/burp_egress.py` (`strip_ip`, `is_public_ip`, `find_listener_pid`,
+  `burp_leak_conns`) — the Burp-process IP-leak guard (parses `ss` output for
+  public-IP connections from the Burp process). Tested, never called from the
+  live Burp dispatch path — despite having previously been treated as shipped,
+  nothing in a real run actually invokes it today.
+- `agent/swarm_claim.py` — decentralized claim/lease over worklist items
+  (atomic `os.link()` lease, TTL, fencing token). Its dependency `swarm_bus.py`
+  IS wired (`orchestrator.py:2080,2893`, `blackboard.py:176`), but nothing calls
+  `swarm_claim`'s own claim/reap functions.
+
+`agent/writeup_fallback.py` is NOT in this list — its own docstring already
+says it's an intentional, not-yet-wired skeleton, so it was never a silent drift.
+
+**Wiring checklist — don't let a shipped phase/tool/capability go silently
+unused.** `battery`'s phase shipped, tested, merged — and then ran nowhere in
+a real eval benchmark for a day, because the eval harness hardcoded its own
+`--phases` list instead of deriving it. Every item below has a test that goes
+red the moment it drifts (`agent/tests/test_phase_wiring_consistency.py`
+enumerates the phase-list ones explicitly). When you add a new entry to
+`agent/config.py:PHASES`, update/verify:
+1. `eval/run_eval.py:_default_pipeline_fn` — derives from `config.PHASES`
+   (`",".join(config.PHASES)`); if it ever goes back to a literal string, update it.
+2. `dsh-integration/package/dsh-tool-amaterasu/lib/index.js`'s `amaterasu_run`
+   tool description — the prose `recon→…→report` arrow-list.
+3. `agent/orchestrator.py`'s `--phases` CLI default and `run()`'s
+   `phases = phases or PHASES` fallback — these already derive by reference;
+   just confirm nobody inlined a literal.
+4. `agent/dsh_bridge.py`'s `run` subcommand — same by-reference-default shape.
+5. `agent/tui/app.py`'s phase strip — already reads `config.PHASES` directly.
+When you add a new tool, decide deliberately whether it belongs in
+`agent/mcp/arsenal_mcp_server.py`'s `EXPOSED` dict per the criteria above (check
+`avoid_when`/`what_for` in `tools.yaml` for writes/state-change/flood/DoS
+language before exposing it), and if it's human-only, add an
+`agent/playbooks/<tool>.md` so it's still discoverable by a hunt agent as a
+suggestion. `agent/tests/test_exposed_tools_safety_invariant.py` pins the
+current human-only set so an addition there needs an explicit, reviewed change.
+
 ## Layout Notes
 
 - `agent/`, `rag/`, `arsenal/`, `plugin/` — the four code packages, each with its
@@ -262,7 +308,8 @@ deterministic, no-external-tool race-condition path — preferred over `h1-race`
 - `knowledge-base/`, `rag/index`, `arsenal/manifest` — bulky generated corpora;
   gitignored and rebuildable, not edited by hand.
 - `agent/mcp/amaterasu-mcp.json` — MCP server registry: `rag`, `hackerone`,
-  `burp` (needs `BURP_MCP_JAR`), `arsenal` (the curated tool table — see Safety
+  `burp` (needs `BURP_MCP_PROXY_JAR`; the old `BURP_MCP_JAR` name still works as a
+  legacy fallback — see `agent/preflight.py`), `arsenal` (the curated tool table — see Safety
   above), `replay`, `memory`, `capabilities`, `cve`, `chrome`. (`caido` is wired
   as a bridge inside `arsenal/strix_bridge.py`, not as its own top-level MCP
   server entry here.)
