@@ -92,4 +92,17 @@ def test_launch_argv_for():
     assert argv[:2] == ["python3", "-m"]
     assert "amaterasu.agent.orchestrator" in argv
     assert "a.com" in argv
+    assert "--egress" not in argv
+
+
+def test_is_sandbox_apex_matches_known_markers():
+    assert P.is_sandbox_apex("juiceshop")
+    assert P.is_sandbox_apex("juice-shop.local")
+    assert P.is_sandbox_apex("JuiceShop")
+    assert not P.is_sandbox_apex("acme.com")
+
+
+def test_launch_argv_for_sandbox_apex_forces_egress_off():
+    argv = P.launch_argv_for("juiceshop")
+    assert argv[argv.index("--egress") + 1] == "off"
     assert "--scope" in argv

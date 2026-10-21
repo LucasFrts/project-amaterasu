@@ -17,6 +17,15 @@ from amaterasu.agent import config, telemetry
 
 _COLUMNS = ("apex", "phase", "subdomains", "findings", "last activity")
 
+# Apex name fragments that mark a target as a local sandbox/benchmark (no real
+# egress cover needed — it's not a live program). Substring match, case-insensitive.
+SANDBOX_APEX_MARKERS = ("juiceshop", "juice-shop", "localhost", "127.0.0.1")
+
+
+def is_sandbox_apex(apex: str) -> bool:
+    name = apex.lower()
+    return any(marker in name for marker in SANDBOX_APEX_MARKERS)
+
 
 def _read_state(state_path: Path) -> dict | None:
     try:
@@ -78,9 +87,13 @@ def format_row(row: dict) -> tuple[str, ...]:
 
 def launch_argv_for(apex: str) -> list[str]:
     """The orchestrator invocation for a target (scope = its own target dir, which
-    carries program.txt)."""
-    return ["python3", "-m", "amaterasu.agent.orchestrator", apex,
+    carries program.txt). Sandbox apexes (SANDBOX_APEX_MARKERS) launch with
+    --egress off: a local benchmark target has no real-world IP cover to protect."""
+    argv = ["python3", "-m", "amaterasu.agent.orchestrator", apex,
             "--scope", str(config.TARGETS_DIR / apex)]
+    if is_sandbox_apex(apex):
+        argv += ["--egress", "off"]
+    return argv
 
 
 class TargetPickerApp(App):
