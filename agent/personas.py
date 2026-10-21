@@ -11,8 +11,10 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
+from amaterasu.agent import config as _config
 from amaterasu.agent.config import (ROLES_DIR, SKILL_BUDGET_CHARS,
-                                     SKILL_BUDGET_CHARS_DEDICATED, SKILLS_DIR)
+                                     SKILL_BUDGET_CHARS_DEDICATED, SKILLS_DIR,
+                                     dedicated_skill_budget)
 from amaterasu.agent.vuln_catalog import coerce_vuln_class, normalize_vuln_class
 
 # S2 agent-cards: tight hand-authored per-class cores that REPLACE the fat inline
@@ -268,7 +270,12 @@ def build_context(role: str, vuln_class=None, *, dedicated: bool = False,
                          + ")\n" + _card)
             inline = []
 
-    ded_budget = skill_budget or SKILL_BUDGET_CHARS_DEDICATED
+    if skill_budget is not None:
+        ded_budget = skill_budget
+    elif dedicated and role in ("hunt", "auth_hunt", "logic_hunt"):
+        ded_budget = dedicated_skill_budget(slim=_config.HUNT_PROMPT_SLIM)
+    else:
+        ded_budget = SKILL_BUDGET_CHARS_DEDICATED
     for name in inline:
         if dedicated and role in ("hunt", "auth_hunt", "logic_hunt"):
             txt = load_skill_sections(name, budget=ded_budget)

@@ -57,6 +57,19 @@ SKILLS_DIR = _PKG / "arsenal" / "skills"
 SKILL_BUDGET_CHARS = 6000          # cap inline skill text to bound prompt size
 SKILL_BUDGET_CHARS_DEDICATED = 18000   # a single-class (dedicated) agent gets its one
                                        # skill nearly whole, section-prioritized (Spec 5)
+# ── S3: hunt-prompt slim ─────────────────────────────────────────────────────
+HUNT_PROMPT_SLIM = False     # flag; False = today's full SKILL_BUDGET_CHARS_DEDICATED
+HUNT_SKILL_FIT_CAP = 10000   # when slim on, dedicated-hunt skill text is capped to this
+
+
+def dedicated_skill_budget(*, slim: bool) -> int:
+    """Char budget for a dedicated-hunt skill inject. slim off -> SKILL_BUDGET_CHARS_DEDICATED
+    (unchanged); on -> min(SKILL_BUDGET_CHARS_DEDICATED, HUNT_SKILL_FIT_CAP)."""
+    if not slim:
+        return SKILL_BUDGET_CHARS_DEDICATED
+    return min(SKILL_BUDGET_CHARS_DEDICATED, HUNT_SKILL_FIT_CAP)
+
+
 PHASES = ["recon", "fingerprint", "triage", "battery", "cve_analyst", "hunt",
           "auth_hunt", "strix_exploit", "validate", "report"]
 # strix_exploit (SP-C): commands strix against already-triaged candidates, between
