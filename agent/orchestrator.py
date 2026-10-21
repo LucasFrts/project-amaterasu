@@ -48,7 +48,8 @@ from amaterasu.agent.finding_gate import (canonical_finding_class, finding_endpo
                                           is_duplicate_finding, find_primitive_match,
                                           primitive_signature, count_primitive_fanouts,
                                           probe_alive)
-from amaterasu.agent.vuln_catalog import always_on_leads, normalize_vuln_class
+from amaterasu.agent.vuln_catalog import (always_on_leads, coerce_vuln_class,
+                                          normalize_vuln_class)
 from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.blackboard import Apex
@@ -60,6 +61,7 @@ from amaterasu.agent.config import (auth_hunt_turns, AUTH_HUNT_COMPACT,
                                      MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
                                      NO_PROGRESS_CAP, OPTIONAL_PHASES, PHASES, PROOF_REQUIRED,
+                                     PIVOT_PRIORITY_CLASSES,
                                      PARAM_DISCOVERY_ENDPOINT_CAP, PARAM_DISCOVERY_HOST_CAP,
                                      scanner_drive_budget,
                                     UNREACHABLE_SURFACE_CAP, REACHABILITY_PROBE_TIMEOUT,
@@ -3109,13 +3111,12 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     # own "fully-verified" claim directly.
     if "strix_exploit" in phases:
         _set_phase("strix_exploit")
-        _already_triaged = bool(apex.state.get("confirmed")) or any(
-            apex.subdomain(s["host"]).state.get("hypotheses")
-            or apex.subdomain(s["host"]).state.get("candidates")
-            for s in apex.state.get("subdomains", []))
+        # Narrowed (2026-10-21): run only while an UNRESOLVED candidate/hypothesis of a
+        # PIVOT_PRIORITY_CLASSES class exists (see _strix_has_open_priority_target).
+        _already_triaged = _strix_has_open_priority_target(apex)
         if not _already_triaged:
             elog.emit("strix_exploit_skipped", phase="strix_exploit",
-                      detail={"reason": "no_triaged_candidate_yet"})
+                      detail={"reason": "no_open_priority_target"})
         else:
             from amaterasu.arsenal.runner import run_tool as _run_strix_tool
             from amaterasu.agent.strix_integration import ingest_strix_run
@@ -3131,7 +3132,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     "strix", _strix_target, confirm=True, egress=_strix_egress,
                     scope_check=lambda t, sf: gate.allows(t))
                 elog.emit("strix_exploit_done", phase="strix_exploit",
-                          detail={"exit_code": _strix_res.exit_code, "ran": _strix_res.ran})
+                          detail={"exit_code": _strix_res.exit_code, "ran": _strix_res.ran,
+                                  "timed_out": _strix_res.timed_out,
+                                  "graceful": _strix_res.graceful})
                 if _strix_res.ran:
                     import re as _re
                     _m = _re.search(r"Output\s+(\S*strix_runs\S*)", _strix_res.stdout or "")
@@ -3416,6 +3419,25 @@ def _judgment_provider(senior_provider, provider):
     validate): the opus-fallback wrapper when built, else the main provider.
     A named decision so a revert that drops opus routing is visible + tested."""
     return senior_provider or provider
+
+
+def _strix_has_open_priority_target(apex) -> bool:
+    """True iff some UNRESOLVED candidate/hypothesis on any subdomain has a
+    PIVOT_PRIORITY_CLASSES class. vuln_class is coerced first: strix-ingested
+    hypotheses store raw text ("CWE-89", a title), native entries are already
+    canonical; coerce_vuln_class is idempotent so both match correctly."""
+    for s in apex.state.get("subdomains", []):
+        sd_state = apex.subdomain(s["host"]).state
+        for item in (list(sd_state.get("candidates") or [])
+                     + list(sd_state.get("hypotheses") or [])):
+            canon = coerce_vuln_class(item.get("vuln_class"))
+            if canon in PIVOT_PRIORITY_CLASSES:
+                return True
+            # Fail-open: coercion left a bare CWE id it doesn't map to a class.
+            # Don't guess its class, but don't silently exclude it either.
+            if re.match(r"^cwe-\d+$", canon):
+                return True
+    return False
 
 
 def _strix_egress_or_skip(target):

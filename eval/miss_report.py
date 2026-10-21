@@ -3,6 +3,8 @@ the agent missed it, using ONLY captured events + state (no re-LLM). Quarantined
 eval/ because only the eval oracle knows the expected/solved set."""
 from __future__ import annotations
 
+import re
+
 from amaterasu.agent.vuln_catalog import normalize_vuln_class
 
 CATEGORIES = ("not-seen", "seen-not-dispatched", "dispatched-no-candidate",
@@ -23,6 +25,56 @@ def _endpoint_hints(manifest: list[dict] | None) -> dict[str, str]:
         if key and hint and key not in out:
             out[key] = hint
     return out
+
+
+# Generic scaffolding tokens that appear in nearly every lead URL (e.g. "api", "rest")
+# and would spuriously "match" unrelated challenges. Dropped from both sides of the
+# path-join. Kept deliberately small and explicit so it is reviewable and testable.
+PATH_JOIN_STOPWORDS = frozenset({"api", "rest", "the", "and", "for", "with", "via",
+                                 "http", "https", "www"})
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def _challenge_tokens(name: str) -> set[str]:
+    """Lowercase alnum tokens of a challenge display name, minus stopwords and
+    tokens of length <= 2."""
+    return {t for t in _TOKEN_RE.findall(str(name or "").lower())
+            if len(t) > 2 and t not in PATH_JOIN_STOPWORDS}
+
+
+def _lead_path_tokens(lead_key: str) -> set[str]:
+    """Tokens of a `url|param|vuln_class` lead_key. URL-segment tokens get the
+    stopword and length<=2 filter; the bare param segment keeps short tokens
+    (e.g. "id") since they are load-bearing for a path-join match."""
+    parts = str(lead_key or "").split("|")
+    url = parts[0].replace("{", " ").replace("}", " ")
+    url = _CAMEL_RE.sub(" ", url).lower()
+    out = {t for t in _TOKEN_RE.findall(url)
+           if len(t) > 2 and t not in PATH_JOIN_STOPWORDS}
+    if len(parts) > 1:
+        param = _CAMEL_RE.sub(" ", parts[1]).lower()
+        out |= {t for t in _TOKEN_RE.findall(param) if t not in PATH_JOIN_STOPWORDS}
+    return out
+
+
+def _best_verdict_match(verdicts: list[dict], challenge_name: str
+                        ) -> tuple[dict | None, bool]:
+    """Pick the one verdict whose lead_key path best overlaps the challenge name.
+    Returns (verdict, ambiguous). A single verdict is returned unchanged. Ambiguous
+    means no unique top scorer with a positive overlap (zero overlap or a tie)."""
+    if len(verdicts) <= 1:
+        return (verdicts[0] if verdicts else None), False
+    want = _challenge_tokens(challenge_name)
+    scored = [(len(want & _lead_path_tokens(v.get("detail", {}).get("lead_key") or "")), v)
+              for v in verdicts]
+    top = max(s for s, _ in scored)
+    if top <= 0:
+        return None, True
+    winners = [v for s, v in scored if s == top]
+    if len(winners) != 1:
+        return None, True
+    return winners[0], False
 
 
 def _about(ev: dict, vc: str, hint: str, *, lead_key_only: bool = False) -> bool:
@@ -72,29 +124,43 @@ def categorize_misses(*, events: list[dict], state: dict,
                       if vc_rejects else "candidate raised, not confirmed")
             cat = "candidate-rejected"
         elif vc_verdicts:
-            d = vc_verdicts[-1].get("detail", {})
-            turns = d.get("turns_used")
-            reached = bool(d.get("surface_reached"))
-            why = (d.get("why_no_candidate") or d.get("why_stopped")
-                   or d.get("reason") or "")
-            tried = d.get("payloads_tried") or []
-            if not turns:   # None or 0 — the hunt ran but returned nothing usable
-                # Surface the REAL verdict signal instead of a static guess so the 91
-                # hunted-empties split into reachability misses (surface_reached=False —
-                # the hunter never got to the target) vs weak-lead misses (reached but
-                # no candidate). That distinction is the whole point of instrumenting it.
-                cat = "hunted-empty"
-                parts = [f"surface_reached={reached}"]
-                if why:
-                    parts.append(f"why={why}")
-                if tried:
-                    parts.append("tried=" + ", ".join(str(t) for t in tried[:4]))
-                reason = "; ".join(parts) or "empty verdict, no signal captured"
+            matched, ambiguous = _best_verdict_match(vc_verdicts, ch.get("name"))
+            if ambiguous:
+                # Never borrow one verdict's reason text: several same-class leads were
+                # hunted and none uniquely path-matches this challenge by name.
+                turns = None
+                reached = any(bool((v.get("detail") or {}).get("surface_reached"))
+                              for v in vc_verdicts)
+                reason = (f"ambiguous: {len(vc_verdicts)} {vc} leads hunted, "
+                          "none matched uniquely by name")
+                cat = ("dispatched-no-candidate"
+                       if any((v.get("detail") or {}).get("turns_used")
+                              for v in vc_verdicts)
+                       else "hunted-empty")
             else:
-                reason = why or "—"
-                if tried:
-                    reason = f"{reason} (tried: {', '.join(str(t) for t in tried[:4])})"
-                cat = "dispatched-no-candidate"
+                d = matched.get("detail", {})
+                turns = d.get("turns_used")
+                reached = bool(d.get("surface_reached"))
+                why = (d.get("why_no_candidate") or d.get("why_stopped")
+                       or d.get("reason") or "")
+                tried = d.get("payloads_tried") or []
+                if not turns:   # None or 0 — the hunt ran but returned nothing usable
+                    # Surface the REAL verdict signal instead of a static guess so the 91
+                    # hunted-empties split into reachability misses (surface_reached=False —
+                    # the hunter never got to the target) vs weak-lead misses (reached but
+                    # no candidate). That distinction is the whole point of instrumenting it.
+                    cat = "hunted-empty"
+                    parts = [f"surface_reached={reached}"]
+                    if why:
+                        parts.append(f"why={why}")
+                    if tried:
+                        parts.append("tried=" + ", ".join(str(t) for t in tried[:4]))
+                    reason = "; ".join(parts) or "empty verdict, no signal captured"
+                else:
+                    reason = why or "—"
+                    if tried:
+                        reason = f"{reason} (tried: {', '.join(str(t) for t in tried[:4])})"
+                    cat = "dispatched-no-candidate"
         elif surface_hit:
             reason = "lead existed but was never hunted (quota/budget)"
             cat = "seen-not-dispatched"

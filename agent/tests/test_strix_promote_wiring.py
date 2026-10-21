@@ -12,11 +12,15 @@ from amaterasu.agent.provider import FakeProvider
 
 
 def _seed_triaged(base, host="localhost"):
-    # pre-seed a confirmed entry so strix_exploit's _already_triaged gate opens
+    # pre-seed an OPEN priority-class candidate so strix_exploit's narrowed
+    # _strix_has_open_priority_target gate opens (confirmed entries no longer count)
     apex = Apex(base / host)
-    apex.state["confirmed"] = [{"vuln_class": "seed", "url": f"http://{host}/seed"}]
+    apex.state["subdomains"] = [{"host": host}]
     apex.save()
-    Subdomain(base / host, host)   # ensure the subdomain dir exists
+    sd = Subdomain(base / host, host)
+    sd.state.setdefault("candidates", []).append(
+        {"vuln_class": "sqli", "url": f"http://{host}/seed"})
+    sd.save()
 
 
 def _strix_output(tmp_path, endpoint):
@@ -37,7 +41,8 @@ def test_strix_promote_mock_seeds_only(tmp_path, monkeypatch):
     import amaterasu.arsenal.runner as _rn
     monkeypatch.setattr(_rn, "run_tool",
                         lambda *a, **k: types.SimpleNamespace(
-                            ran=True, exit_code=0, stdout=f"Output {run_dir}"),
+                            ran=True, exit_code=0, stdout=f"Output {run_dir}",
+                                timed_out=False, graceful=None),
                         raising=False)
     # mock => _hunt_one_lead must never run
     monkeypatch.setattr(orchestrator, "_hunt_one_lead",
@@ -59,7 +64,8 @@ def test_strix_promote_confirms_via_rehunt(tmp_path, monkeypatch):
     import amaterasu.arsenal.runner as _rn
     monkeypatch.setattr(_rn, "run_tool",
                         lambda *a, **k: types.SimpleNamespace(
-                            ran=True, exit_code=0, stdout=f"Output {run_dir}"),
+                            ran=True, exit_code=0, stdout=f"Output {run_dir}",
+                                timed_out=False, graceful=None),
                         raising=False)
     # a confirming native re-hunt: returns one gated candidate; validate says real
     monkeypatch.setattr(orchestrator, "_hunt_one_lead",

@@ -179,9 +179,11 @@ SENIOR_TIMEOUT = 300           # senior-consult dispatch wall (s). The senior ca
                                # on the MAIN thread, OUTSIDE the 780s wave-watchdog, so it
                                # gets its own bound (< HUNT_TIMEOUT) so a hung Opus/senior
                                # subprocess can't stall the whole run. (design §11c Q4)
-STRIX_RUN_TIMEOUT = 900        # strix container-agent wall (s). strix drives its own LLM
+STRIX_RUN_TIMEOUT = 240        # strix container-agent wall (s). strix drives its own LLM
                                # loop in a subprocess with no watchdog of ours; without this
                                # a mis/unconfigured strix (no key, stuck model) hangs the run.
+                               # 240s (was 900): a run not converging to vulnerabilities.json
+                               # in minutes is not going to; the cap only trims dead tail.
 STRIX_REHUNT_CAP = 3           # max strix findings re-hunted natively per run (ranked by
                                # strix severity). Bounds the cost of promoting strix leads
                                # — only these get a native request/response re-probe.

@@ -138,3 +138,65 @@ def test_rendered_rows_no_longer_identical_across_endpoints():
     reasons = {m["challenge"]: m["reason"] for m in misses}
     assert "reason-a" in reasons["a-xss"] and "reason-b" in reasons["b-xss"]
     assert reasons["a-xss"] != reasons["b-xss"]
+
+
+# --- path-join tiebreak (no manifest endpoint_hint; disambiguate by lead_key) ---
+
+from amaterasu.eval.miss_report import (_best_verdict_match, _challenge_tokens,  # noqa: E402
+                                        _lead_path_tokens)
+
+
+def test_path_join_resolves_to_the_verdict_whose_endpoint_matches_the_name():
+    # deep-dive example: basket challenge vs an unrelated /api/Challenges idor lead.
+    chs = [{"name": "Basket Manipulate", "solved": False, "vuln_class": "idor"}]
+    evs = [_verdict("https://h/api/Challenges|key|idor", "idor", "challenges-reason"),
+           _verdict("https://h/rest/basket/{id}|id|idor", "idor", "basket-reason")]
+    state = {"surface": [{"vuln_class": "idor", "url": "https://h/rest/basket/1"}]}
+    m = categorize_misses(events=evs, state=state, challenges=chs)[0]
+    assert m["category"] == "dispatched-no-candidate"
+    assert "basket-reason" in m["reason"]
+    assert "challenges-reason" not in m["reason"]
+
+
+def test_path_join_ambiguous_emits_honest_reason_not_a_borrowed_verdict():
+    chs = [{"name": "Admin Panel", "solved": False, "vuln_class": "sqli"}]
+    evs = [_verdict("https://h/rest/user/login|q|sqli", "sqli", "login-reason"),
+           _verdict("https://h/rest/products/search|q|sqli", "sqli", "search-reason")]
+    state = {"surface": [{"vuln_class": "sqli", "url": "https://h/rest/user/login"}]}
+    m = categorize_misses(events=evs, state=state, challenges=chs)[0]
+    assert "ambiguous: 2 sqli leads hunted, none matched" in m["reason"]
+    assert "login-reason" not in m["reason"] and "search-reason" not in m["reason"]
+    assert m["turns"] is None
+
+
+def test_generic_rest_api_tokens_do_not_spuriously_match_every_challenge():
+    # "rest" / "api" are stopwords on both sides, so a challenge named only with
+    # them has no tokens and must not latch onto either lead.
+    assert _challenge_tokens("REST API") == set()
+    assert "rest" not in _lead_path_tokens("api/rest|id|xss")
+    assert "api" not in _lead_path_tokens("api/rest|id|xss")
+    chs = [{"name": "REST API", "solved": False, "vuln_class": "xss"}]
+    evs = [_verdict("https://h/api/rest|id|xss", "xss", "a-reason"),
+           _verdict("https://h/api/users|q|xss", "xss", "b-reason")]
+    state = {"surface": [{"vuln_class": "xss", "url": "https://h/api/rest"}]}
+    m = categorize_misses(events=evs, state=state, challenges=chs)[0]
+    assert "ambiguous" in m["reason"]
+    assert "a-reason" not in m["reason"] and "b-reason" not in m["reason"]
+
+
+def test_param_segment_keeps_short_tokens_but_url_segment_does_not():
+    toks = _lead_path_tokens("rest/x/{id}|id|idor")
+    assert "id" in toks           # bare param field exempt from the length filter
+    assert "x" not in toks        # short URL-segment token still filtered
+    assert "rest" not in toks     # stopword
+
+
+def test_best_verdict_match_single_verdict_is_returned_unchanged():
+    v = _verdict("https://h/rest/anything|q|xss", "xss", "only")
+    assert _best_verdict_match([v], "Unrelated Name") == (v, False)
+
+
+def test_best_verdict_match_tie_is_ambiguous_not_first_or_last():
+    a = _verdict("https://h/rest/wallet|q|idor", "idor", "a")
+    b = _verdict("https://h/rest/wallet/other|q|idor", "idor", "b")
+    assert _best_verdict_match([a, b], "Wallet Forgery") == (None, True)

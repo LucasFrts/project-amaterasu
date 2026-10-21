@@ -29,6 +29,11 @@ class ToolResult:
     output_files: list[str] = field(default_factory=list)
     scope_ok: bool = True
     ran: bool = False
+    # Container-agent (strix) wall-clock outcome: timed_out = the run hit its
+    # STRIX_RUN_TIMEOUT cap; graceful = it exited on SIGTERM (True) vs needed
+    # SIGKILL (False); None when no timeout occurred or the engine has no cap.
+    timed_out: bool = False
+    graceful: bool | None = None
 
 
 def build_command(tool: dict, target: str | None, extra_args=()) -> list[str]:
@@ -325,10 +330,13 @@ def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
         # subprocess.run here would be the exact app-level-proxy-only path
         # already confirmed to leak (project_strix_egress_ip_leak.md). See
         # arsenal/strix_bridge.py's module docstring for the full writeup.
-        exit_code, out, err = run_container_agent(plan.argv, env=env)
+        run_info: dict = {}
+        exit_code, out, err = run_container_agent(plan.argv, env=env, info=run_info)
         return ToolResult(tool_name, target, cmd_str, exit_code, stdout=out, stderr=err,
                           duration_s=round(time.monotonic() - start, 3),
-                          scope_ok=True, ran=True)
+                          scope_ok=True, ran=True,
+                          timed_out=bool(run_info.get("timed_out")),
+                          graceful=run_info.get("graceful"))
     # Per-tool timeout override (tools.yaml `timeout:`), passed only when set so
     # exec_fn fakes without a timeout kwarg stay compatible. Slow scanners (nuclei)
     # get a longer cap than the global default.
@@ -340,24 +348,49 @@ def run_tool(tool_name: str, target: str | None, extra_args=(), scope_file=None,
                       scope_ok=True, ran=True)
 
 
-def _communicate_bounded(proc, timeout_s: float) -> tuple[int, str, str]:
-    """Wait for a Popen with a wall-clock bound. On timeout, kill it and return
-    exit code 124 with a killed-message, so a stuck strix never hangs the run."""
+# Seconds a timed-out container agent gets to exit on SIGTERM before SIGKILL.
+STRIX_KILL_GRACE_S = 10.0
+
+
+def _communicate_bounded_info(proc, timeout_s: float,
+                              grace_s: float = STRIX_KILL_GRACE_S
+                              ) -> tuple[int, str, str, dict]:
+    """Wait for a Popen with a wall-clock bound. On timeout: SIGTERM, a bounded
+    grace window for a clean exit, then SIGKILL only if still alive. Always returns
+    within timeout_s + grace_s. Exit code 124 on timeout. The info dict reports
+    {"timed_out": bool, "graceful": bool|None} (graceful = exited on SIGTERM)."""
     try:
         out, err = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        proc.terminate()
+        graceful = True
         try:
-            proc.communicate()
+            proc.communicate(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            graceful = False
+            proc.kill()
+            try:
+                proc.communicate(timeout=grace_s)
+            except Exception:
+                pass
         except Exception:
             pass
-        return 124, "", f"strix exceeded run timeout {timeout_s}s, killed"
-    return proc.returncode, out, err
+        how = "terminated (SIGTERM)" if graceful else "killed (SIGKILL after grace)"
+        return 124, "", f"strix exceeded run timeout {timeout_s}s, {how}", {
+            "timed_out": True, "graceful": graceful}
+    return proc.returncode, out, err, {"timed_out": False, "graceful": None}
+
+
+def _communicate_bounded(proc, timeout_s: float) -> tuple[int, str, str]:
+    """Back-compat 3-tuple view of _communicate_bounded_info."""
+    rc, out, err, _info = _communicate_bounded_info(proc, timeout_s)
+    return rc, out, err
 
 
 def run_container_agent(argv: list[str], *, env: dict | None = None,
                         bridge_timeout_s: float = 60.0,
-                        run_timeout_s: float | None = None) -> tuple[int, str, str]:
+                        run_timeout_s: float | None = None,
+                        info: dict | None = None) -> tuple[int, str, str]:
     """Run a container-agent tool (strix) with the mandatory egress bridge:
     ensure the internal network, launch the tool, wait for its sandbox
     container, configure Caido's upstream proxy through haproxy, then wait
@@ -387,7 +420,10 @@ def run_container_agent(argv: list[str], *, env: dict | None = None,
         proc.kill()
         proc.wait(timeout=10)
         return 1, "", f"strix egress bridge failed, aborted before any real traffic: {exc}"
-    return _communicate_bounded(proc, run_timeout_s)
+    rc, out, err, timing = _communicate_bounded_info(proc, run_timeout_s)
+    if info is not None:
+        info.update(timing)
+    return rc, out, err
 
 
 # --- container lifecycle + CLI ---
