@@ -109,3 +109,38 @@ def test_cli_flags_parse():
     ns = p.parse_args(["localhost", "--scope", "x", "--no-seed-session",
                        "--login-descriptor", "d.json"])
     assert ns.no_seed_session is True and ns.login_descriptor == "d.json"
+
+
+def test_seed_skipped_when_egress_off_and_not_loopback(monkeypatch):
+    from amaterasu.agent import targeturl as tu
+    monkeypatch.setattr(tu, "loopback_host_egress", lambda: False)
+    assert orch._seed_egress_allowed("off") is False
+    assert orch._seed_egress_allowed("proxy") is True
+    assert orch._seed_egress_allowed("direct") is True
+
+
+def test_seed_runs_with_egress_off_on_loopback(monkeypatch):
+    from amaterasu.agent import targeturl as tu
+    monkeypatch.setattr(tu, "loopback_host_egress", lambda: True)
+    assert orch._seed_egress_allowed("off") is True
+
+
+def test_unreadable_override_emits_one_failure_and_returns_empty(tmp_path, monkeypatch):
+    spy = _wire(monkeypatch, tmp_path)
+
+    class _Ev:
+        def __init__(self):
+            self.events = []
+
+        def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
+            self.events.append((type, detail or {}))
+
+    ev = _Ev()
+    missing = tmp_path / "does-not-exist.json"
+    out = orch._maybe_seed_session(_args(login_descriptor=str(missing)), tmp_path,
+                                   ["localhost"], [], elog=ev)
+    assert out == []
+    assert spy.calls == []                      # no fallthrough into seed_sessions
+    fails = [t for t, _ in ev.events if t == "session_seed_failed"]
+    assert len(fails) == 1
+    assert "unreadable" in ev.events[0][1]["reason"]

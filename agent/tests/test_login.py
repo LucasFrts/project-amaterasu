@@ -233,3 +233,27 @@ def test_credentials_normalize_preserves_login_and_validate_unchanged():
     assert "login" not in C.normalize({"users": [USER_A]})
     assert C.validate(store) == []
     assert C.validate({"users": [USER_A], "login": DESC}) != []
+
+
+def test_colliding_labels_get_distinct_session_files(tmp_path):
+    # Two users whose labels sanitize to the same filename must both persist.
+    users = [{"label": "admin", "username": "a@x.test", "password": "p"},
+             {"label": "admin", "username": "b@x.test", "password": "p"}]
+    names = L.seed_sessions(tmp_path, BASE, {"users": users}, DESC,
+                            send_fn=_ok_send(), save_fn=session_mod.save)
+    assert len(names) == 2 and len(set(names)) == 2
+    assert names == ["admin", "admin-1"]
+    assert set(session_mod.list_sessions(tmp_path)) == {"admin", "admin-1"}
+    assert session_mod.load(tmp_path, "admin")["headers"]["Authorization"] == "Bearer T-a@x.test"
+    assert session_mod.load(tmp_path, "admin-1")["headers"]["Authorization"] == "Bearer T-b@x.test"
+
+
+def test_colliding_label_suffix_respects_64_char_cap(tmp_path):
+    long = "x" * 80
+    users = [{"label": long, "username": "a@x.test", "password": "p"},
+             {"label": long, "username": "b@x.test", "password": "p"}]
+    names = L.seed_sessions(tmp_path, BASE, {"users": users}, DESC,
+                            send_fn=_ok_send(), save_fn=lambda d, c: None)
+    assert len(set(names)) == 2
+    assert all(len(n) <= 64 for n in names)
+    assert names[1].endswith("-1")

@@ -182,6 +182,18 @@ def _safe_name(label: str, idx: int) -> str:
     return cleaned or f"seeded-user-{idx}"
 
 
+def _unique_name(label: str, idx: int, seen: set[str]) -> str:
+    """Filename-safe, not-yet-used session name for one user. A colliding label gets
+    `-{idx}` appended (truncated so the total stays within the 64-char cap)."""
+    base = _safe_name(label, idx)
+    name, n = base, idx
+    while name in seen:
+        suffix = f"-{n}"
+        name = base[: 64 - len(suffix)] + suffix
+        n += 1
+    return name
+
+
 def seed_sessions(apex_dir, base: str, store: dict, descriptor: dict | None, *,
                   send_fn, save_fn, gate=None, elog=None, origin_apex: str | None = None,
                   timeout: float | None = None) -> list[str]:
@@ -200,10 +212,13 @@ def seed_sessions(apex_dir, base: str, store: dict, descriptor: dict | None, *,
               {"reason": "login url out of scope", "url_host": urlsplit(login_url).hostname or ""})
         return []
     names: list[str] = []
+    seen: set[str] = set()
     users = (store or {}).get("users") or []
     for i, user in enumerate(users):
         label = str((user or {}).get("label") or "")
-        name = _safe_name(label, i)
+        # Distinct per user, so two colliding labels never overwrite each other's session.
+        name = _unique_name(label, i, seen)
+        seen.add(name)
         try:
             method, url, headers, body = build_login_request(descriptor, base, user)
             resp = _bounded(lambda: send_fn(method, url, headers, body), timeout)

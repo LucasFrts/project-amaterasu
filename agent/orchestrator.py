@@ -763,16 +763,23 @@ def _maybe_seed_session(args, apex_dir, in_scope, out_scope, *, elog=None):
         try:
             desc = login_mod.load_descriptor_file(override)
         except (OSError, ValueError) as exc:
-            desc = None
             if elog is not None:
                 elog.emit("session_seed_failed",
                           detail={"reason": f"login descriptor unreadable: {type(exc).__name__}"})
+            return []  # one failure event only; no fallthrough to seed_sessions
     else:
         desc = credentials_mod.login_descriptor(store)
     return login_mod.seed_sessions(
         apex_dir, targeturl_mod.target_url(args.apex), store, desc,
         send_fn=replay_mod.build_send_fn(), save_fn=session_mod.save,
         gate=ScopeGate(in_scope, out_scope or []), elog=elog)
+
+
+def _seed_egress_allowed(eff_egress: str) -> bool:
+    """Same egress gate as the js-mine block: skip the session seed when egress is off
+    (no bare-IP login) unless the target is loopback (traffic never leaves the host)."""
+    from amaterasu.agent.targeturl import loopback_host_egress as _loopback
+    return eff_egress != "off" or _loopback()
 
 
 def _host_seed_url(host: str) -> str:
@@ -3763,7 +3770,8 @@ def main(argv: list[str] | None = None) -> int:
     # Tier-1 authenticated session seed (agent/login.py): valid creds + empty sessions/
     # -> log in over HTTP and write AuthContexts so auth_hunt engages. Login only; scope
     # gate fail-closed; a failure is a loud session_seed_failed event, never an abort.
-    if not args.mock and not getattr(args, "no_seed_session", False):
+    if (not args.mock and not getattr(args, "no_seed_session", False)
+            and _seed_egress_allowed(eff_egress)):
         from amaterasu.agent.telemetry import EventLog as _SeedEventLog
         _seeded = _maybe_seed_session(args, apex_dir_resolved, in_scope, out_scope,
                                       elog=_SeedEventLog(apex_dir_resolved))
