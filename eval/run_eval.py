@@ -13,6 +13,7 @@ import urllib.request
 import json
 from pathlib import Path
 
+from amaterasu.agent import config
 from amaterasu.eval.manifest import load_manifest
 from amaterasu.eval.blackbox import assert_blackbox
 from amaterasu.eval.oracle_juiceshop import score_run
@@ -247,8 +248,11 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
         _seed_auth_contexts(workdir)
         argv = [sys.executable, "-m", "amaterasu.agent.orchestrator", "localhost",
                 "--scope", str(scope_file), "--egress", "off",
-                "--phases",
-                "recon,fingerprint,triage,battery,cve_analyst,hunt,auth_hunt,strix_exploit,validate,report",
+                # Derived from config.PHASES (not a hand-maintained literal) so this
+                # harness can never again silently drift from the canonical phase
+                # list the way it did for `battery` (fixed 2026-10-20, da7d3f4) —
+                # see agent/tests/test_phase_wiring_consistency.py.
+                "--phases", ",".join(config.PHASES),
                 "--auth-transport", "raw",
                 "--burp", "off",
                 "--target-base", "http://localhost:3000",
