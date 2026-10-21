@@ -98,15 +98,20 @@ Built in layers (`B → B2 → C → A1 → A2 → A3 → A4`):
 ### The hunt pipeline (the heart of `agent/`)
 
 ```
-scope ─▶ recon ─▶ fingerprint ─▶ rank ─▶ triage ─▶ cve_analyst ─▶ hunt ─▶ auth_hunt ─▶ strix_exploit ─▶ validate ─▶ report
- code    code     deterministic  code   LLM+code   LLM           LLM      LLM+code    LLM (opt tool)   LLM+code    LLM
- gate                                                                                                  (7-Q gate)
+scope ─▶ recon ─▶ fingerprint ─▶ rank ─▶ triage ─▶ battery ─▶ cve_analyst ─▶ hunt ─▶ auth_hunt ─▶ strix_exploit ─▶ validate ─▶ report
+ code    code     deterministic  code   LLM+code   code       LLM           LLM      LLM+code    LLM (opt tool)   LLM+code    LLM
+ gate                                                                                                              (7-Q gate)
         └── reasoning overlay: Strategist + two-tier memory recall brief the hunter;
             impact validation injects authz-replay EVIDENCE into the 7-Q gate ──────────────┘
 ```
-Canonical phase tokens (`config.py:PHASES`): `recon, fingerprint, triage, cve_analyst,
-hunt, auth_hunt, strix_exploit, validate, report`. (`rank` is an internal deterministic
-step, not a `--phases` token.) All default-on as of 2026-10-18 — `strix_exploit` used to
+Canonical phase tokens (`config.py:PHASES`): `recon, fingerprint, triage, battery,
+cve_analyst, hunt, auth_hunt, strix_exploit, validate, report`. (`rank` is an internal
+deterministic step, not a `--phases` token.) `battery` is the deterministic, zero-LLM
+pre-hunt exploit battery (seed templates for SSRF/open-redirect/CORS/host-header etc.,
+injected as 7-Q-gate evidence) — any harness that hardcodes a `--phases` list (not just
+the orchestrator's own `--phases` default) must include it explicitly, or it silently
+never runs (bit the eval harness this way 2026-10-19→2026-10-21, see
+`eval/tests/test_run_eval_wiring.py`). All default-on as of 2026-10-18 — `strix_exploit` used to
 be an opt-in-only token (`OPTIONAL_PHASES`); it's now a default phase because its own
 gating (only fires once a candidate/hypothesis exists, never loose on raw scope; its
 findings land as scope-audited hypotheses, never auto-confirmed) was already enough of a

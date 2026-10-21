@@ -229,7 +229,7 @@ def test_default_pipeline_runs_scoring_phases_and_seeds_auth(tmp_path, monkeypat
 
     argv = captured["argv"]
     phases = argv[argv.index("--phases") + 1].split(",")
-    for p in ("hunt", "auth_hunt", "validate", "report"):
+    for p in ("battery", "hunt", "auth_hunt", "validate", "report"):
         assert p in phases, f"phase {p} missing from {phases}"
     assert argv[argv.index("--auth-transport") + 1] == "raw"
     assert seeded["n"] == 1                 # auth contexts seeded exactly once
