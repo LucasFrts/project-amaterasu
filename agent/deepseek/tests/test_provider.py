@@ -316,6 +316,29 @@ def test_build_client_sets_request_timeout(monkeypatch):
     assert captured.get("timeout") == DS_API_TIMEOUT
 
 
+def test_emit_llm_call_captures_cache_tokens():
+    """_emit_llm_call sums prompt_cache_hit/miss_tokens into the llm_call detail."""
+    log = _RecLog()
+    prov = DeepSeekProvider([], event_log=log)
+    usage_sink = [SimpleNamespace(prompt_tokens=100, completion_tokens=10,
+                                   prompt_cache_hit_tokens=80, prompt_cache_miss_tokens=20)]
+    prov._emit_llm_call("deepseek-chat", usage_sink, [])
+    calls = [e for e in log.events if e["type"] == "llm_call"]
+    assert calls[0]["detail"]["cache_hit_tokens"] == 80
+    assert calls[0]["detail"]["cache_miss_tokens"] == 20
+
+
+def test_emit_llm_call_cache_absent_defaults_zero():
+    """Usage objects without cache attrs (e.g. test doubles) default to 0, no raise."""
+    log = _RecLog()
+    prov = DeepSeekProvider([], event_log=log)
+    usage_sink = [SimpleNamespace(prompt_tokens=100, completion_tokens=10)]
+    prov._emit_llm_call("deepseek-chat", usage_sink, [])
+    calls = [e for e in log.events if e["type"] == "llm_call"]
+    assert calls[0]["detail"]["cache_hit_tokens"] == 0
+    assert calls[0]["detail"]["cache_miss_tokens"] == 0
+
+
 def test_complete_records_last_thoughts_and_cost(monkeypatch):
     # inject a fake shell_exec so construction never touches docker
     prov = DeepSeekProvider(["t.com"], shell_exec=lambda *a, **k: ("", 0))

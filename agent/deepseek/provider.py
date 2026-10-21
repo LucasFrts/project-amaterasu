@@ -116,6 +116,8 @@ class DeepSeekProvider:
         from amaterasu.agent.config import llm_cost_usd
         in_tok = sum(getattr(u, "prompt_tokens", 0) or 0 for u in usage_sink)
         out_tok = sum(getattr(u, "completion_tokens", 0) or 0 for u in usage_sink)
+        cache_hit_tok = sum(getattr(u, "prompt_cache_hit_tokens", 0) or 0 for u in usage_sink)
+        cache_miss_tok = sum(getattr(u, "prompt_cache_miss_tokens", 0) or 0 for u in usage_sink)
         self._event_log.emit(
             "llm_call",
             host=getattr(self._event_log, "_current_host", None),
@@ -124,6 +126,8 @@ class DeepSeekProvider:
                 "model": model,
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
+                "cache_hit_tokens": cache_hit_tok,
+                "cache_miss_tokens": cache_miss_tok,
                 "cost_usd": llm_cost_usd(model, in_tok, out_tok),
                 "num_turns": len(usage_sink),
                 "thoughts": thoughts_sink[-15:],
