@@ -68,11 +68,12 @@ import pytest as _pytest
 class _FakeSentenceTransformer:
     """Deterministic stand-in for sentence_transformers.SentenceTransformer.
 
-    Returns small, stable vectors (dim 8, bge-small is 384) with no network and
-    no GPU — enough for ChromaDB upsert/query wiring, which is all tests need.
+    Returns stable vectors at the REAL bge-small width (384) with no network and
+    no GPU. The width must match the persisted ChromaDB index: a test that
+    queries the real index with a mismatched width fails with a dimension error.
     """
 
-    _DIM = 8
+    _DIM = 384
 
     def __init__(self, *args, **kwargs):
         pass
