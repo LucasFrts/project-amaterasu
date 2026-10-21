@@ -1,15 +1,56 @@
 """Triage stage: deterministic tech signals + a fast analyst agent -> suspected classes."""
 from __future__ import annotations
 
+from amaterasu.agent.browser_backend import get_browser_backend
 from amaterasu.agent.config import DEFAULT_MODEL, TRIAGE_MAX_TURNS, TRIAGE_BATCH_MAX_TURNS
 from amaterasu.agent.dispatch import run_agent
+from amaterasu.agent.lightpanda_probe import endpoint_liveness_batch
 from amaterasu.agent.personas import tech_signals
 from amaterasu.agent.sector import detect_sector, SECTOR_MIN_CONFIDENCE
+
+JS_HEAVY_ROUTE_CAP = 8
 
 
 def deterministic_signals(fp: dict) -> list[dict]:
     """Stage 2a — rule-based class hypotheses from the fingerprint."""
     return tech_signals(fp)
+
+
+def _js_heavy_route_signal(fp: dict, *, backend_factory=get_browser_backend,
+                           cap: int = JS_HEAVY_ROUTE_CAP) -> list[dict]:
+    """Stage 2a addendum — a weak 'js-heavy-route' advisory hint.
+
+    fingerprint.collect() already paid for the one browser round-trip that
+    decides a host is a client-rendered SPA (server.is_spa); a confirmed SPA
+    whose katana/gau candidate endpoints all come back 200 with a near-
+    identical body is exactly the "ambiguous, same-status/same-body cluster"
+    this probe exists for — no separate per-URL status/length fetch needed,
+    the SPA flag already is that signal. With fewer than 2 candidate
+    endpoints there's nothing to disambiguate, so skip. Advisory only
+    (confidence 0.3): never a vuln class on its own, just a readable hint for
+    the hunter that SOME of these routes render distinct content via JS.
+    Never raises — any probe failure yields no signal, same fail-safe
+    contract as the probe itself."""
+    server = fp.get("server", {}) or {}
+    if not server.get("is_spa"):
+        return []
+    urls = [u for u in (fp.get("js", {}) or {}).get("endpoints", []) if u][:cap]
+    if len(urls) < 2:
+        return []
+    try:
+        results = endpoint_liveness_batch(urls, backend_factory=backend_factory, cap=cap)
+    except Exception:
+        return []
+    rendered = [r for r in results if r.get("js_rendered")]
+    if not rendered:
+        return []
+    evidence = "; ".join(f'{r["url"]} -> "{r["rendered_title"]}"' for r in rendered[:3])
+    return [{
+        "vuln_class": "js-heavy-route",
+        "signal": f"{len(rendered)}/{len(results)} candidate routes render distinct JS content",
+        "confidence": 0.3,
+        "evidence": evidence,
+    }]
 
 
 def _app_identity_line(fp: dict) -> str:
@@ -111,8 +152,8 @@ def _body(host: str, fp: dict, det: list[dict], sector: dict | None = None,
 
 def run_triage(host: str, fp: dict, *, in_scope: list[str], provider,
                model: str = DEFAULT_MODEL, context_text: str = "",
-               cve_leads: str = "") -> list[dict]:
-    det = deterministic_signals(fp)
+               cve_leads: str = "", backend_factory=get_browser_backend) -> list[dict]:
+    det = deterministic_signals(fp) + _js_heavy_route_signal(fp, backend_factory=backend_factory)
     # host contributes to keyword detection — e.g. "patientportal.x.com" matches healthcare
     hits = [h for h in detect_sector(fp, f"{context_text} {host}")
             if h["confidence"] >= SECTOR_MIN_CONFIDENCE]
@@ -182,7 +223,8 @@ def _batch_body(hosts: list[dict], det_by_host: dict[str, list[dict]],
 
 
 def run_triage_batch(hosts: list[dict], *, in_scope: list[str], provider,
-                     model: str = DEFAULT_MODEL, context_text: str = "") -> dict[str, list[dict]]:
+                     model: str = DEFAULT_MODEL, context_text: str = "",
+                     backend_factory=get_browser_backend) -> dict[str, list[dict]]:
     """hosts: [{"host": str, "fp": dict, "cve_leads": str,
     "visual_signal": str (optional)}, ...], typically
     len <= TRIAGE_BATCH_SIZE. Returns {host: merged_suspected_list} for every
@@ -192,7 +234,8 @@ def run_triage_batch(hosts: list[dict], *, in_scope: list[str], provider,
     det_by_host: dict[str, list[dict]] = {}
     sector_by_host: dict[str, dict | None] = {}
     for item in hosts:
-        det_by_host[item["host"]] = deterministic_signals(item["fp"])
+        det_by_host[item["host"]] = (deterministic_signals(item["fp"])
+                                     + _js_heavy_route_signal(item["fp"], backend_factory=backend_factory))
         hits = [h for h in detect_sector(item["fp"], f"{context_text} {item['host']}")
                 if h["confidence"] >= SECTOR_MIN_CONFIDENCE]
         sector_by_host[item["host"]] = hits[0] if hits else None

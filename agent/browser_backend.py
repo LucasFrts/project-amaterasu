@@ -1,6 +1,8 @@
 """The browser abstraction (SP4 §3). ALL co-pilot logic talks to BrowserBackend,
-never to chrome-devtools-mcp directly, so the backend is swappable later
-(Lightpanda headless / Burp traffic source). Only CDPBackend is built now."""
+never to chrome-devtools-mcp directly, so the backend is swappable — this is
+now exercised for real: LightpandaBackend (below) is the default driver
+returned by get_browser_backend(), with CDPBackend as the quota-exhausted/
+connect-failure fallback."""
 from __future__ import annotations
 
 from typing import Protocol
@@ -122,6 +124,80 @@ class AgentBrowserBackend:
 
     def close(self) -> None:
         return None
+
+
+class LightpandaBackend:
+    """Lightpanda Cloud implementation of BrowserBackend, driven over raw CDP
+    against the cloud wss endpoint (lightpanda_browser.LightpandaSession) —
+    same role as CDPBackend/AgentBrowserBackend, just a different transport.
+    `close()` reports the session's wall-clock duration to lightpanda_quota so
+    the free-tier monthly pool stays tracked across the whole hunt."""
+
+    def __init__(self, session):
+        self._session = session
+
+    @classmethod
+    def connect(cls, *, token: str = "", region: str = "") -> "LightpandaBackend":
+        from amaterasu.agent import config as cfg
+        from amaterasu.agent.lightpanda_browser import LightpandaSession
+        session = LightpandaSession(cfg.lightpanda_ws_url(token, region))
+        session.connect()
+        return cls(session)
+
+    def observe_network(self, since=None) -> list[dict]:
+        return self._session.observe_network()
+
+    def get_request(self, ref) -> dict:
+        return self._session.get_request(ref)
+
+    def snapshot_dom(self) -> str:
+        return self._session.dom_text()
+
+    def current_url(self) -> str:
+        return self._session.current_url()
+
+    def navigate(self, url: str) -> None:
+        self._session.navigate(url)
+
+    def click(self, uid: str) -> None:
+        self._session.click(uid)
+
+    def evaluate(self, script: str) -> str:
+        return self._session.evaluate(script)
+
+    def set_cookies(self, cookies: dict, domain: str) -> int:
+        return self._session.set_cookies(cookies, domain)
+
+    def close(self) -> None:
+        from amaterasu.agent import lightpanda_quota as quota
+        elapsed = self._session.elapsed()
+        try:
+            self._session.close()
+        finally:
+            quota.record_seconds(elapsed)
+
+
+def get_browser_backend(live=None, *, force: str | None = None):
+    """Default browser-backend selector. Prefers Lightpanda Cloud (faster/
+    lighter — see config.py) while LPD_TOKEN is set and the local free-tier
+    quota tracker (lightpanda_quota.py) has budget left this month; falls
+    back to the existing CDPBackend (chrome-devtools-mcp) — with a printed
+    warning — once the quota is spent OR Lightpanda refuses the connection
+    (e.g. a 429 from exceeding the account's concurrency/hour limits server-
+    side, which is the real, authoritative backstop behind this local
+    estimate). `force` ("lightpanda" | "chrome") bypasses the quota check,
+    for tests/debugging."""
+    from amaterasu.agent import config as cfg
+    from amaterasu.agent import lightpanda_quota as quota
+
+    use_lightpanda = force == "lightpanda" or (
+        force is None and cfg.lightpanda_token() and not quota.exhausted())
+    if use_lightpanda:
+        try:
+            return LightpandaBackend.connect()
+        except Exception as exc:
+            print(f"lightpanda: connect failed ({exc!r}) — falling back to Chrome MCP")
+    return CDPBackend(live=live)
 
 
 class BurpBackend:
