@@ -20,3 +20,15 @@ def test_hunt_body_names_the_real_replay_tool():
                        "vuln_class": "ssrf", "seed": None, "case": "suspected"})
     assert "mcp__replay__replay" in body
     assert "mcp__replay (" not in body
+
+
+def test_recommended_tool_run_it_line_present_without_technique_kb_match(monkeypatch):
+    """Change 1b: the run-it directive must not depend on a Technique-KB match. The KB
+    block is forced empty here (xss with a bare fingerprint otherwise matches the KB);
+    the EXPOSED scanners for the class must still be named as a run-it directive."""
+    from amaterasu.agent import technique_kb as tkb
+    monkeypatch.setattr(tkb, "render_technique_block", lambda _m: "")
+    body = _hunt_body({"url": "https://h/", "host": "h", "param": "q",
+                       "vuln_class": "xss", "seed": None, "case": "suspected"})
+    assert "RECOMMENDED TOOL (run it)" in body
+    assert "dalfox" in body

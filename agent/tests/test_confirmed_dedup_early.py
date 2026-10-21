@@ -130,7 +130,10 @@ def test_the_brief_is_bounded_so_it_cannot_eat_the_prompt():
     many = [{"vuln_class": f"class{i}", "poc": f"GET /p{i} HTTP/1.1"}
             for i in range(50)]
     body = _body(many)
-    assert body.count("\n- ") <= orchestrator.CONFIRMED_BRIEF_MAX + 2
+    # Count only the ALREADY CONFIRMED rows; the rest of the body (tool playbooks,
+    # RECOMMENDED TOOL) also uses "- " bullets and is not part of the brief.
+    brief = body[body.index("ALREADY CONFIRMED"):body.index("If your evidence")]
+    assert brief.count("\n- ") <= orchestrator.CONFIRMED_BRIEF_MAX
 
 
 def test_the_brief_never_tells_the_hunter_to_stop_hunting_new_classes():
