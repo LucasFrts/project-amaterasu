@@ -629,6 +629,81 @@ _SPAWN_FN = _default_spawn   # injectable for tests
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
+# ── login pre-fill (authed-session automation §1) ─────────────────────────────
+
+def detect_login_fields_js() -> str:
+    """JS expression: every <input> on the page as {type, selector, index}. The
+    selector is an id/name-based CSS selector where possible, else nth-of-type."""
+    return """(() => Array.from(document.querySelectorAll('input')).map((el, i) => {
+  let sel;
+  if (el.id) sel = '#' + CSS.escape(el.id);
+  else if (el.name) sel = el.tagName.toLowerCase() + '[name="' + el.name.replace(/"/g, '\\"') + '"]';
+  else sel = 'input:nth-of-type(' + (Array.from(el.parentNode.children)
+      .filter(c => c.tagName === el.tagName).indexOf(el) + 1) + ')';
+  return {type: (el.type || 'text').toLowerCase(), selector: sel, index: i};
+}))()"""
+
+
+def pick_login_fields(inputs: list[dict], *, user_selector: str | None = None,
+                      pass_selector: str | None = None) -> dict:
+    """Username/password selectors. Explicit login.json overrides win outright; else
+    the first password input and the nearest preceding text/email input before it."""
+    if user_selector and pass_selector:
+        return {"user_selector": user_selector, "pass_selector": pass_selector}
+    pw = next((e for e in inputs or [] if e.get("type") == "password"), None)
+    if pw is None:
+        return {"user_selector": user_selector or "", "pass_selector": pass_selector or ""}
+    user = user_selector or ""
+    if not user:
+        for e in reversed([x for x in inputs if x.get("index", 0) < pw.get("index", 0)]):
+            if e.get("type") in ("text", "email"):
+                user = e["selector"]
+                break
+    return {"user_selector": user, "pass_selector": pass_selector or pw["selector"]}
+
+
+def build_fill_js(user_selector: str, pass_selector: str, username: str, password: str) -> str:
+    """JS that fills both fields and dispatches input/change so framework-bound
+    forms see the value. Never submits -- the human clicks submit."""
+    u, p, us, ps = (_json.dumps(v) for v in (user_selector, pass_selector, username, password))
+    return f"""(() => {{
+  const fill = (sel, val) => {{
+    const el = document.querySelector(sel);
+    if (!el) return false;
+    el.focus();
+    el.value = val;
+    el.dispatchEvent(new Event('input', {{bubbles: true}}));
+    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+    return true;
+  }};
+  return [fill({us}, {u}), fill({ps}, {p})];
+}})()"""
+
+
+def _prefill_login(port: int, apex_dir: Path, *, explicit: bool) -> None:  # pragma: no cover - integration
+    from amaterasu.agent import credentials, login_config
+    cfg = login_config.load(apex_dir)
+    if cfg is None:
+        if explicit:
+            print(f"--login: no login.json under {apex_dir}; nothing to pre-fill")
+        return
+    cdp_navigate(port, cfg["login_url"])
+    inputs = cdp_eval(port, detect_login_fields_js()) or []
+    user = credentials.pick(credentials.load(apex_dir), cfg.get("credential_label") or None)
+    if user is None:
+        print("login pre-fill skipped: credentials.json has no users")
+        return
+    sels = pick_login_fields(inputs, user_selector=cfg.get("user_selector") or None,
+                             pass_selector=cfg.get("pass_selector") or None)
+    if not (sels["user_selector"] and sels["pass_selector"]):
+        print("login pre-fill skipped: could not find username/password fields")
+        return
+    cdp_eval(port, build_fill_js(sels["user_selector"], sels["pass_selector"],
+                                 user["username"], user["password"]))
+    print(f"pre-filled login as '{user['label'] or user['username']}' -- "
+          f"solve CAPTCHA/2FA and click submit yourself")
+
+
 def _scope_patterns(apex_dir: Path, apex: str) -> list[str]:
     from amaterasu.agent.orchestrator import _read_scope
     scope_file = apex_dir / "00-scope.md"
@@ -648,6 +723,8 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--port", type=int, default=9333)
     up.add_argument("--i-know-egress-leaks", action="store_true",
                     help="launch even if the browser egress leaks the host IP (debug only)")
+    up.add_argument("--login", action="store_true",
+                    help="pre-fill login.json credentials (auto-runs whenever login.json exists)")
 
     cap = sub.add_parser("capture", help="save the operator's logged-in session")
     cap.add_argument("apex")
@@ -687,6 +764,7 @@ def main(argv: list[str] | None = None) -> int:
               f"click into the authenticated area, then in another shell:\n"
               f"    python3 -m amaterasu.agent.browser capture {args.apex} "
               f"--name userA --port {args.port}")
+        _prefill_login(args.port, apex_dir, explicit=args.login)
         return 0
 
     if args.cmd == "capture":

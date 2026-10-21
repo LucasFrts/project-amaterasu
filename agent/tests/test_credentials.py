@@ -35,3 +35,20 @@ def test_validate_rules():
     nopw = {"users": [{"username": "u", "password": ""},
                       {"username": "v", "password": "p"}]}
     assert C.validate(nopw)                                   # empty password flagged
+
+
+def test_pick_by_label():
+    s = _store()
+    assert C.pick(s, "B")["username"] == "userB"
+
+
+def test_pick_no_label_returns_first():
+    assert C.pick(_store())["username"] == "userA"
+
+
+def test_pick_unknown_label_falls_back_to_first():
+    assert C.pick(_store(), "nope")["username"] == "userA"
+
+
+def test_pick_empty_store_returns_none():
+    assert C.pick({"users": []}) is None

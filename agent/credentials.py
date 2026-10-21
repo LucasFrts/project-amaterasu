@@ -39,6 +39,19 @@ def normalize(store: dict) -> dict:
     return {"users": out}
 
 
+def pick(store: dict, label: str | None = None) -> dict | None:
+    """The user dict whose label matches `label`; falls back to the first user when
+    no label is given or none matches; None when there are no users at all."""
+    users = normalize(store)["users"]
+    if not users:
+        return None
+    if label:
+        for u in users:
+            if u["label"] == label:
+                return u
+    return users[0]
+
+
 def validate(store: dict) -> list[str]:
     store = normalize(store)
     problems: list[str] = []
