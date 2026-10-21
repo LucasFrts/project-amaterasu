@@ -24,6 +24,6 @@ def test_sentence_transformer_is_the_fake_stand_in():
 def test_default_embedder_encodes_without_the_real_model():
     vecs = embed_mod.Embedder().encode(["abc", "def"])
     assert len(vecs) == 2
-    # fake dim is small; the real bge-small vector is 384-wide
-    assert 0 < len(vecs[0]) < 100
+    # fake matches the real bge-small width so it can query the persisted index
+    assert len(vecs[0]) == 384
     assert all(isinstance(x, float) for x in vecs[0])

@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from amaterasu.agent.notify import format_alert, should_desktop_notify
 from amaterasu.agent.session import scrub as _scrub_session
 
 HEARTBEAT_INTERVAL = 15.0
@@ -21,8 +22,9 @@ def _now() -> str:
 
 
 class EventLog:
-    def __init__(self, apex_dir: Path):
+    def __init__(self, apex_dir: Path, *, notifier=None):
         self.path = Path(apex_dir) / "events.jsonl"
+        self._notifier = notifier
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._heartbeat_thread: threading.Thread | None = None
@@ -63,6 +65,12 @@ class EventLog:
                 # Telemetry must never be a single point of failure for the hunt
                 # pipeline. Log the error to stdout and continue.
                 print(f"telemetry: failed to write event ({exc}) — continuing")
+            if self._notifier is not None and should_desktop_notify(type, detail or {}):
+                try:
+                    title, body = format_alert(type, host, detail or {})
+                    self._notifier.send(title, body, urgency="critical")
+                except Exception:
+                    pass  # a notify failure must never break emit
             return eid
 
     def subsystem(self, name: str, *, host: str | None = None,

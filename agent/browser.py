@@ -24,6 +24,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from amaterasu.agent import session as _session
+from amaterasu.agent.login_config import load as _login_config_load
 from amaterasu.arsenal.egress.config import EGRESS_IP_ECHO_URL, HAPROXY_PINNED_PORT
 
 CDP_MCP_PIN = "chrome-devtools-mcp@1.5.0"
@@ -389,6 +390,30 @@ def capture_session(network_requests: list[dict], *, name: str, origin_apex: str
             "headers": headers, "created_at": created_at, "note": note}
 
 
+def _hand_set_live_marker(apex_dir: Path, ctx: dict) -> tuple[str, str] | None:
+    """An operator-set live_marker as (value, source). session.json (per-session,
+    tagged source='manual') beats login.json. Derived markers are tagged
+    source='derived' and never count as an override on the next capture."""
+    prior = _session.load(apex_dir, ctx["name"]) if ctx.get("name") else None
+    if prior and prior.get("live_marker") and prior.get("live_marker_source") in (None, "manual"):
+        return prior["live_marker"], "manual"
+    cfg = _login_config_load(apex_dir)
+    if cfg and cfg.get("live_marker"):
+        return cfg["live_marker"], "login"
+    return None
+
+
+def apply_live_marker(ctx: dict, *, apex_dir: Path, derived_candidates: list[str]) -> dict:
+    """Stamp ctx['live_marker'] (hand-set override, else the derived candidate)."""
+    from amaterasu.agent import live_marker as _lm
+    hand = _hand_set_live_marker(Path(apex_dir), ctx)
+    marker = _lm.pick_live_marker(derived_candidates, override=hand[0] if hand else None)
+    out = dict(ctx)
+    out["live_marker"] = marker
+    out["live_marker_source"] = hand[1] if hand else ("derived" if marker else "none")
+    return out
+
+
 def save_capture(apex_dir: Path, ctx: dict) -> Path:
     return _session.save(apex_dir, ctx)
 
@@ -671,6 +696,81 @@ _SPAWN_FN = _default_spawn   # injectable for tests
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
+# ── login pre-fill (authed-session automation §1) ─────────────────────────────
+
+def detect_login_fields_js() -> str:
+    """JS expression: every <input> on the page as {type, selector, index}. The
+    selector is an id/name-based CSS selector where possible, else nth-of-type."""
+    return """(() => Array.from(document.querySelectorAll('input')).map((el, i) => {
+  let sel;
+  if (el.id) sel = '#' + CSS.escape(el.id);
+  else if (el.name) sel = el.tagName.toLowerCase() + '[name="' + el.name.replace(/"/g, '\\"') + '"]';
+  else sel = 'input:nth-of-type(' + (Array.from(el.parentNode.children)
+      .filter(c => c.tagName === el.tagName).indexOf(el) + 1) + ')';
+  return {type: (el.type || 'text').toLowerCase(), selector: sel, index: i};
+}))()"""
+
+
+def pick_login_fields(inputs: list[dict], *, user_selector: str | None = None,
+                      pass_selector: str | None = None) -> dict:
+    """Username/password selectors. Explicit login.json overrides win outright; else
+    the first password input and the nearest preceding text/email input before it."""
+    if user_selector and pass_selector:
+        return {"user_selector": user_selector, "pass_selector": pass_selector}
+    pw = next((e for e in inputs or [] if e.get("type") == "password"), None)
+    if pw is None:
+        return {"user_selector": user_selector or "", "pass_selector": pass_selector or ""}
+    user = user_selector or ""
+    if not user:
+        for e in reversed([x for x in inputs if x.get("index", 0) < pw.get("index", 0)]):
+            if e.get("type") in ("text", "email"):
+                user = e["selector"]
+                break
+    return {"user_selector": user, "pass_selector": pass_selector or pw["selector"]}
+
+
+def build_fill_js(user_selector: str, pass_selector: str, username: str, password: str) -> str:
+    """JS that fills both fields and dispatches input/change so framework-bound
+    forms see the value. Never submits -- the human clicks submit."""
+    u, p, us, ps = (_json.dumps(v) for v in (user_selector, pass_selector, username, password))
+    return f"""(() => {{
+  const fill = (sel, val) => {{
+    const el = document.querySelector(sel);
+    if (!el) return false;
+    el.focus();
+    el.value = val;
+    el.dispatchEvent(new Event('input', {{bubbles: true}}));
+    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+    return true;
+  }};
+  return [fill({us}, {u}), fill({ps}, {p})];
+}})()"""
+
+
+def _prefill_login(port: int, apex_dir: Path, *, explicit: bool) -> None:  # pragma: no cover - integration
+    from amaterasu.agent import credentials, login_config
+    cfg = login_config.load(apex_dir)
+    if cfg is None:
+        if explicit:
+            print(f"--login: no login.json under {apex_dir}; nothing to pre-fill")
+        return
+    cdp_navigate(port, cfg["login_url"])
+    inputs = cdp_eval(port, detect_login_fields_js()) or []
+    user = credentials.pick(credentials.load(apex_dir), cfg.get("credential_label") or None)
+    if user is None:
+        print("login pre-fill skipped: credentials.json has no users")
+        return
+    sels = pick_login_fields(inputs, user_selector=cfg.get("user_selector") or None,
+                             pass_selector=cfg.get("pass_selector") or None)
+    if not (sels["user_selector"] and sels["pass_selector"]):
+        print("login pre-fill skipped: could not find username/password fields")
+        return
+    cdp_eval(port, build_fill_js(sels["user_selector"], sels["pass_selector"],
+                                 user["username"], user["password"]))
+    print(f"pre-filled login as '{user['label'] or user['username']}' -- "
+          f"solve CAPTCHA/2FA and click submit yourself")
+
+
 def _scope_patterns(apex_dir: Path, apex: str) -> list[str]:
     from amaterasu.agent.orchestrator import _read_scope
     scope_file = apex_dir / "00-scope.md"
@@ -690,6 +790,8 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--port", type=int, default=9333)
     up.add_argument("--i-know-egress-leaks", action="store_true",
                     help="launch even if the browser egress leaks the host IP (debug only)")
+    up.add_argument("--login", action="store_true",
+                    help="pre-fill login.json credentials (auto-runs whenever login.json exists)")
 
     cap = sub.add_parser("capture", help="save the operator's logged-in session")
     cap.add_argument("apex")
@@ -729,6 +831,7 @@ def main(argv: list[str] | None = None) -> int:
               f"click into the authenticated area, then in another shell:\n"
               f"    python3 -m amaterasu.agent.browser capture {args.apex} "
               f"--name userA --port {args.port}")
+        _prefill_login(args.port, apex_dir, explicit=args.login)
         return 0
 
     if args.cmd == "capture":
@@ -736,6 +839,10 @@ def main(argv: list[str] | None = None) -> int:
         requests = _default_extract_fn(args.port)
         ctx = capture_session(requests, name=args.name, origin_apex=args.apex,
                               cdp_cookies=cdp_cookies, note=args.note, created_at=_now_fn())
+        from amaterasu.agent import live_marker as _lm
+        derived = cdp_eval(args.port, _lm.derive_marker_js())
+        ctx = apply_live_marker(ctx, apex_dir=apex_dir,
+                                derived_candidates=derived if isinstance(derived, list) else [])
         p = save_capture(apex_dir, ctx)
         n_ck, n_hd = len(ctx["cookies"]), len(ctx["headers"])
         print(f"saved session: {p} ({n_ck} cookies, {n_hd} headers)")

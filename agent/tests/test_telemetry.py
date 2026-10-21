@@ -281,3 +281,46 @@ def test_last_llm_call_id_tracks_most_recent(tmp_path):
     # a non-llm_call emitted after the last llm_call must not change the answer
     log.emit("triage_batch", host="a.x", detail={})
     assert log.last_llm_call_id() == second
+
+
+class _RecordingNotifier:
+    def __init__(self):
+        self.calls = []
+
+    def send(self, title, body, *, urgency):
+        self.calls.append((title, body, urgency))
+
+
+def test_emit_human_needed_critical_notifies(tmp_path):
+    rec = _RecordingNotifier()
+    log = EventLog(tmp_path, notifier=rec)
+    log.emit("human_needed", detail={"reason": "token_dead", "severity": "critical"})
+    assert len(rec.calls) == 1
+
+
+def test_emit_human_needed_non_critical_does_not_notify(tmp_path):
+    rec = _RecordingNotifier()
+    log = EventLog(tmp_path, notifier=rec)
+    log.emit("human_needed", detail={"reason": "x", "severity": "info"})
+    assert rec.calls == []
+
+
+def test_emit_finding_notifies(tmp_path):
+    rec = _RecordingNotifier()
+    log = EventLog(tmp_path, notifier=rec)
+    log.emit("finding", detail={"vuln_class": "sqli"})
+    assert len(rec.calls) == 1
+
+
+def test_emit_default_notifier_is_none_and_never_shells_out(tmp_path):
+    log = EventLog(tmp_path)  # no notifier passed -- back-compat default
+    log.emit("finding", detail={"vuln_class": "sqli"})
+
+
+def test_emit_notifier_exception_does_not_break_emit(tmp_path):
+    class _Boom:
+        def send(self, *a, **k):
+            raise RuntimeError("boom")
+    log = EventLog(tmp_path, notifier=_Boom())
+    eid = log.emit("finding", detail={"vuln_class": "sqli"})
+    assert eid
