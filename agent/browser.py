@@ -721,7 +721,8 @@ def detect_login_fields_js() -> str:
   else if (el.name) sel = el.tagName.toLowerCase() + '[name="' + el.name.replace(/"/g, '\\"') + '"]';
   else sel = 'input:nth-of-type(' + (Array.from(el.parentNode.children)
       .filter(c => c.tagName === el.tagName).indexOf(el) + 1) + ')';
-  return {type: (el.type || 'text').toLowerCase(), selector: sel, index: i};
+  return {type: (el.type || 'text').toLowerCase(), selector: sel, index: i,
+          visible: el.offsetParent !== null};
 }))()"""
 
 
@@ -818,7 +819,12 @@ def _cdp_focus_and_clear_js(selector: str) -> str:
 
 
 def _has_password_field(inputs: list[dict]) -> bool:
-    return any(e.get("type") == "password" for e in inputs or [])
+    # VISIBLE password only: a display:none pre-rendered modal (or a hidden
+    # anti-autofill decoy) must NOT suppress the login-opener. `visible` is set by
+    # detect_login_fields_js (offsetParent !== null); dicts without it (older tests,
+    # hand-built inputs) default to visible so behavior there is unchanged.
+    return any(e.get("type") == "password" and e.get("visible", True)
+               for e in inputs or [])
 
 
 def _prefill_login(port: int, apex_dir: Path, *, explicit: bool) -> None:  # pragma: no cover - integration

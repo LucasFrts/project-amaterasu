@@ -119,3 +119,19 @@ def test_signup_exclude_patterns_catch_criar_conta_and_sign_up():
 def test_login_pattern_does_not_match_signup_text():
     for text in ["Sign up", "Criar conta", "Register"]:
         assert not _matches_any(B.LOGIN_TRIGGER_PATTERNS, text), text
+
+
+def test_has_password_field_ignores_hidden_password():
+    # A display:none / pre-rendered modal password must NOT count as "form visible",
+    # so the opener still runs. (Fast-follow to the opus SHOULD-FIX.)
+    hidden = [{"type": "password", "selector": "#p", "index": 0, "visible": False}]
+    visible = [{"type": "password", "selector": "#p", "index": 0, "visible": True}]
+    no_flag = [{"type": "password", "selector": "#p", "index": 0}]  # back-compat
+    assert B._has_password_field(hidden) is False
+    assert B._has_password_field(visible) is True
+    assert B._has_password_field(no_flag) is True   # absent flag defaults visible
+
+
+def test_detect_login_fields_js_reports_visibility():
+    js = B.detect_login_fields_js()
+    assert "offsetParent" in js and "visible" in js
