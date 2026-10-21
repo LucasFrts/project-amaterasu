@@ -16,6 +16,7 @@ DESC = {
 BASE = "http://localhost:3000"
 USER_A = {"label": "userA", "username": "a@x.test", "password": "SECRET-PW-A"}
 USER_B = {"label": "userB", "username": "b@x.test", "password": "SECRET-PW-B"}
+GATE = ScopeGate(["localhost"], [])
 
 
 class _Events:
@@ -110,7 +111,7 @@ def test_seed_two_users_saves_two_contexts(tmp_path):
     saved = []
     names = L.seed_sessions(tmp_path, BASE, {"users": [USER_A, USER_B]}, DESC,
                             send_fn=_ok_send(), save_fn=lambda d, c: saved.append((d, c)),
-                            origin_apex="localhost")
+                            origin_apex="localhost", gate=GATE)
     assert names == ["userA", "userB"]
     assert [c["name"] for _, c in saved] == ["userA", "userB"]
     assert all(d == tmp_path for d, _ in saved)
@@ -119,7 +120,7 @@ def test_seed_two_users_saves_two_contexts(tmp_path):
 
 def test_seed_writes_real_session_files(tmp_path):
     names = L.seed_sessions(tmp_path, BASE, {"users": [USER_A, USER_B]}, DESC,
-                            send_fn=_ok_send(), save_fn=session_mod.save)
+                            send_fn=_ok_send(), save_fn=session_mod.save, gate=GATE)
     assert names == ["userA", "userB"]
     assert set(session_mod.list_sessions(tmp_path)) == {"userA", "userB"}
 
@@ -149,7 +150,7 @@ def test_one_user_failing_does_not_block_the_other(tmp_path):
         return _ok_send()(method, url, headers, body)
     ev = _Events()
     names = L.seed_sessions(tmp_path, BASE, {"users": [USER_A, USER_B]}, DESC,
-                            send_fn=send, save_fn=lambda d, c: None, elog=ev)
+                            send_fn=send, save_fn=lambda d, c: None, elog=ev, gate=GATE)
     assert names == ["userB"]
     fails = [d for t, d in ev.events if t == "session_seed_failed"]
     assert fails and fails[0]["label"] == "userA"
@@ -162,7 +163,7 @@ def test_refused_or_raising_send_is_a_failure_not_an_abort(tmp_path):
         return {"status": 0, "headers": {}, "body": "", "refused": "egress-leak"}
     ev = _Events()
     names = L.seed_sessions(tmp_path, BASE, {"users": [USER_A, USER_B]}, DESC,
-                            send_fn=send, save_fn=lambda d, c: None, elog=ev)
+                            send_fn=send, save_fn=lambda d, c: None, elog=ev, gate=GATE)
     assert names == []
     assert len([1 for t, _ in ev.events if t == "session_seed_failed"]) == 2
 
@@ -170,7 +171,7 @@ def test_refused_or_raising_send_is_a_failure_not_an_abort(tmp_path):
 def test_no_descriptor_is_loud_and_seeds_nothing(tmp_path):
     ev = _Events()
     assert L.seed_sessions(tmp_path, BASE, {"users": [USER_A, USER_B]}, None,
-                           send_fn=_ok_send(), save_fn=lambda d, c: None, elog=ev) == []
+                           send_fn=_ok_send(), save_fn=lambda d, c: None, elog=ev, gate=GATE) == []
     assert ev.events[0][0] == "session_seed_failed"
 
 
@@ -182,7 +183,7 @@ def test_secrets_never_appear_in_events_or_return_values(tmp_path):
         return {"status": 0, "headers": {}, "body": "", "refused": "send-error:SECRET-PW-B"}
     ev = _Events()
     names = L.seed_sessions(tmp_path, BASE, {"users": [USER_A, USER_B]}, DESC,
-                            send_fn=send, save_fn=lambda d, c: None, elog=ev)
+                            send_fn=send, save_fn=lambda d, c: None, elog=ev, gate=GATE)
     blob = json.dumps(ev.events) + json.dumps(names)
     assert "SECRET-PW" not in blob
     assert "Bearer" not in blob
@@ -196,7 +197,7 @@ def test_timeout_is_a_bounded_failure(tmp_path):
         return _ok_send()(method, url, headers, body)
     ev = _Events()
     names = L.seed_sessions(tmp_path, BASE, {"users": [USER_A]}, DESC, send_fn=slow,
-                            save_fn=lambda d, c: None, elog=ev, timeout=0.05)
+                            save_fn=lambda d, c: None, elog=ev, timeout=0.05, gate=GATE)
     gate_evt.set()
     assert names == []
     assert "timed out" in ev.events[0][1]["reason"]
@@ -207,7 +208,7 @@ def test_user_label_is_sanitized_for_filename(tmp_path):
                             {"users": [{"label": "../evil name", "username": "a@x.test",
                                         "password": "p"},
                                        {"label": "", "username": "b@x.test", "password": "p"}]},
-                            DESC, send_fn=_ok_send(), save_fn=lambda d, c: None)
+                            DESC, send_fn=_ok_send(), save_fn=lambda d, c: None, gate=GATE)
     assert names[0] == "evil_name"
     assert names[1] == "seeded-user-1"
 
@@ -240,7 +241,7 @@ def test_colliding_labels_get_distinct_session_files(tmp_path):
     users = [{"label": "admin", "username": "a@x.test", "password": "p"},
              {"label": "admin", "username": "b@x.test", "password": "p"}]
     names = L.seed_sessions(tmp_path, BASE, {"users": users}, DESC,
-                            send_fn=_ok_send(), save_fn=session_mod.save)
+                            send_fn=_ok_send(), save_fn=session_mod.save, gate=GATE)
     assert len(names) == 2 and len(set(names)) == 2
     assert names == ["admin", "admin-1"]
     assert set(session_mod.list_sessions(tmp_path)) == {"admin", "admin-1"}
@@ -253,7 +254,25 @@ def test_colliding_label_suffix_respects_64_char_cap(tmp_path):
     users = [{"label": long, "username": "a@x.test", "password": "p"},
              {"label": long, "username": "b@x.test", "password": "p"}]
     names = L.seed_sessions(tmp_path, BASE, {"users": users}, DESC,
-                            send_fn=_ok_send(), save_fn=lambda d, c: None)
+                            send_fn=_ok_send(), save_fn=lambda d, c: None, gate=GATE)
     assert len(set(names)) == 2
     assert all(len(n) <= 64 for n in names)
     assert names[1].endswith("-1")
+
+
+def test_gate_none_denies_and_sends_nothing(tmp_path):
+    # gate=None must fail closed: no scope check is skipped, no request is made.
+    ev = _Events()
+    sent = []
+    names = L.seed_sessions(tmp_path, BASE, {"users": [USER_A, USER_B]}, DESC,
+                            send_fn=lambda *a: sent.append(a) or {}, save_fn=lambda d, c: None,
+                            gate=None, elog=ev)
+    assert names == [] and sent == []
+    assert ev.events[0][0] == "session_seed_failed"
+
+
+def test_gate_is_required_keyword(tmp_path):
+    import pytest
+    with pytest.raises(TypeError):
+        L.seed_sessions(tmp_path, BASE, {"users": [USER_A]}, DESC,
+                        send_fn=_ok_send(), save_fn=lambda d, c: None)

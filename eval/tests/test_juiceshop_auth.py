@@ -62,3 +62,22 @@ def test_seed_contexts_writes_two_sessions(tmp_path):
     ctx = session_mod.load(tmp_path, "eval-user-a")
     assert ctx["headers"]["Authorization"] == "Bearer T-a@juice.sh"
     assert ctx["origin_apex"] == "localhost"
+
+
+def test_non_loopback_base_is_refused_before_any_request(tmp_path):
+    calls = []
+    def fake_post(url, payload):
+        calls.append(url)
+        return _login_faker()(url, payload)
+    for bad in ("http://10.0.0.5:3000", "https://juice.example.com", "http://8.8.8.8"):
+        with pytest.raises(ValueError):
+            ja.seed_contexts(tmp_path, bad, [("u", "a@juice.sh", "pw")], http_post=fake_post)
+    assert calls == []                                  # no credentialed request ever sent
+    assert session_mod.list_sessions(tmp_path) == []
+
+
+def test_loopback_variants_are_accepted(tmp_path):
+    for good in ("http://127.0.0.1:3000", "http://[::1]:3000", "http://localhost:3000"):
+        names = ja.seed_contexts(tmp_path, good, [("u", "a@juice.sh", "pw")],
+                                 http_post=_login_faker(), save_fn=lambda d, c: None)
+        assert names == ["u"]

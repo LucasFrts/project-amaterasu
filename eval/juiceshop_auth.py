@@ -7,12 +7,15 @@ offline and deterministic.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from amaterasu.agent import login as login_mod
 from amaterasu.agent import session as session_mod
+from amaterasu.agent.scope_gate import ScopeGate
 
 # Juice Shop's login shape as DATA for the generic Tier-1 seeder (agent/login.py).
 JUICE_SHOP_LOGIN = {
@@ -22,6 +25,21 @@ JUICE_SHOP_LOGIN = {
               "as_header": "Authorization: Bearer {token}", "as_cookie": "token"},
     "probe_path": "/rest/user/whoami",
 }
+
+
+def assert_loopback_base(base: str) -> None:
+    """Refuse any eval base URL that is not loopback. The eval target is always the
+    local Juice Shop; a non-loopback base would send credentialed registrations and
+    logins from the bare host IP to a real target. Raises ValueError before any request."""
+    host = (urlsplit(base or "").hostname or "").lower()
+    if host == "localhost":
+        return
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return
+    except ValueError:
+        pass
+    raise ValueError(f"eval base must be loopback (localhost/127.0.0.1/::1); refusing {host!r}")
 
 
 def _default_http_post(url: str, payload: dict) -> dict:
@@ -77,13 +95,16 @@ def seed_contexts(apex_dir, base, users, *, http_post=_default_http_post,
     """Provision each (name, email, password) user and persist its AuthContext under
     `apex_dir/sessions`. Returns the seeded context names, in order. Registration is
     the eval's own write; the login + context build is the shared seeder's. Raises if
-    any user fails to seed — a partial eval context set must never run."""
+    any user fails to seed — a partial eval context set must never run. Raises
+    ValueError, before any request, if `base` is not loopback."""
+    assert_loopback_base(base)
     for _name, email, password in users:
         _register(base, email, password, http_post=http_post)
     store = {"users": [{"label": n, "username": e, "password": p} for n, e, p in users]}
     names = login_mod.seed_sessions(
         apex_dir, base, store, JUICE_SHOP_LOGIN, send_fn=_json_send(http_post),
-        save_fn=save_fn, origin_apex="localhost")
+        save_fn=save_fn, origin_apex="localhost",
+        gate=ScopeGate(["localhost"], []))
     if len(names) != len(users):
         raise RuntimeError(f"Juice Shop auth seeding incomplete: {len(names)}/{len(users)} contexts")
     return names

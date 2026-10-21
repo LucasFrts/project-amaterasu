@@ -195,19 +195,23 @@ def _unique_name(label: str, idx: int, seen: set[str]) -> str:
 
 
 def seed_sessions(apex_dir, base: str, store: dict, descriptor: dict | None, *,
-                  send_fn, save_fn, gate=None, elog=None, origin_apex: str | None = None,
+                  send_fn, save_fn, gate, elog=None, origin_apex: str | None = None,
                   timeout: float | None = None) -> list[str]:
     """Log in each user in `store` and save its AuthContext. Returns the saved context
     names. Fail-loud per user (a session_seed_failed event) but never raises: a user
     that fails is skipped and the others are still seeded. A login URL refused by the
-    scope gate seeds nothing."""
+    scope gate seeds nothing. `gate` is required: `None` is an immediate deny (no
+    scope check can be skipped, no request is sent)."""
     origin = origin_apex or (urlsplit(base or "").hostname or "")
     timeout = SESSION_SEED_TIMEOUT_S if timeout is None else timeout
     if not descriptor:
         _emit(elog, "session_seed_failed", {"reason": "no login descriptor"})
         return []
     login_url = _join(base, descriptor.get("path", ""))
-    if gate is not None and not gate.allows(login_url):
+    if gate is None:
+        _emit(elog, "session_seed_failed", {"reason": "no scope gate: refusing to seed"})
+        return []
+    if not gate.allows(login_url):
         _emit(elog, "session_seed_failed",
               {"reason": "login url out of scope", "url_host": urlsplit(login_url).hostname or ""})
         return []
