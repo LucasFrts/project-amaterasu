@@ -21,6 +21,7 @@ class BrowserBackend(Protocol):
     # driving (Slice 2 — only while the caller holds the control lock)
     def navigate(self, url: str) -> None: ...
     def click(self, uid: str) -> None: ...
+    def fill(self, uid: str, value: str) -> None: ...   # narrow text-input only, never evaluate
     def evaluate(self, script: str) -> str: ...
     def set_cookies(self, cookies: dict, domain: str) -> int: ...  # inject identity into the jar
     # lifecycle
@@ -65,6 +66,9 @@ class CDPBackend:
 
     def click(self, uid: str) -> None:
         self._live.call("click", {"uid": uid})
+
+    def fill(self, uid: str, value: str) -> None:
+        self._live.call("fill", {"uid": uid, "value": value})
 
     def evaluate(self, script: str) -> str:
         return self._live.call("evaluate_script", {"function": script})
@@ -112,6 +116,9 @@ class AgentBrowserBackend:
 
     def click(self, uid: str) -> None:
         self._session.call("agent_browser_click", {"selector": uid})
+
+    def fill(self, uid: str, value: str) -> None:
+        self._session.call("agent_browser_fill", {"selector": uid, "value": value})
 
     def evaluate(self, script: str) -> str:
         return self._session.call("agent_browser_eval", {"script": script})
@@ -161,6 +168,9 @@ class LightpandaBackend:
 
     def click(self, uid: str) -> None:
         self._session.click(uid)
+
+    def fill(self, uid: str, value: str) -> None:
+        self._session.fill(uid, value)
 
     def evaluate(self, script: str) -> str:
         return self._session.evaluate(script)

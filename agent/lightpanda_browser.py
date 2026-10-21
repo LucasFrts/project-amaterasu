@@ -116,6 +116,18 @@ class LightpandaSession:
         self.evaluate(
             "(function(){var e=document.querySelector(%s); if(e) e.click();})()" % _json.dumps(selector))
 
+    def fill(self, selector: str, value: str) -> None:
+        # Narrow text-input setter, NOT a general evaluate: one fixed script with the
+        # selector and value JSON-encoded in. Uses the native value setter so framework
+        # (React-style) controlled inputs see the change, then fires input/change.
+        self.evaluate(
+            "(function(){var e=document.querySelector(%s); if(!e) return; "
+            "var d=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value'); "
+            "if(d&&d.set){d.set.call(e,%s);}else{e.value=%s;} "
+            "e.dispatchEvent(new Event('input',{bubbles:true})); "
+            "e.dispatchEvent(new Event('change',{bubbles:true}));})()"
+            % (_json.dumps(selector), _json.dumps(value), _json.dumps(value)))
+
     def current_url(self) -> str:
         return self.evaluate("location.href") or ""
 
