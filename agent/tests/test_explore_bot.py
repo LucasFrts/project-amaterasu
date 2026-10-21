@@ -12,6 +12,7 @@ class _FakeSubdomain:
     def __init__(self):
         self.surface_calls: list[list[dict]] = []
         self.suspected_calls: list[list[dict]] = []
+        self.state: dict = {}
 
     def add_surface(self, items):
         self.surface_calls.append(list(items))
@@ -118,6 +119,35 @@ def test_explore_host_writes_hypothesis_to_suspected():
     assert entry["confidence"] <= 0.3
     assert "evidence" in entry
     assert result["suspected_added"] == 1
+
+
+def test_explore_host_merges_new_suspected_with_existing_triage_entries():
+    """set_suspected is a full REPLACE of state['suspected'] (blackboard.py), not
+    a merge. explore_host must read-merge-dedup so it never clobbers triage's
+    suspected signal for this host (Finding 1 of the final whole-branch review)."""
+    existing_entry = {"vuln_class": "sqli", "signal": "triage-derived signal",
+                       "confidence": 0.6}
+    sd = _FakeSubdomain()
+    sd.state["suspected"] = [existing_entry]
+
+    knowledge = [
+        "price field editable post-creation with no observed bounds check",
+    ]
+
+    def fake_run_loop(host, goal, **kwargs):
+        return LoopResult(status="completed", steps=[], knowledge=knowledge,
+                           cost_usd=0.0, why="model decided to stop")
+
+    explore_host("x.test", scope_gate=_FakeScopeGate(), provider=_FakeProvider(),
+                  sd=sd, run_loop_fn=fake_run_loop)
+
+    assert sd.suspected_calls, "set_suspected was never called"
+    written = sd.suspected_calls[-1]
+    assert existing_entry in written, (
+        "triage's pre-existing suspected entry was clobbered")
+    assert any(e.get("signal") == knowledge[0] for e in written), (
+        "the bot's own new hypothesis is missing from the merged list")
+    assert len(written) == 2
 
 
 def test_explore_host_degrades_cleanly_on_run_loop_error():

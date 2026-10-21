@@ -22,6 +22,10 @@ def _seed_apex(tmp_path, apex_host="t.com", hosts=("api.t.com", "www.t.com")):
     apex = Apex(tmp_path / apex_host)
     for h in hosts:
         apex.add_subdomain(h, live=True, tech=[])
+        # explore_bot is gated on liveness/fingerprint (same signal cve_analyst's
+        # dispatch already uses) -- seed it so these dispatch-focused tests keep
+        # exercising dispatch rather than exercising the gate.
+        apex.subdomain(h).set_fingerprint({"server": {"tech": ["nginx"]}})
     apex.save()
     return apex
 
@@ -83,6 +87,35 @@ def test_orchestrator_explore_bot_one_bad_host_does_not_abort_run(tmp_path, monk
 
     assert calls == ["good.t.com"]       # bad host's exception swallowed, good host still ran
     assert apex is not None              # run() completed
+
+
+def test_orchestrator_skips_explore_bot_for_host_with_no_fingerprint(tmp_path, monkeypatch):
+    """No liveness/surface gate on explore_bot dispatch (Finding 2 of the final
+    whole-branch review): the dispatch loop must skip a host with no fingerprint,
+    same signal cve_analyst's dispatch already uses to skip a host, instead of
+    unconditionally looping every subdomain."""
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("has-fp.t.com", live=True, tech=[])
+    apex.add_subdomain("no-fp.t.com", live=True, tech=[])
+    apex.subdomain("has-fp.t.com").set_fingerprint({"server": {"tech": ["nginx"]}})
+    apex.save()
+
+    calls = []
+
+    def fake_explore_host(host, *, scope_gate, provider, sd, **kw):
+        calls.append(host)
+        return {"status": "completed", "surface_added": 0, "suspected_added": 0,
+                "why": "ok"}
+
+    monkeypatch.setattr(
+        "amaterasu.agent.explore_bot.explore_host", fake_explore_host)
+
+    provider = FakeProvider([])
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=provider, runner_fn=lambda tool, target: None,
+        query_fn=lambda t: [], phases=["explore_bot"])
+
+    assert calls == ["has-fp.t.com"]
 
 
 def test_explore_bot_uses_dedicated_hybrid_provider_with_alternate_fallback(tmp_path, monkeypatch):

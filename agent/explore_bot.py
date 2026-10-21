@@ -122,8 +122,26 @@ def explore_host(host: str, *, scope_gate, provider, sd, auth_ctx=None,
 
         new_suspected = [_knowledge_to_suspected(fact) for fact in (result.knowledge or [])]
         if new_suspected:
-            sd.set_suspected(new_suspected)
-            suspected_added += len(new_suspected)
+            # Subdomain.set_suspected() is a full REPLACE of state["suspected"],
+            # not a merge -- unlike add_surface, which dedup-appends. Read the
+            # host's existing suspected list first and merge our new entries
+            # into it (same merge idiom orchestrator.apply_directive_to_suspected
+            # uses for mid-pipeline suspected updates) so we never clobber
+            # triage's suspected signal for this host. Dedup on
+            # (vuln_class, signal) so re-running the bot on the same host
+            # doesn't pile up duplicate identical entries.
+            existing = sd.state.get("suspected", []) or []
+            seen_pairs = {(e.get("vuln_class"), e.get("signal")) for e in existing}
+            merged_new = []
+            for entry in new_suspected:
+                pair = (entry.get("vuln_class"), entry.get("signal"))
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                merged_new.append(entry)
+            if merged_new:
+                sd.set_suspected(existing + merged_new)
+                suspected_added += len(merged_new)
 
         if result.status == "completed":
             break

@@ -1754,6 +1754,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         n_explore_bot = 0
         for sub in apex.state["subdomains"]:
             sd = apex.subdomain(sub["host"])
+            # Liveness/surface gate: same signal cve_analyst's dispatch already
+            # uses to skip a host (sd.state["fingerprint"] unset/empty) -- a host
+            # with no fingerprint has no confirmed live surface to spend a real
+            # browser-driven LLM loop on. Without this, a wide-scope target means
+            # an unbounded number of real multi-iteration explore_host() runs.
+            if not sd.state.get("fingerprint"):
+                continue
             try:
                 result = explore_bot_mod.explore_host(
                     sub["host"], scope_gate=gate, provider=explore_provider,
