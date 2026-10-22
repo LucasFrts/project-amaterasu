@@ -36,17 +36,18 @@ local) is a one-class swap.
 
 ## Architecture
 
-Built in layers (`B → B2 → C → A1 → A2 → A3 → A4`):
+Built in layers (`B → B2 → B3 → C → A1 → A2 → A3 → A4`):
 
 | Layer | Module | What it is |
 |---|---|---|
 | **B**  | `knowledge-base/bugbountydaily/` | 619 bug-bounty writeups scraped to `.md` |
 | **B2** | `knowledge-base/watchstack-cve/`  | 713 CRITICAL/HIGH 2024–2026 CVEs with PoC links |
+| **B3** | `knowledge-base/technique-kb/`  | 45 swarm-built generic technique entries across 22 vuln classes (injection points, mutation-expandable payloads, typed success oracles); tracked in git, not scraped |
 | **C**  | `rag/` | local `bge-small` embeddings + ChromaDB + impact-first `rag_search` (MCP) |
 | **A1** | `arsenal/manifest.yaml` | audit of 232 workspace assets → 61 curated capability clusters |
 | **A2** | `arsenal/skills/`, `skills/` | 66 materialized hunt skills, indexed into C |
 | **A3** | `arsenal/runner.py` | scope-safe runner over 35 tools (Kali docker, fail-closed + confirm gates, egress-aware) |
-| **A4a**| `agent/` | orchestrator spine over a two-level file blackboard + a reasoning layer (Strategist, two-tier memory, impact validation, stateful replay, deep crawl, copilot) |
+| **A4a**| `agent/` | orchestrator spine over a two-level file blackboard + a reasoning layer (Strategist, two-tier memory, impact validation, stateful replay, deep crawl, copilot, active-exploration mini-bot) |
 | **A4b**| `agent/mcp/` | MCP hands — Burp proxy + HackerOne intel + `rag_search` + `memory` + `replay` |
 | **A4c**| `plugin/`, `.claude-plugin/` | installable Claude Code plugin + browser-use |
 
@@ -62,9 +63,9 @@ external dependency (provider, blackboard, scope) is injectable, which is why
 ## The hunt pipeline
 
 ```
-scope ─▶ recon ─▶ fingerprint ─▶ triage ─▶ battery ─▶ cve_analyst ─▶ hunt ─▶ auth_hunt ─▶ strix_exploit ─▶ validate ─▶ report
- code    code     deterministic   LLM+code    code       LLM           LLM     LLM+code    LLM (opt tool)   LLM+code     LLM
- gate                                                                                                        (7-Q gate)
+scope ─▶ recon ─▶ fingerprint ─▶ triage ─▶ battery ─▶ explore_bot ─▶ cve_analyst ─▶ hunt ─▶ auth_hunt ─▶ strix_exploit ─▶ validate ─▶ report
+ code    code     deterministic   LLM+code    code       LLM            LLM           LLM     LLM+code    LLM (opt tool)   LLM+code     LLM
+ gate                                                                                                                       (7-Q gate)
         └────────── reasoning overlay: Strategist + memory recall brief the hunter;
                     impact validation injects authz-replay EVIDENCE into the 7-Q gate ──────────┘
 ```
@@ -76,6 +77,10 @@ scope ─▶ recon ─▶ fingerprint ─▶ triage ─▶ battery ─▶ cve_an
   vuln classes with evidence. Does **not** confirm.
 - **battery** (deterministic, zero-LLM): a pre-hunt exploit battery — SSRF/open-redirect/
   CORS/host-header seed templates — injected as 7-Q-gate evidence.
+- **explore_bot**: a cheap, qwen-driven active-exploration mini-bot — wanders a few
+  screens then attempts one create→view→edit flow, looking for business-logic abuse a
+  deterministic scanner wouldn't notice; writes purely advisory surface/suspected
+  entries, never auto-confirmed (see the reasoning layer below).
 - **hunt**: top-N suspected classes per host, each a specialized hunt agent
   (persona + matching skill + tool + MCP) seeded with the triage signal.
 - **auth_hunt**: an authenticated pass over stateful surface — captures a session
@@ -136,6 +141,10 @@ merged to `main`, zero new auto-LLM phases):
   capture a live request/session instance and replay it for authz + race probing.
 - **Deep crawl** (`agent/crawl.py`) — authenticated endpoint harvest that feeds the
   hunt worklist.
+- **Active-exploration mini-bot** (`agent/perceive_think_act.py`, `agent/explore_bot.py`)
+  — the `explore_bot` phase. A generic capture → analyze (one LLM `Decision`) → act
+  loop (`run_loop`) that `explore_host` drives toward one wander-then-create→view→edit
+  flow, writing only advisory surface/suspected entries.
 - **Copilot** (`agent/copilot.py`, `agent/copilot_control.py`) — a shared-drive
   interactive control channel over a live run.
 
@@ -193,6 +202,15 @@ python3 -m amaterasu.agent.orchestrator <apex> --scope <program-dir> \
 python3 -m amaterasu.rag.build query "blind ssrf to file read" --source arsenal --k 8
 python3 -m amaterasu.arsenal.runner list           # the curated tool catalog
 python3 -m amaterasu.arsenal.runner doctor         # container + tool health
+```
+
+### Program ranking + findings ledger (operator-facing)
+
+```bash
+python3 -m amaterasu.scout.cli rank --programs <p1> <p2>    # rank HackerOne programs: payout x under-scanned x Ledger adjustment
+python3 -m amaterasu.scout.cli apexes <program>             # list a program's candidate apexes
+python3 -m amaterasu.scout.cli hypothesize <program> <apex> # seed a pre-run first-guess hypothesis (2 LLM roles; else pure code)
+python3 -m amaterasu.ledger.cli add|update|list|stale       # cross-program findings ledger: confirmed -> submitted/paid/rejected/withdrawn
 ```
 
 ### Interactive (Claude Code)
@@ -260,6 +278,8 @@ amaterasu/
 ├── rag/              # C — embeddings + ChromaDB + query + MCP server
 ├── arsenal/          # A1 manifest, A2 skills, A3 runner + tool cards + docker + egress
 ├── agent/            # A4 orchestrator, blackboard, provider, scope gate, roles, MCP
+├── scout/            # HackerOne program ranking + pre-run Hypothesis seeding
+├── ledger/           # cross-program findings ledger (confirmed -> terminal status)
 ├── skills/           # 66 hunt skills (symlinked from arsenal/skills)
 ├── plugin/           # A4c plugin assembler
 ├── dashboard/        # local hunt-telemetry viewer (FastAPI + frontend)
@@ -275,9 +295,10 @@ Specs and plans for every layer live under `docs/`.
 
 ## Status
 
-Complete across all layers (`B → B2 → C → A1 → A2 → A3 → A4 a/b/c`) plus the egress
-mesh, reasoning overlay, and dashboard. ~1160 tests across the agent, arsenal, RAG,
-plugin, dashboard, and tools layers. Local-only (no external distribution).
+Complete across all layers (`B → B2 → B3 → C → A1 → A2 → A3 → A4 a/b/c`) plus the egress
+mesh, reasoning overlay, dashboard, and the Scout/Ledger operator layer. ~1160 tests
+across the agent, arsenal, RAG, plugin, dashboard, and tools layers. Local-only (no
+external distribution).
 
 > Third-party corpora (writeups, CVE intel) are stored for local research /
 > RAG grounding only — not redistribution. Attribution is preserved in every

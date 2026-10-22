@@ -70,6 +70,13 @@ python3 -m amaterasu.arsenal.runner run sqlmap --target https://x --egress direc
 # --egress off = BARE real IP (debug only; refuses a real target without --i-know-this-leaks)
 # POOL_SIZE in arsenal/egress/config.py MUST equal the egress-N service count in docker-compose.yml
 
+# Scout (program ranking) + Ledger (cross-program findings tracking) — operator-facing,
+# pure code except Scout's two Hypothesis LLM roles:
+python3 -m amaterasu.scout.cli rank --programs <p1> <p2>    # rank HackerOne programs: payout x under-scanned x Ledger-rejection down-weight
+python3 -m amaterasu.scout.cli apexes <program>             # list a program's candidate apexes
+python3 -m amaterasu.scout.cli hypothesize <program> <apex> # seed a pre-run first-guess hypothesis
+python3 -m amaterasu.ledger.cli add|update|list|stale       # track a finding confirmed -> submitted/paid/rejected/withdrawn
+
 # plugin install (run from inside repo; assembles layout, prints /plugin commands)
 ./install.sh [--dry-run]                           # python3 -m amaterasu.plugin.assemble
 
@@ -81,37 +88,44 @@ wiring without spending tokens or touching a network.
 
 ## Architecture
 
-Built in layers (`B → B2 → C → A1 → A2 → A3 → A4`):
+Built in layers (`B → B2 → B3 → C → A1 → A2 → A3 → A4`):
 
 | Layer | Module | What it is |
 |---|---|---|
 | **B**  | `knowledge-base/bugbountydaily/` | 619 scraped writeups |
 | **B2** | `knowledge-base/watchstack-cve/`  | 713 CRITICAL/HIGH 2024–2026 CVEs w/ PoC links |
+| **B3** | `knowledge-base/technique-kb/`  | 45 swarm-built generic technique entries across 22 vuln classes (injection-point patterns, mutation-expandable payloads, typed success oracles) — tracked in git, hand/swarm-authored, not a scraped corpus like B/B2 |
 | **C**  | `rag/` | local `bge-small` embeddings + ChromaDB + impact-first `rag_search` (MCP) |
 | **A1** | `arsenal/manifest.yaml` | audit of 232 assets → 61 capability clusters |
 | **A2** | `arsenal/skills/`, `skills/` | 66 materialized hunt skills, indexed into C |
 | **A3** | `arsenal/runner.py` | scope-safe runner over 35 tools (Kali docker, fail-closed + confirm gates) |
-| **A4a**| `agent/` | orchestrator spine over a two-level file blackboard + reasoning overlay (Strategist, two-tier memory, impact validation, stateful replay, deep crawl, copilot) |
+| **A4a**| `agent/` | orchestrator spine over a two-level file blackboard + reasoning overlay (Strategist, two-tier memory, impact validation, stateful replay, deep crawl, copilot, active-exploration mini-bot) |
 | **A4b**| `agent/mcp/` | MCP hands — Burp proxy + HackerOne intel + `rag_search` + `memory` + `replay` |
 | **A4c**| `plugin/`, `.claude-plugin/` | installable Claude Code plugin + browser-use |
 
 ### The hunt pipeline (the heart of `agent/`)
 
 ```
-scope ─▶ recon ─▶ fingerprint ─▶ rank ─▶ triage ─▶ battery ─▶ cve_analyst ─▶ hunt ─▶ auth_hunt ─▶ strix_exploit ─▶ validate ─▶ report
- code    code     deterministic  code   LLM+code   code       LLM           LLM      LLM+code    LLM (opt tool)   LLM+code    LLM
- gate                                                                                                              (7-Q gate)
+scope ─▶ recon ─▶ fingerprint ─▶ rank ─▶ triage ─▶ battery ─▶ explore_bot ─▶ cve_analyst ─▶ hunt ─▶ auth_hunt ─▶ strix_exploit ─▶ validate ─▶ report
+ code    code     deterministic  code   LLM+code   code       LLM            LLM           LLM      LLM+code    LLM (opt tool)   LLM+code    LLM
+ gate                                                                                                                             (7-Q gate)
         └── reasoning overlay: Strategist + two-tier memory recall brief the hunter;
             impact validation injects authz-replay EVIDENCE into the 7-Q gate ──────────────┘
 ```
 Canonical phase tokens (`config.py:PHASES`): `recon, fingerprint, triage, battery,
-cve_analyst, hunt, auth_hunt, strix_exploit, validate, report`. (`rank` is an internal
-deterministic step, not a `--phases` token.) `battery` is the deterministic, zero-LLM
-pre-hunt exploit battery (seed templates for SSRF/open-redirect/CORS/host-header etc.,
-injected as 7-Q-gate evidence) — any harness that hardcodes a `--phases` list (not just
-the orchestrator's own `--phases` default) must include it explicitly, or it silently
+explore_bot, cve_analyst, hunt, auth_hunt, strix_exploit, validate, report`. (`rank` is
+an internal deterministic step, not a `--phases` token.) `battery` is the deterministic,
+zero-LLM pre-hunt exploit battery (seed templates for SSRF/open-redirect/CORS/host-header
+etc., injected as 7-Q-gate evidence) — any harness that hardcodes a `--phases` list (not
+just the orchestrator's own `--phases` default) must include it explicitly, or it silently
 never runs (bit the eval harness this way 2026-10-19→2026-10-21, see
-`eval/tests/test_run_eval_wiring.py`). All default-on as of 2026-10-18 — `strix_exploit` used to
+`eval/tests/test_run_eval_wiring.py`). `explore_bot` runs right after `battery` and before
+`cve_analyst` — a cheap, qwen-driven active-exploration mini-bot (`agent/explore_bot.py`,
+layered on `agent/perceive_think_act.py`'s generic capture/analyze/act loop) that wanders
+a few screens then attempts one create→view→edit flow, hunting business-logic abuse a
+deterministic scanner wouldn't notice; its output is purely advisory (low-confidence
+`suspected` entries + normally-shaped `surface` entries), never auto-confirmed. All
+default-on as of 2026-10-18 — `strix_exploit` used to
 be an opt-in-only token (`OPTIONAL_PHASES`); it's now a default phase because its own
 gating (only fires once a candidate/hypothesis exists, never loose on raw scope; its
 findings land as scope-audited hypotheses, never auto-confirmed) was already enough of a
@@ -143,6 +157,12 @@ future phase that genuinely needs to stay opt-in.
   - `replay.py` + `mcp/replay_mcp_server.py` — stateful capture/replay harness (authz +
     race); `auth_hunt.py` — the authenticated hunt phase that drives it.
   - `crawl.py` — deep authenticated endpoint harvest into the worklist.
+  - `perceive_think_act.py` / `explore_bot.py` — the active-exploration mini-bot behind
+    the `explore_bot` phase. `perceive_think_act.run_loop()` is the generic capture
+    (browser snapshot) → analyze (one LLM `Decision`) → act (scope/jitter/rate-gated
+    browser action) primitive, fail-safe throughout; `explore_bot.explore_host()` layers
+    a wander-then-one-create→view→edit-flow goal on top of it and writes purely advisory
+    surface/suspected entries to the blackboard.
   - `copilot.py` / `copilot_control.py` — shared-drive interactive control over a run.
   - `payload_forge.py` + `payload_mutate.py` + `payload_gate.py` — proactive payload
     craft: for a lead in `PAYLOAD_CLASSES` the `payload_smith` role forges base
@@ -305,8 +325,15 @@ current human-only set so an addition there needs an explicit, reviewed change.
 - `tools/{bbd_scraper,watchstack_scraper}/` — the scrapers that regenerate the B/B2
   knowledge-base corpora (each fully tested).
 - `targets/<apex>/` — per-engagement state (gitignored).
+- `scout/` (`amaterasu.scout`), `ledger/` (`amaterasu.ledger`) — operator-facing CLI
+  layer. Scout ranks candidate HackerOne programs (payout × under-scanned × Ledger
+  down-weight), lists a program's candidate apexes, and seeds a pre-run Hypothesis via
+  two LLM roles; the Ledger tracks every `confirmed` finding through to a terminal
+  status (`submitted`/`paid`/`rejected`/`withdrawn`), indexing — never owning — the real
+  finding file under `targets/<apex>/findings/`.
 - `knowledge-base/`, `rag/index`, `arsenal/manifest` — bulky generated corpora;
-  gitignored and rebuildable, not edited by hand.
+  gitignored and rebuildable, not edited by hand — except `knowledge-base/technique-kb/`
+  (B3 above), which is tracked in git and swarm/hand-authored, not scraped.
 - `agent/mcp/amaterasu-mcp.json` — MCP server registry: `rag`, `hackerone`,
   `burp` (needs `BURP_MCP_PROXY_JAR`; the old `BURP_MCP_JAR` name still works as a
   legacy fallback — see `agent/preflight.py`), `arsenal` (the curated tool table — see Safety
