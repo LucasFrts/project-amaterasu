@@ -98,3 +98,46 @@ def _no_real_embedding_model(request, monkeypatch):
         return  # rag deps not importable in this environment -> nothing to guard
     monkeypatch.setattr(
         _embed_mod, "SentenceTransformer", _FakeSentenceTransformer, raising=False)
+
+
+# ---------------------------------------------------------------------------
+# Test-suite real-DeepSeek-spend guard.
+#
+# Unlike the embedding model above, every DeepSeekProvider/HybridProvider/
+# OllamaProvider test already disciplines itself to inject a fake `client=`
+# (audited 2026-10-21: zero leaks found across agent/tests, eval/tests) — but
+# that discipline had NO backstop, the same shape of gap the embedding guard
+# closes above. `_build_client()` (agent/deepseek/provider.py) is the ONLY
+# place that constructs a real, billable OpenAI-compatible client; nothing
+# legitimate in a non-`slow` test should ever reach it. Rather than silently
+# substituting a fake (which could mask a real leak), this guard makes the
+# leak FAIL LOUD: a test that reaches `_build_client()` without a `slow`
+# marker gets a RuntimeError naming exactly what to fix, not a real API call.
+# ---------------------------------------------------------------------------
+class _RealDeepSeekClientBuiltInTest(RuntimeError):
+    pass
+
+
+def _raise_real_deepseek_client_guard():
+    raise _RealDeepSeekClientBuiltInTest(
+        "A test tried to build a REAL DeepSeek client (agent/deepseek/provider.py's "
+        "_build_client()) without a @pytest.mark.slow marker. This guard exists "
+        "because the test suite runs dozens of times per session and a leaked real "
+        "call here is real, repeated money spend, not just a hang/OOM risk. Inject "
+        "a fake `client=` into DeepSeekProvider/HybridProvider/OllamaProvider "
+        "instead, or mark this test `slow` if it genuinely needs the real API.")
+
+
+@_pytest.fixture(autouse=True)
+def _no_real_deepseek_client(request, monkeypatch):
+    """Make a real DeepSeekProvider client construction a loud test failure,
+    not a silent billable API call, for every non-`slow` test."""
+    if request.node.get_closest_marker("slow"):
+        return  # a slow/integration test may genuinely want the real client
+    try:
+        import amaterasu.agent.deepseek.provider as _ds_provider_mod
+    except Exception:
+        return  # deepseek provider module not importable -> nothing to guard
+    monkeypatch.setattr(
+        _ds_provider_mod, "_build_client", _raise_real_deepseek_client_guard,
+        raising=False)
