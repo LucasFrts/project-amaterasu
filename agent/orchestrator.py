@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from urllib.parse import urlparse
@@ -93,6 +94,71 @@ from amaterasu.agent.rank import rank_surface
 from amaterasu.agent.scope_gate import ScopeGate, scope_audit
 from amaterasu.agent.telemetry import EventLog
 from amaterasu.agent.verdict import parse_verdict, proof_check as _proof_check
+
+
+@dataclass
+class RunState:
+    """Carrier for one run(): injected config/seams, shared services, and the
+    cross-phase mutable state. Built once in run()'s prologue; phases read and
+    write it. Mutable cross-phase fields MUST be accessed as rs.<field>."""
+    # --- immutable config / injected seams ---
+    apex_host: str
+    apex: "Apex"
+    in_scope: list
+    out_scope: list
+    phases: list
+    provider: object
+    senior_provider: object
+    senior_model: str | None
+    model: str | None
+    tier: str
+    egress: str
+    compaction: bool
+    session: dict | None
+    runner_fn: object            # already instrumented (_instrument_runner)
+    query_fn: object
+    vpn_check_fn: object
+    seed_surface: list | None
+    fingerprint_workers: int
+    browser_driver: str
+    crawl_anon: bool
+    auth_transport: str
+    auth_hunt_compact: bool
+    always_on: bool
+    recon_strategist_enabled: bool
+    param_discovery_enabled: bool
+    scanner_drive_enabled: bool
+    payload_forge: bool
+    sandbox: bool
+    context_text: str
+    battery_enabled: bool        # run()'s `battery:` flag (renamed to avoid sd.state["battery"])
+    battery_send_fn: object
+    reachability_send_fn: object
+    verify_fn: object
+    # --- shared services built in the run() prologue ---
+    gate: "ScopeGate"
+    elog: "EventLog"
+    run_ctx: "RunContext"
+    memory_writer: object
+    mem_drain: object
+    heavy: str
+    strategist: object = None
+    # --- cross-phase mutable state ---
+    mock: bool = False                     # run()'s mock flag; triage re-derives it
+    policy_gate: object = None             # fail-open default bound pre-triage
+    cve_analyst_hosts_ran: int = 0
+    max_hunts: int | None = 0              # input budget in; computed budget after hunt setup
+    hunts: int = 0
+    unhunted: int = 0
+
+    def set_phase(self, phase: str) -> None:
+        old = self.apex.state.get("phase")
+        self.apex.set_phase(phase)
+        self.elog.note_position(phase=phase)
+        self.elog.emit("phase_change", phase=phase, detail={"old": old, "new": phase})
+
+    def pick(self, phase, **kw):
+        return self.model if self.model else model_for(phase, **kw)
 
 
 def _session_context_block(session: dict | None) -> str:
@@ -1451,8 +1517,6 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         from amaterasu.agent.egress_guard import build_vpn_check_fn
         vpn_check_fn = build_vpn_check_fn(egress)
 
-    def pick(phase, **kw):
-        return model if model else model_for(phase, **kw)
     gate = ScopeGate(in_scope, out_scope or [])
     apex_host = resolve_apex_dir(apex_host, base)
     apex = Apex(Path(base) / apex_host)
@@ -1524,492 +1588,56 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     if senior_provider is not None and getattr(senior_provider, "event_log", None) is None:
         senior_provider.event_log = elog
 
-    def _set_phase(phase: str) -> None:
-        old = apex.state.get("phase")
-        apex.set_phase(phase)
-        elog.note_position(phase=phase)
-        elog.emit("phase_change", phase=phase, detail={"old": old, "new": phase})
+    rs = RunState(
+        apex_host=apex_host, apex=apex, in_scope=in_scope, out_scope=out_scope or [],
+        phases=phases, provider=provider, senior_provider=senior_provider,
+        senior_model=senior_model, model=model, tier=tier, egress=egress,
+        compaction=compaction, session=session, runner_fn=runner_fn, query_fn=query_fn,
+        vpn_check_fn=vpn_check_fn, seed_surface=seed_surface,
+        fingerprint_workers=fingerprint_workers, browser_driver=browser_driver,
+        crawl_anon=crawl_anon, auth_transport=auth_transport,
+        auth_hunt_compact=auth_hunt_compact, always_on=always_on,
+        recon_strategist_enabled=recon_strategist_enabled,
+        param_discovery_enabled=param_discovery_enabled,
+        scanner_drive_enabled=scanner_drive_enabled, payload_forge=payload_forge,
+        sandbox=sandbox, context_text=context_text,
+        battery_enabled=battery, battery_send_fn=battery_send_fn,
+        reachability_send_fn=reachability_send_fn, verify_fn=verify_fn,
+        gate=gate, elog=elog, run_ctx=run_ctx, memory_writer=memory_writer,
+        mem_drain=mem_drain, heavy=model if model else MODEL_HEAVY,
+        strategist=strategist, mock=mock, max_hunts=max_hunts,
+    )
+    # Fail-open ROE gate default, bound BEFORE the triage block so the hunt-loop
+    # param-discovery/scanner-drive gates (which run even when `triage` is not in
+    # phases) always see a policy_gate. The triage block reassigns it from the
+    # program ROE when that phase runs.
+    from amaterasu.agent.policy_gate import PolicyGate as _PolicyGate
+    rs.policy_gate = _PolicyGate()
 
-    _set_phase("recon")
+    rs.set_phase("recon")
 
     # recon: discover in-scope subdomains
     if "recon" in phases:
-        if egress != "off" and not vpn_check_fn():
-            # Egress pool down + host has no VPN. Fail closed: skip recon rather
-            # than dispatch tools that would leak the bare real IP. No hosts exist
-            # yet, so nothing to mark — just skip with a clear next step.
-            print("orchestrator: egress down — recon skipped (fail-closed, no "
-                  "bare-IP dispatch). Bring the pool up: arsenal/docker/egress-up.sh")
-            hosts = []
-        else:
-            hosts = recon_mod.discover(
-                apex_host, gate, runner_fn=runner_fn, log=print,
-                known_hosts={s["host"] for s in apex.state["subdomains"]})
-        for host, host_tier in hosts:
-            apex.add_subdomain(host, live=True, tech=[], tier=host_tier)
-        # Group language variants (pt./de.<apex>) under the canonical apex so the
-        # SAME app isn't fingerprinted/hunted N times and doesn't clutter the map.
-        vmap = apex.tag_language_variants(apex_host)
-        if vmap:
-            from collections import Counter
-            for canon, n in Counter(vmap.values()).items():
-                elog.emit("lang_group", host=canon, phase="recon",
-                          detail={"canonical": canon, "variant_count": n,
-                                  "variants": sorted(k for k, v in vmap.items() if v == canon)})
-            print(f"recon: grouped {len(vmap)} language-variant host(s) under "
-                  f"{len(set(vmap.values()))} canonical(s) — hunting the canonical only")
-        if not hosts:
-            print("orchestrator: recon found 0 in-scope hosts — nothing to rank or "
-                  "hunt. (scope patterns? arsenal container down? no egress?)")
+        _phase_recon(rs)
 
     # fingerprint: deterministic tech (server + client + JS) per live host, parallel,
     # tier-filtered, skip hosts already fingerprinted (cheap, idempotent re-runs)
     if "fingerprint" in phases:
-        _set_phase("fingerprint")
-        wanted_tiers = {"core", "internal"} if tier == "all" else {tier}
-        targets = [s["host"] for s in apex.state["subdomains"]
-                   if s.get("tier", "core") in wanted_tiers
-                   and not s.get("variant_of")            # skip language variants
-                   and not apex.subdomain(s["host"]).state.get("fingerprint")]
-        # Active content discovery (ffuf brute + gau) is reserved for core-tier
-        # assets — never the internal wildcard-zone infra (lower value, higher
-        # noise/ban risk). Reachability is gated inside collect().
-        core_hosts = {s["host"] for s in apex.state["subdomains"]
-                      if s.get("tier", "core") == "core"}
-
-        if egress != "off" and not vpn_check_fn():
-            # Host has no VPN; egress is down. Fail closed: mark this run's
-            # fingerprint targets failed (durable, queryable) and skip the sweep
-            # rather than dispatch tools that would leak the bare real IP.
-            for s in apex.state["subdomains"]:
-                sd = apex.subdomain(s["host"])
-                if not sd.state.get("fingerprint"):
-                    sd.state["fingerprint_failed"] = True
-                    sd.state["fingerprint"] = None   # null (not {}) — explicit: not collected
-                    sd.save()
-            print("orchestrator: egress down — fingerprint skipped, hosts marked "
-                  "fingerprint_failed (fail-closed, no bare-IP dispatch)")
-        else:
-            def _job(host: str):
-                # _job must never raise: ex.map() propagates the first exception it
-                # hits when the consuming loop reaches that item, which would abort
-                # fingerprinting for every host ordered after it. runner_fn is an
-                # injected callable (real subprocess calls in production) that can
-                # raise on timeout/IO errors, so catch here and return a sentinel —
-                # the host is left unfingerprinted and naturally retried on a later run.
-                try:
-                    return host, fingerprint_mod.collect(host, runner_fn=runner_fn,
-                                                          in_scope_fn=gate.allows,
-                                                          fuzz_ok=host in core_hosts)
-                except Exception as exc:
-                    return host, exc
-
-            if targets:
-                with ThreadPoolExecutor(max_workers=fingerprint_workers) as ex:
-                    for host, fp in ex.map(_job, targets):
-                        if isinstance(fp, Exception):
-                            print(f"fingerprint {host}: ERROR {fp}")
-                            continue
-                        sd = apex.subdomain(host)
-                        sd.set_fingerprint(fp)
-                        recon_surf = _fingerprint_endpoint_surface(fp, host)
-                        if recon_surf:
-                            sd.add_surface(recon_surf)
-                        # The matrix is the shared endpoint->vuln-class classifier
-                        # every surface producer routes through; if it silently
-                        # stops classifying, the hunt quietly narrows to root
-                        # guesses. `in`>0 with `out`==0 is that break.
-                        _fp_eps = (fp.get("js", {}) or {}).get("endpoints") or []
-                        if _fp_eps:
-                            elog.subsystem("endpoint_matrix", host=host,
-                                           phase="fingerprint",
-                                           endpoints=len(_fp_eps), leads=len(recon_surf))
-                        secs = (fp.get("js", {}) or {}).get("secrets", []) or []
-                        if secs:
-                            if memory_writer is not None:
-                                try:
-                                    from amaterasu.agent.memory.intel_ingest import secret_records
-                                    memory_writer.store.add(secret_records(host, secs))
-                                except Exception:
-                                    pass
-                            cred_surf = _credential_surface(secs, host)
-                            if cred_surf:
-                                sd.add_surface(cred_surf)
-                        maps = (fp.get("js", {}) or {}).get("sourcemaps", []) or []
-                        if maps:
-                            try:
-                                from amaterasu.agent import js_api_miner as _jm
-                                from amaterasu.agent.targeturl import (
-                                    loopback_host_egress as _lb, target_url as _turl)
-                                _base = _turl(host).rstrip("/")
-                                _fetch = _jm._direct_get if _lb(_base) else _jm._proxy_get
-                                sm_surf, sm_libs = _sourcemap_surface(
-                                    maps, host, base_url=_base, fetch_fn=_fetch)
-                                if sm_surf:
-                                    sd.add_surface(sm_surf)
-                                if sm_libs:
-                                    _merge_js_libs(fp, sm_libs)
-                                    sd.set_fingerprint(fp)
-                                elog.subsystem("js_api_miner", host=host,
-                                               phase="fingerprint",
-                                               sourcemaps=len(maps), leads=len(sm_surf or []))
-                            except Exception as _jm_exc:
-                                # The miner is best-effort, but a miner that throws
-                                # on every host is the difference between a mapped
-                                # API and five root guesses — name it in the trace.
-                                elog.subsystem("js_api_miner", host=host,
-                                               phase="fingerprint",
-                                               sourcemaps=len(maps), leads=0,
-                                               error=repr(_jm_exc)[:200])
-                        tech = fingerprint_mod.flat_tech(fp)
-                        sub = next(s for s in apex.state["subdomains"] if s["host"] == host)
-                        sub["tech"] = tech
-                        apex.save()
-                        # Everything downstream (cve_match -> msf_match ->
-                        # cve_analyst, triage, hunt surface) consumes these
-                        # counters, so they are also the upstream signal the
-                        # health report uses to decide whether a silent
-                        # downstream subsystem is dead or merely starved.
-                        elog.subsystem(
-                            "fingerprint", host=host, phase="fingerprint",
-                            products=len(cve_match_mod.fp_products(fp)),
-                            endpoints=len((fp.get("js") or {}).get("endpoints") or []),
-                            secrets=len(secs), sourcemaps=len(maps),
-                            cves=len((fp.get("server") or {}).get("cve") or []),
-                            tech=len(tech))
-                        print(f"fingerprint {host}: tech={tech} "
-                              f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
-
-    # Fail-open ROE gate default, bound BEFORE the triage block so the hunt-loop
-    # param-discovery/scanner-drive gates (which run even when `triage` is not in
-    # phases) always see a policy_gate. The triage block below reassigns it from
-    # the program ROE when that phase runs.
-    from amaterasu.agent.policy_gate import PolicyGate as _PolicyGate
-    policy_gate = _PolicyGate()
+        _phase_fingerprint(rs)
 
     # triage: deterministic signals + fast analyst agent -> suspected classes.
     # On runs with many hosts, only the top TRIAGE_PRO_HOST_CAP by deterministic
     # signal confidence get the pro tier; the rest get the flash tier, so triage
     # can't burn the whole phase budget on a wide-scope program.
     if "triage" in phases:
-        _set_phase("triage")
-        from amaterasu.agent.provider import FakeProvider
-        mock = isinstance(provider, FakeProvider)
-        # Dedicated opt-in flag, off by default. memory_writer is NOT a usable
-        # gate here (unlike the hunt Strategist's own isinstance(memory_writer,
-        # MemoryWriter) check): run() auto-builds a real MemoryWriter via
-        # build_run_memory() whenever the caller doesn't pass one (above), so
-        # it is a real MemoryWriter in virtually every run/test regardless of
-        # caller intent -- gating on it would activate ReconStrategist
-        # everywhere, breaking every existing triage test with a tightly-sized
-        # FakeProvider response queue (no slot budgeted for this extra call).
-        recon_strategist = None
-        if recon_strategist_enabled:
-            from amaterasu.agent.recon_strategist import ReconStrategist
-            from amaterasu.agent.strategist import StrategistLedger
-            from amaterasu.agent.config import recon_strategist_budget
-            recon_strategist = ReconStrategist(
-                provider=provider, in_scope=in_scope,
-                ledger=StrategistLedger(len(apex.state["subdomains"]),
-                                        budget=recon_strategist_budget(len(apex.state["subdomains"]))),
-                elog=elog)
-        # Program ROE -> tool denylist, built ONCE per program (cached on the apex
-        # keyed by the ROE text's hash) and consulted before every dispatch below.
-        # Fail-open: no ROE text (or a failed extraction) denies nothing.
-        from amaterasu.agent.policy_gate import PolicyGate
-        policy_gate = None
-        roe_state_text = apex.state.get("roe_text", "")
-        if roe_state_text and not mock:
-            roe_hash = hashlib.sha256(roe_state_text.encode("utf-8")).hexdigest()
-            cached = apex.state.get("policy")
-            if isinstance(cached, dict) and cached.get("roe_hash") == roe_hash:
-                policy_gate = PolicyGate(
-                    deny_tools=set(cached.get("deny_tools", [])),
-                    deny_categories=set(cached.get("deny_categories", [])))
-            else:
-                policy_gate = PolicyGate.from_roe_text(
-                    roe_state_text, provider=provider, in_scope=in_scope)
-                apex.state["policy"] = {
-                    "deny_tools": sorted(policy_gate.deny_tools),
-                    "deny_categories": sorted(policy_gate.deny_categories),
-                    "roe_hash": roe_hash}
-                apex.save()
-        if policy_gate is None:
-            policy_gate = PolicyGate()   # fail-open default (no ROE text available)
-        policy_denials = sorted(policy_gate.deny_tools | policy_gate.deny_categories)
-        # policy_deny only fires when the gate BLOCKS something, so a gate that
-        # silently stopped being consulted looks identical to a permissive one.
-        # Record its construction so the allow-side is observable too.
-        elog.subsystem("policy_gate", phase="triage",
-                       deny_tools=len(policy_gate.deny_tools),
-                       deny_categories=len(policy_gate.deny_categories),
-                       source="roe" if (roe_state_text and not mock) else "default")
-        # Google dorking is apex-level, run once per program (never per subdomain
-        # — the Custom Search budget is per run, not per host). dork_ran is a
-        # persisted flag so a resumed run doesn't re-spend that budget.
-        if not mock and not apex.state.get("dork_ran"):
-            if policy_gate.allows_tool("google-dork", "osint"):
-                from amaterasu.agent.recon_dispatch import dispatch_dork_stages
-                dork_surface = dispatch_dork_stages(
-                    apex_host, gate=gate, runner_fn=runner_fn)
-                if dork_surface:
-                    apex.subdomain(apex_host).add_surface(dork_surface)
-                elog.emit("recon_dispatch", host=apex_host, phase="triage",
-                          detail={"dork_surface": len(dork_surface)})
-            else:
-                elog.emit("policy_deny", host=apex_host, phase="triage",
-                          detail={"tool": "google-dork", "category": "osint"})
-            apex.state["dork_ran"] = True
-            apex.save()
-        _feeder_cache: dict = {}
-        if mock:
-            _rag_query_fn = None
-        else:
-            from amaterasu.rag.query import query as _rq
-            from amaterasu.rag.embed import Embedder
-            from amaterasu.rag.store import Store
-            _emb, _store = Embedder(), Store()
-            def _rag_query_fn(text, k=6):
-                return _rq(text, k=k, embedder=_emb, store=_store)
-        eligible = [sub for sub in apex.state["subdomains"]
-                    if apex.subdomain(sub["host"]).state.get("fingerprint")]
-
-        def _triage_score(sub):
-            return _host_signal_score(apex.subdomain(sub["host"]).state.get("fingerprint", {}))
-
-        ranked = sorted(eligible, key=_triage_score, reverse=True)
-        pro_hosts = {s["host"] for s in ranked[:TRIAGE_PRO_HOST_CAP]}
-
-        def _merge_screenshots(sd, screenshots) -> int:
-            """Extend sd.state['screenshots'] with only the records not already
-            there. Without the dedup a resumed run re-appends the same host's
-            captures every time (the state list grows unbounded and the triage
-            visual_signal repeats each line)."""
-            if not screenshots:
-                return 0
-            cur = sd.state.setdefault("screenshots", [])
-            have = {(r.get("host"), r.get("status_code"), r.get("screenshot_path"))
-                    for r in cur}
-            fresh = []
-            for r in screenshots:
-                key = (r.get("host"), r.get("status_code"), r.get("screenshot_path"))
-                if key in have:
-                    continue
-                have.add(key)
-                fresh.append(r)
-            if fresh:
-                cur.extend(fresh)
-                sd.save()
-            return len(fresh)
-
-        for i in range(0, len(ranked), TRIAGE_BATCH_SIZE):
-            chunk = ranked[i:i + TRIAGE_BATCH_SIZE]
-            # Screenshots FIRST, before batch_items is built -- visual_signal is
-            # read out of sd.state["screenshots"], so capturing after the triage
-            # call (as the recon-theory dispatch below does) means the signal only
-            # ever reaches the LLM on a LATER run. The recon Strategist is
-            # post_triage by construction (it consumes `suspected`), so this pass
-            # can't be theory-driven: gowitness on an already-fingerprinted host
-            # is a deterministic, passive, per-host capture -- exactly the kind of
-            # step this codebase prefers to run as code. Still scope-gated (inside
-            # the dispatcher) and policy-gated (ROE) like every other dispatch.
-            shot_hosts: set[str] = set()
-            for sub in chunk:
-                sd = apex.subdomain(sub["host"])
-                if sd.state.get("screenshots"):
-                    shot_hosts.add(sub["host"])
-                    continue        # already captured (resumed run) — don't re-shoot
-                if not policy_gate.allows_tool("gowitness", "recon"):
-                    elog.emit("policy_deny", host=sub["host"], phase="triage",
-                              detail={"tool": "gowitness", "category": "recon"})
-                    continue
-                from amaterasu.agent.recon_dispatch import (
-                    dispatch_screenshot_stages, status_buckets)
-                screenshots = dispatch_screenshot_stages(
-                    [{"tool": "gowitness", "host": sub["host"],
-                      "reason": "pre-triage visual signal"}],
-                    apex_dir=apex.dir, gate=gate, runner_fn=runner_fn)
-                shot_hosts.add(sub["host"])
-                if _merge_screenshots(sd, screenshots):
-                    elog.emit("recon_dispatch", host=sub["host"], phase="triage",
-                              detail={"screenshots": len(screenshots),
-                                      "buckets": {k: len(v) for k, v in
-                                                  status_buckets(screenshots).items()}})
-
-            batch_items = []
-            for sub in chunk:
-                sd = apex.subdomain(sub["host"])
-                fp = sd.state.get("fingerprint", {})
-                context_cves = cve_match_mod.match_cves(fp)
-                elog.subsystem("cve_match", host=sub["host"], phase="triage",
-                               cves=len(context_cves))
-                context_cves = msf_match_mod.annotate(context_cves, runner_fn)
-                elog.subsystem("msf_match", host=sub["host"], phase="triage",
-                               cves=len(context_cves),
-                               annotated=sum(1 for c in context_cves
-                                             if c.get("msf_note")))
-                sd.state["context_cves"] = context_cves
-                from amaterasu.agent.recon_dispatch import visual_signal_summary
-                batch_items.append({"host": sub["host"], "fp": fp,
-                                    "cve_leads": _format_cve_leads(context_cves),
-                                    "visual_signal": visual_signal_summary(
-                                        sd.state.get("screenshots", []), sub["host"])})
-            batch_score = max((_triage_score(sub) for sub in chunk), default=0)
-            in_top = any(item["host"] in pro_hosts for item in batch_items)
-            batch_model = triage_model_for(signal_score=batch_score, in_top=in_top, override=model)
-            # batch_model is the per-phase POLICY pick (a DeepSeek model id, always —
-            # triage_model_for/config.py has no ollama awareness). OllamaProvider
-            # ignores it outright and always calls its own fixed local model; ONLY
-            # under HybridProvider does it name the id actually requested (and even
-            # then DeepSeek is a silent fallback on any local failure). Resolve the
-            # label actual_model separately so telemetry/logs never claim a DeepSeek
-            # call ran when the traffic actually went to local Ollama.
-            actual_model = (provider._ollama_model
-                            if type(provider).__name__ == "OllamaProvider"
-                            else batch_model)
-
-            elog.note_position(host=None)   # cross-host batch — no single "current host"
-            results = triage_mod.run_triage_batch(
-                batch_items, in_scope=in_scope, provider=provider,
-                model=batch_model, context_text=context_text)
-
-            batch_hosts = [item["host"] for item in batch_items]
-            llm_call_id = elog.last_llm_call_id()
-            for sub in chunk:
-                sd = apex.subdomain(sub["host"])
-                suspected = results.get(sub["host"], [])
-                suspected = _merge_feeder_suspected(
-                    suspected, host=sub["host"],
-                    fingerprint=sd.state.get("fingerprint") or {},
-                    endpoints=sd.state.get("surface", []),
-                    provider=(None if mock else provider),
-                    rag_query_fn=_rag_query_fn, cache=_feeder_cache)
-                sd.set_suspected(suspected)
-                if recon_strategist is not None:
-                    theory = recon_strategist.suggest(
-                        sub["host"], sd.state, trigger="post_triage",
-                        lead_key=f"{sub['host']}:recon",
-                        policy_denials=policy_denials)
-                    sd.state["recon_theory_stages"] = theory.stages if theory else []
-                    sd.save()
-                    if theory and theory.stages:
-                        from amaterasu.agent.recon_dispatch import dispatch_host_enum_stages
-                        new_hosts = dispatch_host_enum_stages(
-                            theory.stages, gate=gate, runner_fn=runner_fn)
-                        for new_host, tier in new_hosts:
-                            apex.add_subdomain(new_host, live=False, tech=[], tier=tier)
-                        if new_hosts:
-                            elog.emit("recon_dispatch", host=sub["host"], phase="triage",
-                                      detail={"new_hosts": [h for h, _ in new_hosts]})
-                        from amaterasu.agent.recon_dispatch import dispatch_content_discovery_stages
-                        new_surface = dispatch_content_discovery_stages(
-                            theory.stages, gate=gate, runner_fn=runner_fn)
-                        if new_surface:
-                            sd.add_surface(new_surface)
-                            elog.emit("recon_dispatch", host=sub["host"], phase="triage",
-                                      detail={"new_surface_count": len(new_surface)})
-                        from amaterasu.agent.recon_dispatch import dispatch_port_scan_stages
-                        new_ports = dispatch_port_scan_stages(
-                            theory.stages, gate=gate, runner_fn=runner_fn)
-                        if new_ports:
-                            existing_ports = {(p["host"], p["port"])
-                                              for p in sd.state.get("open_ports", [])}
-                            added = [p for p in new_ports
-                                    if (p["host"], p["port"]) not in existing_ports]
-                            if added:
-                                sd.state.setdefault("open_ports", []).extend(added)
-                                sd.save()
-                                elog.emit("recon_dispatch", host=sub["host"], phase="triage",
-                                          detail={"new_open_ports": len(added)})
-                        # A theory stage may name a host this run has NOT already
-                        # screenshotted above (e.g. a subdomain enumerated a moment
-                        # ago) — dispatch those, skip the ones already captured so
-                        # the pre-triage pass isn't paid for twice.
-                        shot_stages = [
-                            s for s in theory.stages
-                            if str((s or {}).get("host", "")).strip().lower()
-                            not in shot_hosts]
-                        if not policy_gate.allows_tool("gowitness", "recon"):
-                            if shot_stages:
-                                elog.emit("policy_deny", host=sub["host"], phase="triage",
-                                          detail={"tool": "gowitness", "category": "recon"})
-                        elif shot_stages:
-                            from amaterasu.agent.recon_dispatch import (
-                                dispatch_screenshot_stages, status_buckets)
-                            screenshots = dispatch_screenshot_stages(
-                                shot_stages, apex_dir=apex.dir, gate=gate,
-                                runner_fn=runner_fn)
-                            if _merge_screenshots(sd, screenshots):
-                                elog.emit("recon_dispatch", host=sub["host"], phase="triage",
-                                          detail={"screenshots": len(screenshots),
-                                                  "buckets": {k: len(v) for k, v in
-                                                              status_buckets(screenshots).items()}})
-                        from amaterasu.agent.recon_dispatch import dispatch_param_discovery_stages
-                        new_param_surface = dispatch_param_discovery_stages(
-                            theory.stages, gate=gate, runner_fn=runner_fn)
-                        if new_param_surface:
-                            sd.add_surface(new_param_surface)
-                            elog.emit("recon_dispatch", host=sub["host"], phase="triage",
-                                      detail={"new_param_surface_count": len(new_param_surface)})
-                # Service/version detail on exactly the ports naabu found (never
-                # a blind sweep) -> fingerprint -> a re-run of the deterministic
-                # CVE matcher, so a non-HTTP service's known CVE is found, not
-                # missed. Triggered by "state holds an UN-ENRICHED port", not by
-                # "this run discovered a new port": ports recorded by an earlier
-                # run would otherwise sit there forever without a service. Also
-                # lifted out of the Strategist block — enrichment of known ports
-                # doesn't need a theory.
-                if any("service" not in p
-                       for p in sd.state.get("open_ports", []) or []):
-                    if policy_gate.allows_tool("nmap", "probe"):
-                        from amaterasu.agent.recon_dispatch import \
-                            dispatch_service_scan_stages
-                        from amaterasu.agent.fingerprint import merge_service_scan
-                        service_scans = dispatch_service_scan_stages(
-                            sd.state.get("open_ports", []),
-                            apex_dir=apex.dir, gate=gate, runner_fn=runner_fn)
-                        if service_scans:
-                            by_key = {(p["host"], p["port"]): p for p in service_scans}
-                            for p in sd.state.get("open_ports", []):
-                                enriched = by_key.get((p["host"], p["port"]))
-                                if enriched:
-                                    p.update({k: v for k, v in enriched.items()
-                                              if k not in ("host", "port")})
-                            fp_sd = merge_service_scan(
-                                sd.state.get("fingerprint", {}),
-                                service_scans, sub["host"])
-                            sd.state["fingerprint"] = fp_sd
-                            _rescan_cves = msf_match_mod.annotate(
-                                cve_match_mod.match_cves(fp_sd), runner_fn)
-                            sd.state["context_cves"] = _rescan_cves
-                            elog.subsystem(
-                                "msf_match", host=sub["host"], phase="triage",
-                                cves=len(_rescan_cves), source="service_scan",
-                                annotated=sum(1 for c in _rescan_cves
-                                              if c.get("msf_note")))
-                            sd.save()
-                            elog.emit("recon_dispatch", host=sub["host"], phase="triage",
-                                      detail={"service_scans": len(service_scans)})
-                    else:
-                        elog.emit("policy_deny", host=sub["host"], phase="triage",
-                                  detail={"tool": "nmap", "category": "probe"})
-                elog.emit("triage_batch", host=sub["host"], phase="triage",
-                          parent=llm_call_id,
-                          detail={"batch_hosts": batch_hosts, "model": actual_model,
-                                  "requested_model": batch_model,
-                                  "suspected_count": len(suspected)})
-                print(f"triage {sub['host']}: model={actual_model} suspected="
-                      f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
+        _phase_triage(rs)
 
     # battery: deterministic, seed-only (zero-LLM) exploit battery. Runs AFTER
     # triage (so it has fingerprint + suspected) and BEFORE cve_analyst/hunt, so
     # its brief (confirmed / warm signals / cleared classes + staged candidates)
     # is what the hunt reads before it dispatches — not a side channel.
-    if "battery" in phases and battery:
-        _set_phase("battery")
-        bsend = battery_send_fn or replay_mod.build_send_fn()
-        n_battery = _battery_phase(apex, in_scope=in_scope, send_fn=bsend, elog=elog)
-        print(f"battery: ran on {n_battery} host(s)")
+    if "battery" in phases and rs.battery_enabled:
+        _phase_battery(rs)
 
     # explore_bot (Task 8): cheap, qwen-driven active exploration (agent/explore_bot.py)
     # — wanders a few screens then attempts one create->view->edit flow, looking
@@ -2026,116 +1654,1269 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     # the injected FakeProvider directly, so tests/--mock stay offline. One
     # host's exploration failure is swallowed — never aborts the run.
     if "explore_bot" in phases:
-        _set_phase("explore_bot")
-        from amaterasu.agent import explore_bot as explore_bot_mod
-        from amaterasu.agent.provider import FakeProvider as _FakeProviderCls
-        _explore_mock = isinstance(provider, _FakeProviderCls)
-        if _explore_mock:
-            explore_provider = provider
-            # Keep --mock/tests fully offline. Whether a REAL CDPBackend()
-            # construction succeeds here is environment-dependent (it quietly
-            # succeeds in any sandbox where chrome-devtools-mcp is reachable),
-            # and when it does, run_loop proceeds to call provider.complete()
-            # for real — silently consuming a FakeProvider test's tightly
-            # scripted response queue out of order and corrupting unrelated
-            # call-order assertions elsewhere in the pipeline. Force a backend
-            # that always fails fast instead, same deterministic-offline
-            # promise every other --mock/test seam in this file already makes.
-            def _explore_backend_factory():
-                raise RuntimeError("explore_bot backend disabled under --mock")
-        else:
-            from amaterasu.agent.config import OLLAMA_BASE_URL, OLLAMA_MODEL
-            from amaterasu.agent.deepseek.provider import DeepSeekProvider
-            from amaterasu.agent.ollama_provider import HybridProvider
-            _explore_ds = DeepSeekProvider(in_scope, event_log=elog)
-            explore_provider = HybridProvider(
-                _explore_ds, base_url=OLLAMA_BASE_URL, model=OLLAMA_MODEL,
-                alternate_fallback=True)
-            from amaterasu.agent.browser_backend import get_browser_backend as _explore_backend_factory
-        n_explore_bot = 0
-        for sub in apex.state["subdomains"]:
-            sd = apex.subdomain(sub["host"])
-            # Liveness/surface gate: same signal cve_analyst's dispatch already
-            # uses to skip a host (sd.state["fingerprint"] unset/empty) -- a host
-            # with no fingerprint has no confirmed live surface to spend a real
-            # browser-driven LLM loop on. Without this, a wide-scope target means
-            # an unbounded number of real multi-iteration explore_host() runs.
-            if not sd.state.get("fingerprint"):
-                continue
-            try:
-                result = explore_bot_mod.explore_host(
-                    sub["host"], scope_gate=gate, provider=explore_provider,
-                    sd=sd, event_log=elog, backend_factory=_explore_backend_factory)
-            except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
-                elog.emit("explore_bot_error", host=sub["host"], phase="explore_bot",
-                          detail={"error": repr(exc)})
-                continue
-            n_explore_bot += 1
-            elog.subsystem("explore_bot", host=sub["host"], phase="explore_bot",
-                           status=result.get("status"),
-                           surface_added=result.get("surface_added", 0),
-                           suspected_added=result.get("suspected_added", 0))
-        print(f"explore_bot: ran on {n_explore_bot} host(s)")
+        _phase_explore_bot(rs)
 
     # cve_analyst: tool-enabled confirmation of the deterministic CVE candidates +
     # the tool playbook -> definitive CVEs (confirmed ones seed the hunt).
     # Task 2.3 (SP-D): hosts cve_analyst actually ran on (non-empty candidates/
     # fp_products — the same condition that skips the phase below) proportionally
     # shrink the senior-consult budget below, via ConsultLedger(cve_analyst_hosts=).
-    _cve_analyst_hosts_ran = 0
+    rs.cve_analyst_hosts_ran = 0
     if "cve_analyst" in phases:
-        _set_phase("cve_analyst")
-        for sub in apex.state["subdomains"]:
-            sd = apex.subdomain(sub["host"])
-            # Checkpoint: a host already analysed in a prior (possibly crashed)
-            # run keeps its result — don't redo cve_analyst from scratch on resume.
-            if "definitive_cves" in sd.state:
-                continue
-            fp = sd.state.get("fingerprint")
-            if not fp:
-                continue
-            elog.note_position(host=sub["host"])   # attribute cve_analyst llm_calls to this host
-            candidates = sd.state.get("context_cves", [])
-            fp_prods = cve_match_mod.fp_products(fp)
-            if not candidates and not fp_prods:
-                sd.state["definitive_cves"] = []
-                sd.save()      # persist the checkpoint so resume skips this host
-                continue
-            _cve_analyst_hosts_ran += 1
-            playbook = tool_playbook_mod.format_playbook(
-                tool_playbook_mod.recommend_tools(fp))
-            analyst_model = cve_analyst_model(has_cve_lead=bool(candidates),
-                                               on_signal=CVE_PRO_ON_SIGNAL, override=model)
-            # confirm is not a parameter of run(); pass False (safe default: no
-            # destructive/aggressive tool calls from the analyst).
-            definitive = cve_analyst_mod.run_cve_analyst(
-                sub["host"], candidates, playbook, in_scope=in_scope,
-                provider=provider, model=analyst_model, confirm=False,
-                fp_products=fp_prods)
-            elog.subsystem("cve_analyst", host=sub["host"], phase="cve_analyst",
-                           candidates=len(candidates), fp_products=len(fp_prods),
-                           definitive=len(definitive or []), model=analyst_model)
-            # Carry msf_note from the annotated candidates onto the matching
-            # definitive_cves entries -- definitive_cves (not context_cves) is
-            # what seeds confirmed findings/the report (_confirmed_cve_seeds
-            # below), so without this the msf-module evidence never reaches
-            # the 7-Q gate/report despite being computed above.
-            _msf_notes = {c.get("cve_id"): c.get("msf_note", "")
-                          for c in candidates if c.get("cve_id")}
-            for d in definitive:
-                note = _msf_notes.get(d.get("cve_id"))
-                if note:
-                    d["msf_note"] = note
-            sd.state["definitive_cves"] = definitive
-            sd.save()          # persist the checkpoint so resume skips this host
-            print(f"cve_analyst {sub['host']}: "
-                  f"{[(c.get('cve_id'), c.get('verdict')) for c in definitive]}")
+        _phase_cve_analyst(rs)
 
     # Steering: drain operator directives at the hunt boundary. Each pending
     # directive whose seed_host is in scope bumps that host's suspected classes
     # (so the existing ranking/dispatch picks it up first — no separate dispatch
     # path, existing budgets still bound it). Out-of-scope directives are
     # consumed + logged as rejected, never dispatched (fail-closed).
+    _phase_hunt(rs)
+
+    # auth_hunt (SP3 §4.8): authenticated, multi-account testing. Precondition-gated —
+    # a logged no-op when no live AuthContext exists (never silently missing). Its own
+    # budget (compute_auth_hunt_budget) isolates it from unauth churn.
+    if "auth_hunt" in phases:
+        _phase_auth_hunt(rs)
+
+    # strix_exploit (SP-C): default phase (2026-10-18) — commands strix against the
+    # apex, ONLY once this run already has at least one candidate/hypothesis
+    # for it (never loose on raw scope — see the design doc's SP-C §5.1).
+    # Its own findings become hypotheses only (agent/strix_integration.py),
+    # scope-audited, never auto-confirmed — amaterasu never trusts strix's
+    # own "fully-verified" claim directly.
+    if "strix_exploit" in phases:
+        _phase_strix_exploit(rs)
+
+    # Slice 1: validate-phase candidate drain. The inline hunt-loop validate only
+    # sees candidates while a host still has hunt budget; residual candidates (added
+    # after budget, by auth_hunt, or by staged paths that were skipped) otherwise end
+    # the run unexamined (`unvalidated_candidates` > 0). Drain each host's residual
+    # candidates through the SAME 7-Q gate, impact-ranked, deduped, hard-capped.
+    if "validate" in phases:
+        _phase_validate_drain(rs)
+
+    if rs.strategist is not None:
+        rs.strategist.distill(confirmed_count=len(apex.state.get("confirmed", [])),
+                              apex_host=apex_host)
+
+    apex.rollup()
+    elog.note_position(host=None)   # per-host work done — report llm_calls are global
+    if "report" in phases:
+        _phase_report(rs)
+    apex.save()
+    elog.stop_heartbeat()
+    reason = "budget_exhausted" if rs.hunts >= rs.max_hunts and rs.unhunted else "done"
+    runlock.clear(apex.dir)
+    elog.emit("session_end", detail={"reason": reason, "unhunted": rs.unhunted})
+    return apex
+
+
+def _phase_recon(rs: RunState) -> None:
+    """recon: discover in-scope subdomains; egress fail-closed; tag language variants."""
+    if rs.egress != "off" and not rs.vpn_check_fn():
+        # Egress pool down + host has no VPN. Fail closed: skip recon rather
+        # than dispatch tools that would leak the bare real IP. No hosts exist
+        # yet, so nothing to mark — just skip with a clear next step.
+        print("orchestrator: egress down — recon skipped (fail-closed, no "
+              "bare-IP dispatch). Bring the pool up: arsenal/docker/egress-up.sh")
+        hosts = []
+    else:
+        hosts = recon_mod.discover(
+            rs.apex_host, rs.gate, runner_fn=rs.runner_fn, log=print,
+            known_hosts={s["host"] for s in rs.apex.state["subdomains"]})
+    for host, host_tier in hosts:
+        rs.apex.add_subdomain(host, live=True, tech=[], tier=host_tier)
+    # Group language variants (pt./de.<apex>) under the canonical apex so the
+    # SAME app isn't fingerprinted/hunted N times and doesn't clutter the map.
+    vmap = rs.apex.tag_language_variants(rs.apex_host)
+    if vmap:
+        from collections import Counter
+        for canon, n in Counter(vmap.values()).items():
+            rs.elog.emit("lang_group", host=canon, phase="recon",
+                         detail={"canonical": canon, "variant_count": n,
+                                 "variants": sorted(k for k, v in vmap.items() if v == canon)})
+        print(f"recon: grouped {len(vmap)} language-variant host(s) under "
+              f"{len(set(vmap.values()))} canonical(s) — hunting the canonical only")
+    if not hosts:
+        print("orchestrator: recon found 0 in-scope hosts — nothing to rank or "
+              "hunt. (scope patterns? arsenal container down? no egress?)")
+
+
+def _phase_fingerprint(rs: RunState) -> None:
+    """fingerprint: deterministic tech per live host, parallel, tier-filtered,
+    skipping hosts already fingerprinted. Egress-down fails closed."""
+    rs.set_phase("fingerprint")
+    wanted_tiers = {"core", "internal"} if rs.tier == "all" else {rs.tier}
+    targets = [s["host"] for s in rs.apex.state["subdomains"]
+               if s.get("tier", "core") in wanted_tiers
+               and not s.get("variant_of")            # skip language variants
+               and not rs.apex.subdomain(s["host"]).state.get("fingerprint")]
+    # Active content discovery (ffuf brute + gau) is reserved for core-tier
+    # assets — never the internal wildcard-zone infra (lower value, higher
+    # noise/ban risk). Reachability is gated inside collect().
+    core_hosts = {s["host"] for s in rs.apex.state["subdomains"]
+                  if s.get("tier", "core") == "core"}
+
+    if rs.egress != "off" and not rs.vpn_check_fn():
+        # Host has no VPN; egress is down. Fail closed: mark this run's
+        # fingerprint targets failed (durable, queryable) and skip the sweep
+        # rather than dispatch tools that would leak the bare real IP.
+        for s in rs.apex.state["subdomains"]:
+            sd = rs.apex.subdomain(s["host"])
+            if not sd.state.get("fingerprint"):
+                sd.state["fingerprint_failed"] = True
+                sd.state["fingerprint"] = None   # null (not {}) — explicit: not collected
+                sd.save()
+        print("orchestrator: egress down — fingerprint skipped, hosts marked "
+              "fingerprint_failed (fail-closed, no bare-IP dispatch)")
+    else:
+        def _job(host: str):
+            # _job must never raise: ex.map() propagates the first exception it
+            # hits when the consuming loop reaches that item, which would abort
+            # fingerprinting for every host ordered after it. runner_fn is an
+            # injected callable (real subprocess calls in production) that can
+            # raise on timeout/IO errors, so catch here and return a sentinel —
+            # the host is left unfingerprinted and naturally retried on a later run.
+            try:
+                return host, fingerprint_mod.collect(host, runner_fn=rs.runner_fn,
+                                                      in_scope_fn=rs.gate.allows,
+                                                      fuzz_ok=host in core_hosts)
+            except Exception as exc:
+                return host, exc
+
+        if targets:
+            with ThreadPoolExecutor(max_workers=rs.fingerprint_workers) as ex:
+                for host, fp in ex.map(_job, targets):
+                    if isinstance(fp, Exception):
+                        print(f"fingerprint {host}: ERROR {fp}")
+                        continue
+                    sd = rs.apex.subdomain(host)
+                    sd.set_fingerprint(fp)
+                    recon_surf = _fingerprint_endpoint_surface(fp, host)
+                    if recon_surf:
+                        sd.add_surface(recon_surf)
+                    # The matrix is the shared endpoint->vuln-class classifier
+                    # every surface producer routes through; if it silently
+                    # stops classifying, the hunt quietly narrows to root
+                    # guesses. `in`>0 with `out`==0 is that break.
+                    _fp_eps = (fp.get("js", {}) or {}).get("endpoints") or []
+                    if _fp_eps:
+                        rs.elog.subsystem("endpoint_matrix", host=host,
+                                          phase="fingerprint",
+                                          endpoints=len(_fp_eps), leads=len(recon_surf))
+                    secs = (fp.get("js", {}) or {}).get("secrets", []) or []
+                    if secs:
+                        if rs.memory_writer is not None:
+                            try:
+                                from amaterasu.agent.memory.intel_ingest import secret_records
+                                rs.memory_writer.store.add(secret_records(host, secs))
+                            except Exception:
+                                pass
+                        cred_surf = _credential_surface(secs, host)
+                        if cred_surf:
+                            sd.add_surface(cred_surf)
+                    maps = (fp.get("js", {}) or {}).get("sourcemaps", []) or []
+                    if maps:
+                        try:
+                            from amaterasu.agent import js_api_miner as _jm
+                            from amaterasu.agent.targeturl import (
+                                loopback_host_egress as _lb, target_url as _turl)
+                            _base = _turl(host).rstrip("/")
+                            _fetch = _jm._direct_get if _lb(_base) else _jm._proxy_get
+                            sm_surf, sm_libs = _sourcemap_surface(
+                                maps, host, base_url=_base, fetch_fn=_fetch)
+                            if sm_surf:
+                                sd.add_surface(sm_surf)
+                            if sm_libs:
+                                _merge_js_libs(fp, sm_libs)
+                                sd.set_fingerprint(fp)
+                            rs.elog.subsystem("js_api_miner", host=host,
+                                              phase="fingerprint",
+                                              sourcemaps=len(maps), leads=len(sm_surf or []))
+                        except Exception as _jm_exc:
+                            # The miner is best-effort, but a miner that throws
+                            # on every host is the difference between a mapped
+                            # API and five root guesses — name it in the trace.
+                            rs.elog.subsystem("js_api_miner", host=host,
+                                              phase="fingerprint",
+                                              sourcemaps=len(maps), leads=0,
+                                              error=repr(_jm_exc)[:200])
+                    tech = fingerprint_mod.flat_tech(fp)
+                    sub = next(s for s in rs.apex.state["subdomains"] if s["host"] == host)
+                    sub["tech"] = tech
+                    rs.apex.save()
+                    # Everything downstream (cve_match -> msf_match ->
+                    # cve_analyst, triage, hunt surface) consumes these
+                    # counters, so they are also the upstream signal the
+                    # health report uses to decide whether a silent
+                    # downstream subsystem is dead or merely starved.
+                    rs.elog.subsystem(
+                        "fingerprint", host=host, phase="fingerprint",
+                        products=len(cve_match_mod.fp_products(fp)),
+                        endpoints=len((fp.get("js") or {}).get("endpoints") or []),
+                        secrets=len(secs), sourcemaps=len(maps),
+                        cves=len((fp.get("server") or {}).get("cve") or []),
+                        tech=len(tech))
+                    print(f"fingerprint {host}: tech={tech} "
+                          f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
+
+
+def _phase_battery(rs: RunState) -> None:
+    """battery: the deterministic pre-hunt exploit battery (seed-only, zero-LLM)."""
+    rs.set_phase("battery")
+    bsend = rs.battery_send_fn or replay_mod.build_send_fn()
+    n_battery = _battery_phase(rs.apex, in_scope=rs.in_scope, send_fn=bsend, elog=rs.elog)
+    print(f"battery: ran on {n_battery} host(s)")
+
+
+def _phase_explore_bot(rs: RunState) -> None:
+    """explore_bot (Task 8): cheap, qwen-driven active exploration per fingerprinted
+    host. Dedicated alternate_fallback HybridProvider; offline under --mock."""
+    rs.set_phase("explore_bot")
+    from amaterasu.agent import explore_bot as explore_bot_mod
+    from amaterasu.agent.provider import FakeProvider as _FakeProviderCls
+    _explore_mock = isinstance(rs.provider, _FakeProviderCls)
+    if _explore_mock:
+        explore_provider = rs.provider
+        # Keep --mock/tests fully offline. Whether a REAL CDPBackend()
+        # construction succeeds here is environment-dependent (it quietly
+        # succeeds in any sandbox where chrome-devtools-mcp is reachable),
+        # and when it does, run_loop proceeds to call provider.complete()
+        # for real — silently consuming a FakeProvider test's tightly
+        # scripted response queue out of order and corrupting unrelated
+        # call-order assertions elsewhere in the pipeline. Force a backend
+        # that always fails fast instead, same deterministic-offline
+        # promise every other --mock/test seam in this file already makes.
+        def _explore_backend_factory():
+            raise RuntimeError("explore_bot backend disabled under --mock")
+    else:
+        from amaterasu.agent.config import OLLAMA_BASE_URL, OLLAMA_MODEL
+        from amaterasu.agent.deepseek.provider import DeepSeekProvider
+        from amaterasu.agent.ollama_provider import HybridProvider
+        _explore_ds = DeepSeekProvider(rs.in_scope, event_log=rs.elog)
+        explore_provider = HybridProvider(
+            _explore_ds, base_url=OLLAMA_BASE_URL, model=OLLAMA_MODEL,
+            alternate_fallback=True)
+        from amaterasu.agent.browser_backend import get_browser_backend as _explore_backend_factory
+    n_explore_bot = 0
+    for sub in rs.apex.state["subdomains"]:
+        sd = rs.apex.subdomain(sub["host"])
+        # Liveness/surface gate: same signal cve_analyst's dispatch already
+        # uses to skip a host (sd.state["fingerprint"] unset/empty) -- a host
+        # with no fingerprint has no confirmed live surface to spend a real
+        # browser-driven LLM loop on. Without this, a wide-scope target means
+        # an unbounded number of real multi-iteration explore_host() runs.
+        if not sd.state.get("fingerprint"):
+            continue
+        try:
+            result = explore_bot_mod.explore_host(
+                sub["host"], scope_gate=rs.gate, provider=explore_provider,
+                sd=sd, event_log=rs.elog, backend_factory=_explore_backend_factory)
+        except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
+            rs.elog.emit("explore_bot_error", host=sub["host"], phase="explore_bot",
+                         detail={"error": repr(exc)})
+            continue
+        n_explore_bot += 1
+        rs.elog.subsystem("explore_bot", host=sub["host"], phase="explore_bot",
+                          status=result.get("status"),
+                          surface_added=result.get("surface_added", 0),
+                          suspected_added=result.get("suspected_added", 0))
+    print(f"explore_bot: ran on {n_explore_bot} host(s)")
+
+
+def _phase_cve_analyst(rs: RunState) -> None:
+    """cve_analyst: tool-enabled confirmation of the deterministic CVE candidates +
+    the tool playbook -> definitive CVEs. Counts the hosts it ran on into
+    rs.cve_analyst_hosts_ran, which shrinks the hunt's senior-consult budget."""
+    rs.set_phase("cve_analyst")
+    for sub in rs.apex.state["subdomains"]:
+        sd = rs.apex.subdomain(sub["host"])
+        # Checkpoint: a host already analysed in a prior (possibly crashed)
+        # run keeps its result — don't redo cve_analyst from scratch on resume.
+        if "definitive_cves" in sd.state:
+            continue
+        fp = sd.state.get("fingerprint")
+        if not fp:
+            continue
+        rs.elog.note_position(host=sub["host"])   # attribute cve_analyst llm_calls to this host
+        candidates = sd.state.get("context_cves", [])
+        fp_prods = cve_match_mod.fp_products(fp)
+        if not candidates and not fp_prods:
+            sd.state["definitive_cves"] = []
+            sd.save()      # persist the checkpoint so resume skips this host
+            continue
+        rs.cve_analyst_hosts_ran += 1
+        playbook = tool_playbook_mod.format_playbook(
+            tool_playbook_mod.recommend_tools(fp))
+        analyst_model = cve_analyst_model(has_cve_lead=bool(candidates),
+                                           on_signal=CVE_PRO_ON_SIGNAL, override=rs.model)
+        # confirm is not a parameter of run(); pass False (safe default: no
+        # destructive/aggressive tool calls from the analyst).
+        definitive = cve_analyst_mod.run_cve_analyst(
+            sub["host"], candidates, playbook, in_scope=rs.in_scope,
+            provider=rs.provider, model=analyst_model, confirm=False,
+            fp_products=fp_prods)
+        rs.elog.subsystem("cve_analyst", host=sub["host"], phase="cve_analyst",
+                          candidates=len(candidates), fp_products=len(fp_prods),
+                          definitive=len(definitive or []), model=analyst_model)
+        # Carry msf_note from the annotated candidates onto the matching
+        # definitive_cves entries -- definitive_cves (not context_cves) is
+        # what seeds confirmed findings/the report (_confirmed_cve_seeds
+        # below), so without this the msf-module evidence never reaches
+        # the 7-Q gate/report despite being computed above.
+        _msf_notes = {c.get("cve_id"): c.get("msf_note", "")
+                      for c in candidates if c.get("cve_id")}
+        for d in definitive:
+            note = _msf_notes.get(d.get("cve_id"))
+            if note:
+                d["msf_note"] = note
+        sd.state["definitive_cves"] = definitive
+        sd.save()          # persist the checkpoint so resume skips this host
+        print(f"cve_analyst {sub['host']}: "
+              f"{[(c.get('cve_id'), c.get('verdict')) for c in definitive]}")
+
+
+def _phase_triage(rs: RunState) -> None:
+    """triage: deterministic signals + fast analyst agent -> suspected classes.
+    Reassigns rs.policy_gate from the program ROE; re-derives rs.mock from the
+    provider class (the flag the rest of the run reads)."""
+    rs.set_phase("triage")
+    from amaterasu.agent.provider import FakeProvider
+    rs.mock = isinstance(rs.provider, FakeProvider)
+    # Dedicated opt-in flag, off by default. memory_writer is NOT a usable
+    # gate here (unlike the hunt Strategist's own isinstance(memory_writer,
+    # MemoryWriter) check): run() auto-builds a real MemoryWriter via
+    # build_run_memory() whenever the caller doesn't pass one (above), so
+    # it is a real MemoryWriter in virtually every run/test regardless of
+    # caller intent -- gating on it would activate ReconStrategist
+    # everywhere, breaking every existing triage test with a tightly-sized
+    # FakeProvider response queue (no slot budgeted for this extra call).
+    recon_strategist = None
+    if rs.recon_strategist_enabled:
+        from amaterasu.agent.recon_strategist import ReconStrategist
+        from amaterasu.agent.strategist import StrategistLedger
+        from amaterasu.agent.config import recon_strategist_budget
+        recon_strategist = ReconStrategist(
+            provider=rs.provider, in_scope=rs.in_scope,
+            ledger=StrategistLedger(len(rs.apex.state["subdomains"]),
+                                    budget=recon_strategist_budget(len(rs.apex.state["subdomains"]))),
+            elog=rs.elog)
+    # Program ROE -> tool denylist, built ONCE per program (cached on the apex
+    # keyed by the ROE text's hash) and consulted before every dispatch below.
+    # Fail-open: no ROE text (or a failed extraction) denies nothing.
+    from amaterasu.agent.policy_gate import PolicyGate
+    rs.policy_gate = None
+    roe_state_text = rs.apex.state.get("roe_text", "")
+    if roe_state_text and not rs.mock:
+        roe_hash = hashlib.sha256(roe_state_text.encode("utf-8")).hexdigest()
+        cached = rs.apex.state.get("policy")
+        if isinstance(cached, dict) and cached.get("roe_hash") == roe_hash:
+            rs.policy_gate = PolicyGate(
+                deny_tools=set(cached.get("deny_tools", [])),
+                deny_categories=set(cached.get("deny_categories", [])))
+        else:
+            rs.policy_gate = PolicyGate.from_roe_text(
+                roe_state_text, provider=rs.provider, in_scope=rs.in_scope)
+            rs.apex.state["policy"] = {
+                "deny_tools": sorted(rs.policy_gate.deny_tools),
+                "deny_categories": sorted(rs.policy_gate.deny_categories),
+                "roe_hash": roe_hash}
+            rs.apex.save()
+    if rs.policy_gate is None:
+        rs.policy_gate = PolicyGate()   # fail-open default (no ROE text available)
+    policy_denials = sorted(rs.policy_gate.deny_tools | rs.policy_gate.deny_categories)
+    # policy_deny only fires when the gate BLOCKS something, so a gate that
+    # silently stopped being consulted looks identical to a permissive one.
+    # Record its construction so the allow-side is observable too.
+    rs.elog.subsystem("policy_gate", phase="triage",
+                      deny_tools=len(rs.policy_gate.deny_tools),
+                      deny_categories=len(rs.policy_gate.deny_categories),
+                      source="roe" if (roe_state_text and not rs.mock) else "default")
+    # Google dorking is apex-level, run once per program (never per subdomain
+    # — the Custom Search budget is per run, not per host). dork_ran is a
+    # persisted flag so a resumed run doesn't re-spend that budget.
+    if not rs.mock and not rs.apex.state.get("dork_ran"):
+        if rs.policy_gate.allows_tool("google-dork", "osint"):
+            from amaterasu.agent.recon_dispatch import dispatch_dork_stages
+            dork_surface = dispatch_dork_stages(
+                rs.apex_host, gate=rs.gate, runner_fn=rs.runner_fn)
+            if dork_surface:
+                rs.apex.subdomain(rs.apex_host).add_surface(dork_surface)
+            rs.elog.emit("recon_dispatch", host=rs.apex_host, phase="triage",
+                         detail={"dork_surface": len(dork_surface)})
+        else:
+            rs.elog.emit("policy_deny", host=rs.apex_host, phase="triage",
+                         detail={"tool": "google-dork", "category": "osint"})
+        rs.apex.state["dork_ran"] = True
+        rs.apex.save()
+    _feeder_cache: dict = {}
+    if rs.mock:
+        _rag_query_fn = None
+    else:
+        from amaterasu.rag.query import query as _rq
+        from amaterasu.rag.embed import Embedder
+        from amaterasu.rag.store import Store
+        _emb, _store = Embedder(), Store()
+        def _rag_query_fn(text, k=6):
+            return _rq(text, k=k, embedder=_emb, store=_store)
+    eligible = [sub for sub in rs.apex.state["subdomains"]
+                if rs.apex.subdomain(sub["host"]).state.get("fingerprint")]
+
+    def _triage_score(sub):
+        return _host_signal_score(rs.apex.subdomain(sub["host"]).state.get("fingerprint", {}))
+
+    ranked = sorted(eligible, key=_triage_score, reverse=True)
+    pro_hosts = {s["host"] for s in ranked[:TRIAGE_PRO_HOST_CAP]}
+
+    def _merge_screenshots(sd, screenshots) -> int:
+        """Extend sd.state['screenshots'] with only the records not already
+        there. Without the dedup a resumed run re-appends the same host's
+        captures every time (the state list grows unbounded and the triage
+        visual_signal repeats each line)."""
+        if not screenshots:
+            return 0
+        cur = sd.state.setdefault("screenshots", [])
+        have = {(r.get("host"), r.get("status_code"), r.get("screenshot_path"))
+                for r in cur}
+        fresh = []
+        for r in screenshots:
+            key = (r.get("host"), r.get("status_code"), r.get("screenshot_path"))
+            if key in have:
+                continue
+            have.add(key)
+            fresh.append(r)
+        if fresh:
+            cur.extend(fresh)
+            sd.save()
+        return len(fresh)
+
+    for i in range(0, len(ranked), TRIAGE_BATCH_SIZE):
+        chunk = ranked[i:i + TRIAGE_BATCH_SIZE]
+        # Screenshots FIRST, before batch_items is built -- visual_signal is
+        # read out of sd.state["screenshots"], so capturing after the triage
+        # call (as the recon-theory dispatch below does) means the signal only
+        # ever reaches the LLM on a LATER run. The recon Strategist is
+        # post_triage by construction (it consumes `suspected`), so this pass
+        # can't be theory-driven: gowitness on an already-fingerprinted host
+        # is a deterministic, passive, per-host capture -- exactly the kind of
+        # step this codebase prefers to run as code. Still scope-gated (inside
+        # the dispatcher) and policy-gated (ROE) like every other dispatch.
+        shot_hosts: set[str] = set()
+        for sub in chunk:
+            sd = rs.apex.subdomain(sub["host"])
+            if sd.state.get("screenshots"):
+                shot_hosts.add(sub["host"])
+                continue        # already captured (resumed run) — don't re-shoot
+            if not rs.policy_gate.allows_tool("gowitness", "recon"):
+                rs.elog.emit("policy_deny", host=sub["host"], phase="triage",
+                             detail={"tool": "gowitness", "category": "recon"})
+                continue
+            from amaterasu.agent.recon_dispatch import (
+                dispatch_screenshot_stages, status_buckets)
+            screenshots = dispatch_screenshot_stages(
+                [{"tool": "gowitness", "host": sub["host"],
+                  "reason": "pre-triage visual signal"}],
+                apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn)
+            shot_hosts.add(sub["host"])
+            if _merge_screenshots(sd, screenshots):
+                rs.elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                             detail={"screenshots": len(screenshots),
+                                     "buckets": {k: len(v) for k, v in
+                                                 status_buckets(screenshots).items()}})
+
+        batch_items = []
+        for sub in chunk:
+            sd = rs.apex.subdomain(sub["host"])
+            fp = sd.state.get("fingerprint", {})
+            context_cves = cve_match_mod.match_cves(fp)
+            rs.elog.subsystem("cve_match", host=sub["host"], phase="triage",
+                              cves=len(context_cves))
+            context_cves = msf_match_mod.annotate(context_cves, rs.runner_fn)
+            rs.elog.subsystem("msf_match", host=sub["host"], phase="triage",
+                              cves=len(context_cves),
+                              annotated=sum(1 for c in context_cves
+                                            if c.get("msf_note")))
+            sd.state["context_cves"] = context_cves
+            from amaterasu.agent.recon_dispatch import visual_signal_summary
+            batch_items.append({"host": sub["host"], "fp": fp,
+                                "cve_leads": _format_cve_leads(context_cves),
+                                "visual_signal": visual_signal_summary(
+                                    sd.state.get("screenshots", []), sub["host"])})
+        batch_score = max((_triage_score(sub) for sub in chunk), default=0)
+        in_top = any(item["host"] in pro_hosts for item in batch_items)
+        batch_model = triage_model_for(signal_score=batch_score, in_top=in_top, override=rs.model)
+        # batch_model is the per-phase POLICY pick (a DeepSeek model id, always —
+        # triage_model_for/config.py has no ollama awareness). OllamaProvider
+        # ignores it outright and always calls its own fixed local model; ONLY
+        # under HybridProvider does it name the id actually requested (and even
+        # then DeepSeek is a silent fallback on any local failure). Resolve the
+        # label actual_model separately so telemetry/logs never claim a DeepSeek
+        # call ran when the traffic actually went to local Ollama.
+        actual_model = (rs.provider._ollama_model
+                        if type(rs.provider).__name__ == "OllamaProvider"
+                        else batch_model)
+
+        rs.elog.note_position(host=None)   # cross-host batch — no single "current host"
+        results = triage_mod.run_triage_batch(
+            batch_items, in_scope=rs.in_scope, provider=rs.provider,
+            model=batch_model, context_text=rs.context_text)
+
+        batch_hosts = [item["host"] for item in batch_items]
+        llm_call_id = rs.elog.last_llm_call_id()
+        for sub in chunk:
+            sd = rs.apex.subdomain(sub["host"])
+            suspected = results.get(sub["host"], [])
+            suspected = _merge_feeder_suspected(
+                suspected, host=sub["host"],
+                fingerprint=sd.state.get("fingerprint") or {},
+                endpoints=sd.state.get("surface", []),
+                provider=(None if rs.mock else rs.provider),
+                rag_query_fn=_rag_query_fn, cache=_feeder_cache)
+            sd.set_suspected(suspected)
+            if recon_strategist is not None:
+                theory = recon_strategist.suggest(
+                    sub["host"], sd.state, trigger="post_triage",
+                    lead_key=f"{sub['host']}:recon",
+                    policy_denials=policy_denials)
+                sd.state["recon_theory_stages"] = theory.stages if theory else []
+                sd.save()
+                if theory and theory.stages:
+                    from amaterasu.agent.recon_dispatch import dispatch_host_enum_stages
+                    new_hosts = dispatch_host_enum_stages(
+                        theory.stages, gate=rs.gate, runner_fn=rs.runner_fn)
+                    for new_host, tier in new_hosts:
+                        rs.apex.add_subdomain(new_host, live=False, tech=[], tier=tier)
+                    if new_hosts:
+                        rs.elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                     detail={"new_hosts": [h for h, _ in new_hosts]})
+                    from amaterasu.agent.recon_dispatch import dispatch_content_discovery_stages
+                    new_surface = dispatch_content_discovery_stages(
+                        theory.stages, gate=rs.gate, runner_fn=rs.runner_fn)
+                    if new_surface:
+                        sd.add_surface(new_surface)
+                        rs.elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                     detail={"new_surface_count": len(new_surface)})
+                    from amaterasu.agent.recon_dispatch import dispatch_port_scan_stages
+                    new_ports = dispatch_port_scan_stages(
+                        theory.stages, gate=rs.gate, runner_fn=rs.runner_fn)
+                    if new_ports:
+                        existing_ports = {(p["host"], p["port"])
+                                          for p in sd.state.get("open_ports", [])}
+                        added = [p for p in new_ports
+                                if (p["host"], p["port"]) not in existing_ports]
+                        if added:
+                            sd.state.setdefault("open_ports", []).extend(added)
+                            sd.save()
+                            rs.elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                         detail={"new_open_ports": len(added)})
+                    # A theory stage may name a host this run has NOT already
+                    # screenshotted above (e.g. a subdomain enumerated a moment
+                    # ago) — dispatch those, skip the ones already captured so
+                    # the pre-triage pass isn't paid for twice.
+                    shot_stages = [
+                        s for s in theory.stages
+                        if str((s or {}).get("host", "")).strip().lower()
+                        not in shot_hosts]
+                    if not rs.policy_gate.allows_tool("gowitness", "recon"):
+                        if shot_stages:
+                            rs.elog.emit("policy_deny", host=sub["host"], phase="triage",
+                                         detail={"tool": "gowitness", "category": "recon"})
+                    elif shot_stages:
+                        from amaterasu.agent.recon_dispatch import (
+                            dispatch_screenshot_stages, status_buckets)
+                        screenshots = dispatch_screenshot_stages(
+                            shot_stages, apex_dir=rs.apex.dir, gate=rs.gate,
+                            runner_fn=rs.runner_fn)
+                        if _merge_screenshots(sd, screenshots):
+                            rs.elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                         detail={"screenshots": len(screenshots),
+                                                 "buckets": {k: len(v) for k, v in
+                                                             status_buckets(screenshots).items()}})
+                    from amaterasu.agent.recon_dispatch import dispatch_param_discovery_stages
+                    new_param_surface = dispatch_param_discovery_stages(
+                        theory.stages, gate=rs.gate, runner_fn=rs.runner_fn)
+                    if new_param_surface:
+                        sd.add_surface(new_param_surface)
+                        rs.elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                     detail={"new_param_surface_count": len(new_param_surface)})
+            # Service/version detail on exactly the ports naabu found (never
+            # a blind sweep) -> fingerprint -> a re-run of the deterministic
+            # CVE matcher, so a non-HTTP service's known CVE is found, not
+            # missed. Triggered by "state holds an UN-ENRICHED port", not by
+            # "this run discovered a new port": ports recorded by an earlier
+            # run would otherwise sit there forever without a service. Also
+            # lifted out of the Strategist block — enrichment of known ports
+            # doesn't need a theory.
+            if any("service" not in p
+                   for p in sd.state.get("open_ports", []) or []):
+                if rs.policy_gate.allows_tool("nmap", "probe"):
+                    from amaterasu.agent.recon_dispatch import \
+                        dispatch_service_scan_stages
+                    from amaterasu.agent.fingerprint import merge_service_scan
+                    service_scans = dispatch_service_scan_stages(
+                        sd.state.get("open_ports", []),
+                        apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn)
+                    if service_scans:
+                        by_key = {(p["host"], p["port"]): p for p in service_scans}
+                        for p in sd.state.get("open_ports", []):
+                            enriched = by_key.get((p["host"], p["port"]))
+                            if enriched:
+                                p.update({k: v for k, v in enriched.items()
+                                          if k not in ("host", "port")})
+                        fp_sd = merge_service_scan(
+                            sd.state.get("fingerprint", {}),
+                            service_scans, sub["host"])
+                        sd.state["fingerprint"] = fp_sd
+                        _rescan_cves = msf_match_mod.annotate(
+                            cve_match_mod.match_cves(fp_sd), rs.runner_fn)
+                        sd.state["context_cves"] = _rescan_cves
+                        rs.elog.subsystem(
+                            "msf_match", host=sub["host"], phase="triage",
+                            cves=len(_rescan_cves), source="service_scan",
+                            annotated=sum(1 for c in _rescan_cves
+                                          if c.get("msf_note")))
+                        sd.save()
+                        rs.elog.emit("recon_dispatch", host=sub["host"], phase="triage",
+                                     detail={"service_scans": len(service_scans)})
+                else:
+                    rs.elog.emit("policy_deny", host=sub["host"], phase="triage",
+                                 detail={"tool": "nmap", "category": "probe"})
+            rs.elog.emit("triage_batch", host=sub["host"], phase="triage",
+                         parent=llm_call_id,
+                         detail={"batch_hosts": batch_hosts, "model": actual_model,
+                                 "requested_model": batch_model,
+                                 "suspected_count": len(suspected)})
+            print(f"triage {sub['host']}: model={actual_model} suspected="
+                  f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
+
+
+def _phase_auth_hunt(rs: RunState) -> None:
+    """auth_hunt (SP3 §4.8): authenticated, multi-account testing over the authed
+    surface. Precondition-gated (no live AuthContext -> logged no-op + auth_untested
+    flag). Own budget (compute_auth_hunt_budget) isolates it from unauth churn."""
+    rs.set_phase("auth_hunt")
+    copilot_control.pause_wait(rs.apex.dir, sleep_fn=time.sleep,
+                               emit_fn=lambda t: rs.elog.emit(t, phase="auth_hunt"))
+    ctx_names = session_mod.list_sessions(rs.apex.dir)
+    transport = rs.auth_transport
+    capture_factory = crawl_mod.live_capture_factory(
+        rs.apex_host, rs.apex.dir, rs.in_scope, rs.gate.allows)
+    try:
+        if transport == "browser" and ctx_names:
+            send_fn = build_auth_send_fn(rs.apex.dir, ctx_names, capture_factory)
+            live_ctxs = _auth_live_contexts(rs.apex.dir, ctx_names, send_fn=send_fn)
+        else:
+            send_fn = replay_mod.build_send_fn()
+            live_ctxs = _auth_live_contexts(rs.apex.dir, ctx_names) if ctx_names else []
+        if not live_ctxs:
+            print("orchestrator: auth_hunt — no live AuthContext (register + assisted-"
+                  "capture users via the dashboard); phase is a no-op.")
+            rs.elog.emit("auth_hunt_skipped", phase="auth_hunt",
+                         detail={"registered": len(ctx_names), "live": 0,
+                                 "transport": transport})
+            # Flag it so the END-OF-RUN summary can't read as a false "clean":
+            # the entire AUTHENTICATED surface (IDOR / privesc / saved-objects /
+            # authed XSS) went UNTESTED for lack of a session. Silent-skip here
+            # made a hardened-target run look vuln-free when it only covered anon.
+            rs.apex.state["auth_untested"] = True
+            rs.apex.save()
+        else:
+            def _capture_fn(host, *, contexts):
+                crawl_mod.capture_contexts(
+                    host, apex_dir=rs.apex.dir, in_scope_fn=rs.gate.allows,
+                    contexts=contexts, driver_factory=capture_factory)
+                # capture_contexts persists instances; re-read endpoints per context
+                # for the surface seed (offloaded, cheap).
+                return {c: {"endpoints": crawl_mod.instances_to_endpoints(
+                    crawl_mod.load_instances(rs.apex.dir, c))} for c in contexts}
+
+            # confirm=True + burst_fn: the cross-account replay sweep otherwise
+            # silently skips every non-idempotent (POST/PUT/DELETE/PATCH) captured
+            # instance (replay()'s own destructive gate needs confirm=True) and
+            # never fires a race burst (sweep() only bursts when both confirm=True
+            # AND a burst_fn are given) — both were always unset here, so IDOR/BAC
+            # on state-changing endpoints and race-condition detection were dead
+            # capability (2026-10-18 audit). Only ever touches AuthContexts the
+            # operator registered (own test accounts), never a captured victim's
+            # live session, so this is self-test traffic, not third-party risk.
+            def _burst_fn(inst):
+                return replay_mod.burst(inst, identity=None, scope_gate=rs.gate,
+                                        send_fn=send_fn, confirm=True)
+
+            def _sweep_fn(*a, **kw):
+                return replay_mod.sweep(*a, **kw, confirm=True, burst_fn=_burst_fn)
+
+            auth_budget = compute_auth_hunt_budget(rs.max_hunts, len(live_ctxs))
+            a_hunts = 0
+            for sub in rs.apex.state["subdomains"]:
+                if sub.get("variant_of") or a_hunts >= auth_budget:
+                    continue
+                sd = rs.apex.subdomain(sub["host"])
+                rs.elog.note_position(host=sub["host"])
+                auth_hunt_mod.retag_needs_session(sd)          # feedback edge
+                try:
+                    authed = auth_hunt_mod.build_authed_surface(
+                        sub["host"], apex_dir=rs.apex.dir, scope_gate=rs.gate,
+                        send_fn=send_fn, live_ctxs=live_ctxs,
+                        capture_fn=_capture_fn, sweep_fn=_sweep_fn,
+                        fallback_surface=auth_hunt_mod.authed_fallback_items(
+                            sd.state.get("surface", []),
+                            sd.state.get("probe_memory", [])),
+                        elog=rs.elog)
+                except Exception as exc:  # fail-open: assembly never sinks the phase
+                    print(f"auth_hunt {sub['host']}: assembly failed ({exc!r}); skipped")
+                    authed = []
+                auth_hunt_mod.merge_authed_surface(sd, authed)
+                worklist = [it for it in sd.state.get("surface", [])
+                            if it.get("auth_level") == "authed"
+                            and not sd.is_tested(_authed_key(it))]
+                for item in worklist:
+                    if a_hunts >= auth_budget:
+                        break
+                    a_hunts += 1
+                    # S2 (flagged, default off): a lower per-item turn cap for
+                    # non-impact-class authed items. Flag off -> no max_turns
+                    # kwarg at all, byte-identical to pre-S2 behavior (run_agent
+                    # defaults to its own 40-turn budget).
+                    _dispatch_kw = {}
+                    if rs.auth_hunt_compact:
+                        _dispatch_kw["max_turns"] = auth_hunt_turns(
+                            item.get("vuln_class"), compact=True)
+                    hres = run_agent(
+                        "auth_hunt",
+                        _auth_hunt_body(item, live_ctxs,
+                                        briefing=(rs.strategist.current_briefing()
+                                                  if rs.strategist else "")),
+                        rs.in_scope,
+                        provider=rs.provider, model=rs.pick("hunt", case=item.get("case")),
+                        vuln_class=item.get("vuln_class"), tools_on=True,
+                        **_dispatch_kw)
+                    sd.mark_tested(_authed_key(item))
+                    _record_auth_candidates(sd, sub["host"], item, hres, rs.gate, rs.elog)
+                    rs.mem_drain.drain()   # write-back: authed probes/candidates -> RunMemory
+                sd.save()
+            rs.elog.emit("auth_hunt_done", phase="auth_hunt",
+                         detail={"live_contexts": live_ctxs, "hunts": a_hunts,
+                                 "budget": auth_budget, "transport": transport})
+    finally:
+        if hasattr(capture_factory, "close_all"):
+            capture_factory.close_all()
+
+
+def _phase_strix_exploit(rs: RunState) -> None:
+    """strix_exploit (SP-C): commands strix against the apex ONLY while an unresolved
+    PIVOT_PRIORITY_CLASSES candidate/hypothesis exists. Its findings become
+    hypotheses only (scope-audited, never auto-confirmed); seeded leads are
+    bounded-re-hunted (G6)."""
+    rs.set_phase("strix_exploit")
+    copilot_control.pause_wait(rs.apex.dir, sleep_fn=time.sleep,
+                               emit_fn=lambda t: rs.elog.emit(t, phase="strix_exploit"))
+    # Narrowed (2026-10-21): run only while an UNRESOLVED candidate/hypothesis of a
+    # PIVOT_PRIORITY_CLASSES class exists (see _strix_has_open_priority_target).
+    # No separate top-level --mock skip: a FakeProvider run with no open priority
+    # target already falls into "no_open_priority_target" below, and one WITH a
+    # seeded target must still reach the seed-only dispatch in the else branch
+    # (test_strix_promote_mock_seeds_only) — the real/mock split for the sandbox
+    # tool call + re-hunt already lives deeper in that branch (_FakeProv check).
+    _already_triaged = _strix_has_open_priority_target(rs.apex)
+    if not _already_triaged:
+        rs.elog.emit("strix_exploit_skipped", phase="strix_exploit",
+                     detail={"reason": "no_open_priority_target"})
+    else:
+        from amaterasu.arsenal.runner import run_tool as _run_strix_tool
+        from amaterasu.agent.strix_integration import ingest_strix_run
+        from amaterasu.agent.targeturl import target_url
+        _strix_target = target_url(rs.apex_host)
+        _strix_egress = _strix_egress_or_skip(_strix_target)
+        if _strix_egress is None:
+            # Real target + the egress leak is not yet sealed -> never auto-run.
+            rs.elog.emit("strix_exploit_skipped", phase="strix_exploit",
+                         detail={"reason": "real_target_unsealed", "target": _strix_target})
+        else:
+            _strix_res = _run_strix_tool(
+                "strix", _strix_target, confirm=True, egress=_strix_egress,
+                scope_check=lambda t, sf: rs.gate.allows(t))
+            rs.elog.emit("strix_exploit_done", phase="strix_exploit",
+                         detail={"exit_code": _strix_res.exit_code, "ran": _strix_res.ran,
+                                 "timed_out": _strix_res.timed_out,
+                                 "graceful": _strix_res.graceful})
+            if _strix_res.ran:
+                import re as _re
+                _m = _re.search(r"Output\s+(\S*strix_runs\S*)", _strix_res.stdout or "")
+                if _m:
+                    _sd = rs.apex.subdomain(rs.apex_host)
+                    _counts = ingest_strix_run(_m.group(1), _sd, rs.gate)
+                    rs.elog.emit("strix_exploit_ingested", phase="strix_exploit", detail=_counts)
+                    # Promotion (2026-10-19): seed strix findings as native leads
+                    # and bounded-re-hunt them, so a REAL request/response can
+                    # promote a finding (evidence.gate -> candidate -> validate).
+                    # The strix report itself is never a candidate — only the
+                    # native hunt's evidence is. --mock/no-provider -> seed only.
+                    from amaterasu.agent.strix_integration import strix_surface_leads
+                    from amaterasu.agent import strix_promote as _sp
+                    from amaterasu.agent.config import STRIX_REHUNT_CAP
+                    from amaterasu.agent.provider import FakeProvider as _FakeProv
+                    _leads = strix_surface_leads(_m.group(1), rs.gate)
+                    if _leads:
+                        _sd.add_surface(_leads)
+                        _ssub = {"host": rs.apex_host}
+                        def _strix_rehunt(_lead):
+                            _item = {"url": _lead.get("url"), "param": _lead.get("param"),
+                                     "vuln_class": _lead.get("vuln_class"),
+                                     "case": "seed", "seed": _lead.get("seed")}
+                            _laps = {"n": 0}
+                            def _ol(_carry, _i, _s=_laps):
+                                _s["n"] += 1
+                                return _s["n"] < 3
+                            _hres = _hunt_one_lead(
+                                _item, on_lap=_ol, resumed=False, host_mem=[],
+                                session=None, briefing="", in_scope=rs.in_scope,
+                                provider=rs.provider, model=rs.pick("hunt", case="seed"),
+                                max_turns=hunt_max_turns(case="seed"),
+                                thinking=think("hunt", case="seed"),
+                                compaction=rs.compaction, scenarios=None,
+                                confirmed=list(_sd.state.get("confirmed") or []))
+                            def _gate_fn(_c):
+                                _pc = _proof_check if _c.get("vuln_class") in PROOF_REQUIRED else None
+                                return evidence_mod.gate(_c, rs.gate.allows, proof_check=_pc)
+                            def _validate_fn(_c):
+                                return bool(_validate_candidate(
+                                    _c, sub=_ssub, parent=None, in_scope=rs.in_scope,
+                                    gate=rs.gate,
+                                    provider=_judgment_provider(rs.senior_provider, rs.provider),
+                                    pick=rs.pick, think=think, elog=rs.elog, sd=_sd,
+                                    strategist=rs.strategist, identities=[],
+                                    replay_send_fn=None))
+                            return _sp.promote_hunt_result(
+                                _hres, _item, sd=_sd, gate_fn=_gate_fn,
+                                validate_fn=(_validate_fn if "validate" in rs.phases else None),
+                                normalize_fn=normalize_vuln_class,
+                                is_consult_fn=consult_mod.is_consult)
+                        _rehunt = None if isinstance(rs.provider, _FakeProv) else _strix_rehunt
+                        _pc = _sp.promote_strix_leads(
+                            _leads, already_hunted=set(_sd.state.get("tested") or []),
+                            cap=STRIX_REHUNT_CAP, rehunt_fn=_rehunt)
+                        rs.elog.emit("strix_promoted", phase="strix_exploit", detail=_pc)
+
+
+def _phase_validate_drain(rs: RunState) -> None:
+    """validate (drain): residual per-host candidates through the SAME 7-Q gate,
+    impact-ranked, deduped, hard-capped (S4 non-impact split when the flag is on).
+    Distinct from the inline validate inside the hunt loop (G5)."""
+    rs.set_phase("validate")
+    for _sub in rs.apex.state["subdomains"]:
+        if _sub.get("variant_of"):
+            continue
+        _sd = rs.apex.subdomain(_sub["host"])
+        _residual = list(_sd.state.get("candidates", []) or [])
+        if not _residual:
+            continue
+        _names = session_mod.list_sessions(rs.apex.dir)
+        _ids = []
+        for _n in _names:
+            _c = session_mod.load(rs.apex.dir, _n)
+            if isinstance(_c, dict):
+                _c.setdefault("name", _n)
+                _ids.append(_c)
+        # Build transport unconditionally: the xss/race oracles work unauthenticated
+        # (identity=None), so gating transport on captured sessions left them dark on
+        # session-less targets. impact_validation still self-skips when _ids is empty.
+        _send = replay_mod.build_send_fn()
+        # S4 (flag, read at call time): split a lower cap onto non-impact
+        # residuals so the drain spends fewer validator calls there; impact-class
+        # residuals (the reason the drain exists) always keep the full DRAIN_CAP.
+        # Flag off -> no extra kwargs, byte-identical to the pre-S4 single cap.
+        _drain_extra = (
+            {"nonimpact_cap": validate_drain.DRAIN_CAP_NONIMPACT,
+             "is_impact_fn": lambda c: _is_impact(c.get("vuln_class"))}
+            if validate_drain.DRAIN_GATE else {})
+        try:
+            _dres = validate_drain.drain(
+                _residual, confirmed=rs.apex.state.get("confirmed", []),
+                validate_fn=lambda c: bool(_validate_candidate(
+                    c, sub=_sub, parent=None, in_scope=rs.in_scope, gate=rs.gate,
+                    provider=_judgment_provider(rs.senior_provider, rs.provider),
+                    pick=rs.pick, think=think, elog=rs.elog, sd=_sd,
+                    strategist=rs.strategist, identities=_ids, replay_send_fn=_send)),
+                is_dupe_fn=is_duplicate_finding, rank_fn=validate_drain.rank_candidates,
+                cap=validate_drain.DRAIN_CAP, **_drain_extra)
+            rs.elog.subsystem("validate_drain", host=_sub["host"], phase="validate",
+                              ran=True, **_dres)
+            _sd.save()
+        except Exception as _exc:   # a host's drain never sinks the report phase
+            print(f"validate_drain {_sub['host']}: skipped ({_exc!r})")
+
+
+def _phase_report(rs: RunState) -> None:
+    """report: write report.md (LLM prose, or the deterministic fallback when there
+    are no confirmed findings or the LLM is unavailable), then append the
+    config-gated, unconfirmed source hypotheses (G6: body first, hypotheses after)."""
+    rs.set_phase("report")
+    # No confirmed findings -> there is nothing for the LLM to write up. Skip the
+    # dispatch entirely (it only ever produced a wasted "I see no findings"
+    # notice) and emit the deterministic fallback. The LLM is spent ONLY when
+    # there are real findings to turn into prose.
+    if not rs.apex.state.get("confirmed"):
+        (rs.apex.dir / "report.md").write_text(
+            _fallback_report(rs.apex.state), encoding="utf-8")
+    else:
+        # Visual evidence for the hosts that actually have confirmed findings
+        # — gowitness captures on disk the report can cite (never re-described
+        # in prose). Empty/absent -> the prompt is byte-identical to before.
+        shots: dict[str, list[dict]] = {}
+        for _h in {f.get("host") for f in rs.apex.state["confirmed"] if f.get("host")}:
+            _s = rs.apex.subdomain(_h).state.get("screenshots", [])
+            if _s:
+                shots[_h] = _s
+        _shot_txt = f"\n\nScreenshots on disk (visual evidence): {shots}" if shots else ""
+        rres = run_agent("report",
+                         f"Write a report for: {rs.apex.state['confirmed']}{_shot_txt}",
+                         rs.in_scope, provider=_judgment_provider(rs.senior_provider, rs.provider),
+                         model=rs.pick("report"),
+                         thinking=think("report"))
+        # When the LLM report is unavailable (empty / usage limit / error), fall
+        # back to a deterministic report built from the confirmed findings — never
+        # lose them and never write an error notice as the report body.
+        (rs.apex.dir / "report.md").write_text(
+            rres["raw"] or _fallback_report(rs.apex.state), encoding="utf-8")
+    # Source-grounded hypotheses (config-gated, unconfirmed) are appended to
+    # whichever report body was written — they must surface even when there
+    # are zero confirmed findings. Persist them to each host's state too (the
+    # auditable record, same as strix hypotheses).
+    _hyps = _source_hypotheses(rs.apex)
+    if _hyps:
+        for _h in {h["host"] for h in _hyps if h.get("host")}:
+            _sd = rs.apex.subdomain(_h)
+            _sd.state["hypotheses"] = _merge_hypotheses(
+                _sd.state.get("hypotheses", []),
+                [h for h in _hyps if h.get("host") == _h])
+            _sd.save()
+        _rp = rs.apex.dir / "report.md"
+        _prev = _rp.read_text(encoding="utf-8") if _rp.exists() else ""
+        _rp.write_text(_prev + _render_hypotheses_block(_hyps), encoding="utf-8")
+
+
+class _LeadProcessor:
+    """Per-host handler for one hunt result. Replaces the per-host closures that
+    used to live inside run()'s hunt loop (`_reflect` and `_process_hunt_result`).
+    Built once per host iteration, after the host's worklist exists. The fields are
+    the per-host state those closures captured; run-scoped values come from `rs`.
+    `process` returns (no_progress, outcome, surface_reached)."""
+
+    def __init__(self, rs, *, sub, sd, worklist, pending, iv_ids, iv_send_fn,
+                 scanner_has_budget, scanner_reserve, ledger):
+        self.rs = rs
+        self.sub = sub
+        self.sd = sd
+        self.worklist = worklist
+        self.pending = pending
+        self.iv_ids = iv_ids
+        self.iv_send_fn = iv_send_fn
+        self.scanner_has_budget = scanner_has_budget
+        self.scanner_reserve = scanner_reserve
+        self.ledger = ledger
+
+    def reflect(self, trigger, lead_key):
+        from amaterasu.agent.strategist_effects import apply_theory_effects
+        rs = self.rs
+        if rs.strategist is None or not trigger:
+            return
+        theory = rs.strategist.reflect(
+            self.sub["host"], self.sd.state, trigger=trigger, lead_key=lead_key,
+            app_fingerprint=str((self.sd.state.get("fingerprint") or {})
+                                .get("app_fingerprint", "")))
+        if theory is not None:
+            apply_theory_effects(theory, worklist=self.worklist, pending=self.pending,
+                                 current_host=self.sub["host"])
+
+    def process(self, hres, item, key, lk, cands_before, probes_before,
+                fresh_intel, no_progress, lead):
+        rs = self.rs
+        apex = rs.apex
+        elog = rs.elog
+        gate = rs.gate
+        in_scope = rs.in_scope
+        provider = rs.provider
+        senior_provider = rs.senior_provider
+        senior_model = rs.senior_model
+        heavy = rs.heavy
+        session = rs.session
+        strategist = rs.strategist
+        mem_drain = rs.mem_drain
+        phases = rs.phases
+        pick = rs.pick
+        runner_fn = rs.runner_fn
+        verify_fn = rs.verify_fn
+        scanner_drive_enabled = rs.scanner_drive_enabled
+        sub = self.sub
+        sd = self.sd
+        worklist = self.worklist
+        ledger = self.ledger
+        _iv_ids = self.iv_ids
+        _iv_send_fn = self.iv_send_fn
+        _scanner_has_budget = self.scanner_has_budget
+        _scanner_reserve = self.scanner_reserve
+        data = hres["data"]
+        if consult_mod.is_consult(data):
+            # Hunter hit a key moment and asked the senior for help. The
+            # Strategist owns the invocation (spec §3.6) but does not change
+            # consult gating / ledger.
+            _consult_call = lambda: _run_consult(
+                item, data, key, apex, sub, sd, ledger, heavy, in_scope,
+                provider, rs.pick, fresh_intel, rs.set_phase, elog,
+                session=session,
+                senior_provider=senior_provider, senior_model=senior_model)
+            data = strategist.consult(_consult_call) if strategist else _consult_call()
+        verdict = parse_verdict(data)
+        if verdict is not None and verdict["status"] == "killed":
+            sd.mark_tested(key)
+            _killed_reasoning = _verdict_reasoning(verdict, hres,
+                                                   why_stopped="killed_by_agent")
+            elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
+                      detail={"outcome": "killed",
+                              "reason": str(verdict.get("kill_reason") or "agent_killed"),
+                              "cut_reason": "killed_by_agent", "turns_used": hres.get("turns_used"),
+                              "lead_key": lk,
+                              "vuln_class": normalize_vuln_class(item.get("vuln_class") or ""),
+                              **_killed_reasoning})
+            _persist_inflight(sd, lead_key=None, carry=None, lap=None)
+            mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
+            self.reflect("impact_killed" if _is_impact(item.get("vuln_class")) else "probe_interval", lk)
+            # dead lead — explicit, no silent no_probe→found=0. "killed_by_agent"
+            # mirrors the cut_reason already emitted above for this same branch.
+            # An agent-killed lead is a real judgment on this surface, so it
+            # carries its own surface_reached rather than a hardcoded value: a
+            # kill after reaching the endpoint resets the unreachable streak,
+            # a kill without ever reaching it still counts toward it.
+            return (no_progress, "killed_by_agent",
+                    bool(_killed_reasoning.get("surface_reached")))
+        cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+        cands = [c for c in cands if not consult_mod.is_consult(c)]
+        responses = []
+        for cand in cands:
+            if not isinstance(cand, dict):
+                continue
+            responses.append(str(cand.get("response", "")))
+            cand["vuln_class"] = normalize_vuln_class(cand.get("vuln_class") or "")
+            vc = cand["vuln_class"]
+            # The hunter answering a different class than it was dispatched for
+            # is the mechanism behind the duplicate confirmations — count it so
+            # the confirmed-brief's effect is measurable.
+            _record_off_lead(elog, host=sub["host"],
+                             assigned=item.get("vuln_class") or "", returned=vc)
+            pc = _proof_check if vc in PROOF_REQUIRED else None
+            g = evidence_mod.gate(cand, gate.allows, proof_check=pc)
+            elog.emit("evidence", host=sub["host"], phase="hunt",
+                      detail={"verdict": g["verdict"], "source": g["evidence_source"],
+                              "reason": g["reason"], "vuln_class": cand.get("vuln_class"),
+                              "lead_key": lk})
+            sd.add_probe_memory({
+                "url": item["url"], "param": item.get("param", ""),
+                "vuln_class": cand.get("vuln_class", ""),
+                "observed": (cand.get("proof_note") or str(cand.get("response", "")))[:120],
+                "verdict": g["verdict"]})
+            if g["verdict"] == "hypothesis":
+                sd.add_hypothesis(cand, g)
+                elog.emit("hypothesis", host=sub["host"], phase="hunt",
+                          detail={"vuln_class": cand.get("vuln_class"),
+                                  "reason": g["reason"], "lead_key": lk})
+                continue
+            cand["evidence_source"] = g["evidence_source"]
+            sd.add_candidate(cand)
+            rid = elog.emit(
+                "reasoning", host=sub["host"], phase="hunt",
+                detail={
+                    "summary": cand.get("rationale") or cand.get("proof_note")
+                               or (hres.get("raw") or "")[:200],
+                    "confidence": cand.get("confidence"),
+                    "next_action": cand.get("vuln_class"),
+                })
+            elog.emit("finding", host=sub["host"], phase="hunt", parent=rid,
+                      detail={"vuln_class": cand.get("vuln_class"), "confirmed": False})
+            if "validate" not in phases:
+                continue
+            # Lever 2: adversarial re-test BEFORE validate. Advises only —
+            # annotates cand["verify"]; the gate below still owns promote.
+            if verify_fn is not None:
+                from amaterasu.agent.verify import verify_candidates
+                verify_candidates([cand], verify_fn=verify_fn)
+                elog.emit("verify", host=sub["host"], phase="validate",
+                          detail={"vuln_class": cand.get("vuln_class"),
+                                  "real": (cand.get("verify") or {}).get("real")})
+            rs.set_phase("validate")
+            promoted = _validate_candidate(
+                cand, sub=sub, parent=rid, in_scope=in_scope, gate=gate,
+                provider=_judgment_provider(senior_provider, provider), pick=pick, think=think, elog=elog, sd=sd,
+                strategist=strategist, identities=_iv_ids, replay_send_fn=_iv_send_fn)
+            if not promoted and _is_impact(cand.get("vuln_class")):
+                # Safety net: an impact-class candidate the validator rejected earns
+                # one forced senior consult before we discard it.
+                synth = {"reason": "strong_candidate", "host": sub["host"],
+                         "vuln_class": cand.get("vuln_class"),
+                         "goal": "confirm or kill this rejected impact-class candidate",
+                         "tried": [str(cand.get("poc", ""))],
+                         "signal": cand.get("proof_note") or "validator rejected candidate",
+                         "blockers": "validator could not confirm",
+                         "question": "is this real and how do I prove it?"}
+                if ledger.admit(key, synth):
+                    _forced_call = lambda: _run_consult(
+                        item, synth, key, apex, sub, sd, ledger, heavy,
+                        in_scope, provider, rs.pick, fresh_intel, rs.set_phase, elog,
+                        session=session,
+                        senior_provider=senior_provider, senior_model=senior_model)
+                    redata = strategist.consult(_forced_call) if strategist else _forced_call()
+                    for rc in (redata if isinstance(redata, list) else []):
+                        if isinstance(rc, dict) and not consult_mod.is_consult(rc):
+                            # Gate the re-hunt candidate exactly as the main loop
+                            # does — an evidence-less rc must not bypass the gate.
+                            rc["vuln_class"] = normalize_vuln_class(rc.get("vuln_class") or "")
+                            vc = rc["vuln_class"]
+                            pc = _proof_check if vc in PROOF_REQUIRED else None
+                            g = evidence_mod.gate(rc, gate.allows, proof_check=pc)
+                            sd.add_probe_memory({
+                                "url": item["url"], "param": item.get("param", ""),
+                                "vuln_class": rc.get("vuln_class", ""),
+                                "observed": (rc.get("proof_note")
+                                             or str(rc.get("response", "")))[:120],
+                                "verdict": g["verdict"]})
+                            elog.emit("evidence", host=sub["host"], phase="hunt",
+                                      detail={"verdict": g["verdict"],
+                                              "source": g["evidence_source"],
+                                              "reason": g["reason"],
+                                              "vuln_class": rc.get("vuln_class"),
+                                              "lead_key": lk})
+                            if g["verdict"] == "hypothesis":
+                                sd.add_hypothesis(rc, g)
+                                elog.emit("hypothesis", host=sub["host"], phase="hunt",
+                                          detail={"vuln_class": rc.get("vuln_class"),
+                                                  "reason": g["reason"],
+                                                  "lead_key": lk})
+                                continue
+                            rc["evidence_source"] = g["evidence_source"]
+                            sd.add_candidate(rc)
+                            _validate_candidate(
+                                rc, sub=sub, parent=None, in_scope=in_scope, gate=gate,
+                                provider=_judgment_provider(senior_provider, provider), pick=pick, think=think, elog=elog,
+                                sd=sd, strategist=strategist, identities=_iv_ids,
+                                replay_send_fn=_iv_send_fn)
+        # Enqueue pivots from the hunt reply and from probe response signals.
+        new_leads = pivots_mod.merge(
+            pivots_mod.from_agent(data, lead),
+            pivots_mod.extract_pivots(responses + [hres.get("raw", "")], lead))
+        accepted = sum(worklist.push(nl) for nl in new_leads)
+        elog.emit("pivot", host=sub["host"], phase="hunt",
+                  detail={"found": len(new_leads), "accepted": accepted,
+                          "depth": lead.depth + 1, "lead_key": lk})
+        # No-progress loop guard: reset on a promoted candidate, newly discovered
+        # in-scope surface (pivots), OR real coverage (a fresh endpoint probed);
+        # break only when genuine spin (empty/no-op hunts) hits NO_PROGRESS_CAP.
+        # Hypothesis-only turns do NOT count as progress. Probing a distinct
+        # ranked endpoint IS coverage, so it must not trip the abort while a rich
+        # worklist remains — the budget (not the spin-abort) bounds coverage.
+        cand_gain = len(sd.state.get("candidates", [])) > cands_before
+        made_progress = bool(hres.get("raw")) and (cand_gain or accepted > 0)
+        probed = len(sd.state.get("probe_memory", [])) > probes_before
+        no_progress = _next_no_progress(
+            no_progress, raw=bool(hres.get("raw")),
+            cand_gain=cand_gain, pivots=accepted, probed=probed)
+        # --- one terminal verdict per closed lead (W1) ---
+        # Same deterministic surface_reached signal _verdict_reasoning derives
+        # below (LLM self-report OR a fresh probe OR a concrete observed
+        # response) — reused here, not reinvented, to gate promotion (Task 2.1).
+        _obs = [str(r)[:120] for r in responses if str(r or "").strip()]
+        _real_obs = [o for o in _obs if not evidence_mod.is_waf_block_response(o)]
+        _surface_reached_now = (bool((verdict or {}).get("surface_reached", False))
+                                 or bool(probed) or bool(_real_obs))
+        # Fix A: a reflective lead reached surface but the hunter returned no
+        # candidate -> deterministically DRIVE the XSS confirmer (dalfox/
+        # xsstrike) rather than relying on the prompt suggestion the LLM
+        # ignores. Evidence becomes a never-auto-confirmed candidate through
+        # the SAME 7-Q gate; scope-gated + lock-reserved.
+        if (scanner_drive_enabled
+                and len(sd.state.get("candidates", [])) == cands_before
+                and _surface_reached_now
+                and scanner_drive_mod.should_drive(
+                    item, {"surface_reached": True,
+                           "candidates": sd.state.get("candidates", [])},
+                    has_budget=_scanner_has_budget())):
+            _sd_cand = scanner_drive_mod.drive(
+                item, scope_gate=gate, runner_fn=runner_fn,
+                try_reserve=lambda: _scanner_reserve(lk),
+                tool_allowed=lambda t: rs.policy_gate.allows_tool(t, "scanner"))
+            elog.emit("scanner_drive", host=sub["host"], phase="hunt",
+                      detail={"fired": bool(_sd_cand),
+                              "vuln_class": normalize_vuln_class(
+                                  item.get("vuln_class") or ""),
+                              "param": item.get("param", ""),
+                              "got_evidence": bool(_sd_cand)})
+            if _sd_cand and "validate" in phases:
+                sd.state.setdefault("candidates", []).append(_sd_cand)
+                sd.save()
+                rs.set_phase("validate")
+                _validate_candidate(
+                    _sd_cand, sub=sub, parent=None, in_scope=in_scope,
+                    gate=gate,
+                    provider=_judgment_provider(senior_provider, provider),
+                    pick=pick, think=think, elog=elog, sd=sd,
+                    strategist=strategist, identities=_iv_ids,
+                    replay_send_fn=_iv_send_fn)
+        outcome, cut = _lead_outcome(data, made_progress,
+                                     cands_after=len(sd.state.get("candidates", [])),
+                                     cands_before=cands_before,
+                                     no_progress=no_progress,
+                                     had_reply=bool(hres.get("raw")),
+                                     surface_reached=_surface_reached_now)
+        reasoning = _verdict_reasoning(verdict or {}, hres or {}, why_stopped=cut,
+                                       probed=probed, responses=responses)
+        elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
+                  detail={"outcome": outcome, "reason": cut,
+                          "cut_reason": cut, "turns_used": hres.get("turns_used"),
+                          "lead_key": lk, "vuln_class": normalize_vuln_class(item.get("vuln_class") or ""),
+                          **reasoning})
+        _persist_inflight(sd, lead_key=None, carry=None, lap=None)  # lead closed
+        mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
+        self.reflect("impact_promoted" if len(sd.state.get("candidates", [])) > cands_before
+                     else "probe_interval", lk)
+        # `cut` is the fine-grained terminal classification (_lead_outcome above) —
+        # the director consumes it as free-text context, same vocabulary already
+        # used in the hunt_verdict event's cut_reason field. Single source.
+        return no_progress, cut, bool(reasoning.get("surface_reached"))
+
+
+def _phase_hunt(rs: RunState) -> None:
+    """hunt: steering drain (directives + swarm bus), budget/strategist setup, then the
+    per-host loop of lead waves. Setup and loop run whether or not 'hunt' is in phases
+    (as before); only the steering drain is guarded by it."""
+    apex = rs.apex
+    elog = rs.elog
+    gate = rs.gate
+    in_scope = rs.in_scope
+    out_scope = rs.out_scope
+    provider = rs.provider
+    senior_provider = rs.senior_provider
+    senior_model = rs.senior_model
+    sandbox = rs.sandbox
+    egress = rs.egress
+    runner_fn = rs.runner_fn
+    query_fn = rs.query_fn
+    session = rs.session
+    context_text = rs.context_text
+    compaction = rs.compaction
+    memory_writer = rs.memory_writer
+    run_ctx = rs.run_ctx
+    mem_drain = rs.mem_drain
+    always_on = rs.always_on
+    param_discovery_enabled = rs.param_discovery_enabled
+    payload_forge = rs.payload_forge
+    scanner_drive_enabled = rs.scanner_drive_enabled
+    crawl_anon = rs.crawl_anon
+    browser_driver = rs.browser_driver
+    seed_surface = rs.seed_surface
+    reachability_send_fn = rs.reachability_send_fn
+    verify_fn = rs.verify_fn
+    phases = rs.phases
+    pick = rs.pick
+    heavy = rs.heavy
     if "hunt" in phases:
         copilot_control.pause_wait(apex.dir, sleep_fn=time.sleep,
                                     emit_fn=lambda t: elog.emit(t, phase="hunt"))
@@ -2187,10 +2968,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
     # Budget scales with hosts AND with the ranked surface actually seeded (mined SPA
     # API, crawl, etc.) so a single rich host isn't starved by the 1-host floor.
-    max_hunts = compute_hunt_budget(max_hunts, len(apex.state["subdomains"]),
+    rs.max_hunts = compute_hunt_budget(rs.max_hunts, len(apex.state["subdomains"]),
                                     surface_leads=len(seed_surface or []))
-    hunts = 0
-    unhunted = 0   # ranked leads left unhunted when the global budget ran out (W4)
+    rs.hunts = 0
+    rs.unhunted = 0   # ranked leads left unhunted when the global budget ran out (W4)
     from amaterasu.agent.strategist_effects import (PendingLeads,
                                                     apply_theory_effects, apply_wave_plan,
                                                     reorder_hosts)
@@ -2199,12 +2980,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     analyst_cache: dict[tuple, list] = {}
     ledger = consult_mod.ConsultLedger(len(apex.state["subdomains"]),
                                        cache_path=apex.dir / "consult-cache.json",
-                                       cve_analyst_hosts=_cve_analyst_hosts_ran)
+                                       cve_analyst_hosts=rs.cve_analyst_hosts_ran)
     forge_ledger = (pf.ForgeLedger(len(apex.state["subdomains"]),
                                    cache_path=apex.dir / "payload-cache.json")
                     if payload_forge else None)
-    heavy = model if model else MODEL_HEAVY      # --model override forces senior too
-    if strategist is None and isinstance(memory_writer, MemoryWriter):
+    if rs.strategist is None and isinstance(memory_writer, MemoryWriter):
         from amaterasu.agent.strategist import Strategist, StrategistLedger
         from amaterasu.agent.memory.live import build_recall_stores
         _rs, _ts = build_recall_stores(apex.dir, run_ctx.run_id)
@@ -2220,7 +3000,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         except Exception as _mem_exc:
             elog.subsystem("memory_recall", phase="hunt", built=False,
                            error=repr(_mem_exc)[:200])
-        strategist = Strategist(
+        rs.strategist = Strategist(
             provider=provider, in_scope=in_scope, run_store=_rs, target_store=_ts,
             memory_writer=memory_writer, model=heavy,
             ledger=StrategistLedger(len(apex.state["subdomains"])),
@@ -2262,7 +3042,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                        reverse=True)
     _alloc = host_budget_mod.allocate(
         [s["host"] for s in remaining if not s.get("variant_of")],
-        max_hunts, value_fn=_host_score)
+        rs.max_hunts, value_fn=_host_score)
     for _h, _share in _alloc.items():
         elog.emit("budget_alloc", host=_h, phase="hunt",
                   detail={"host": _h, "value": round(_host_score(_h), 3),
@@ -2321,7 +3101,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         if param_discovery_enabled and not sd.state.get("param_discovered"):
             from amaterasu.agent.recon_dispatch import (
                 param_discovery_allowed, param_discovery_for_host)
-            _pd_policy_ok = policy_gate.allows_tool("arjun", "recon")
+            _pd_policy_ok = rs.policy_gate.allows_tool("arjun", "recon")
             if param_discovery_allowed(True, _pd_policy_ok,
                                        _pd_hosts_done["n"], PARAM_DISCOVERY_HOST_CAP):
                 _pd = param_discovery_for_host(
@@ -2346,7 +3126,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # names, clone+mine it, fold its route/sink leads (urls target the REAL
         # host). Once per host; skipped under --sandbox; fail-open. Reading an
         # analog is a source read -> record source_read=True provenance.
-        if (not sandbox and not mock and "hunt" in (phases or [])
+        if (not sandbox and not rs.mock and "hunt" in (phases or [])
                 and sd.state.get("fingerprint") and not sd.state.get("_analog_done")):
             try:
                 from amaterasu.agent.analog_precise import analog_precise_surface
@@ -2370,7 +3150,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # (no GitHub search, no network). business-logic hypotheses -> report;
         # scenario classes -> suspected (dispatch -> logic_hunt persona). Skipped
         # under --sandbox; budget-bounded; fail-open.
-        if (not sandbox and not mock and "hunt" in (phases or []) and _strategy_calls < 1
+        if (not sandbox and not rs.mock and "hunt" in (phases or []) and _strategy_calls < 1
                 and not sd.state.get("_strategy_done") and sd.state.get("fingerprint")):
             try:
                 from amaterasu.agent.analog_strategist import (strategy_brief,
@@ -2490,8 +3270,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
 
         # Budget already spent by higher-ranked hosts — this host's ranked leads go
         # unhunted. Record them so session_end is honest instead of a bare "done".
-        if hunts >= max_hunts:
-            unhunted += sum(1 for r in raw_items if r.get("case") not in ("root", "always_on"))
+        if rs.hunts >= rs.max_hunts:
+            rs.unhunted += sum(1 for r in raw_items if r.get("case") not in ("root", "always_on"))
             continue
 
         seed_leads = []
@@ -2546,11 +3326,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # evidence) and confirmed classes are depth-capped so the LLM budget
         # goes to unproven surface instead of re-proving what code already proved.
         _battery_capped: set = set()
-        if battery and sd.state.get("battery"):
+        if rs.battery_enabled and sd.state.get("battery"):
             _bridge = _battery_bridge(
                 sd, validate_fn=_validate_candidate, identities=_iv_ids,
                 sub=sub, parent=None, in_scope=in_scope, gate=gate, provider=provider,
-                pick=pick, think=think, elog=elog, strategist=strategist,
+                pick=pick, think=think, elog=elog, strategist=rs.strategist,
                 replay_send_fn=_iv_send_fn)
             _battery_capped = set(_bridge["depth_capped_classes"])
             elog.subsystem("battery_bridge", host=sub["host"], phase="hunt",
@@ -2565,247 +3345,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # pivots have already been spawned for that surface.
         _attempts: dict[str, int] = {}
         _lateraled: dict[str, bool] = {}
+        # Per-host lead processor (see _LeadProcessor): built after the worklist exists.
+        proc = _LeadProcessor(rs, sub=sub, sd=sd, worklist=worklist, pending=pending,
+                              iv_ids=_iv_ids, iv_send_fn=_iv_send_fn,
+                              scanner_has_budget=_scanner_has_budget,
+                              scanner_reserve=_scanner_reserve, ledger=ledger)
 
-        def _reflect(trigger, lead_key, _sd=sd, _host=sub["host"], _wl=worklist):
-            if strategist is None or not trigger:
-                return
-            theory = strategist.reflect(
-                _host, _sd.state, trigger=trigger, lead_key=lead_key,
-                app_fingerprint=str((_sd.state.get("fingerprint") or {})
-                                    .get("app_fingerprint", "")))
-            if theory is not None:
-                apply_theory_effects(theory, worklist=_wl, pending=pending,
-                                     current_host=_host)
-
-        def _process_hunt_result(hres, item, key, lk, cands_before, probes_before,
-                                  fresh_intel, no_progress, lead):
-            data = hres["data"]
-            if consult_mod.is_consult(data):
-                # Hunter hit a key moment and asked the senior for help. The
-                # Strategist owns the invocation (spec §3.6) but does not change
-                # consult gating / ledger.
-                _consult_call = lambda: _run_consult(
-                    item, data, key, apex, sub, sd, ledger, heavy, in_scope,
-                    provider, pick, fresh_intel, _set_phase, elog,
-                    session=session,
-                    senior_provider=senior_provider, senior_model=senior_model)
-                data = strategist.consult(_consult_call) if strategist else _consult_call()
-            verdict = parse_verdict(data)
-            if verdict is not None and verdict["status"] == "killed":
-                sd.mark_tested(key)
-                _killed_reasoning = _verdict_reasoning(verdict, hres,
-                                                       why_stopped="killed_by_agent")
-                elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
-                          detail={"outcome": "killed",
-                                  "reason": str(verdict.get("kill_reason") or "agent_killed"),
-                                  "cut_reason": "killed_by_agent", "turns_used": hres.get("turns_used"),
-                                  "lead_key": lk,
-                                  "vuln_class": normalize_vuln_class(item.get("vuln_class") or ""),
-                                  **_killed_reasoning})
-                _persist_inflight(sd, lead_key=None, carry=None, lap=None)
-                mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
-                _reflect("impact_killed" if _is_impact(item.get("vuln_class")) else "probe_interval", lk)
-                # dead lead — explicit, no silent no_probe→found=0. "killed_by_agent"
-                # mirrors the cut_reason already emitted above for this same branch.
-                # An agent-killed lead is a real judgment on this surface, so it
-                # carries its own surface_reached rather than a hardcoded value: a
-                # kill after reaching the endpoint resets the unreachable streak,
-                # a kill without ever reaching it still counts toward it.
-                return (no_progress, "killed_by_agent",
-                        bool(_killed_reasoning.get("surface_reached")))
-            cands = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
-            cands = [c for c in cands if not consult_mod.is_consult(c)]
-            responses = []
-            for cand in cands:
-                if not isinstance(cand, dict):
-                    continue
-                responses.append(str(cand.get("response", "")))
-                cand["vuln_class"] = normalize_vuln_class(cand.get("vuln_class") or "")
-                vc = cand["vuln_class"]
-                # The hunter answering a different class than it was dispatched for
-                # is the mechanism behind the duplicate confirmations — count it so
-                # the confirmed-brief's effect is measurable.
-                _record_off_lead(elog, host=sub["host"],
-                                 assigned=item.get("vuln_class") or "", returned=vc)
-                pc = _proof_check if vc in PROOF_REQUIRED else None
-                g = evidence_mod.gate(cand, gate.allows, proof_check=pc)
-                elog.emit("evidence", host=sub["host"], phase="hunt",
-                          detail={"verdict": g["verdict"], "source": g["evidence_source"],
-                                  "reason": g["reason"], "vuln_class": cand.get("vuln_class"),
-                                  "lead_key": lk})
-                sd.add_probe_memory({
-                    "url": item["url"], "param": item.get("param", ""),
-                    "vuln_class": cand.get("vuln_class", ""),
-                    "observed": (cand.get("proof_note") or str(cand.get("response", "")))[:120],
-                    "verdict": g["verdict"]})
-                if g["verdict"] == "hypothesis":
-                    sd.add_hypothesis(cand, g)
-                    elog.emit("hypothesis", host=sub["host"], phase="hunt",
-                              detail={"vuln_class": cand.get("vuln_class"),
-                                      "reason": g["reason"], "lead_key": lk})
-                    continue
-                cand["evidence_source"] = g["evidence_source"]
-                sd.add_candidate(cand)
-                rid = elog.emit(
-                    "reasoning", host=sub["host"], phase="hunt",
-                    detail={
-                        "summary": cand.get("rationale") or cand.get("proof_note")
-                                   or (hres.get("raw") or "")[:200],
-                        "confidence": cand.get("confidence"),
-                        "next_action": cand.get("vuln_class"),
-                    })
-                elog.emit("finding", host=sub["host"], phase="hunt", parent=rid,
-                          detail={"vuln_class": cand.get("vuln_class"), "confirmed": False})
-                if "validate" not in phases:
-                    continue
-                # Lever 2: adversarial re-test BEFORE validate. Advises only —
-                # annotates cand["verify"]; the gate below still owns promote.
-                if verify_fn is not None:
-                    from amaterasu.agent.verify import verify_candidates
-                    verify_candidates([cand], verify_fn=verify_fn)
-                    elog.emit("verify", host=sub["host"], phase="validate",
-                              detail={"vuln_class": cand.get("vuln_class"),
-                                      "real": (cand.get("verify") or {}).get("real")})
-                _set_phase("validate")
-                promoted = _validate_candidate(
-                    cand, sub=sub, parent=rid, in_scope=in_scope, gate=gate,
-                    provider=_judgment_provider(senior_provider, provider), pick=pick, think=think, elog=elog, sd=sd,
-                    strategist=strategist, identities=_iv_ids, replay_send_fn=_iv_send_fn)
-                if not promoted and _is_impact(cand.get("vuln_class")):
-                    # Safety net: an impact-class candidate the validator rejected earns
-                    # one forced senior consult before we discard it.
-                    synth = {"reason": "strong_candidate", "host": sub["host"],
-                             "vuln_class": cand.get("vuln_class"),
-                             "goal": "confirm or kill this rejected impact-class candidate",
-                             "tried": [str(cand.get("poc", ""))],
-                             "signal": cand.get("proof_note") or "validator rejected candidate",
-                             "blockers": "validator could not confirm",
-                             "question": "is this real and how do I prove it?"}
-                    if ledger.admit(key, synth):
-                        _forced_call = lambda: _run_consult(
-                            item, synth, key, apex, sub, sd, ledger, heavy,
-                            in_scope, provider, pick, fresh_intel, _set_phase, elog,
-                            session=session,
-                            senior_provider=senior_provider, senior_model=senior_model)
-                        redata = strategist.consult(_forced_call) if strategist else _forced_call()
-                        for rc in (redata if isinstance(redata, list) else []):
-                            if isinstance(rc, dict) and not consult_mod.is_consult(rc):
-                                # Gate the re-hunt candidate exactly as the main loop
-                                # does — an evidence-less rc must not bypass the gate.
-                                rc["vuln_class"] = normalize_vuln_class(rc.get("vuln_class") or "")
-                                vc = rc["vuln_class"]
-                                pc = _proof_check if vc in PROOF_REQUIRED else None
-                                g = evidence_mod.gate(rc, gate.allows, proof_check=pc)
-                                sd.add_probe_memory({
-                                    "url": item["url"], "param": item.get("param", ""),
-                                    "vuln_class": rc.get("vuln_class", ""),
-                                    "observed": (rc.get("proof_note")
-                                                 or str(rc.get("response", "")))[:120],
-                                    "verdict": g["verdict"]})
-                                elog.emit("evidence", host=sub["host"], phase="hunt",
-                                          detail={"verdict": g["verdict"],
-                                                  "source": g["evidence_source"],
-                                                  "reason": g["reason"],
-                                                  "vuln_class": rc.get("vuln_class"),
-                                                  "lead_key": lk})
-                                if g["verdict"] == "hypothesis":
-                                    sd.add_hypothesis(rc, g)
-                                    elog.emit("hypothesis", host=sub["host"], phase="hunt",
-                                              detail={"vuln_class": rc.get("vuln_class"),
-                                                      "reason": g["reason"],
-                                                      "lead_key": lk})
-                                    continue
-                                rc["evidence_source"] = g["evidence_source"]
-                                sd.add_candidate(rc)
-                                _validate_candidate(
-                                    rc, sub=sub, parent=None, in_scope=in_scope, gate=gate,
-                                    provider=_judgment_provider(senior_provider, provider), pick=pick, think=think, elog=elog,
-                                    sd=sd, strategist=strategist, identities=_iv_ids,
-                                    replay_send_fn=_iv_send_fn)
-            # Enqueue pivots from the hunt reply and from probe response signals.
-            new_leads = pivots_mod.merge(
-                pivots_mod.from_agent(data, lead),
-                pivots_mod.extract_pivots(responses + [hres.get("raw", "")], lead))
-            accepted = sum(worklist.push(nl) for nl in new_leads)
-            elog.emit("pivot", host=sub["host"], phase="hunt",
-                      detail={"found": len(new_leads), "accepted": accepted,
-                              "depth": lead.depth + 1, "lead_key": lk})
-            # No-progress loop guard: reset on a promoted candidate, newly discovered
-            # in-scope surface (pivots), OR real coverage (a fresh endpoint probed);
-            # break only when genuine spin (empty/no-op hunts) hits NO_PROGRESS_CAP.
-            # Hypothesis-only turns do NOT count as progress. Probing a distinct
-            # ranked endpoint IS coverage, so it must not trip the abort while a rich
-            # worklist remains — the budget (not the spin-abort) bounds coverage.
-            cand_gain = len(sd.state.get("candidates", [])) > cands_before
-            made_progress = bool(hres.get("raw")) and (cand_gain or accepted > 0)
-            probed = len(sd.state.get("probe_memory", [])) > probes_before
-            no_progress = _next_no_progress(
-                no_progress, raw=bool(hres.get("raw")),
-                cand_gain=cand_gain, pivots=accepted, probed=probed)
-            # --- one terminal verdict per closed lead (W1) ---
-            # Same deterministic surface_reached signal _verdict_reasoning derives
-            # below (LLM self-report OR a fresh probe OR a concrete observed
-            # response) — reused here, not reinvented, to gate promotion (Task 2.1).
-            _obs = [str(r)[:120] for r in responses if str(r or "").strip()]
-            _real_obs = [o for o in _obs if not evidence_mod.is_waf_block_response(o)]
-            _surface_reached_now = (bool((verdict or {}).get("surface_reached", False))
-                                     or bool(probed) or bool(_real_obs))
-            # Fix A: a reflective lead reached surface but the hunter returned no
-            # candidate -> deterministically DRIVE the XSS confirmer (dalfox/
-            # xsstrike) rather than relying on the prompt suggestion the LLM
-            # ignores. Evidence becomes a never-auto-confirmed candidate through
-            # the SAME 7-Q gate; scope-gated + lock-reserved.
-            if (scanner_drive_enabled
-                    and len(sd.state.get("candidates", [])) == cands_before
-                    and _surface_reached_now
-                    and scanner_drive_mod.should_drive(
-                        item, {"surface_reached": True,
-                               "candidates": sd.state.get("candidates", [])},
-                        has_budget=_scanner_has_budget())):
-                _sd_cand = scanner_drive_mod.drive(
-                    item, scope_gate=gate, runner_fn=runner_fn,
-                    try_reserve=lambda: _scanner_reserve(lk),
-                    tool_allowed=lambda t: policy_gate.allows_tool(t, "scanner"))
-                elog.emit("scanner_drive", host=sub["host"], phase="hunt",
-                          detail={"fired": bool(_sd_cand),
-                                  "vuln_class": normalize_vuln_class(
-                                      item.get("vuln_class") or ""),
-                                  "param": item.get("param", ""),
-                                  "got_evidence": bool(_sd_cand)})
-                if _sd_cand and "validate" in phases:
-                    sd.state.setdefault("candidates", []).append(_sd_cand)
-                    sd.save()
-                    _set_phase("validate")
-                    _validate_candidate(
-                        _sd_cand, sub=sub, parent=None, in_scope=in_scope,
-                        gate=gate,
-                        provider=_judgment_provider(senior_provider, provider),
-                        pick=pick, think=think, elog=elog, sd=sd,
-                        strategist=strategist, identities=_iv_ids,
-                        replay_send_fn=_iv_send_fn)
-            outcome, cut = _lead_outcome(data, made_progress,
-                                         cands_after=len(sd.state.get("candidates", [])),
-                                         cands_before=cands_before,
-                                         no_progress=no_progress,
-                                         had_reply=bool(hres.get("raw")),
-                                         surface_reached=_surface_reached_now)
-            reasoning = _verdict_reasoning(verdict or {}, hres or {}, why_stopped=cut,
-                                           probed=probed, responses=responses)
-            elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
-                      detail={"outcome": outcome, "reason": cut,
-                              "cut_reason": cut, "turns_used": hres.get("turns_used"),
-                              "lead_key": lk, "vuln_class": normalize_vuln_class(item.get("vuln_class") or ""),
-                              **reasoning})
-            _persist_inflight(sd, lead_key=None, carry=None, lap=None)  # lead closed
-            mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
-            _reflect("impact_promoted" if len(sd.state.get("candidates", [])) > cands_before
-                     else "probe_interval", lk)
-            # `cut` is the fine-grained terminal classification (_lead_outcome above) —
-            # the director consumes it as free-text context, same vocabulary already
-            # used in the hunt_verdict event's cut_reason field. Single source.
-            return no_progress, cut, bool(reasoning.get("surface_reached"))
-
-        _host_spent_start = hunts
+        _host_spent_start = rs.hunts
         _host_quota = _alloc.get(sub["host"], 0)
         # #1 per-lead reachability: cache one probe verdict per concrete URL so a
         # repeated lead (or the same endpoint across waves) is never re-probed.
@@ -2849,9 +3395,9 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     _alloc = _reclaim_budget(_alloc, sub["host"], _host_quota, remaining[_hi:])
                     continue
 
-        while hunts < max_hunts and (hunts - _host_spent_start) < _host_quota:
-            wave = worklist.pop_wave(min(_wave_width, max_hunts - hunts,
-                                         _host_quota - (hunts - _host_spent_start)))
+        while rs.hunts < rs.max_hunts and (rs.hunts - _host_spent_start) < _host_quota:
+            wave = worklist.pop_wave(min(_wave_width, rs.max_hunts - rs.hunts,
+                                         _host_quota - (rs.hunts - _host_spent_start)))
             if not wave:
                 break
             # MAIN THREAD: prepare each lead (analyst intel, carry, on_lap, snapshots).
@@ -2923,7 +3469,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                     # live run) — analyst itself is pure RAG (no LLM, see
                     # agent/analyst.py), so the flips never cost tokens, only
                     # telemetry/graph-log noise.
-                    _set_phase("analyst")
+                    rs.set_phase("analyst")
                     fresh_intel = analyst_mod.analyze(
                         f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
                     analyst_cache[ac_key] = fresh_intel
@@ -2943,7 +3489,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 # "analyst") — a cache hit never left "hunt", so re-emitting here
                 # would just be the other half of the same no-op noise pair.
                 if apex.state.get("phase") != "hunt":
-                    _set_phase("hunt")
+                    rs.set_phase("hunt")
                 # Crash-durable carry: if a prior run died mid-chain on this exact lead,
                 # seed the first lap from the persisted carry-forward instead of scratch.
                 resumed = _resume_carry(sd, key)
@@ -3000,7 +3546,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                         elog=elog, host=sub["host"])})
             if not prepared:
                 continue
-            _briefing = strategist.current_briefing() if strategist else ""
+            _briefing = rs.strategist.current_briefing() if rs.strategist else ""
             def _run_one(p, _b=_briefing):
                 return _hunt_one_lead(
                     p["item"], on_lap=p["on_lap"], resumed=p["resumed"],
@@ -3021,8 +3567,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
             for p, hres in results:
                 if hres is None:
                     continue                 # worker error on this lead — skip its merge
-                hunts += 1
-                no_progress, _outcome, _reached = _process_hunt_result(
+                rs.hunts += 1
+                no_progress, _outcome, _reached = proc.process(
                     hres, p["item"], p["key"], p["key"], p["cands_before"],
                     p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
                 unreachable = _next_unreachable(
@@ -3082,344 +3628,30 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                 elog.emit("subsystem", host=sub["host"], phase="hunt",
                           detail={"name": "unreachable_streak",
                                   "consecutive": unreachable, "host": sub["host"]})
-                _left = max(0, _host_quota - (hunts - _host_spent_start))
+                _left = max(0, _host_quota - (rs.hunts - _host_spent_start))
                 _demote = _left // 2
                 if _demote:
                     _host_quota -= _demote
                     _alloc = _reclaim_budget(_alloc, sub["host"], _demote, remaining[_hi:])
             _waves_this_host += 1
-            if strategist is not None and _waves_this_host <= HUNT_WAVE_CAP:
+            if rs.strategist is not None and _waves_this_host <= HUNT_WAVE_CAP:
                 _wave_outcomes = wave_outcomes   # built in the merge loop above,
                                                   # one {vuln_class, outcome} per processed result
-                _plan = strategist.direct_wave(
+                _plan = rs.strategist.direct_wave(
                     sub["host"], sd.state, _wave_outcomes, budget=_director_budget)
                 apply_wave_plan(_plan, worklist=worklist, pending=pending,
                                 current_host=sub["host"])
             if broke:
                 break
         sd.save()
-        _unused = max(0, _host_quota - (hunts - _host_spent_start))
+        _unused = max(0, _host_quota - (rs.hunts - _host_spent_start))
         if _unused:
             _alloc = _reclaim_budget(_alloc, sub["host"], _unused, remaining[_hi:])
-        if strategist is not None and strategist.current_theory is not None:
+        if rs.strategist is not None and rs.strategist.current_theory is not None:
             remaining[_hi:] = reorder_hosts(
-                remaining[_hi:], strategist.current_theory,
+                remaining[_hi:], rs.strategist.current_theory,
                 score_fn=_host_score,
                 subdomain_state_fn=lambda h: apex.subdomain(h).state)
-
-    # auth_hunt (SP3 §4.8): authenticated, multi-account testing. Precondition-gated —
-    # a logged no-op when no live AuthContext exists (never silently missing). Its own
-    # budget (compute_auth_hunt_budget) isolates it from unauth churn.
-    if "auth_hunt" in phases:
-        _set_phase("auth_hunt")
-        copilot_control.pause_wait(apex.dir, sleep_fn=time.sleep,
-                                   emit_fn=lambda t: elog.emit(t, phase="auth_hunt"))
-        ctx_names = session_mod.list_sessions(apex.dir)
-        transport = auth_transport
-        capture_factory = crawl_mod.live_capture_factory(
-            apex_host, apex.dir, in_scope, gate.allows)
-        try:
-            if transport == "browser" and ctx_names:
-                send_fn = build_auth_send_fn(apex.dir, ctx_names, capture_factory)
-                live_ctxs = _auth_live_contexts(apex.dir, ctx_names, send_fn=send_fn)
-            else:
-                send_fn = replay_mod.build_send_fn()
-                live_ctxs = _auth_live_contexts(apex.dir, ctx_names) if ctx_names else []
-            if not live_ctxs:
-                print("orchestrator: auth_hunt — no live AuthContext (register + assisted-"
-                      "capture users via the dashboard); phase is a no-op.")
-                elog.emit("auth_hunt_skipped", phase="auth_hunt",
-                          detail={"registered": len(ctx_names), "live": 0,
-                                  "transport": transport})
-                # Flag it so the END-OF-RUN summary can't read as a false "clean":
-                # the entire AUTHENTICATED surface (IDOR / privesc / saved-objects /
-                # authed XSS) went UNTESTED for lack of a session. Silent-skip here
-                # made a hardened-target run look vuln-free when it only covered anon.
-                apex.state["auth_untested"] = True
-                apex.save()
-            else:
-                def _capture_fn(host, *, contexts):
-                    crawl_mod.capture_contexts(
-                        host, apex_dir=apex.dir, in_scope_fn=gate.allows,
-                        contexts=contexts, driver_factory=capture_factory)
-                    # capture_contexts persists instances; re-read endpoints per context
-                    # for the surface seed (offloaded, cheap).
-                    return {c: {"endpoints": crawl_mod.instances_to_endpoints(
-                        crawl_mod.load_instances(apex.dir, c))} for c in contexts}
-
-                # confirm=True + burst_fn: the cross-account replay sweep otherwise
-                # silently skips every non-idempotent (POST/PUT/DELETE/PATCH) captured
-                # instance (replay()'s own destructive gate needs confirm=True) and
-                # never fires a race burst (sweep() only bursts when both confirm=True
-                # AND a burst_fn are given) — both were always unset here, so IDOR/BAC
-                # on state-changing endpoints and race-condition detection were dead
-                # capability (2026-10-18 audit). Only ever touches AuthContexts the
-                # operator registered (own test accounts), never a captured victim's
-                # live session, so this is self-test traffic, not third-party risk.
-                def _burst_fn(inst):
-                    return replay_mod.burst(inst, identity=None, scope_gate=gate,
-                                            send_fn=send_fn, confirm=True)
-
-                def _sweep_fn(*a, **kw):
-                    return replay_mod.sweep(*a, **kw, confirm=True, burst_fn=_burst_fn)
-
-                auth_budget = compute_auth_hunt_budget(max_hunts, len(live_ctxs))
-                a_hunts = 0
-                for sub in apex.state["subdomains"]:
-                    if sub.get("variant_of") or a_hunts >= auth_budget:
-                        continue
-                    sd = apex.subdomain(sub["host"])
-                    elog.note_position(host=sub["host"])
-                    auth_hunt_mod.retag_needs_session(sd)          # feedback edge
-                    try:
-                        authed = auth_hunt_mod.build_authed_surface(
-                            sub["host"], apex_dir=apex.dir, scope_gate=gate,
-                            send_fn=send_fn, live_ctxs=live_ctxs,
-                            capture_fn=_capture_fn, sweep_fn=_sweep_fn,
-                            fallback_surface=auth_hunt_mod.authed_fallback_items(
-                                sd.state.get("surface", []),
-                                sd.state.get("probe_memory", [])),
-                            elog=elog)
-                    except Exception as exc:  # fail-open: assembly never sinks the phase
-                        print(f"auth_hunt {sub['host']}: assembly failed ({exc!r}); skipped")
-                        authed = []
-                    auth_hunt_mod.merge_authed_surface(sd, authed)
-                    worklist = [it for it in sd.state.get("surface", [])
-                                if it.get("auth_level") == "authed"
-                                and not sd.is_tested(_authed_key(it))]
-                    for item in worklist:
-                        if a_hunts >= auth_budget:
-                            break
-                        a_hunts += 1
-                        # S2 (flagged, default off): a lower per-item turn cap for
-                        # non-impact-class authed items. Flag off -> no max_turns
-                        # kwarg at all, byte-identical to pre-S2 behavior (run_agent
-                        # defaults to its own 40-turn budget).
-                        _dispatch_kw = {}
-                        if auth_hunt_compact:
-                            _dispatch_kw["max_turns"] = auth_hunt_turns(
-                                item.get("vuln_class"), compact=True)
-                        hres = run_agent(
-                            "auth_hunt",
-                            _auth_hunt_body(item, live_ctxs,
-                                            briefing=(strategist.current_briefing()
-                                                      if strategist else "")),
-                            in_scope,
-                            provider=provider, model=pick("hunt", case=item.get("case")),
-                            vuln_class=item.get("vuln_class"), tools_on=True,
-                            **_dispatch_kw)
-                        sd.mark_tested(_authed_key(item))
-                        _record_auth_candidates(sd, sub["host"], item, hres, gate, elog)
-                        mem_drain.drain()   # write-back: authed probes/candidates -> RunMemory
-                    sd.save()
-                elog.emit("auth_hunt_done", phase="auth_hunt",
-                          detail={"live_contexts": live_ctxs, "hunts": a_hunts,
-                                  "budget": auth_budget, "transport": transport})
-        finally:
-            if hasattr(capture_factory, "close_all"):
-                capture_factory.close_all()
-
-    # strix_exploit (SP-C): default phase (2026-10-18) — commands strix against the
-    # apex, ONLY once this run already has at least one candidate/hypothesis
-    # for it (never loose on raw scope — see the design doc's SP-C §5.1).
-    # Its own findings become hypotheses only (agent/strix_integration.py),
-    # scope-audited, never auto-confirmed — amaterasu never trusts strix's
-    # own "fully-verified" claim directly.
-    if "strix_exploit" in phases:
-        _set_phase("strix_exploit")
-        copilot_control.pause_wait(apex.dir, sleep_fn=time.sleep,
-                                   emit_fn=lambda t: elog.emit(t, phase="strix_exploit"))
-        # Narrowed (2026-10-21): run only while an UNRESOLVED candidate/hypothesis of a
-        # PIVOT_PRIORITY_CLASSES class exists (see _strix_has_open_priority_target).
-        # No separate top-level --mock skip: a FakeProvider run with no open priority
-        # target already falls into "no_open_priority_target" below, and one WITH a
-        # seeded target must still reach the seed-only dispatch in the else branch
-        # (test_strix_promote_mock_seeds_only) — the real/mock split for the sandbox
-        # tool call + re-hunt already lives deeper in that branch (_FakeProv check).
-        _already_triaged = _strix_has_open_priority_target(apex)
-        if not _already_triaged:
-            elog.emit("strix_exploit_skipped", phase="strix_exploit",
-                      detail={"reason": "no_open_priority_target"})
-        else:
-            from amaterasu.arsenal.runner import run_tool as _run_strix_tool
-            from amaterasu.agent.strix_integration import ingest_strix_run
-            from amaterasu.agent.targeturl import target_url
-            _strix_target = target_url(apex_host)
-            _strix_egress = _strix_egress_or_skip(_strix_target)
-            if _strix_egress is None:
-                # Real target + the egress leak is not yet sealed -> never auto-run.
-                elog.emit("strix_exploit_skipped", phase="strix_exploit",
-                          detail={"reason": "real_target_unsealed", "target": _strix_target})
-            else:
-                _strix_res = _run_strix_tool(
-                    "strix", _strix_target, confirm=True, egress=_strix_egress,
-                    scope_check=lambda t, sf: gate.allows(t))
-                elog.emit("strix_exploit_done", phase="strix_exploit",
-                          detail={"exit_code": _strix_res.exit_code, "ran": _strix_res.ran,
-                                  "timed_out": _strix_res.timed_out,
-                                  "graceful": _strix_res.graceful})
-                if _strix_res.ran:
-                    import re as _re
-                    _m = _re.search(r"Output\s+(\S*strix_runs\S*)", _strix_res.stdout or "")
-                    if _m:
-                        _sd = apex.subdomain(apex_host)
-                        _counts = ingest_strix_run(_m.group(1), _sd, gate)
-                        elog.emit("strix_exploit_ingested", phase="strix_exploit", detail=_counts)
-                        # Promotion (2026-10-19): seed strix findings as native leads
-                        # and bounded-re-hunt them, so a REAL request/response can
-                        # promote a finding (evidence.gate -> candidate -> validate).
-                        # The strix report itself is never a candidate — only the
-                        # native hunt's evidence is. --mock/no-provider -> seed only.
-                        from amaterasu.agent.strix_integration import strix_surface_leads
-                        from amaterasu.agent import strix_promote as _sp
-                        from amaterasu.agent.config import STRIX_REHUNT_CAP
-                        from amaterasu.agent.provider import FakeProvider as _FakeProv
-                        _leads = strix_surface_leads(_m.group(1), gate)
-                        if _leads:
-                            _sd.add_surface(_leads)
-                            _ssub = {"host": apex_host}
-                            def _strix_rehunt(_lead):
-                                _item = {"url": _lead.get("url"), "param": _lead.get("param"),
-                                         "vuln_class": _lead.get("vuln_class"),
-                                         "case": "seed", "seed": _lead.get("seed")}
-                                _laps = {"n": 0}
-                                def _ol(_carry, _i, _s=_laps):
-                                    _s["n"] += 1
-                                    return _s["n"] < 3
-                                _hres = _hunt_one_lead(
-                                    _item, on_lap=_ol, resumed=False, host_mem=[],
-                                    session=None, briefing="", in_scope=in_scope,
-                                    provider=provider, model=pick("hunt", case="seed"),
-                                    max_turns=hunt_max_turns(case="seed"),
-                                    thinking=think("hunt", case="seed"),
-                                    compaction=compaction, scenarios=None,
-                                    confirmed=list(_sd.state.get("confirmed") or []))
-                                def _gate_fn(_c):
-                                    _pc = _proof_check if _c.get("vuln_class") in PROOF_REQUIRED else None
-                                    return evidence_mod.gate(_c, gate.allows, proof_check=_pc)
-                                def _validate_fn(_c):
-                                    return bool(_validate_candidate(
-                                        _c, sub=_ssub, parent=None, in_scope=in_scope,
-                                        gate=gate,
-                                        provider=_judgment_provider(senior_provider, provider),
-                                        pick=pick, think=think, elog=elog, sd=_sd,
-                                        strategist=strategist, identities=[],
-                                        replay_send_fn=None))
-                                return _sp.promote_hunt_result(
-                                    _hres, _item, sd=_sd, gate_fn=_gate_fn,
-                                    validate_fn=(_validate_fn if "validate" in phases else None),
-                                    normalize_fn=normalize_vuln_class,
-                                    is_consult_fn=consult_mod.is_consult)
-                            _rehunt = None if isinstance(provider, _FakeProv) else _strix_rehunt
-                            _pc = _sp.promote_strix_leads(
-                                _leads, already_hunted=set(_sd.state.get("tested") or []),
-                                cap=STRIX_REHUNT_CAP, rehunt_fn=_rehunt)
-                            elog.emit("strix_promoted", phase="strix_exploit", detail=_pc)
-
-    # Slice 1: validate-phase candidate drain. The inline hunt-loop validate only
-    # sees candidates while a host still has hunt budget; residual candidates (added
-    # after budget, by auth_hunt, or by staged paths that were skipped) otherwise end
-    # the run unexamined (`unvalidated_candidates` > 0). Drain each host's residual
-    # candidates through the SAME 7-Q gate, impact-ranked, deduped, hard-capped.
-    if "validate" in phases:
-        _set_phase("validate")
-        for _sub in apex.state["subdomains"]:
-            if _sub.get("variant_of"):
-                continue
-            _sd = apex.subdomain(_sub["host"])
-            _residual = list(_sd.state.get("candidates", []) or [])
-            if not _residual:
-                continue
-            _names = session_mod.list_sessions(apex.dir)
-            _ids = []
-            for _n in _names:
-                _c = session_mod.load(apex.dir, _n)
-                if isinstance(_c, dict):
-                    _c.setdefault("name", _n)
-                    _ids.append(_c)
-            # Build transport unconditionally: the xss/race oracles work unauthenticated
-            # (identity=None), so gating transport on captured sessions left them dark on
-            # session-less targets. impact_validation still self-skips when _ids is empty.
-            _send = replay_mod.build_send_fn()
-            # S4 (flag, read at call time): split a lower cap onto non-impact
-            # residuals so the drain spends fewer validator calls there; impact-class
-            # residuals (the reason the drain exists) always keep the full DRAIN_CAP.
-            # Flag off -> no extra kwargs, byte-identical to the pre-S4 single cap.
-            _drain_extra = (
-                {"nonimpact_cap": validate_drain.DRAIN_CAP_NONIMPACT,
-                 "is_impact_fn": lambda c: _is_impact(c.get("vuln_class"))}
-                if validate_drain.DRAIN_GATE else {})
-            try:
-                _dres = validate_drain.drain(
-                    _residual, confirmed=apex.state.get("confirmed", []),
-                    validate_fn=lambda c: bool(_validate_candidate(
-                        c, sub=_sub, parent=None, in_scope=in_scope, gate=gate,
-                        provider=_judgment_provider(senior_provider, provider),
-                        pick=pick, think=think, elog=elog, sd=_sd,
-                        strategist=strategist, identities=_ids, replay_send_fn=_send)),
-                    is_dupe_fn=is_duplicate_finding, rank_fn=validate_drain.rank_candidates,
-                    cap=validate_drain.DRAIN_CAP, **_drain_extra)
-                elog.subsystem("validate_drain", host=_sub["host"], phase="validate",
-                               ran=True, **_dres)
-                _sd.save()
-            except Exception as _exc:   # a host's drain never sinks the report phase
-                print(f"validate_drain {_sub['host']}: skipped ({_exc!r})")
-
-    if strategist is not None:
-        strategist.distill(confirmed_count=len(apex.state.get("confirmed", [])),
-                           apex_host=apex_host)
-
-    apex.rollup()
-    elog.note_position(host=None)   # per-host work done — report llm_calls are global
-    if "report" in phases:
-        _set_phase("report")
-        # No confirmed findings -> there is nothing for the LLM to write up. Skip the
-        # dispatch entirely (it only ever produced a wasted "I see no findings"
-        # notice) and emit the deterministic fallback. The LLM is spent ONLY when
-        # there are real findings to turn into prose.
-        if not apex.state.get("confirmed"):
-            (apex.dir / "report.md").write_text(
-                _fallback_report(apex.state), encoding="utf-8")
-        else:
-            # Visual evidence for the hosts that actually have confirmed findings
-            # — gowitness captures on disk the report can cite (never re-described
-            # in prose). Empty/absent -> the prompt is byte-identical to before.
-            shots: dict[str, list[dict]] = {}
-            for _h in {f.get("host") for f in apex.state["confirmed"] if f.get("host")}:
-                _s = apex.subdomain(_h).state.get("screenshots", [])
-                if _s:
-                    shots[_h] = _s
-            _shot_txt = f"\n\nScreenshots on disk (visual evidence): {shots}" if shots else ""
-            rres = run_agent("report",
-                             f"Write a report for: {apex.state['confirmed']}{_shot_txt}",
-                             in_scope, provider=_judgment_provider(senior_provider, provider), model=pick("report"),
-                             thinking=think("report"))
-            # When the LLM report is unavailable (empty / usage limit / error), fall
-            # back to a deterministic report built from the confirmed findings — never
-            # lose them and never write an error notice as the report body.
-            (apex.dir / "report.md").write_text(
-                rres["raw"] or _fallback_report(apex.state), encoding="utf-8")
-        # Source-grounded hypotheses (config-gated, unconfirmed) are appended to
-        # whichever report body was written — they must surface even when there
-        # are zero confirmed findings. Persist them to each host's state too (the
-        # auditable record, same as strix hypotheses).
-        _hyps = _source_hypotheses(apex)
-        if _hyps:
-            for _h in {h["host"] for h in _hyps if h.get("host")}:
-                _sd = apex.subdomain(_h)
-                _sd.state["hypotheses"] = _merge_hypotheses(
-                    _sd.state.get("hypotheses", []),
-                    [h for h in _hyps if h.get("host") == _h])
-                _sd.save()
-            _rp = apex.dir / "report.md"
-            _prev = _rp.read_text(encoding="utf-8") if _rp.exists() else ""
-            _rp.write_text(_prev + _render_hypotheses_block(_hyps), encoding="utf-8")
-    apex.save()
-    elog.stop_heartbeat()
-    reason = "budget_exhausted" if hunts >= max_hunts and unhunted else "done"
-    runlock.clear(apex.dir)
-    elog.emit("session_end", detail={"reason": reason, "unhunted": unhunted})
-    return apex
 
 
 def _source_hypotheses(apex) -> list[dict]:
