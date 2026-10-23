@@ -10,54 +10,55 @@ to show for it) is settled. A lead that has not reached a verdict at all is
 a third, distinct state: in progress, not dead -- it must never render like
 either of the other two.
 
-Data source: `aggregate.RunState.leads` -- see `aggregate.py`'s own
-`_h_hunt_verdict` handler and `_finalize` (`self.state.leads =
-list(self._leads_by_key.values())`). `update(state, *, run_ended=False)`
-takes the whole `RunState` as an explicit, required parameter, same
-convention `views/findings.py` establishes and explains in its own
-docstring.
+Data source: `aggregate.RunState.leads` -- see `aggregate.py`'s
+`_h_agent_dispatch` (seeds an OPEN entry the moment a lead is actually
+dispatched: `{"lead_key", "host", "vuln_class", "outcome": None}`, only
+when the dispatch event's own detail carries a `lead_key` -- a
+senior-consult or any other lead_key-less dispatch never seeds one) and
+`_h_hunt_verdict` (replaces that same dict in place once the lead closes,
+never adding a second entry for the same `lead_key`), folded into
+`_finalize` (`self.state.leads = list(self._leads_by_key.values())`).
+`update(state, *, run_ended=False)` takes the whole `RunState` as an
+explicit, required parameter, same convention `views/findings.py`
+establishes and explains in its own docstring.
 
-VERIFIED AGAINST THE REAL EMIT SITES (`agent/orchestrator.py`, both
+VERIFIED AGAINST THE REAL EMIT SITES (`agent/orchestrator.py`): the
+per-lead dispatch (`agent_dispatch`, wave-prepare loop, ~line 3649:
+`detail={"vuln_class": ..., "lead_key": key, "agent_id": ...}`) and both
 `elog.emit("hunt_verdict", ...)` call sites -- the agent-killed branch at
-~line 2786 and the terminal-classification branch at ~line 2988): every
+~line 2786 and the terminal-classification branch at ~line 2988: every
 `hunt_verdict` event's `detail` carries `outcome`, `reason`, `cut_reason`,
 `turns_used` and `lead_key` unconditionally, plus `vuln_class`. `host` comes
 from the event envelope, not `detail` (`aggregate.py` folds it in:
 `{**detail, "host": ev.get("host")}`). This matches the brief's field list
 exactly -- nothing in it had to be substituted or invented.
 
-TWO REAL GAPS FOUND WHILE BUILDING THIS (named here, not inferred around):
+A REAL GAP FOUND WHILE BUILDING THIS, fixed by NOT rendering around it:
+**no lead ever carries its own `max_turns`.** `hunt_runner.run_hunt`'s
+returned dict (`hres`, read into `turns_used`) tracks only turns SPENT,
+never the budget it was spent against -- that value is computed once,
+per-lead, in `orchestrator.py`'s wave-prepare loop
+(`converter_max_turns(...)`) and stays a local variable there; it is never
+threaded into the `hunt_verdict` detail, by any real emit site, ever. This
+view does not carry a `max_turns` field at all (an earlier draft did,
+rendering "7/15" whenever a lead dict happened to supply one -- which no
+real emitted lead ever does, so the only thing that ever exercised that
+branch was a hand-fabricated test value; that is exactly the "dead code
+that reads as tested" defect this branch keeps finding, so the field was
+removed rather than left dormant). `_turns_text` shows the real count plus
+an explicit, named gap for the limit (`_LIMIT_GAP`) -- never a denominator
+nobody recorded.
 
-1. **No lead ever carries its own `max_turns`.** `hunt_runner.run_hunt`'s
-   returned dict (`hres`, read into `turns_used`) tracks only turns SPENT,
-   never the budget it was spent against -- that value is computed once,
-   per-lead, in `orchestrator.py`'s wave-prepare loop
-   (`converter_max_turns(...)`) and stays a local variable there; it is
-   never threaded into the `hunt_verdict` detail. So "7/15"-style display
-   only happens when a lead dict happens to carry a `max_turns` key -- NO
-   real pipeline-emitted lead does this today. This view renders the bare
-   turn count when `max_turns` is absent (`_turns_text`) rather than
-   fabricating a denominator; a future orchestrator change could add the
-   field and this view picks it up for free.
-
-2. **`state.leads` holds ONLY closed (verdicted) leads, by design** (Task
-   5's own report: "one entry per `lead_key`, latest `hunt_verdict` wins").
-   `_leads_by_key` in `aggregate.py` is written exclusively by
-   `_h_hunt_verdict` -- a lead that has been dispatched
-   (`agent_dispatch.detail.lead_key`) but has not yet received a verdict is
-   NOT represented in `state.leads` at all today, under the real pipeline.
-   This view's "em andamento" (in-progress) branch is therefore DEFENSIVE,
-   not something a live run can currently trigger end to end: it renders
-   correctly the moment a future aggregate change starts seeding an open
-   entry (e.g. `_h_agent_dispatch` writing `{"lead_key": ..., "outcome":
-   None, ...}` into `_leads_by_key`, overwritten when the verdict lands),
-   but today every row this view ever actually shows is already closed.
-   Flagging this because it is exactly the gap the task's headline question
-   depends on -- "is this lead still being worked, or did it die" has no
-   live answer for the FIRST half of that question yet. Not fixed here:
-   `aggregate.py`'s `RunState.leads` contract was reviewed and shipped two
-   tasks ago: changing its population rule is a decision for whoever closes
-   this gap deliberately, not a side effect of this view's own task.
+A SECOND REAL GAP, now fixed: an earlier draft of this view only ever saw
+CLOSED leads, because `state.leads` was populated exclusively by
+`_h_hunt_verdict` (Task 5's original design: "one entry per `lead_key`,
+latest `hunt_verdict` wins"). That made the "em andamento" (in-progress)
+branch below unreachable through a live run -- exactly the kind of
+structurally-dead-but-tested branch this task's own review caught twice
+elsewhere on this cockpit. Fixed in `aggregate.py`'s `_h_agent_dispatch`
+(see "Data source" above): a lead is now visible the moment it is actually
+dispatched, with a real, live path to "em andamento" before any verdict
+exists -- not only once the pipeline has already decided its fate.
 
 Outcome categories (never color alone -- see `theme.badge`'s own rule --
 and never the same category for two different real meanings):
@@ -106,6 +107,7 @@ RING_CAPACITY = 500
 PAGE_LIMIT = 50
 
 _NA_TURNS = "desconhecido"
+_LIMIT_GAP = "limite não registrado"  # no real hunt_verdict carries max_turns
 _LEAD_KEY_MAX = 48  # truncated display width; see theme.truncate
 
 # Outcome labels (Portuguese, operator-facing) -- the ONE place these
@@ -130,7 +132,6 @@ class LeadRow:
     vuln_class: str
     host: str
     turns_used: int | None
-    max_turns: int | None
     cut_reason: str | None
     outcome: str
     badge_style: str
@@ -148,33 +149,35 @@ class LeadRow:
         """Plain row text: lead · class · host · turns · verdict · cut
         reason -- the brief's six columns, in order, readable with color
         stripped (NO_COLOR) same as every other view in this cockpit."""
-        turns = _turns_text(self.turns_used, self.max_turns)
+        turns = _turns_text(self.turns_used)
         cut = self.cut_reason if self.cut_reason else "—"
         key = theme.truncate(self.lead_key, _LEAD_KEY_MAX)
         return (f"{key} · {self.vuln_class} · {self.host} · "
                 f"turnos: {turns} · {self.outcome} · motivo do corte: {cut}")
 
 
-def _turns_text(used: int | None, maxv: int | None) -> str:
-    """"7/15" when a max is known, bare "7" otherwise -- see the module
-    docstring's GAP #1: no real emitted lead carries `max_turns` today, so
-    this never fabricates a denominator the data does not supply."""
+def _turns_text(used: int | None) -> str:
+    """The real turn count, plus a named gap for the limit -- never a
+    denominator. See the module docstring: no real `hunt_verdict` emit site
+    ever carries a `max_turns`, so this view does not pretend to know one;
+    it says so explicitly (`_LIMIT_GAP`) rather than going silent about it
+    or inventing a number to divide by."""
     if used is None:
         return _NA_TURNS
-    return f"{used}/{maxv}" if maxv else str(used)
+    return f"{used} ({_LIMIT_GAP})"
 
 
 def _row_for(d: dict, *, run_ended: bool) -> LeadRow:
     """Build one `LeadRow` from a `state.leads` entry.
 
-    `outcome` absent means no `hunt_verdict` has landed for this lead_key --
-    see GAP #2 above for why that never actually happens via the real
-    pipeline today, and why this branch exists anyway."""
+    `outcome is None` means no `hunt_verdict` has landed for this lead_key
+    yet -- a real, live state since `aggregate.py`'s `_h_agent_dispatch`
+    seeds this entry at dispatch time, well before any verdict (see the
+    module docstring's "Data source" section)."""
     lead_key = str(d.get("lead_key") or "?")
     vclass = str(d.get("vuln_class") or "?")
     host = str(d.get("host") or "-")
     turns_used = d.get("turns_used")
-    max_turns = d.get("max_turns")
     cut_reason = d.get("cut_reason") or d.get("reason")
     outcome_raw = d.get("outcome")
 
@@ -203,7 +206,7 @@ def _row_for(d: dict, *, run_ended: bool) -> LeadRow:
 
     return LeadRow(
         lead_key=lead_key, vuln_class=vclass, host=host,
-        turns_used=turns_used, max_turns=max_turns, cut_reason=cut_reason,
+        turns_used=turns_used, cut_reason=cut_reason,
         outcome=label, badge_style=style, badge_glyph=glyph, raw=d,
     )
 
@@ -292,7 +295,7 @@ class LeadsView(Widget):
         badge = theme.badge(row.badge_style, row.badge_glyph, row.outcome)
         key = theme.truncate(row.lead_key, _LEAD_KEY_MAX)
         cut = row.cut_reason if row.cut_reason else "—"
-        turns = _turns_text(row.turns_used, row.max_turns)
+        turns = _turns_text(row.turns_used)
         line = Text()
         line.append(f"{key}  {row.vuln_class}  {row.host}  turnos: {turns}  ")
         line.append_text(badge)
@@ -314,7 +317,7 @@ class LeadsView(Widget):
         badge = theme.badge(row.badge_style, row.badge_glyph, row.outcome)
         key = theme.truncate(row.lead_key, _LEAD_KEY_MAX)
         cut = row.cut_reason if row.cut_reason else "—"
-        turns = _turns_text(row.turns_used, row.max_turns)
+        turns = _turns_text(row.turns_used)
         prefix = f"{key}  {row.vuln_class}  {row.host}  turnos: {turns}  "
         suffix = f"  corte: {cut}"
         plain_badge = _escape_markup(badge.plain)

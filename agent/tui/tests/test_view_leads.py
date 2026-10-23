@@ -5,14 +5,15 @@ read visibly differently from one it investigated to a real conclusion, and
 a lead with no verdict at all must read as a third, distinct state --
 "em andamento" while the run is live, never folded into either "dead"
 category. These tests pin:
-  - a row states turns-used (over max, when known) and the verbatim
-    cut_reason -- see `views/leads.py`'s module docstring GAP #1 on why no
-    real emitted lead carries a `max_turns` today;
-  - a lead with no verdict reads `.outcome == "em andamento"`, not a style
-    shared with either settled category (GAP #2: this never actually
-    happens via the real pipeline today -- `state.leads` holds only
-    verdicted leads by design -- so this is the view's defensive branch,
-    exercised here only through a hand-built fixture);
+  - a row states turns-used (and, never a fabricated limit -- see
+    `views/leads.py`'s module docstring on why no real emitted lead ever
+    carries a `max_turns`, and why this view names that gap instead of
+    rendering a denominator nobody recorded);
+  - a lead with no verdict reads `.outcome == "em andamento"` -- a state
+    `aggregate.py`'s `_h_agent_dispatch` now seeds for real, at dispatch
+    time, not only a hand-built test fixture (see `test_aggregate.py`'s own
+    `test_lead_enters_state_on_dispatch_before_any_verdict` for the fold
+    half of this proof; these tests cover the view's read of that shape);
   - a budget-cut lead and a real-negative lead get different `.style`;
   - a lead with no verdict on an ENDED run reads as unfinished, not as
     "in progress" (a run that is over is not still working anything);
@@ -43,19 +44,20 @@ def _lead(**kw) -> dict:
 
 
 def state_with_verdict(*, turns_used: int, cut_reason: str,
-                        max_turns: int | None = 15, outcome: str = "capped") -> RunState:
+                        outcome: str = "capped") -> RunState:
     return RunState(leads=[_lead(
         turns_used=turns_used, cut_reason=cut_reason, reason=cut_reason,
-        max_turns=max_turns, outcome=outcome,
+        outcome=outcome,
     )])
 
 
 def _open_lead_dict() -> dict:
-    """A dispatched-but-not-yet-verdicted lead -- no `outcome` key at all.
-    See the module docstring's GAP #2: no real `_h_hunt_verdict`-only fold
-    ever produces this; it is a hand-built fixture for the defensive branch."""
+    """The exact shape `aggregate.py`'s `_h_agent_dispatch` now seeds for a
+    lead_key-bearing dispatch, before any `hunt_verdict` lands: `outcome`
+    is explicitly `None` (see that handler), not merely an absent key --
+    this fixture mirrors the real dict shape, not a hand-invented one."""
     d = _lead()
-    del d["outcome"]
+    d["outcome"] = None
     return d
 
 
@@ -70,10 +72,17 @@ def state_with_both() -> RunState:
 
 
 # -- step 1: the brief's three tests, against the real API -------------------
+# (the first one's assertion was corrected per code review: the brief's own
+# literal "7/15" implied a max_turns no real hunt_verdict ever carries --
+# see the module docstring. The row now states the real count plus a named
+# gap for the limit instead.)
 
-def test_row_shows_turns_used_over_max_and_cut_reason():
+def test_row_shows_turns_used_and_names_the_unrecorded_limit():
     r = LeadsView().rows(state_with_verdict(turns_used=7, cut_reason="budget"))[0]
-    assert "7/15" in r.text and "budget" in r.text
+    assert "turnos: 7" in r.text
+    assert "limite não registrado" in r.text
+    assert "budget" in r.text
+    assert "7/" not in r.text  # never a fabricated denominator
 
 
 def test_live_lead_without_verdict_shows_as_in_progress_not_dead():
@@ -112,11 +121,22 @@ def test_no_verdict_on_an_ended_run_reads_as_unfinished_not_in_progress():
     assert rows[0].style == "lead_unfinished"
 
 
-def test_no_max_turns_shows_bare_turn_count_not_a_fabricated_denominator():
-    r = LeadsView().rows(state_with_verdict(turns_used=5, cut_reason="no_progress",
-                                             max_turns=None))[0]
-    assert "5/" not in r.text
-    assert "turnos: 5" in r.text
+def test_open_lead_re_evaluates_run_ended_on_every_load_but_a_settled_one_does_not():
+    """A still-open lead must flip from "em andamento" to "não concluído"
+    the moment `run_ended` turns True on a later poll of the SAME dict
+    (identity unchanged -- the real aggregator mutates nothing, it only
+    replaces the dict once the verdict lands); a settled row's label must
+    never be recomputed once decided."""
+    v = LeadsView()
+    d = _open_lead_dict()
+    state = RunState(leads=[d])
+    assert v.rows(state, run_ended=False)[0].outcome == "em andamento"
+    assert v.rows(state, run_ended=True)[0].outcome != "em andamento"
+
+    settled = RunState(leads=[_lead(outcome="confirmed")])
+    before = v.rows(settled, run_ended=False)[0]
+    after = v.rows(settled, run_ended=True)[0]
+    assert before.outcome == after.outcome == "confirmado"
 
 
 def test_missing_turns_used_shows_named_gap_not_zero():

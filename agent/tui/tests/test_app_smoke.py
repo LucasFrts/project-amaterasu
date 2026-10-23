@@ -123,3 +123,18 @@ def test_alert_message_for_picks_last_alert_when_several():
         {"type": "finding", "host": "b", "detail": {"vuln_class": "ssrf"}},
     ])
     assert "ssrf" in msg
+
+
+def test_status_hint_view_range_matches_the_real_view_count():
+    """The "1-N vista" hint must track VIEW_KEYS, never drift back into a
+    literal that undercounts the real views (caught on review: "1-5 vista"
+    was still being shown with 6, then 7, views already wired)."""
+    from amaterasu.agent.tui import app as app_mod
+
+    n = len(app_mod.VIEW_KEYS)
+    assert f"1-{n} vista" in app_mod._STATUS_HINTS
+    assert f"1-{n} vista" in app_mod._STATUS_HINTS_NARROW
+    assert f"1-{n} vista" in app_mod._STATUS_HINTS_CHAIN
+    # Every key VIEW_KEYS actually maps is inside that advertised range —
+    # the real invariant this hint promises the operator.
+    assert set(app_mod.VIEW_KEYS) == {str(i) for i in range(1, n + 1)}

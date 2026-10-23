@@ -176,7 +176,11 @@ def test_empty_run_renders_named_action_not_blank(tmp_path):
             await pilot.pause()
             text = app.query_one(StatusBar).render_text()
             assert text.strip()
-            assert "5" in text  # the always-present "1-5 trocar vista" hint
+            # The always-present "1-N vista" hint, N derived from the real
+            # view count (not a literal -- see test_app_smoke.py's own
+            # test_status_hint_view_range_matches_the_real_view_count).
+            from amaterasu.agent.tui.app import VIEW_KEYS
+            assert f"1-{len(VIEW_KEYS)}" in text
 
     _run(go())
 

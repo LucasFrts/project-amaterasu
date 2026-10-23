@@ -254,9 +254,26 @@ class Aggregator:
     # making its emitting entity look stalled.
 
     def _h_agent_dispatch(self, ev, ts, host_ent, agent_ent) -> None:
-        child_id = (ev.get("detail") or {}).get("agent_id")
+        detail = ev.get("detail") or {}
+        child_id = detail.get("agent_id")
         if child_id:
             self._spawn_agent_if_absent(child_id, ev, ts)
+        # A lead becomes visible the moment it is actually dispatched, not
+        # only once it is dead (spec §6.4 / Task 13 follow-up). The real
+        # per-lead dispatch emit site (`orchestrator.py`'s wave-prepare
+        # loop) carries `lead_key`; a dispatch with no `lead_key` (e.g. the
+        # senior-consult dispatch) never reaches this branch. `outcome:
+        # None` is the explicit "no verdict yet" marker `views/leads.py`
+        # already reads -- see that module's `_row_for`. Insert-only: a
+        # lead already present (its own later-arriving `hunt_verdict`, or a
+        # replayed/duplicate dispatch) is never clobbered back to "open".
+        lead_key = detail.get("lead_key")
+        if lead_key and lead_key not in self._leads_by_key:
+            self._dirty = True
+            self._leads_by_key[lead_key] = {
+                "lead_key": lead_key, "host": ev.get("host"),
+                "vuln_class": detail.get("vuln_class"), "outcome": None,
+            }
 
     def _open_call_targets(self, host_ent, agent_ent) -> list[EntityState]:
         return [e for e in (host_ent, agent_ent) if e is not None]

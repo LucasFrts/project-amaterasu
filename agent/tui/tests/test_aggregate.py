@@ -307,6 +307,62 @@ def test_findings_and_leads_are_populated():
     assert leads_by_key["lead-1"]["turns_used"] == 7
 
 
+def test_lead_enters_state_on_dispatch_before_any_verdict():
+    """A lead must become visible the moment it is actually dispatched --
+    not only once it is dead. `agent_dispatch`'s own `lead_key` (the real
+    emit site: `orchestrator.py`'s per-lead dispatch, `detail={"vuln_class":
+    ..., "lead_key": key, "agent_id": ...}`) is the real "a lead now
+    exists" signal, well before any `hunt_verdict` lands -- this is what
+    makes `views/leads.py`'s "em andamento" state reachable through a live
+    run instead of only ever showing closed leads."""
+    a = Aggregator()
+    a.apply([
+        _ev("agent_dispatch", host="live.example.com", phase="hunt",
+            ts="2026-10-23T10:00:00Z",
+            detail={"vuln_class": "idor", "lead_key": "lead-open",
+                    "agent_id": "hunt:live.example.com:1"}),
+    ])
+    leads_by_key = {l["lead_key"]: l for l in a.state.leads}
+    assert "lead-open" in leads_by_key
+    assert leads_by_key["lead-open"]["outcome"] is None
+    assert leads_by_key["lead-open"]["host"] == "live.example.com"
+    assert leads_by_key["lead-open"]["vuln_class"] == "idor"
+
+
+def test_lead_dispatch_entry_is_updated_not_duplicated_by_its_own_verdict():
+    """The SAME lead_key's later `hunt_verdict` must update the dispatch-
+    seeded entry in place, not add a second row for the same lead."""
+    a = Aggregator()
+    a.apply([
+        _ev("agent_dispatch", host="live.example.com", phase="hunt",
+            ts="2026-10-23T10:00:00Z",
+            detail={"vuln_class": "idor", "lead_key": "lead-open",
+                    "agent_id": "hunt:live.example.com:1"}),
+        _ev("hunt_verdict", host="live.example.com", phase="hunt",
+            ts="2026-10-23T10:00:05Z",
+            detail={"lead_key": "lead-open", "outcome": "killed",
+                    "cut_reason": "agent_killed", "turns_used": 4}),
+    ])
+    assert len(a.state.leads) == 1
+    lead = a.state.leads[0]
+    assert lead["lead_key"] == "lead-open"
+    assert lead["outcome"] == "killed"
+    assert lead["turns_used"] == 4
+
+
+def test_agent_dispatch_without_a_lead_key_never_seeds_a_lead():
+    """A senior-consult (or any other) `agent_dispatch` with no `lead_key`
+    in its detail -- the shape the existing sample fixture already uses --
+    must not spuriously create a lead entry."""
+    a = Aggregator()
+    a.apply([
+        _ev("agent_dispatch", host="api.example.com", phase="senior",
+            ts="2026-10-23T10:00:01Z",
+            detail={"agent_id": "senior:api.example.com:1"}),
+    ])
+    assert a.state.leads == []
+
+
 def test_run_phase_tracks_last_seen_phase():
     a = Aggregator()
     a.apply(_sample_events())

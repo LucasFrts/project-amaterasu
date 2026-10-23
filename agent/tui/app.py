@@ -82,10 +82,17 @@ RESIZE_DEBOUNCE = 0.05  # seconds — ~50ms, per the brief.
 
 _BANNER_TYPES = ("human_needed", "finding")
 
+# Derived from VIEW_KEYS, never a literal range -- a view added or removed
+# there (as Task 13's "leads-view" just was, key "7") must not leave the
+# status bar advertising a stale key range nobody can act on. VIEW_KEYS is
+# a contiguous "1".."N" mapping (see its own definition above), so the
+# count alone is the upper bound.
+_VIEW_RANGE_HINT = f"1-{len(VIEW_KEYS)} vista"
+
 # Short on purpose: the status bar's right zone never truncates (see
 # widgets/statusbar.py), so a verbose hint string would permanently starve
 # the center zone's budget on any realistic terminal width.
-_STATUS_HINTS = "1-5 vista  p pausa  r retoma  d dirige  h hist  q sai"
+_STATUS_HINTS = f"{_VIEW_RANGE_HINT}  p pausa  r retoma  d dirige  h hist  q sai"
 # Not folded into _STATUS_HINTS: the right zone never truncates (see
 # widgets/statusbar.py), so a longer hint string permanently starves the
 # center zone's budget on every width, not just narrow ones -- it already
@@ -95,10 +102,10 @@ _STATUS_HINTS = "1-5 vista  p pausa  r retoma  d dirige  h hist  q sai"
 # Context-swapped hint set for the narrow breakpoint (40-60 cols), the only
 # width where the roster is hidden and `tab` opens it as an overlay. Kept
 # shorter than _STATUS_HINTS since the bar is at its narrowest here.
-_STATUS_HINTS_NARROW = "tab roster  1-5 vista  q sai"
+_STATUS_HINTS_NARROW = f"tab roster  {_VIEW_RANGE_HINT}  q sai"
 # Swapped in while a decision chain is open in the Detail pane (`n` only
 # means anything there), so the key is advertised exactly when it works.
-_STATUS_HINTS_CHAIN = "n próx lead  1-5 vista  q sai"
+_STATUS_HINTS_CHAIN = f"n próx lead  {_VIEW_RANGE_HINT}  q sai"
 
 
 def _alert_message_for(new_events: list[dict]) -> str | None:
