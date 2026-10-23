@@ -58,6 +58,21 @@ STYLES: dict[str, str] = {
     # to prevent.
     "gate_passed": "$success",
     "gate_pending": "$warning",
+    # Lead verdict state (views/leads.py): did a closed lead reach a real
+    # conclusion (confirmed/negative) or did the pipeline merely run out of
+    # budget on it, vs. a lead with no verdict at all yet. Five distinct
+    # names on purpose -- "budget cut" and "real negative" must never share
+    # a style, since conflating "ran out of turns" with "investigated and
+    # found nothing" is exactly the defect this view exists to prevent.
+    "lead_confirmed": "$success",
+    "lead_negative": "$text-muted",
+    "lead_budget_cut": "$warning",
+    "lead_in_progress": "$accent",
+    # A lead still lacking a verdict on a FINISHED run -- distinct from
+    # "lead_in_progress" (which implies work is still happening): this is
+    # unfinished work the run never got back to, worth the operator's
+    # attention, so it gets the same alert tier as a blocked phase.
+    "lead_unfinished": "$error",
     # Input / empty states
     "input_empty": "$text-muted",
     "input_active": "$boost",

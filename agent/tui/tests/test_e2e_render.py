@@ -547,3 +547,36 @@ def test_e2e_findings_view_shows_gate_state_and_popup_opens(tmp_path):
             assert app.is_running
 
     _run(go())
+
+
+def test_e2e_leads_view_shows_the_fixtures_real_verdict(tmp_path):
+    """Task 13 wiring proof: the fixture's real `hunt_verdict` event (lead
+    `beta.example.com:idor:orders`, `outcome: confirmed`) reaches the
+    rendered `LeadsView` through the real app's poll/fold path -- not just
+    `LeadsView.rows()` exercised in isolation (see `test_view_leads.py` for
+    that half)."""
+    _seed_from_fixture(tmp_path, apex="e2e-leads")
+
+    async def go():
+        from amaterasu.agent.tui.views.leads import LeadsView
+
+        app = CockpitApp("e2e-leads", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("7")
+            await pilot.pause()
+            assert app.query_one("#views", ContentSwitcher).current == "leads-view"
+
+            view = app.query_one("#leads-view", LeadsView)
+            rows = view.rows()
+            assert len(rows) == 1, "the fixture's one hunt_verdict must reach the view"
+            row = rows[0]
+            assert row.lead_key == "beta.example.com:idor:orders"
+            assert row.outcome == "confirmado"
+            assert row.style == "lead_confirmed"
+
+            option_list = app.query_one("#leads-list", OptionList)
+            assert option_list.option_count == 1
+
+    _run(go())

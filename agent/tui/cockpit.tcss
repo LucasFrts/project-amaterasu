@@ -335,3 +335,21 @@ FindingsView {
 #findings-popup.hidden {
     display: none;
 }
+
+/* Leads view (Task 13). Same one-row-per-OptionList-line shape, no popup --
+ * the six columns the brief asks for are already the whole row. */
+LeadsView {
+    height: 1fr;
+}
+
+#leads-list {
+    height: 1fr;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#leads-footer {
+    height: 1;
+    color: $text-muted;
+    text-style: dim;
+}

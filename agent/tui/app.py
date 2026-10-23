@@ -47,6 +47,7 @@ from amaterasu.agent.tui.thinking import compose_thinking
 from amaterasu.agent.tui.views.activity import ActivityView
 from amaterasu.agent.tui.views.activity import RING_CAPACITY as ACTIVITY_VIEW_RING_CAPACITY
 from amaterasu.agent.tui.views.findings import FindingsView
+from amaterasu.agent.tui.views.leads import LeadsView
 from amaterasu.agent.tui.views.reasoning import ReasoningView, lane_width_for_terminal, render_chain_text
 from amaterasu.agent.tui.views.reasoning import RING_CAPACITY as REASONING_VIEW_RING_CAPACITY
 from amaterasu.agent.tui.widgets.chrome import Chrome, _fmt_phase_strip
@@ -71,9 +72,10 @@ THINKING_CAP = 100
 
 # Views, in the order the number keys select them.
 VIEW_IDS = ("activity-view", "thinking-view", "findings-view", "hosts-view",
-            "cost-view", "reasoning-view")
+            "cost-view", "reasoning-view", "leads-view")
 VIEW_KEYS = {"1": "activity-view", "2": "thinking-view", "3": "findings-view",
-             "4": "hosts-view", "5": "cost-view", "6": "reasoning-view"}
+             "4": "hosts-view", "5": "cost-view", "6": "reasoning-view",
+             "7": "leads-view"}
 
 POLL_INTERVAL = 0.3  # seconds — within the 250-500ms band the brief asks for.
 RESIZE_DEBOUNCE = 0.05  # seconds — ~50ms, per the brief.
@@ -134,6 +136,7 @@ class CockpitApp(App):
         Binding("4", "show_view('hosts-view')", "Hosts"),
         Binding("5", "show_view('cost-view')", "Custo"),
         Binding("6", "show_view('reasoning-view')", "Raciocínio"),
+        Binding("7", "show_view('leads-view')", "Leads"),
         Binding("slash", "focus_filter", "Filtrar"),
         Binding("t", "cycle_reasoning_mode", "Modo", show=False),
         Binding("f", "toggle_reasoning_agent_filter", "Filtro agente", show=False),
@@ -208,6 +211,7 @@ class CockpitApp(App):
                     yield DataTable(id="hosts-view")
                     yield VerticalScroll(Static(id="cost-body"), id="cost-view")
                     yield ReasoningView(id="reasoning-view")
+                    yield LeadsView(id="leads-view")
                     # The decision chain owns its OWN surface. It used to
                     # borrow #thinking-body, which `_append_thinking`
                     # rewrites on every reasoning event: on a live run the
@@ -316,7 +320,7 @@ class CockpitApp(App):
             # there is still no reason to pay it while another view is on
             # screen.
             self._refresh_activity()
-        elif current in ("hosts-view", "reasoning-view"):
+        elif current in ("hosts-view", "reasoning-view", "leads-view"):
             # Unconditional, unlike the ring-event-gated views above. General
             # rule (got wrong twice now): ANY view that renders LIVENESS
             # refreshes on elapsed wall-clock time, never only on event
@@ -329,9 +333,16 @@ class CockpitApp(App):
             # is the feature (spec: "visible as geometry without reading a
             # word"), so gating it on `ring_events` (as first shipped, a
             # straight copy of Activity/Cost's pattern) disabled the one
-            # thing this mode exists to show.
+            # thing this mode exists to show. Leads joins this group for the
+            # same reason: its in-progress/unfinished distinction is a
+            # `run_ended` (liveness) read too (see `views/leads.py`'s GAP #2
+            # -- dormant today, since no real lead ever lacks a verdict in
+            # `state.leads`, but the rule is "any view that COULD render
+            # liveness", not "only once it demonstrably does").
             if current == "hosts-view":
                 self._refresh_hosts()
+            elif current == "leads-view":
+                self._refresh_leads()
             else:
                 self._refresh_reasoning()
         elif current == "chain-view":
@@ -494,6 +505,17 @@ class CockpitApp(App):
             return
         view.update(self.state)
 
+    def _refresh_leads(self) -> None:
+        """Feed `LeadsView` the current `self.state` plus the same single
+        `run_ended` answer every liveness-rendering view reads (see
+        `_run_ended`'s own docstring on why no two views may compute this
+        independently)."""
+        try:
+            view = self.query_one("#leads-view", LeadsView)
+        except NoMatches:
+            return
+        view.update(self.state, run_ended=self._run_ended())
+
     def _refresh_hosts(self) -> None:
         table = self.query_one("#hosts-view", DataTable)
         table.clear()
@@ -623,6 +645,8 @@ class CockpitApp(App):
             self._refresh_reasoning()
         elif view_id == "findings-view":
             self._refresh_findings()
+        elif view_id == "leads-view":
+            self._refresh_leads()
         self._focus_view(view_id)
 
     def _focus_view(self, view_id: str) -> None:
@@ -654,6 +678,8 @@ class CockpitApp(App):
                 self.query_one("#hosts-view", DataTable).focus()
             elif view_id == "findings-view":
                 self.query_one("#findings-view", FindingsView).focus_list()
+            elif view_id == "leads-view":
+                self.query_one("#leads-view", LeadsView).focus_list()
             elif view_id == "reasoning-view":
                 self.query_one("#reasoning-view", ReasoningView).focus_list()
             else:
@@ -683,6 +709,7 @@ class CockpitApp(App):
         self.aggregator.cold_fold(self.events_path)
         self.state = self.aggregator.state
         self._refresh_findings()
+        self._refresh_leads()
         self._agg_source = self._make_agg_source()
         self._poll()
 
