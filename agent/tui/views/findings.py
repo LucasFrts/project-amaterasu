@@ -37,6 +37,23 @@ path (see `widgets/popup.py`), not a bug in this view -- but it is a real
 gap in what the operator can see today, worth flagging for whoever wires
 the orchestrator side next.
 
+TELEMETRY GAP #2 (the consequential one -- the task's core requirement):
+nothing in `agent/` records WHICH 7-Question Gate questions a finding's
+evidence satisfied. The validate agent returns only
+`{"confirmed", "severity", "poc"}` (`orchestrator.py::_validate_body`,
+~line 375) and the `finding` event is emitted without any per-question
+result. `gate_evidence` (read by `_gate_evidence_from`) is therefore a key
+no producer writes yet; the popup renders the named gap
+(`popup.ATTRIBUTION_GAP`) rather than an empty list that would read as
+"no questions satisfied". FOLLOW-UP (one grep away:
+`grep -n 'emit("finding' agent/orchestrator.py`): the gate-confirmed emit
+at `orchestrator.py:618` (`elog.emit("finding" if added else
+"finding_deduped", ...)`) must carry `gate_evidence=[{"question",
+"evidence"}, ...]`, which in turn needs `_validate_body` (:375) to ask the
+validate agent for per-question results and `vdata` (:605) to forward them.
+Deliberately NOT added here: a pipeline change this late would destabilise
+the branch.
+
 Row/list mechanics mirror `views/activity.py`'s established shape
 (incremental append, bounded `RING_CAPACITY`/`PAGE_LIMIT`, never
 `clear_options()` + rebuild, scroll/selection survive a refresh) -- see
@@ -57,7 +74,7 @@ from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
 from amaterasu.agent.tui import theme
-from amaterasu.agent.tui.widgets.popup import Popup, PopupContent
+from amaterasu.agent.tui.widgets.popup import GateEvidence, Popup, PopupContent
 
 # Same two independent caps `views/activity.py` establishes, scaled down:
 # findings are rarer than raw events, so a smaller ring is still generous.
@@ -127,18 +144,32 @@ def _popup_content_for(row: FindingRow) -> PopupContent:
     string as "nothing here" -- this view does not invent a distinction
     between "empty" and "missing" that the data itself does not make."""
     d = row.raw
-    questions = d.get("questions_satisfied") or d.get("gate_questions") or []
-    if not isinstance(questions, list):
-        questions = []
     return PopupContent(
         title=f"{row.vuln_class} · {row.host}",
         gate_label=row.gate_label,
         gate_passed=row.gate_passed,
+        gate_evidence=_gate_evidence_from(d),
         evidence=(d.get("evidence") or None),
-        questions_satisfied=[str(q) for q in questions],
         poc_path=(d.get("poc") or None),
         scope_audit=(d.get("scope_audit") or None),
     )
+
+
+def _gate_evidence_from(d: dict) -> list[GateEvidence]:
+    """Per-question attribution, read from `d["gate_evidence"]`: a list of
+    `{"question": str, "evidence": str}`. NOTE: NO emit site writes this
+    key today -- see the TELEMETRY GAP note in the module docstring. It is
+    the shape a future emit must produce; until then this returns `[]`,
+    which `render_popup_text` renders as the named telemetry gap, never as
+    "no questions satisfied". Malformed entries are skipped, not guessed."""
+    raw = d.get("gate_evidence")
+    if not isinstance(raw, list):
+        return []
+    out: list[GateEvidence] = []
+    for item in raw:
+        if isinstance(item, dict) and item.get("question"):
+            out.append(GateEvidence(str(item["question"]), str(item.get("evidence") or "")))
+    return out
 
 
 class FindingsView(Widget):
@@ -153,6 +184,7 @@ class FindingsView(Widget):
         self._rows: list[FindingRow] = []
         self._shown: list[FindingRow] = []
         self._popup_open = False
+        self._open_row: FindingRow | None = None
         self._app_quit_requested = False
 
     def compose(self) -> ComposeResult:
@@ -210,6 +242,7 @@ class FindingsView(Widget):
         if row is None:
             return
         self._popup_open = True
+        self._open_row = row
         self._app_quit_requested = False
         content = _popup_content_for(row)
         try:
@@ -223,6 +256,7 @@ class FindingsView(Widget):
 
     def close_detail(self) -> None:
         self._popup_open = False
+        self._open_row = None
         try:
             self.query_one(Popup).close()
         except NoMatches:
@@ -275,6 +309,11 @@ class FindingsView(Widget):
             if isinstance(f, dict):
                 rows.append(prev.get(id(f)) or _row_for(f))
         self._rows = rows
+        # The display must not outlive the thing it describes: a popup whose
+        # backing row has left the visible window (ring/page eviction, or a
+        # history reset) is closed, never left describing an absent row.
+        if self._popup_open and not any(r is self._open_row for r in self.visible_rows()):
+            self.close_detail()
         self._refresh_view()
 
     def visible_rows(self) -> list[FindingRow]:

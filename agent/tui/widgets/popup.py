@@ -36,18 +36,41 @@ from textual.widgets import Static
 _NA = "indisponível"
 
 
+# The named telemetry gap (same treatment the decision chain gives a stage
+# with no backing telemetry): the pipeline does not record WHICH gate
+# questions a finding's evidence satisfied. This is a different fact from
+# "no questions were satisfied", and the screen must never blur the two.
+ATTRIBUTION_GAP = (
+    "lacuna de telemetria: o pipeline não registra quais perguntas do "
+    "gate 7-Q a evidência satisfez"
+)
+
+
+@dataclass
+class GateEvidence:
+    """One piece of evidence JOINED to the gate question it satisfied --
+    the attribution the flat evidence string could not express."""
+
+    question: str
+    evidence: str
+
+
 @dataclass
 class PopupContent:
-    """What one finding's popup shows. Every optional field renders its
-    own "indisponível" line rather than vanishing -- an absent PoC path or
-    absent evidence is itself something the operator needs to see stated,
-    not a row that silently has less in it than its neighbour."""
+    """What one finding's popup shows.
+
+    `gate_evidence` is the attributed form: a list of (question, evidence)
+    pairs. Empty means "attribution not recorded" (rendered as the named
+    `ATTRIBUTION_GAP`), NOT "no questions satisfied". `evidence` is the
+    flat, unattributed evidence string some events carry; it is always
+    labelled as unattributed so it can never read as tied to a question.
+    Every optional field renders "indisponível" when absent."""
 
     title: str
     gate_label: str
     gate_passed: bool
+    gate_evidence: list[GateEvidence] = field(default_factory=list)
     evidence: str | None = None
-    questions_satisfied: list[str] = field(default_factory=list)
     poc_path: str | None = None
     scope_audit: str | None = None
 
@@ -55,27 +78,20 @@ class PopupContent:
 def render_popup_text(content: PopupContent) -> str:
     """Plain text (no markup) for the popup body -- the pure test seam.
     `Popup.open()` escapes this same string before feeding it to the
-    mounted `Static` (Textual markup would otherwise read a bare `[...]`
-    in, say, a PoC path as a style tag)."""
+    mounted `Static`."""
     lines = [content.title, content.gate_label]
-    if content.gate_passed:
-        if content.questions_satisfied:
-            lines.append(
-                "perguntas do gate satisfeitas: " + ", ".join(content.questions_satisfied)
-            )
-        else:
-            # The gate passed but this view was never told which questions
-            # it actually cleared -- say so explicitly rather than printing
-            # evidence as if it were self-evidently tied to the verdict.
-            lines.append("perguntas do gate satisfeitas: " + _NA)
-    else:
-        # A candidate the gate has not run on yet: no questions-satisfied
-        # line at all -- there is nothing to attribute evidence to, and
-        # printing an empty "perguntas satisfeitas:" line here would imply
-        # the gate ran and found nothing, which is a different (and false)
-        # claim than "the gate has not run".
+    if not content.gate_passed:
+        # Candidate: the gate has not run, so there is nothing to attribute
+        # evidence to. Say so; print no attribution section at all.
         lines.append("gate 7-Q ainda não aplicado a este candidato")
-    lines.append(f"evidência: {content.evidence or _NA}")
+        lines.append(f"evidência (não revisada): {content.evidence or _NA}")
+    elif content.gate_evidence:
+        lines.append("evidência por pergunta do gate:")
+        for ge in content.gate_evidence:
+            lines.append(f"  {ge.question}: {ge.evidence or _NA}")
+    else:
+        lines.append(ATTRIBUTION_GAP)
+        lines.append(f"evidência (sem atribuição a pergunta): {content.evidence or _NA}")
     lines.append(f"PoC: {content.poc_path or _NA}")
     lines.append(f"auditoria de escopo: {content.scope_audit or _NA}")
     return "\n".join(lines)

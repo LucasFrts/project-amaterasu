@@ -125,7 +125,7 @@ def test_popup_for_confirmed_finding_states_evidence_and_poc():
                      "poc": "evidence/idor-poc.http", "scope_audit": "in-scope: api.example.com"})
     content = _popup_content_for(row)
     text = render_popup_text(content)
-    assert "evidência: resp 200" in text
+    assert "resp 200" in text
     assert "PoC: evidence/idor-poc.http" in text
     assert "auditoria de escopo: in-scope" in text
     assert "7Q aprovado" in text
@@ -139,14 +139,14 @@ def test_popup_for_candidate_never_claims_the_gate_ran():
     # Must not print a "questions satisfied" line for a candidate -- that
     # would imply the gate ran and found nothing, a different (false)
     # claim than "the gate never ran".
-    assert "perguntas do gate satisfeitas" not in text
+    assert "evidência por pergunta" not in text
 
 
 def test_popup_absent_evidence_poc_and_scope_audit_render_explicitly():
     row = _row_for(_confirmed())  # no evidence/poc/scope_audit keys at all
     content = _popup_content_for(row)
     text = render_popup_text(content)
-    assert "evidência: indisponível" in text
+    assert "(sem atribuição a pergunta): indisponível" in text
     assert "PoC: indisponível" in text
     assert "auditoria de escopo: indisponível" in text
     # Never a blank line standing in for an absent field.
@@ -162,11 +162,73 @@ def test_popup_empty_string_evidence_treated_as_absent():
     assert content.evidence is None
 
 
-def test_popup_confirmed_with_no_questions_satisfied_says_so_not_blank():
-    row = _row_for(_confirmed())  # gate_passed, but no questions_satisfied key
-    content = _popup_content_for(row)
-    text = render_popup_text(content)
-    assert "perguntas do gate satisfeitas: indisponível" in text
+def test_popup_confirmed_without_attribution_names_the_telemetry_gap():
+    """No producer records per-question attribution today. A gate-passed
+    finding must say THAT, never render an empty list reading as 'no
+    questions were satisfied' (a different, false fact)."""
+    from amaterasu.agent.tui.widgets.popup import ATTRIBUTION_GAP
+    text = render_popup_text(_popup_content_for(_row_for(_confirmed())))
+    assert ATTRIBUTION_GAP in text
+    assert "não registra quais perguntas" in text
+    assert "nenhuma pergunta" not in text.lower()
+
+
+def test_popup_unattributed_evidence_is_labelled_unattributed():
+    row = _row_for({**_confirmed(), "evidence": "resp 200"})
+    text = render_popup_text(_popup_content_for(row))
+    assert "evidência (sem atribuição a pergunta): resp 200" in text
+
+
+def test_popup_attributes_evidence_to_the_question_it_satisfied():
+    from amaterasu.agent.tui.widgets.popup import ATTRIBUTION_GAP
+    row = _row_for({**_confirmed(), "gate_evidence": [
+        {"question": "Q1 alcançável", "evidence": "GET /orders/7 -> 200"},
+        {"question": "Q3 impacto", "evidence": "dados de outra conta"},
+    ]})
+    text = render_popup_text(_popup_content_for(row))
+    assert "Q1 alcançável: GET /orders/7 -> 200" in text
+    assert "Q3 impacto: dados de outra conta" in text
+    assert ATTRIBUTION_GAP not in text
+
+
+def test_malformed_gate_evidence_is_skipped_not_guessed():
+    from amaterasu.agent.tui.widgets.popup import ATTRIBUTION_GAP
+    row = _row_for({**_confirmed(), "gate_evidence": ["x", {"evidence": "no question"}, None]})
+    text = render_popup_text(_popup_content_for(row))
+    assert ATTRIBUTION_GAP in text
+
+
+def test_candidate_popup_has_no_attribution_section_even_if_data_present():
+    from amaterasu.agent.tui.widgets.popup import ATTRIBUTION_GAP
+    row = _row_for({**_candidate(), "gate_evidence": [{"question": "Q1", "evidence": "e"}]})
+    text = render_popup_text(_popup_content_for(row))
+    assert "ainda não aplicado" in text
+    assert ATTRIBUTION_GAP not in text
+    assert "Q1: e" not in text
+
+
+# -- orphaned popup: display must not outlive the row it describes ----------
+
+def test_popup_closes_when_its_backing_row_leaves_the_window():
+    from amaterasu.agent.tui.views.findings import PAGE_LIMIT
+    findings = [_confirmed(host=f"h{i}.example.com") for i in range(PAGE_LIMIT)]
+    v = FindingsView()
+    v.update(state_with(findings))
+    v.open_detail(0)  # the oldest visible row
+    assert v.popup_open
+    findings.append(_confirmed(host="new.example.com"))  # pushes row 0 out
+    v.update(state_with(findings))
+    assert not v.popup_open and not v.list_dimmed
+
+
+def test_popup_stays_open_while_its_row_is_still_visible():
+    findings = [_confirmed(), _candidate()]
+    v = FindingsView()
+    v.update(state_with(findings))
+    v.open_detail(0)
+    findings.append(_confirmed(host="new.example.com"))
+    v.update(state_with(findings))
+    assert v.popup_open
 
 
 # -- severity / class / host surface on the row ------------------------------
