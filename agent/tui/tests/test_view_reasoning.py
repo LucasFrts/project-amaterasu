@@ -406,12 +406,88 @@ def test_narrative_mode_renders_real_paragraphs_not_a_placeholder():
     assert "ainda não implementado" not in v.visible_rows()[0][1]
 
 
-def test_chat_mode_still_renders_placeholder_not_crash():
+def test_chat_mode_renders_real_rows_not_a_placeholder():
+    """Task 16: chat mode now renders a real transcript (or, with none
+    yet, an honest hint row) -- the "ainda não implementado" placeholder
+    it rendered through Task 11 is gone."""
     v = ReasoningView()
     v.mode = "chat"
     v.update(state_with_parent_edges(), now=_ANCHOR + 100)
     assert v.visible_rows()
-    assert "chat" in v.visible_rows()[0][1]
+    assert "ainda não implementado" not in v.visible_rows()[0][1]
+    assert "pergunta" in v.visible_rows()[0][1]
+
+
+def test_open_chat_captures_focus_from_the_selected_tree_row(tmp_path):
+    """`i` from a tree row must anchor retrieval on THAT row's agent/host,
+    not whatever was last selected or nothing at all. Exercised through a
+    mounted app -- same reason `test_f_filters_narrative_...` above is --
+    the selection lives on the real `OptionList.highlighted`."""
+    apex_dir = tmp_path / "demo"
+    _seed(apex_dir, state_with_parent_edges())
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            view = app.query_one("#reasoning-view", ReasoningView)
+            assert view.mode == "tree"
+            idx = next(i for i, (nid, _m) in enumerate(view.visible_rows())
+                       if nid == "hunt:api:1")
+            view.query_one("#reasoning-list", OptionList).highlighted = idx
+            await pilot.pause()
+            view.open_chat()
+            assert view.mode == "chat"
+            host, agent = view.chat_focus()
+            assert agent == "hunt:api:1"
+            assert host == "api.example.com"
+
+    _run(go())
+
+
+def test_open_chat_does_not_reset_an_in_progress_transcript():
+    v = ReasoningView()
+    v.mode = "chat"
+    v.add_chat_question("primeira pergunta")
+    v.open_chat()
+    assert len(v._chat_messages) == 1
+
+
+def test_add_chat_question_then_set_answer_updates_the_same_row():
+    v = ReasoningView()
+    v.update([], now=_ANCHOR)
+    v.mode = "chat"
+    v._refresh_chat_rows()
+    idx = v.add_chat_question("por que travou?")
+    rows = dict(v.visible_rows())
+    assert any("aguardando resposta" in m for m in rows.values())
+
+    from amaterasu.agent.tui.chat import Answer
+    answer = Answer(text="travou por X.", cited_event_ids=["e1"],
+                     cost=0.01, latency_s=1.2, error=None)
+    v._event_by_id["e1"] = {"id": "e1", "type": "tool_run"}
+    v.set_chat_answer(idx, answer)
+    rows = v.visible_rows()
+    header_row = next(m for _nid, m in rows if "evento(s) citado" in m)
+    assert "travou por X." in "\n".join(m for _n, m in rows)
+    cited_node = next(nid for nid, m in rows if "evento(s) citado" in m)
+    cited = v.cited_events_for(cited_node)
+    assert cited == [{"id": "e1", "type": "tool_run"}]
+
+
+def test_set_chat_answer_with_error_renders_the_error_not_a_fabricated_body():
+    v = ReasoningView()
+    v.mode = "chat"
+    v._refresh_chat_rows()
+    idx = v.add_chat_question("q")
+    from amaterasu.agent.tui.chat import Answer
+    v.set_chat_answer(idx, Answer(text="", cited_event_ids=[], cost=None,
+                                   latency_s=0.5, error="provedor indisponível"))
+    text = "\n".join(m for _nid, m in v.visible_rows())
+    assert "provedor indisponível" in text
+    assert "evento(s) citado" not in text
 
 
 def test_pan_moves_the_lane_window_back_and_reports_offset_on_screen():

@@ -37,14 +37,19 @@ module's test file's own docstring for the full account):
   - `phase_fanout` -- TOTAL dispatch count per phase. `_h_phase_change`.
 
 CHAT COST: `CostState.chat_cost_usd`, its own separate line, never summed
-into or derived from `cost_by_phase`/`cost_by_host`. No aggregator handler
-folds anything into it today -- there is no real "cockpit asks the model
-about this run" event type anywhere in `agent/*.py` (checked by grep, not
-assumed; `views/reasoning.py`'s "chat" mode is an unrelated reuse of the
-word for the decision-chain zoom). It renders as a NAMED, always-present
-line (default `None` = rendered as the named gap "não medido", never a formatted zero) specifically so that whenever a real chat feature
-starts spending money, that spend has its own place to land and can never
-be silently folded into the pipeline's own cost the way the brief warns
+into or derived from `cost_by_phase`/`cost_by_host`. As of Task 16,
+`views/reasoning.py`'s "chat" mode IS the real "cockpit asks the model
+about this run" feature (`agent/tui/chat.py::ChatSession`) -- but it feeds
+this field directly from `app.py` (`_apply_chat_answer`), never through an
+`aggregate.py` handler folding a run event: the chat panel's own usage is
+written to `targets/<apex>/cockpit.jsonl`, never to the run's own
+`events.jsonl`, so there is deliberately no event type here for any
+aggregator handler to fold. A run the operator never questions still
+renders `chat_cost_usd` as the NAMED, always-present line (default `None`
+= rendered as the named gap "não medido", never a formatted zero)
+specifically so that whenever that chat feature actually spends money,
+that spend has its own place to land and can never be silently folded
+into the pipeline's own cost the way the brief warns
 against.
 
 Rendering: one `Static` body inside a `VerticalScroll` (same "never

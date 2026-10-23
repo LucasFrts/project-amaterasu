@@ -41,6 +41,7 @@ from amaterasu.agent import config
 from amaterasu.agent.notify import format_alert
 from amaterasu.agent.tui import controls, theme
 from amaterasu.agent.tui.aggregate import Aggregator, RunState, load_snapshot
+from amaterasu.agent.tui.chat import ChatSession, ChatState, default_provider
 from amaterasu.agent.tui.datasource import EventSource
 from amaterasu.agent.tui.liveness import RUN_ENDED_SILENCE_S, STATUS_LABELS, compute_status
 from amaterasu.agent.tui.thinking import compose_thinking
@@ -151,6 +152,7 @@ class CockpitApp(App):
         Binding("slash", "focus_filter", "Filtrar"),
         Binding("t", "cycle_reasoning_mode", "Modo", show=False),
         Binding("f", "toggle_reasoning_agent_filter", "Filtro agente", show=False),
+        Binding("i", "open_chat", "Perguntar", show=False),
         # Next lead's decision chain (wraps); only live while a chain is open.
         Binding("n", "next_chain_lead", "Próx. lead", show=False),
         Binding("p", "pause_run", "Pausar"),
@@ -179,11 +181,19 @@ class CockpitApp(App):
         Binding("q", "quit", "Sair"),
     ]
 
-    def __init__(self, apex: str, *, targets_dir: Path | None = None) -> None:
+    def __init__(self, apex: str, *, targets_dir: Path | None = None,
+                 provider=None) -> None:
         super().__init__()
         self.apex = apex
         self.apex_dir = Path(targets_dir) / apex if targets_dir else config.TARGETS_DIR / apex
         self.events_path = self.apex_dir / "events.jsonl"
+        # The chat panel's OWN usage ledger (Task 16) -- NEVER `events_path`
+        # itself. `provider` is injected (tests pass a `FakeProvider`); the
+        # real default (`default_provider()`) is a plain, tool-less
+        # `claude -p` call, constructed lazily so importing/instantiating
+        # this app never requires the `claude` CLI to exist.
+        self.cockpit_log_path = self.apex_dir / "cockpit.jsonl"
+        self._chat_provider = provider
         # lead_key of the decision chain shown in the Detail pane, or None
         # when it shows anything else. Drives `n` and the hint swap.
         self._chain_lead: str | None = None
@@ -827,9 +837,9 @@ class CockpitApp(App):
         # screen, so it must be the FIRST thing one `esc` dismisses, same
         # as the direct form already is relative to every layer beneath
         # it. Full order, topmost first: credentials modal, direct form,
-        # roster overlay (narrow breakpoint), decision chain / Findings
-        # popup (peers -- `ContentSwitcher` shows exactly one at a time),
-        # Activity filter.
+        # the Reasoning view's chat mode (Task 16 -- `i`), roster overlay
+        # (narrow breakpoint), decision chain / Findings popup (peers --
+        # `ContentSwitcher` shows exactly one at a time), Activity filter.
         if "hidden" not in self.query_one("#cred-modal").classes:
             self._set_credentials_modal(False)
             return
@@ -840,6 +850,16 @@ class CockpitApp(App):
         if "hidden" not in self.query_one("#direct-form").classes:
             self._set_direct_form(False)
             return
+        # Next layer: the Reasoning view's chat mode (Task 16). `esc` backs
+        # out of it to "tree" -- the same "back out of the transient layer"
+        # meaning as every layer above, even though chat is a MODE of
+        # `ReasoningView` rather than its own overlay widget.
+        if self._on_reasoning_view():
+            rview = self.query_one("#reasoning-view", ReasoningView)
+            if rview.mode == "chat":
+                rview.mode = "tree"
+                self._refresh_reasoning()
+                return
         overlay = self.query_one("#roster-overlay")
         if self._bp == "narrow" and "hidden" not in overlay.classes:
             overlay.add_class("hidden")
@@ -879,6 +899,47 @@ class CockpitApp(App):
     def action_toggle_reasoning_agent_filter(self) -> None:
         self.query_one("#reasoning-view", ReasoningView).toggle_narrative_agent_filter()
 
+    def action_open_chat(self) -> None:
+        self.query_one("#reasoning-view", ReasoningView).open_chat()
+
+    @on(Input.Submitted, "#reasoning-chat-input")
+    def _submit_chat_question(self, event: Input.Submitted) -> None:
+        question = event.value.strip()
+        input_widget = self.query_one("#reasoning-chat-input", Input)
+        input_widget.value = ""
+        if not question:
+            return
+        view = self.query_one("#reasoning-view", ReasoningView)
+        idx = view.add_chat_question(question)
+        focus_host, focus_agent = view.chat_focus()
+        self._run_chat_ask(question, idx, focus_host, focus_agent)
+
+    @work(thread=True)
+    def _run_chat_ask(self, question: str, idx: int, focus_host, focus_agent) -> None:
+        """Off the UI thread (same posture as `_poll`) -- a provider call
+        can take real wall-clock seconds, and this must never freeze the
+        rest of the cockpit while it waits."""
+        state = ChatState(events=list(self.query_one("#reasoning-view", ReasoningView).cached_events()),
+                          focus_host=focus_host, focus_agent=focus_agent)
+        provider = self._chat_provider
+        if provider is None:
+            provider = default_provider()
+            self._chat_provider = provider
+        session = ChatSession(provider, state, log_path=self.cockpit_log_path)
+        answer = session.ask(question)
+        self.call_from_thread(self._apply_chat_answer, idx, answer)
+
+    def _apply_chat_answer(self, idx: int, answer) -> None:
+        if answer.cost is not None and self.aggregator is not None:
+            prior = self.aggregator.state.cost.chat_cost_usd or 0.0
+            self.aggregator.state.cost.chat_cost_usd = prior + answer.cost
+            self._refresh_cost()
+        try:
+            view = self.query_one("#reasoning-view", ReasoningView)
+        except NoMatches:
+            return
+        view.set_chat_answer(idx, answer)
+
     def _on_reasoning_view(self) -> bool:
         return self.query_one("#views", ContentSwitcher).current == "reasoning-view"
 
@@ -897,6 +958,10 @@ class CockpitApp(App):
         if action == "cycle_reasoning_mode":
             # `t` only means "cycle mode" while Reasoning is the visible
             # view -- elsewhere it is not bound to anything at all.
+            return self._on_reasoning_view()
+        if action == "open_chat":
+            # `i` only means "ask about this run" while Reasoning is the
+            # visible view -- elsewhere it is not bound to anything.
             return self._on_reasoning_view()
         if action == "next_chain_lead":
             return self._chain_open()

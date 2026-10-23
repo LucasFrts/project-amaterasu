@@ -928,3 +928,92 @@ def test_e2e_cost_view_survives_a_framework_paint_with_leftover_height():
             assert app.is_running
 
     _run(go())
+
+
+def test_e2e_a_real_question_reaches_a_rendered_answer(tmp_path):
+    """Task 16, wiring proof: `i` opens chat on the Reasoning view, typing
+    a question and pressing enter dispatches `ChatSession.ask()` (through
+    the injected `FakeProvider`, off the UI thread), and the rendered
+    answer appears on screen WITH its citation count -- not just that
+    `ChatSession` works in isolation (that's `test_chat.py`'s job), but
+    that the whole path from a keypress to a rendered row actually fires.
+    Also pins the cost->`chat_cost_usd` wiring and that it never touches
+    the real `events.jsonl`."""
+    import json as _json
+
+    from amaterasu.agent.provider import FakeProvider
+    from amaterasu.agent.tui.views.reasoning import ReasoningView
+
+    # The shared fixture (`sample_run_events.jsonl`) carries no `id` field
+    # on any event at all (an intentionally old-shape log, per its own
+    # "Task 2 threading gaps" degrade-honestly cases) -- that's the WRONG
+    # fixture for a wiring test that needs a real, citable event id, so
+    # this test writes its own minimal, current-shape log instead.
+    real_id = "e1"
+    apex_dir = tmp_path / "e2e-chat"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    events_path = apex_dir / "events.jsonl"
+    events_path.write_text("\n".join(_json.dumps(ev) for ev in [
+        {"type": "session_start", "id": "s1", "ts": "2026-01-01T00:00:00Z",
+         "phase": "recon", "detail": {}},
+        {"type": "finding", "id": real_id, "ts": "2026-01-01T00:00:05Z",
+         "host": "alpha.example.com", "phase": "hunt", "agent_id": "hunt:alpha:1",
+         "detail": {"vuln_class": "idor"}},
+        {"type": "agent_dispatch", "id": "d1", "ts": "2026-01-01T00:00:01Z",
+         "host": "alpha.example.com", "phase": "hunt", "agent_id": "strategist",
+         "detail": {"agent_id": "hunt:alpha:1"}},
+    ]) + "\n", encoding="utf-8")
+    original_events = events_path.read_text(encoding="utf-8")
+    canned = _json.dumps({
+        "text": "o achado veio desse host.", "cited_event_ids": [real_id],
+    })
+    provider = FakeProvider(responses=[canned])
+
+    async def go():
+        app = CockpitApp("e2e-chat", targets_dir=tmp_path, provider=provider)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            view = app.query_one("#reasoning-view", ReasoningView)
+            assert view.mode == "tree"
+            await pilot.press("i")
+            await pilot.pause()
+            assert view.mode == "chat"
+            input_widget = app.query_one("#reasoning-chat-input", Input)
+            assert input_widget.display is True
+            assert input_widget.has_focus
+
+            await pilot.press(*"o que aconteceu?")
+            await pilot.press("enter")
+            # The provider call runs in a worker thread -- give it real
+            # wall-clock time to land rather than a single `pause()`.
+            for _ in range(20):
+                await pilot.pause()
+                rows = view.visible_rows()
+                if any("evento(s) citado" in m for _nid, m in rows):
+                    break
+            else:
+                raise AssertionError("no answer row rendered in time")
+
+            text = "\n".join(m for _nid, m in view.visible_rows())
+            assert "> o que aconteceu?" in text
+            assert "o achado veio desse host." in text
+            assert "1 evento(s) citado(s)" in text
+
+            # `esc` backs out of chat mode, one layer, same as every other
+            # transient layer in this cockpit.
+            await pilot.press("escape")
+            await pilot.pause()
+            assert view.mode == "tree"
+
+        # The panel's own usage landed in cockpit.jsonl -- never in the
+        # run's own events.jsonl, which must read byte-for-byte unchanged.
+        cockpit_log = tmp_path / "e2e-chat" / "cockpit.jsonl"
+        assert cockpit_log.exists()
+        logged = _json.loads(cockpit_log.read_text(encoding="utf-8").splitlines()[-1])
+        assert logged["cited_event_ids"] == [real_id]
+        assert events_path.read_text(encoding="utf-8") == original_events
+
+    _run(go())

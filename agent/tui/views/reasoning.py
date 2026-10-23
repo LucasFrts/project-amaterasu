@@ -54,7 +54,7 @@ from textual import on
 from textual.app import ComposeResult
 from textual.css.query import NoMatches
 from textual.widget import Widget
-from textual.widgets import OptionList, Static
+from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from amaterasu.agent import graph as agent_graph
@@ -817,11 +817,23 @@ def render_chain_text(chain: Chain) -> str:
 # -- the widget ---------------------------------------------------------------
 
 class ReasoningView(Widget):
-    """Causal tree (`mode == "tree"`), swimlanes (`mode == "lanes"`) and
-    first-person Portuguese narration (`mode == "narrative"`, Task 10) over
-    the same agent graph. `"chat"` is still a reserved slot in the mode
-    cycle for Task 11 -- selecting it here renders an honest "not
-    implemented yet" placeholder, never a crash or a blank screen.
+    """Causal tree (`mode == "tree"`), swimlanes (`mode == "lanes"`),
+    first-person Portuguese narration (`mode == "narrative"`, Task 10) and
+    read-only Q&A (`mode == "chat"`, Task 16, spec §8/§14 decision 10) over
+    the same agent graph.
+
+    Chat mode (Task 16): the ACTUAL asking (building a `chat.ChatSession`,
+    calling its provider, writing to `cockpit.jsonl`) lives in `app.py`,
+    which owns the provider and the apex directory -- this view only owns
+    the transcript (`_chat_messages`) and its rendering. `open_chat()`
+    captures the operator's current focus (the selected row's agent/host,
+    from whatever mode was active a moment before) so `app.py`'s retrieval
+    anchors on that, never the whole cached event list; `add_chat_question`/
+    `set_chat_answer` let `app.py` show the question immediately (the
+    provider call runs off the UI thread) and then fill in the answer once
+    it resolves. `cited_events_for()` is the `↵` seam: opening an answer
+    row resolves to the real events it cited, by id, against this view's
+    own `_event_by_id` cache -- never a fabricated list.
 
     Narrative mode (`narrate.py`, zero LLM calls): every cached event
     becomes one `Paragraph` via `narrate_all()`. On top of that, ONE
@@ -879,12 +891,24 @@ class ReasoningView(Widget):
         self._agent_stall_tracking: dict[str, dict] = {}
         self._last_run_ended = False
         self._last_run_end_known = False
+        # Chat mode (Task 16): the transcript this view owns. Each entry is
+        # `{"question": str, "answer": Answer | None}` -- `None` means the
+        # question was submitted but the provider hasn't answered yet
+        # (`app.py`'s call runs off the UI thread). `_chat_citations` maps a
+        # rendered row's node_id to the real event ids an answer cited, for
+        # `cited_events_for()`.
+        self._chat_messages: list[dict] = []
+        self._chat_citations: dict[str, list[str]] = {}
+        self._chat_focus_host: str | None = None
+        self._chat_focus_agent: str | None = None
 
     def compose(self) -> ComposeResult:
         yield OptionList(id="reasoning-list")
+        yield Input(placeholder="pergunte sobre este run…", id="reasoning-chat-input")
         yield Static(id="reasoning-footer")
 
     def on_mount(self) -> None:
+        self.query_one("#reasoning-chat-input", Input).display = False
         self._refresh_view()
 
     # -- keyboard surface ----------------------------------------------------
@@ -939,6 +963,115 @@ class ReasoningView(Widget):
         self.update(
             self._events, width=self._lane_width, run_ended=self._last_run_ended,
             run_end_known=self._last_run_end_known)
+
+    # -- chat (Task 16) --------------------------------------------------------
+
+    def cached_events(self) -> list[dict]:
+        """The bounded recent-events window the last `tree()`/`lanes()`/
+        `update()` call cached -- this is the universe `app.py` retrieves
+        chat context over (never the whole on-disk log; see
+        `chat.build_context`'s own module docstring for why)."""
+        return list(self._events)
+
+    def open_chat(self) -> None:
+        """`i`: jump straight into chat mode (unlike `t`, which cycles
+        through all four). Captures the operator's focus from WHATEVER
+        mode was active a moment ago -- a tree/lane row's node_id IS an
+        agent_id, so that's the focused agent directly; its most recent
+        cached event (if any) supplies the focused host. Switching modes
+        more than once (`i` pressed again while already in chat) leaves
+        the focus and transcript untouched -- it must not reset a
+        conversation the operator is mid-way through."""
+        if self.mode != "chat":
+            agent_id = None
+            if self.mode in ("tree", "lanes"):
+                agent_id = self.selected_node_id()
+            self._chat_focus_agent = agent_id
+            ev = self._last_agent_event.get(agent_id) if agent_id else None
+            self._chat_focus_host = (ev or {}).get("host") if ev else None
+            self.mode = "chat"
+        self._refresh_chat_rows()
+        self.focus_chat_input()
+
+    def focus_chat_input(self) -> None:
+        try:
+            self.query_one("#reasoning-chat-input", Input).focus()
+        except NoMatches:
+            pass
+
+    def chat_focus(self) -> tuple[str | None, str | None]:
+        """`(focus_host, focus_agent)` captured by the last `open_chat()`
+        call -- what `app.py` anchors retrieval on."""
+        return self._chat_focus_host, self._chat_focus_agent
+
+    def add_chat_question(self, question: str) -> int:
+        """Appends a pending question (answer `None`) and returns its
+        index -- `app.py` holds onto that index and passes it back to
+        `set_chat_answer()` once the provider resolves, so two questions
+        in flight at once can never cross-write each other's answer."""
+        idx = len(self._chat_messages)
+        self._chat_messages.append({"question": question, "answer": None})
+        self._refresh_chat_rows()
+        return idx
+
+    def set_chat_answer(self, idx: int, answer) -> None:
+        if 0 <= idx < len(self._chat_messages):
+            self._chat_messages[idx]["answer"] = answer
+        self._refresh_chat_rows()
+
+    def cited_events_for(self, node_id: str) -> list[dict] | None:
+        """The real events behind an answer row's citations, or `None` if
+        `node_id` isn't an answer row at all (the caller falls back to
+        whatever else `enter` means elsewhere). Never fabricates a
+        placeholder for a cited id this view has no cached event for --
+        that id is just left out, same "degrade honestly" rule as every
+        other lookup in this module."""
+        ids = self._chat_citations.get(node_id)
+        if ids is None:
+            return None
+        return [self._event_by_id[i] for i in ids if i in self._event_by_id]
+
+    def _chat_rows(self) -> list[tuple[str, str]]:
+        """Pure render of `_chat_messages` into `(node_id, markup)` rows --
+        the input box is a separate mounted widget, not a row, so this
+        never needs to special-case "no messages yet" beyond a single
+        hint row."""
+        self._chat_citations = {}
+        if not self._chat_messages:
+            return [("_chat_hint", _escape_markup(
+                "faça uma pergunta sobre este run e pressione enter — "
+                "toda resposta cita os eventos em que se baseou"))]
+        rows: list[tuple[str, str]] = []
+        for idx, msg in enumerate(self._chat_messages):
+            q_id = f"chat:{idx}:q"
+            rows.append((q_id, _escape_markup(f"> {msg['question']}")))
+            a_id = f"chat:{idx}:a"
+            answer = msg["answer"]
+            if answer is None:
+                badge = theme.badge("input_empty", "…", "aguardando resposta")
+                rows.append((a_id, _text_markup(badge)))
+                continue
+            if answer.error:
+                badge = theme.badge("phase_blocked", "✗", answer.error)
+                rows.append((a_id, _text_markup(badge)))
+                continue
+            cost = "não medido" if answer.cost is None else f"${answer.cost:.4f}"
+            n = len(answer.cited_event_ids)
+            header = (f"modelo: {answer.model} · custo: {cost} · "
+                      f"latência: {answer.latency_s:.1f}s · "
+                      f"{n} evento(s) citado(s) de {answer.context_event_count}")
+            badge = theme.badge("evidence_strong", "✓", header)
+            rows.append((a_id, _text_markup(badge)))
+            self._chat_citations[a_id] = list(answer.cited_event_ids)
+            body_id = f"chat:{idx}:a_body"
+            rows.append((body_id, _escape_markup(answer.text.replace("\n", "  "))))
+            self._chat_citations[body_id] = list(answer.cited_event_ids)
+        return rows
+
+    def _refresh_chat_rows(self) -> None:
+        self._rows = self._chat_rows()
+        self._hidden = 0
+        self._refresh_view()
 
     def _build_narrative_paragraphs(
         self, events: list[dict], now: float, *, run_ended: bool = False,
@@ -1154,10 +1287,9 @@ class ReasoningView(Widget):
                 for p in paragraphs
             ]
             self._hidden = max(0, len(self._rows) - PAGE_LIMIT)
-        else:
+        else:  # chat (Task 16)
             self._cache_events(events)
-            self._rows = [("_placeholder", _escape_markup(
-                f"modo '{self.mode}' ainda não implementado — pressione 't' para ciclar"))]
+            self._rows = self._chat_rows()
             self._hidden = 0
         self._refresh_view()
 
@@ -1169,7 +1301,19 @@ class ReasoningView(Widget):
     def hidden_count(self) -> int:
         return getattr(self, "_hidden", 0)
 
+    def _sync_chat_input_visibility(self) -> None:
+        """The chat input box is only meaningful (and only ever focusable)
+        in `mode == "chat"` -- every other mode hides it, same as the
+        direct-form/roster-overlay "only one transient layer at a time"
+        rule `app.py` enforces at its own level."""
+        try:
+            self.query_one("#reasoning-chat-input", Input).display = (
+                self.mode == "chat")
+        except NoMatches:
+            pass
+
     def _refresh_view(self) -> None:
+        self._sync_chat_input_visibility()
         if self.mode == "narrative":
             self._refresh_narrative_view()
             return
