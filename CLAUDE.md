@@ -342,8 +342,11 @@ current human-only set so an addition there needs an explicit, reviewed change.
   above), `replay`, `memory`, `capabilities`, `cve`, `chrome`. (`caido` is wired
   as a bridge inside `arsenal/strix_bridge.py`, not as its own top-level MCP
   server entry here.)
-- `dashboard/` — serves the derived graph (`/graph`, built by `agent/graph.py` from
-  `events.jsonl`) and accepts steering directives (`directives.jsonl`, drained at the
-  hunt boundary, scope-gated). `agent/cost_report.py` summarizes a run's cost/tool/loop
-  telemetry from the same events.
+- `agent/tui/` — the Textual cockpit, the single UI for attaching to a live or
+  finished hunt run (superseded the React/FastAPI web dashboard, retired
+  2026-10-23). Tails `events.jsonl` natively instead of a websocket stream; its
+  Reasoning view's causal tree reuses `agent/graph.py`'s `build_graph()`
+  derivation. Accepts steering directives (`directives.jsonl`, drained at the
+  hunt boundary, scope-gated). `agent/cost_report.py` summarizes a run's
+  cost/tool/loop telemetry from the same events. See `agent/tui/README.md`.
 ```

@@ -1,7 +1,9 @@
 # Cockpit TUI
 
-A live, read-mostly Textual dashboard that attaches to one hunt run under
-`targets/<apex>/` and tails its `events.jsonl`. No new state store — the
+A live, read-mostly Textual cockpit — the single UI for the project (it
+supersedes the earlier React/FastAPI web dashboard, retired 2026-10-23) —
+that attaches to one hunt run under `targets/<apex>/` and tails its
+`events.jsonl` natively, no websocket server required. No new state store — the
 operator controls it exposes (`pause`/`resume`/`direct`) write to the same
 files `agent/copilot_control.py` and `agent/directives.py` already use, so a
 run behaves identically whether it's steered from the cockpit or any other
