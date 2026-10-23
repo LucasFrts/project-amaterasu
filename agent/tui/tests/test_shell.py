@@ -234,9 +234,19 @@ def test_cockpit_tcss_mounts_without_error(tmp_path):
     _run(go())
 
 
-# --- Scroll position / selection survive an incremental append -------------
+# --- Incremental append loses nothing (Activity view) ---------------------
 
 def test_activity_view_appends_without_losing_existing_items(tmp_path):
+    """`#activity-view` is Task 8's `ActivityView` now, not a `ListView` --
+    it has no per-row widgets to preserve the identity of (it renders one
+    `Static` body, rebuilt each tick from a bounded ring, per `activity.py`'s
+    own module docstring). The property this test originally pinned --
+    "an append never drops an earlier row" -- still has to hold; it's just
+    verified against the new model: both the original and the newly
+    appended event must still be visible after a live poll picks up the
+    new line."""
+    from amaterasu.agent.tui.views.activity import ActivityView
+
     apex_dir = tmp_path / "demo"
     path = _seed(apex_dir, [
         {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "recon"},
@@ -245,13 +255,11 @@ def test_activity_view_appends_without_losing_existing_items(tmp_path):
     ])
 
     async def go():
-        from textual.widgets import ListView
         app = CockpitApp("demo", targets_dir=tmp_path)
         async with app.run_test() as pilot:
             await pilot.pause()
-            view = app.query_one("#activity-view", ListView)
-            first_item = view.children[0]
-            view.index = 0
+            view = app.query_one("#activity-view", ActivityView)
+            assert "httpx" in view.render_text()
             with path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps({
                     "type": "tool_run", "ts": "2026-10-23T00:00:02Z",
@@ -261,11 +269,9 @@ def test_activity_view_appends_without_losing_existing_items(tmp_path):
             worker = app._poll()
             await worker.wait()
             await pilot.pause()
-            # The original row widget is still the same object (never
-            # cleared and rebuilt) and the selection index is unchanged.
-            assert view.children[0] is first_item
-            assert view.index == 0
-            assert len(view.children) == 2
+            text = view.render_text()
+            assert "httpx" in text  # the original row survived the append
+            assert "nuclei" in text  # the new row actually landed
 
     _run(go())
 

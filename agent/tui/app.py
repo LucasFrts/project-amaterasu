@@ -16,6 +16,7 @@ See `agent/tui/README.md` for what each view shows and the keybindings.
 """
 from __future__ import annotations
 
+import itertools
 import time
 from collections import deque
 from pathlib import Path
@@ -44,6 +45,8 @@ from amaterasu.agent.tui.aggregate import Aggregator, RunState, load_snapshot
 from amaterasu.agent.tui.datasource import EventSource
 from amaterasu.agent.tui.liveness import compute_status
 from amaterasu.agent.tui.thinking import compose_thinking
+from amaterasu.agent.tui.views.activity import ActivityView
+from amaterasu.agent.tui.views.activity import RING_CAPACITY as ACTIVITY_VIEW_RING_CAPACITY
 from amaterasu.agent.tui.widgets.chrome import Chrome, _fmt_phase_strip
 from amaterasu.agent.tui.widgets.roster import Roster
 from amaterasu.agent.tui.widgets.statusbar import StatusBar
@@ -62,7 +65,8 @@ RING_CAPACITY = 2000
 # On-screen caps for the incrementally-appended list views. Eviction removes
 # the OLDEST mounted row (`ListView.pop(0)`), never a clear()+rebuild, so
 # scroll position and selection on the remaining rows are untouched.
-ACTIVITY_CAP = 200
+# (Activity has its own cap -- ActivityView.RING_CAPACITY, imported above as
+# ACTIVITY_VIEW_RING_CAPACITY -- since it owns its own row model now.)
 FINDINGS_CAP = 200
 THINKING_CAP = 100
 
@@ -155,7 +159,7 @@ class CockpitApp(App):
             yield Roster(id="roster")
             with Vertical(id="content"):
                 with ContentSwitcher(initial="activity-view", id="views"):
-                    yield ListView(id="activity-view")
+                    yield ActivityView(id="activity-view")
                     yield VerticalScroll(Static(id="thinking-body"), id="thinking-view")
                     yield ListView(id="findings-view")
                     yield DataTable(id="hosts-view")
@@ -186,7 +190,7 @@ class CockpitApp(App):
         self._poll()
         self.set_interval(POLL_INTERVAL, self._poll)
         # Keys 1-5/p/r/d/h/q must reach the app bindings, never a form field.
-        self.query_one("#activity-view", ListView).focus()
+        self.query_one("#activity-view", ActivityView).focus()
 
     # -- initial state / aggregator wiring -----------------------------------
 
@@ -244,14 +248,19 @@ class CockpitApp(App):
             alert = _alert_message_for(ring_events)
             if alert:
                 self._set_alert(alert)
-            self._append_activity(ring_events)
             self._append_thinking(ring_events)
 
         if agg_events:
             self._append_findings(agg_events)
 
         current = self.query_one("#views", ContentSwitcher).current
-        if current == "hosts-view":
+        if current == "activity-view" and ring_events:
+            # Tick only the visible view (spec §9 item 4) -- Activity's own
+            # update() is cheap (bounded by ACTIVITY_VIEW_RING_CAPACITY), but
+            # there is still no reason to pay it while another view is on
+            # screen.
+            self._refresh_activity()
+        elif current == "hosts-view":
             # Unconditional, unlike the ring-event-gated views above:
             # liveness is TIME-derived (an agent crosses the stall
             # threshold by saying nothing), so with no new events this tick
@@ -316,21 +325,23 @@ class CockpitApp(App):
 
     # -- incremental content views ----------------------------------------------
 
-    def _append_activity(self, new_events: list[dict]) -> None:
-        view = self.query_one("#activity-view", ListView)
-        added = False
-        for ev in new_events:
-            if ev.get("type") != "tool_run":
-                continue
-            detail = ev.get("detail") or {}
-            label = (f"{ev.get('host') or '?'} :: {detail.get('tool', '?')} "
-                     f"-> {detail.get('target', '?')} (exit {detail.get('exit')})")
-            view.append(ListItem(Label(label)))
-            self._activity_refs.append(detail.get("result_ref"))
-            added = True
-        if not added:
+    def _refresh_activity(self) -> None:
+        """Feed `ActivityView` the most recent
+        `ACTIVITY_VIEW_RING_CAPACITY` events out of `self.events` (the raw,
+        all-type ring Task 7 built). `self.events` is a `deque` that can
+        hold up to `RING_CAPACITY` (2000) entries; a `deque` has no slice
+        support, and `list(self.events)` would copy the WHOLE ring every
+        tick just to throw most of it away. `itertools.islice` over
+        `reversed(self.events)` instead walks only the `ACTIVITY_VIEW_
+        RING_CAPACITY` (500) most recent entries from the right end -- the
+        bounded slice the wiring is required to pass, never a full copy."""
+        try:
+            view = self.query_one("#activity-view", ActivityView)
+        except NoMatches:
             return
-        self._evict_oldest(view, len(self._activity_refs) - ACTIVITY_CAP, self._activity_refs)
+        recent = list(itertools.islice(reversed(self.events), ACTIVITY_VIEW_RING_CAPACITY))
+        recent.reverse()
+        view.update(recent)
 
     def _append_thinking(self, new_events: list[dict]) -> None:
         added = False
@@ -468,7 +479,9 @@ class CockpitApp(App):
 
     def action_show_view(self, view_id: str) -> None:
         self.query_one("#views", ContentSwitcher).current = view_id
-        if view_id == "hosts-view":
+        if view_id == "activity-view":
+            self._refresh_activity()
+        elif view_id == "hosts-view":
             self._refresh_hosts()
         elif view_id == "cost-view":
             self._refresh_cost()
@@ -486,7 +499,7 @@ class CockpitApp(App):
         self.events.clear()
         self._thinking_lines.clear()
         self._activity_refs.clear()
-        self.query_one("#activity-view", ListView).clear()
+        self.query_one("#activity-view", ActivityView).update([])
         self.query_one("#findings-view", ListView).clear()
         self._findings_count = 0
         self.aggregator = Aggregator()
@@ -503,7 +516,7 @@ class CockpitApp(App):
         if show:
             self.query_one("#direct-host", Input).focus()
         else:
-            self.query_one("#activity-view", ListView).focus()
+            self.query_one("#activity-view", ActivityView).focus()
 
     def action_toggle_direct_form(self) -> None:
         show = "hidden" in self.query_one("#direct-form").classes
@@ -560,14 +573,16 @@ class CockpitApp(App):
             self.query_one(field_id, Input).value = ""
         self._set_direct_form(False)
 
-    @on(ListView.Selected, "#activity-view")
-    def _activity_selected(self, event: ListView.Selected) -> None:
-        self._open_evidence(event.list_view.index)
-
     def _open_evidence(self, idx: int | None) -> None:
-        # Invariant: _activity_refs length always equals the Activity ListView
-        # row count -- both are built from the same tool_run events in
-        # _append_activity, so a future edit to one must update the other.
+        # `#activity-view` is an `ActivityView` (Task 8), not a `ListView`,
+        # so there is no live UI path left that drives `idx` from a row
+        # selection -- the old `ListView.Selected` binding this method was
+        # built for is gone along with the ListView it selected from.
+        # `_activity_refs` and this method stay as the underlying mechanism
+        # (still covered directly by
+        # test_evidence_path_outside_apex_dir_is_refused) for a future task
+        # to re-wire against ActivityView's own rows; re-wiring it is out
+        # of Task 8's scope.
         if idx is None or idx >= len(self._activity_refs):
             return
         ref = self._activity_refs[idx]

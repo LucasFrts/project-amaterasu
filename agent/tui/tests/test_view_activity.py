@@ -14,20 +14,44 @@ tests pin:
     filter), per the anti-pattern this plan keeps catching: a display that
     silently presents incomplete truth as complete.
 
-`aggregate.RunState` carries no raw-event buffer of its own today (it folds
-events into derived counters, by design — see aggregate.py's own
-docstring). The Activity view is the one place in the cockpit that needs
-the raw stream, so these tests attach a plain `events` list onto a real
-`RunState` instance (`state_with`, below) — `RunState` is an unfrozen
-dataclass with no `__slots__`, so this is an ordinary dynamic attribute, not
-a monkeypatch of the class. `ActivityView` reads it via `getattr(state,
-"events", None) or []`, so it degrades to "no rows" rather than raising if a
-future caller passes a bare `RunState.empty()`.
+`ActivityView.update()`/`.rows_for()` take the raw event list as an
+explicit, required parameter (see the module docstring on why a defensive
+`getattr` off some state object was rejected: it made a forgotten feed fail
+silently, the exact "quiet run" confusion this cockpit exists to remove).
+These helpers build that list directly — no `aggregate.RunState` involved,
+since this view no longer depends on its shape.
+
+The final test in this file (`test_events_reaching_the_app_appear_in_the_
+activity_view_rows`) pins the production wiring itself: `CockpitApp` feeds
+`ActivityView` a slice of its own raw event ring (`app.events`, built by
+Task 7) on the visible-view tick -- the one path a unit test of
+`ActivityView` alone can never cover, and the exact kind of "shipped,
+tested, wired to nothing" gap CLAUDE.md's wiring checklist warns about.
 """
 from __future__ import annotations
 
-from amaterasu.agent.tui.aggregate import RunState
+import asyncio
+import json
+
+import pytest
+
+from amaterasu.agent.tui.app import CockpitApp
 from amaterasu.agent.tui.views.activity import PAGE_LIMIT, ActivityView
+
+_TIMEOUT = 15
+
+
+def _run(coro):
+    return asyncio.run(asyncio.wait_for(coro, timeout=_TIMEOUT))
+
+
+def _seed(apex_dir, events):
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    path = apex_dir / "events.jsonl"
+    with path.open("w", encoding="utf-8") as f:
+        for ev in events:
+            f.write(json.dumps(ev) + "\n")
+    return path
 
 
 def _ev(etype: str, *, host: str = "h.example.com", ts: str = "2026-10-23T10:00:00Z",
@@ -38,26 +62,20 @@ def _ev(etype: str, *, host: str = "h.example.com", ts: str = "2026-10-23T10:00:
     return ev
 
 
-def state_with(types: list[str]) -> RunState:
-    state = RunState.empty()
-    state.events = [_ev(t) for t in types]
-    return state
+def state_with(types: list[str]) -> list[dict]:
+    return [_ev(t) for t in types]
 
 
-def state_with_100_events() -> RunState:
-    state = RunState.empty()
+def state_with_100_events() -> list[dict]:
     events = []
     for i in range(100):
         etype = "idor_probe" if i < 7 else "tool_run"
         events.append(_ev(etype, host=f"h{i}.example.com", detail={"i": i}))
-    state.events = events
-    return state
+    return events
 
 
-def state_with_19000_events() -> RunState:
-    state = RunState.empty()
-    state.events = [_ev("tool_run", host="h.example.com", detail={"i": i}) for i in range(19000)]
-    return state
+def state_with_19000_events() -> list[dict]:
+    return [_ev("tool_run", host="h.example.com", detail={"i": i}) for i in range(19000)]
 
 
 # -- step 1: the brief's five tests, against the real API -------------------
@@ -169,8 +187,62 @@ def test_rows_for_is_a_pure_function_independent_of_update_state():
     assert len(rows) == 1
 
 
-def test_update_with_no_events_attribute_degrades_to_empty_not_raise():
+def test_update_with_empty_events_list_renders_empty_not_raise():
     v = ActivityView()
-    v.update(RunState.empty())
+    v.update([])
     assert v.visible_rows() == []
     assert v.filter_badge() == "[0/0]"
+
+
+def test_a_caller_that_forgets_to_pass_events_fails_loudly():
+    """The defensive-getattr design was rejected precisely because it let a
+    caller that forgot to feed the view render nothing and report no
+    error. `events` is a required positional parameter now -- a forgotten
+    call site must raise immediately, not degrade silently."""
+    with pytest.raises(TypeError):
+        ActivityView().update()
+    with pytest.raises(TypeError):
+        ActivityView().rows_for()
+
+
+# -- production wiring: app.py actually feeds this view -----------------
+
+def test_events_reaching_the_app_appear_in_the_activity_view_rows(tmp_path):
+    """Pins the real wiring, not just the view in isolation: an event the
+    app tails off `events.jsonl` must show up in the mounted ActivityView's
+    rows, both at initial mount (cold events) and after a live tick (a new
+    line appended and picked up by a poll) -- the exact path a unit test of
+    ActivityView alone cannot cover, and the one the coordinator flagged
+    as the actual production gap (a view nobody feeds is not done)."""
+    apex_dir = tmp_path / "demo"
+    path = _seed(apex_dir, [
+        {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"},
+        {"type": "tool_run", "ts": "2026-10-23T00:00:01Z", "host": "h.example.com",
+         "phase": "hunt", "detail": {"tool": "httpx", "target": "h.example.com", "exit": 0}},
+    ])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            view = app.query_one("#activity-view", ActivityView)
+            types_seen = {r.type for r in view.visible_rows()}
+            assert "tool_run" in types_seen
+
+            # A live tick: a brand-new event type (never one of the old
+            # cockpit's hardcoded three) lands after mount and must reach
+            # the view through the real poll path, not just the cold load.
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "type": "policy_deny", "ts": "2026-10-23T00:00:02Z",
+                    "host": "h.example.com", "phase": "hunt",
+                    "detail": {"reason": "out of scope"},
+                }) + "\n")
+            worker = app._poll()
+            await worker.wait()
+            await pilot.pause()
+
+            types_seen = {r.type for r in view.visible_rows()}
+            assert "policy_deny" in types_seen
+
+    _run(go())

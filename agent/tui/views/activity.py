@@ -14,14 +14,19 @@ Data source note: `aggregate.RunState` folds the event stream into derived
 counters by design (see `aggregate.py`'s own module docstring — it exists
 specifically so nothing downstream has to re-scan the raw log per tick).
 This view is the one place in the cockpit that genuinely needs the raw
-events themselves (spec §6.1: "a line per event"), so it reads an `events`
-sequence off the `state` object passed to `update()`/`rows_for()` via
-`getattr(state, "events", None) or []` rather than a declared `RunState`
-field — `RunState` carries no such field today, and a future integration
-task wires the app's own event ring (already built in Task 7 as
-`CockpitApp.events`) onto the state it hands this view. Reading it
-defensively this way means a bare `RunState.empty()` (no `events` ever set)
-degrades to an empty view instead of raising.
+events themselves (spec §6.1: "a line per event"), so `update()`/`rows_for()`
+take the raw event list as an explicit, required parameter — never read off
+`RunState` through a defensive `getattr`. An earlier version of this module
+read `state.events` via `getattr(state, "events", None) or []`; that made a
+caller who forgot to feed the view fail silently (an empty, "quiet run"
+feed, indistinguishable from a run with nothing happening — exactly the
+confusion this cockpit exists to remove, and the same failure shape
+CLAUDE.md's wiring checklist warns about: a shipped, tested feature wired
+to nothing). `app.py` now feeds this view a bounded slice of its own raw
+event ring (`CockpitApp.events`, built in Task 7) on every tick the Activity
+view is visible — see `CockpitApp._refresh_activity()`. A caller that
+forgets to pass `events` gets a loud `TypeError` at the call site instead of
+a feed that renders nothing and reports no error.
 
 Two independent caps, never confused with each other:
   - `RING_CAPACITY` — how many of the most recent events this view ever
@@ -47,6 +52,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable
 
+from rich.markup import escape as _escape_markup
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.css.query import NoMatches
@@ -100,6 +106,28 @@ def _fallback_text(detail: dict, host: str) -> str:
         return "(sem detalhe)"
     parts = [f"{k}={detail[k]}" for k in sorted(detail)[:3]]
     return ", ".join(parts) if parts else "(sem detalhe)"
+
+
+def _markup_from_spans(plain: str, spans: list[tuple[int, int, str]]) -> str:
+    """Textual markup for `plain`, with each `(start, end, style)` in
+    `spans` applied over its range. Slices `plain` at every span boundary
+    and, for each slice, joins the styles of every span covering it
+    (space-separated, Rich/Textual's own syntax for combining style
+    tokens) -- so two spans that overlap (badge color + filter highlight)
+    both survive instead of one clobbering the other. Escapes everything
+    that isn't already markup syntax; a slice covered by no span is just
+    escaped plain text."""
+    if not spans:
+        return _escape_markup(plain)
+    points = sorted({0, len(plain)} | {p for s, e, _ in spans for p in (s, e)})
+    parts: list[str] = []
+    for a, b in zip(points, points[1:]):
+        if a >= b:
+            continue
+        styles = [st for s, e, st in spans if s <= a < e]
+        seg = _escape_markup(plain[a:b])
+        parts.append(f"[{' '.join(styles)}]{seg}[/]" if styles else seg)
+    return "".join(parts)
 
 
 # -- per-event-type describers --------------------------------------------
@@ -289,16 +317,20 @@ class ActivityView(Widget):
 
     # -- pure data path (the test seam; no Textual mount required) ---------
 
-    def rows_for(self, state: object) -> list[ActivityRow]:
-        """Every event in `state.events` (absent -> `[]`), converted to a
-        row, in order. Pure: never mutates `self`, never caps -- the
-        caller's own `state.events` is already whatever slice it wants
-        rendered. `update()` is what applies `RING_CAPACITY`."""
-        events = getattr(state, "events", None) or []
+    def rows_for(self, events: list[dict]) -> list[ActivityRow]:
+        """Every event in `events`, converted to a row, in order. `events`
+        is a required parameter, not read off any state object -- a caller
+        that forgets to pass it gets a `TypeError` at the call site, never
+        a view that quietly renders nothing. Pure: never mutates `self`,
+        never caps -- the caller's own `events` is already whatever slice
+        it wants rendered. `update()` is what applies `RING_CAPACITY`."""
         return [_row_for(ev) for ev in events if isinstance(ev, dict)]
 
-    def update(self, state: object) -> None:
-        events = getattr(state, "events", None) or []
+    def update(self, events: list[dict]) -> None:
+        """Rebuild the loaded rows from `events` (most recent
+        `RING_CAPACITY` of them). `events` is required -- see the module
+        docstring on why this is an explicit parameter, not a defensive
+        `getattr` on some state object."""
         recent = events[-RING_CAPACITY:]
         self._rows = [_row_for(ev) for ev in recent if isinstance(ev, dict)]
         self._render()
@@ -370,18 +402,44 @@ class ActivityView(Widget):
     def render_text(self) -> str:
         return "\n".join(t.plain for t in self.render_lines())
 
+    def _markup_for(self, row: ActivityRow) -> str:
+        """Textual markup for one row, for the real mounted `Static`.
+
+        NOT built from `_line_for`'s `rich.Text` -- `Static.update()` given
+        a prebuilt `Text` whose style is a raw `"$accent"`-style token
+        crashes (`MissingStyle: '$accent' is not a valid color`): Rich's own
+        `Style.parse()` has no notion of a Textual CSS variable. Only
+        Textual's own markup-STRING parser (`"[$token]...[/]"`) resolves
+        `$token` against the active theme -- the same constraint
+        `widgets/roster.py` already works around for the same reason. This
+        builds that markup string directly: badge color and the filter
+        highlight are each a span over the row's plain text, composed by
+        slicing at every span boundary and joining whichever styles cover
+        each slice (handles the two spans overlapping, e.g. a filter match
+        landing inside the badge text, without losing either style)."""
+        badge = theme.badge(row.badge_style, row.badge_glyph, row.type)
+        prefix = f"{row.ts} {row.agent:<{_AGENT_COL}} "
+        plain = f"{prefix}{badge.plain}  {row.target}  {row.result}"
+        spans: list[tuple[int, int, str]] = []
+        if badge.style:
+            spans.append((len(prefix), len(prefix) + len(badge.plain), badge.style))
+        if self._filter_text:
+            idx = plain.lower().find(self._filter_text.lower())
+            if idx != -1:
+                spans.append((idx, idx + len(self._filter_text), "reverse"))
+        return _markup_from_spans(plain, spans)
+
     def _render(self) -> None:
-        lines = self.render_lines()
+        rows = self.visible_rows()
         try:
             body = self.query_one("#activity-body", Static)
         except NoMatches:
             body = None
         if body is not None:
-            if lines:
-                combined = Text("\n").join(lines)
+            if rows:
+                body.update("\n".join(self._markup_for(r) for r in rows))
             else:
-                combined = Text("(sem eventos)")
-            body.update(combined)
+                body.update("(sem eventos)")
         try:
             footer = self.query_one("#activity-footer", Static)
         except NoMatches:

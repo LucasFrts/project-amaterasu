@@ -3,15 +3,20 @@
 Each test is wrapped in asyncio.wait_for so it can never hang the suite.
 These close the gap construction-only smoke tests missed: focus actually
 landing in a hidden Input at mount (keys never reaching app bindings), and
-`enter` on an Activity row being consumed by ListView's own cursor-select
-binding instead of opening the evidence file.
+(historically) `enter` on an Activity row being consumed by ListView's own
+cursor-select binding instead of opening the evidence file -- that specific
+regression can no longer recur because `#activity-view` is Task 8's
+`ActivityView` now, not a `ListView` (see `app.py::_open_evidence`'s own
+comment); `test_open_evidence_success_path` below keeps the underlying
+`_open_evidence` mechanism's happy path covered directly, since no live UI
+selection drives it anymore.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 
-from textual.widgets import ContentSwitcher, Input, ListView, Static
+from textual.widgets import ContentSwitcher, Input, Static
 
 from amaterasu.agent.tui.app import CockpitApp
 
@@ -79,20 +84,20 @@ def test_d_reveals_direct_form_and_escape_returns_focus(tmp_path):
     _run(go())
 
 
-def test_selecting_activity_row_opens_evidence(tmp_path):
+def test_open_evidence_success_path(tmp_path):
+    """`_open_evidence`'s happy path (read the referenced evidence file,
+    switch to thinking-view, show its contents) still works -- called
+    directly, since Task 8 replaced `#activity-view`'s `ListView` with
+    `ActivityView` and no live UI selection drives `idx` into it anymore
+    (see `app.py::_open_evidence`'s own comment on the gap)."""
     _seed(tmp_path)
 
     async def go():
         app = CockpitApp("demo", targets_dir=tmp_path)
         async with app.run_test() as pilot:
             await pilot.pause()
-            lv = app.query_one("#activity-view", ListView)
-            assert len(lv) == 1
-            # Headline bug 2: ListView's own binding consumes "enter" for
-            # cursor-select before app-level open_evidence ever fires.
-            lv.focus()
-            lv.index = 0
-            await pilot.press("enter")
+            app._activity_refs = ["evidence/tool_0.txt"]
+            app._open_evidence(0)
             await pilot.pause()
             assert app.query_one("#views", ContentSwitcher).current == "thinking-view"
             body = app.query_one("#thinking-body", Static)
