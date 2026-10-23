@@ -33,16 +33,6 @@ class EventLog:
         self._current_host: str | None = None
         self._seq = 0
         self._last_llm_call_id: str | None = None
-        # The call_id of the most recently opened llm_call_start that hasn't
-        # yet been closed by a matching llm_call/llm_call_aborted. A provider
-        # wrapper that abandons a child's in-flight attempt (HybridProvider
-        # falling through to DeepSeek, FallbackProvider falling through from
-        # opus) reads this back to close out the attempt it can't see the
-        # call_id of directly — the child generates/owns that id internally.
-        # Correct only for the synchronous, single-call-tree shape every
-        # provider path in this codebase actually has (no concurrent
-        # in-flight llm_call_start events from unrelated callers).
-        self._last_open_call_id: str | None = None
         self._scrub_ctx: dict | None = None
         self._agent_seq: dict[tuple[str, str], int] = {}
         if self.path.exists():
@@ -77,12 +67,6 @@ class EventLog:
                 self._seq += 1
                 if type == "llm_call":
                     self._last_llm_call_id = eid
-                if type == "llm_call_start":
-                    self._last_open_call_id = (detail or {}).get("call_id")
-                elif type in ("llm_call", "llm_call_aborted"):
-                    closed_id = (detail or {}).get("call_id")
-                    if closed_id is not None and closed_id == self._last_open_call_id:
-                        self._last_open_call_id = None
             except OSError as exc:
                 # Telemetry must never be a single point of failure for the hunt
                 # pipeline. Log the error to stdout and continue.
@@ -136,15 +120,6 @@ class EventLog:
         Used to link a batch triage call's per-host marker events back to the
         one event that carries the real cost/token numbers."""
         return self._last_llm_call_id
-
-    def last_open_call_id(self) -> str | None:
-        """call_id of the most recently emitted llm_call_start that has NOT
-        yet been closed by a matching llm_call/llm_call_aborted, or None if
-        the last one opened is already closed (or none was ever opened).
-        Lets a delegation wrapper (HybridProvider, FallbackProvider) that
-        abandons a child provider's in-flight attempt close it out without
-        needing the child to expose its internally-generated call_id."""
-        return self._last_open_call_id
 
     def start_heartbeat(self, interval: float = HEARTBEAT_INTERVAL) -> None:
         if self._heartbeat_thread is not None:

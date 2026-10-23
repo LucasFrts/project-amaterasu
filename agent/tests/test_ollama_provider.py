@@ -1,4 +1,5 @@
 import pytest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import json
 
@@ -283,6 +284,62 @@ def test_hybrid_local_failure_leaves_no_dangling_call_id_on_empty_result(tmp_pat
     assert len(ends) == 2          # the local attempt closed itself; no abort needed
     assert len(aborted) == 0
     assert not _unpaired_call_ids(events)
+
+
+def test_concurrent_hybrid_calls_leave_no_cross_thread_mispairing(tmp_path, monkeypatch):
+    """The shape HUNT_WAVE_WIDTH>1 actually produces: several hunt agents
+    sharing ONE provider instance and ONE EventLog, dispatched through a
+    ThreadPoolExecutor, each with a failing local tier falling back to
+    DeepSeek. This is exactly the race a shared "last open call_id" pointer
+    would get wrong (one thread's abort retiring a DIFFERENT thread's still
+    in-flight call_id — a mispaired close, which looks correct and is worse
+    than a dangling one). Every call_id generated locally and closed only
+    from its own stack frame can't do that: assert the invariant holds
+    across every concurrent call — no unpaired call_id, AND no call_id
+    closed by more than one event."""
+    # Keep every call actually attempting the local tier (not just the first
+    # LOCAL_DEAD_CONSECUTIVE_CAP of them before the breaker trips and later
+    # calls skip straight to "latched_off") so the race this test targets —
+    # concurrent threads each aborting their OWN ollama attempt — is actually
+    # exercised n times, not incidentally short-circuited.
+    monkeypatch.setattr("amaterasu.agent.ollama_provider.LOCAL_DEAD_CONSECUTIVE_CAP", 10_000)
+    log = EventLog(tmp_path)
+    ollama_post = _FakePost(raise_exc=ConnectionError("refused"))   # every attempt fails
+    n = 12
+    ds_client = _FakeOllamaClient(
+        [_Msg(content='```json\n{"fallback": true}\n```')] * (n + 4))
+    ds = _deepseek(client=ds_client)
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       post_fn=ollama_post)
+    p.event_log = log
+
+    def _call(i):
+        return p.complete(f"hunt it #{i}", model="deepseek-v4-flash",
+                          max_turns=5, timeout=30)
+
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        results = list(ex.map(_call, range(n)))
+    assert all('"fallback": true' in r for r in results)
+
+    events = _events_from(tmp_path)
+    starts = [e for e in events if e["type"] == "llm_call_start"]
+    ends = [e for e in events if e["type"] == "llm_call"]
+    aborted = [e for e in events if e["type"] == "llm_call_aborted"]
+    # 2 attempts per call (ollama fails, deepseek serves): n ollama aborts,
+    # n deepseek closes.
+    assert len(starts) == 2 * n
+    assert len(ends) == n
+    assert len(aborted) == n
+    # The real invariant: every call_id opened exactly once is closed by
+    # exactly one event (never zero — dangling; never more than one —
+    # mispaired/double-closed), and no close event's call_id is shared by
+    # two different start events.
+    assert not _unpaired_call_ids(events)
+    start_ids = [e["detail"]["call_id"] for e in starts]
+    close_ids = [e["detail"]["call_id"] for e in ends + aborted]
+    assert len(start_ids) == len(set(start_ids)), "a call_id was opened twice"
+    assert len(close_ids) == len(set(close_ids)), "a call_id was closed twice"
+    assert set(start_ids) == set(close_ids)
 
 
 def test_request_body_sends_think_false_and_num_ctx_predict():

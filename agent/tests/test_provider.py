@@ -124,10 +124,14 @@ def test_limit_hit_emits_event(tmp_path):
     assert out == ""
     lines = (tmp_path / "events.jsonl").read_text().splitlines()
     recs = [json.loads(l) for l in lines]
-    # llm_call_start opens before the request; limit_hit is the only close-side
-    # event here (a limit notice never reaches _emit_llm_call).
-    assert [r["type"] for r in recs] == ["llm_call_start", "limit_hit"]
+    # llm_call_start opens before the request; limit_hit is the diagnostic
+    # marker; llm_call_aborted closes THIS call's own call_id (never a bare
+    # dangling start, and never a normal llm_call close since it never
+    # reached _emit_llm_call).
+    assert [r["type"] for r in recs] == ["llm_call_start", "limit_hit", "llm_call_aborted"]
     assert "usage limit" in recs[1]["detail"]["marker"]
+    assert recs[0]["detail"]["call_id"] == recs[2]["detail"]["call_id"]
+    assert recs[2]["detail"]["reason"] == "limit"
 
 
 class _RecLog:

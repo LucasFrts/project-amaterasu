@@ -75,8 +75,13 @@ def test_api_limit_returns_empty_and_emits_limit_hit(tmp_path):
     out = p.complete("x", model="deepseek-v4-pro", max_turns=2, timeout=30)
     assert out == ""
     recs = [json.loads(l) for l in (tmp_path / "events.jsonl").read_text().splitlines()]
-    # llm_call_start opens before the request even though the call then raises.
-    assert [r["type"] for r in recs] == ["llm_call_start", "limit_hit"]
+    # llm_call_start opens before the request even though the call then
+    # raises; this except block closes ITS OWN call_id with llm_call_aborted
+    # (never a bare dangling start) before returning.
+    assert [r["type"] for r in recs] == ["llm_call_start", "limit_hit", "llm_call_aborted"]
+    starts = [r for r in recs if r["type"] == "llm_call_start"]
+    aborted = [r for r in recs if r["type"] == "llm_call_aborted"]
+    assert starts[0]["detail"]["call_id"] == aborted[0]["detail"]["call_id"]
 
 
 def test_bridge_not_closed_by_complete():

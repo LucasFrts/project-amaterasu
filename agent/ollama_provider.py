@@ -30,8 +30,7 @@ from amaterasu.agent.config import (LOCAL_DEAD_CONSECUTIVE_CAP, MODEL_CHEAP,
                                     OLLAMA_CTX_SAFETY_MARGIN, OLLAMA_NUM_CTX,
                                     OLLAMA_NUM_PREDICT, llm_cost_usd)
 from amaterasu.agent.deepseek.agent_loop import run_loop
-from amaterasu.agent.provider import (abort_dangling_llm_call, emit_llm_call_start,
-                                      new_call_id)
+from amaterasu.agent.provider import emit_llm_call_aborted, emit_llm_call_start, new_call_id
 
 
 def _default_post(url: str, body: dict) -> dict:
@@ -215,10 +214,23 @@ class _OllamaCaller:
         # once a turn's own prompt_tokens gets within OLLAMA_CTX_SAFETY_MARGIN of
         # the real ceiling and harvest what's been observed so far instead.
         token_budget = OLLAMA_NUM_CTX - OLLAMA_NUM_PREDICT - OLLAMA_CTX_SAFETY_MARGIN
-        text = run_loop(create_fn, self._executor, messages, max_turns=max_turns,
-                        timeout=timeout, usage_sink=usage_sink,
-                        thoughts_sink=thoughts_sink, harvest_fn=harvest_fn,
-                        token_budget=token_budget)
+        try:
+            text = run_loop(create_fn, self._executor, messages, max_turns=max_turns,
+                            timeout=timeout, usage_sink=usage_sink,
+                            thoughts_sink=thoughts_sink, harvest_fn=harvest_fn,
+                            token_budget=token_budget)
+        except Exception:
+            # Close THIS call's own call_id from this except block (a local
+            # variable, never shared/global state) before re-raising —
+            # HybridProvider's own except Exception: reason="exception"
+            # still fires unchanged on the re-raise below; it does nothing
+            # telemetry-special itself. A concurrent caller sharing this
+            # provider/event log (HUNT_WAVE_WIDTH>1) can never retire a
+            # different call's id this way, since each call only ever
+            # touches the id it itself generated.
+            emit_llm_call_aborted(self._event_log, call_id, reason="exception",
+                                 tier="ollama")
+            raise
         # Mirror DeepSeekProvider's own bookkeeping onto the wrapped instance so
         # last_cost_usd/last_thoughts read-through is meaningful for calls
         # actually served by Ollama, not just DeepSeek fallback/non-cheap calls.
@@ -326,20 +338,19 @@ class HybridProvider(_OllamaCaller):
                     self._local_health_warned = False
                     return text, turns
                 reason = "empty"
-                # The attempt succeeded technically — _complete_ollama's own
-                # _emit_llm_call already ran unconditionally after run_loop
-                # returned (even with empty text), so this llm_call_start is
-                # already closed. Nothing to abort.
+                # The attempt genuinely completed (no raise) — _complete_ollama's
+                # own _emit_llm_call already ran unconditionally after run_loop
+                # returned, closing this call_id normally. This is NOT an
+                # abandonment: it ran, took wall-clock, and the fallback below
+                # opens its own separate, fully paired call. Nothing special
+                # needed here.
             except Exception:
                 reason = "exception"   # any failure -> DeepSeek, no retry
-                # run_loop raised INSIDE _complete_ollama before its own
-                # _emit_llm_call could run — that llm_call_start is still
-                # open on disk. Close it now (abort_dangling_llm_call reads
-                # the id back off the event log itself) so every start ends
-                # in exactly one of llm_call (served) or llm_call_aborted
-                # (abandoned) — never neither.
-                abort_dangling_llm_call(self._event_log, reason="exception",
-                                        tier="ollama")
+                # _complete_ollama already closed its own call_id with
+                # llm_call_aborted from its own except block (see there) before
+                # re-raising this — using its own local call_id, never a
+                # shared/global read-back, so this wrapper does nothing
+                # telemetry-special on the way to falling through below.
         if reason in ("empty", "exception"):   # a cheap-tier local failure, not a tier skip
             self._local_dead_streak += 1
             if (self._local_dead_streak >= LOCAL_DEAD_CONSECUTIVE_CAP

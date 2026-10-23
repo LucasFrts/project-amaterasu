@@ -62,47 +62,35 @@ def emit_llm_call_start(event_log, call_id: str) -> None:
 
 
 def emit_llm_call_aborted(event_log, call_id: str, *, reason: str, tier: str) -> None:
-    """Closes a llm_call_start whose attempt was ABANDONED (not completed) by
-    a delegation wrapper falling through to a different child provider —
-    HybridProvider's local-tier failure, FallbackProvider's primary failure.
+    """Closes a llm_call_start whose attempt was ABANDONED by a RAISE — the
+    inner provider's own except/finally block calls this with the SAME
+    call_id it generated as a local variable moments earlier, right before
+    propagating the failure up to a delegation wrapper (HybridProvider's
+    local-tier failure, FallbackProvider's primary failure) that falls
+    through to a different child. No shared/global state is read: the id
+    comes straight from the failing call's own stack frame, so concurrent
+    callers sharing one EventLog (HUNT_WAVE_WIDTH>1's ThreadPoolExecutor)
+    can never retire a DIFFERENT thread's call_id — each call closes only
+    the id it itself opened.
 
     The attempt really happened and really burned wall-clock, so this is a
     close event, not a suppression of the open one: hiding the abandoned
     attempt would erase evidence of a slow/dying tier from the cost/latency
     views, and would recreate the "went quiet, no evidence why" gap this
     telemetry exists to close. Every llm_call_start must end in exactly one
-    of llm_call (served) or llm_call_aborted (abandoned) — never neither.
+    of llm_call (served) or llm_call_aborted (raised) — never neither.
 
-    `reason` is why the attempt was abandoned (e.g. "exception", "empty");
-    `tier` is which child provider was abandoned (e.g. "ollama", "primary")."""
+    A call that completes and merely returns an EMPTY result (no raise) is
+    NOT this case — it genuinely ran, so it closes with a normal `llm_call`
+    like any other successful attempt; only a raise should ever reach this
+    function. `reason` is why it raised (e.g. "exception"); `tier` is which
+    provider the raising attempt belonged to (e.g. "ollama", "primary")."""
     if event_log is None:
         return
     event_log.emit("llm_call_aborted",
                     host=getattr(event_log, "_current_host", None),
                     phase=getattr(event_log, "_current_phase", None),
                     detail={"call_id": call_id, "reason": reason, "tier": tier})
-
-
-def abort_dangling_llm_call(event_log, *, reason: str, tier: str) -> None:
-    """Closes the most recently opened, still-unclosed llm_call_start (via
-    EventLog.last_open_call_id()) with a llm_call_aborted carrying the same
-    call_id — for a delegation wrapper (HybridProvider, FallbackProvider)
-    that just abandoned a child provider's in-flight attempt and has no
-    other way to learn that attempt's internally-generated call_id.
-
-    A no-op when event_log is None, or when the last-opened call was already
-    closed (e.g. the child returned "" without raising — its own llm_call
-    close already ran, so there's nothing dangling to abort)."""
-    if event_log is None:
-        return
-    # Defensive like every other event_log access in this module (getattr for
-    # _current_host/_current_phase): minimal test-double event logs across the
-    # suite implement only emit()/subsystem(), not this accessor.
-    get_open = getattr(event_log, "last_open_call_id", None)
-    call_id = get_open() if get_open is not None else None
-    if call_id is None:
-        return
-    emit_llm_call_aborted(event_log, call_id, reason=reason, tier=tier)
 
 
 # Hands granted to tool-using agents (hunt/validate). Burp is the preferred
@@ -192,6 +180,14 @@ class ClaudeCodeProvider:
             p = subprocess.run(cmd, capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
+            # The subprocess call itself failed to complete — a genuine
+            # abandonment, not "the model answered with nothing". Close this
+            # call_id now, from this call's own local variable: no shared
+            # state read, so a concurrent caller sharing this provider/event
+            # log (e.g. HybridProvider's haiku-delegate fallback under
+            # HUNT_WAVE_WIDTH>1) can never retire a DIFFERENT call's id.
+            emit_llm_call_aborted(self.event_log, call_id, reason="timeout",
+                                 tier="claude_code")
             return "", None
         try:
             obj = json.loads(p.stdout)
@@ -201,17 +197,25 @@ class ClaudeCodeProvider:
             marker = _matched_marker(p.stdout)
             if marker:
                 self._emit_limit(marker)
+                emit_llm_call_aborted(self.event_log, call_id, reason="limit",
+                                     tier="claude_code")
                 return "", None
+            emit_llm_call_aborted(self.event_log, call_id, reason="non_json_output",
+                                 tier="claude_code")
             return p.stdout[:500], None
         # claude -p signals failures (max-turns, exec error, usage limit) with
         # is_error. Returning the error text as a "result" would corrupt reports
         # and risk spurious findings, so collapse any error to empty.
         if obj.get("is_error") or str(obj.get("subtype", "")).startswith("error"):
+            emit_llm_call_aborted(self.event_log, call_id, reason="is_error",
+                                 tier="claude_code")
             return "", None
         result = obj.get("result") or ""
         marker = _matched_marker(result)
         if marker:
             self._emit_limit(marker)
+            emit_llm_call_aborted(self.event_log, call_id, reason="limit",
+                                 tier="claude_code")
             return "", None
         self._emit_llm_call(model, obj, call_id)
         return result, obj.get("num_turns")

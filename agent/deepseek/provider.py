@@ -10,7 +10,8 @@ from amaterasu.agent.deepseek.agent_loop import run_loop
 from amaterasu.agent.deepseek.mcp_bridge import McpBridge
 from amaterasu.agent.deepseek.sandbox import docker_shell_exec
 from amaterasu.agent.deepseek.tools import ToolExecutor
-from amaterasu.agent.provider import emit_llm_call_start, new_call_id
+from amaterasu.agent.provider import (emit_llm_call_aborted, emit_llm_call_start,
+                                      new_call_id)
 from amaterasu.agent.scope_gate import ScopeGate
 
 _BASE_URL = "https://api.deepseek.com"
@@ -220,6 +221,13 @@ class DeepSeekProvider:
                 # Latch so every later call short-circuits (above) instead of
                 # re-hitting the same unrecoverable error.
                 self._fatal = getattr(exc, "reason", "") or "fatal"
+            # Close THIS call's own call_id from this except block, using the
+            # local variable — never a shared/global read-back, so a
+            # concurrent caller sharing this provider/event log can never
+            # retire a different call's id.
+            emit_llm_call_aborted(self._event_log, call_id,
+                                 reason=getattr(exc, "reason", "") or "limit_hit",
+                                 tier="deepseek")
             return "", None
         self.last_thoughts = list(thoughts_sink)
         from amaterasu.agent.config import llm_cost_usd
