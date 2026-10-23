@@ -224,12 +224,17 @@ hunt skills auto-load by topic and:
 /amaterasu-validate <apex>              # re-validate candidates + write the report
 ```
 
-### Dashboard (optional)
+### Cockpit TUI (optional)
 
-A local-only, no-auth telemetry viewer (FastAPI backend + frontend) renders status
-per target, decisions, tech, candidates, and confirmed findings straight from
-`targets/<apex>/state.json` + `events.jsonl` — no database. See
-[`dashboard/README.md`](dashboard/README.md).
+A live Textual terminal cockpit attaches read-only to a run (plus pause/resume/
+direct steering) and tails `events.jsonl` natively — no server, no database.
+Superseded the old web dashboard (retired 2026-10-23).
+
+```bash
+python3 -m amaterasu.agent.tui <apex>   # attach to a live or finished run
+```
+
+See [`agent/tui/README.md`](agent/tui/README.md) for the views and keybindings.
 
 ---
 
@@ -282,7 +287,6 @@ amaterasu/
 ├── ledger/           # cross-program findings ledger (confirmed -> terminal status)
 ├── skills/           # 66 hunt skills (symlinked from arsenal/skills)
 ├── plugin/           # A4c plugin assembler
-├── dashboard/        # local hunt-telemetry viewer (FastAPI + frontend)
 ├── dependencies/     # runtime tool scripts + vendored corpora + MCP servers
 ├── tools/            # B/B2 scrapers (regenerate the knowledge base)
 ├── .claude-plugin/   # plugin manifest
@@ -296,8 +300,8 @@ Specs and plans for every layer live under `docs/`.
 ## Status
 
 Complete across all layers (`B → B2 → B3 → C → A1 → A2 → A3 → A4 a/b/c`) plus the egress
-mesh, reasoning overlay, dashboard, and the Scout/Ledger operator layer. ~1160 tests
-across the agent, arsenal, RAG, plugin, dashboard, and tools layers. Local-only (no
+mesh, reasoning overlay, the TUI cockpit, and the Scout/Ledger operator layer. ~3200
+tests across the agent, arsenal, RAG, plugin, TUI, and tools layers. Local-only (no
 external distribution).
 
 > Third-party corpora (writeups, CVE intel) are stored for local research /

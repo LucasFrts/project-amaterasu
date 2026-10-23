@@ -10,8 +10,14 @@ def test_should_desktop_notify_non_critical_human_needed_is_false():
     assert N.should_desktop_notify("human_needed", {}) is False
 
 
-def test_should_desktop_notify_finding_is_true():
-    assert N.should_desktop_notify("finding", {"vuln_class": "sqli"}) is True
+def test_should_desktop_notify_confirmed_finding_is_true():
+    assert N.should_desktop_notify("finding", {"vuln_class": "sqli", "confirmed": True}) is True
+
+
+def test_should_desktop_notify_unconfirmed_candidate_is_false():
+    assert N.should_desktop_notify("finding", {"vuln_class": "sqli", "confirmed": False}) is False
+    # A finding that does not say it is confirmed is not treated as confirmed.
+    assert N.should_desktop_notify("finding", {"vuln_class": "sqli"}) is False
 
 
 def test_should_desktop_notify_other_types_false():

@@ -1,4 +1,5 @@
 import pytest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import json
 
@@ -6,6 +7,16 @@ from amaterasu.agent.deepseek.provider import DeepSeekProvider
 from amaterasu.agent.ollama_provider import HybridProvider, OllamaProvider, local_health_check
 from amaterasu.agent.config import (LOCAL_DEAD_CONSECUTIVE_CAP, OLLAMA_NUM_CTX,
                                     OLLAMA_NUM_PREDICT)
+from amaterasu.agent.telemetry import EventLog
+
+
+def _unpaired_call_ids(events: list[dict]) -> set:
+    """Every llm_call_start's call_id that has no matching llm_call OR
+    llm_call_aborted — the dangling-start invariant this suite pins."""
+    opened = {e["detail"]["call_id"] for e in events if e["type"] == "llm_call_start"}
+    closed = {e["detail"]["call_id"] for e in events
+             if e["type"] in ("llm_call", "llm_call_aborted")}
+    return opened - closed
 
 
 class _FakePost:
@@ -191,7 +202,144 @@ def test_emit_llm_call_includes_thoughts_detail():
                                                   _current_host=None, _current_phase=None))
     p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert events, "expected an llm_call event to be emitted"
-    assert "thoughts" in events[0]["detail"]
+    # The lambda only captures kwargs, not the positional event type (llm_call_start
+    # fires first, closing llm_call second) — find the one carrying "thoughts".
+    with_thoughts = [e for e in events if "thoughts" in e["detail"]]
+    assert with_thoughts, "expected a llm_call event with thoughts in its detail"
+
+
+def _events_from(tmp_path) -> list[dict]:
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    return [json.loads(l) for l in lines]
+
+
+def test_ollama_served_call_emits_llm_call_start_then_end_with_same_call_id(tmp_path):
+    log = EventLog(tmp_path)
+    ollama_post = _FakePost([_msg(content='```json\n{"ok": true}\n```')])
+    ds = _deepseek()
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       post_fn=ollama_post, event_log=log)
+    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    events = _events_from(tmp_path)
+    starts = [e for e in events if e["type"] == "llm_call_start"]
+    ends = [e for e in events if e["type"] == "llm_call"]
+    assert len(starts) == len(ends) == 1
+    assert starts[0]["detail"]["call_id"] == ends[0]["detail"]["call_id"]
+    assert not _unpaired_call_ids(events)
+
+
+def test_hybrid_local_failure_leaves_no_dangling_call_id_on_exception(tmp_path):
+    """The local tier raises; DeepSeek serves the call and the overall
+    complete() call succeeds — but the ABANDONED local attempt's
+    llm_call_start must not be left stranded forever. Pins the exact defect
+    this task's review caught: a logical call that succeeds overall must
+    still leave every llm_call_start matched by exactly one llm_call
+    (served) or llm_call_aborted (abandoned) — never neither."""
+    log = EventLog(tmp_path)
+    ollama_post = _FakePost(raise_exc=ConnectionError("refused"))
+    ds_client = _FakeOllamaClient([_Msg(content='```json\n{"fallback": true}\n```')])
+    ds = _deepseek(client=ds_client)
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       post_fn=ollama_post)
+    # Set via the property (not the constructor kwarg) — mirrors how
+    # orchestrator.py actually wires this (`provider.event_log = elog` after
+    # construction), which is what propagates the log onto the wrapped
+    # DeepSeekProvider too (the constructor's own event_log= param does not).
+    p.event_log = log
+    out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    assert '"fallback": true' in out    # the overall call DID succeed
+    events = _events_from(tmp_path)
+    starts = [e for e in events if e["type"] == "llm_call_start"]
+    ends = [e for e in events if e["type"] == "llm_call"]
+    aborted = [e for e in events if e["type"] == "llm_call_aborted"]
+    # Exactly two attempts were opened (local, then DeepSeek); exactly one
+    # was served and exactly one was abandoned.
+    assert len(starts) == 2
+    assert len(ends) == 1
+    assert len(aborted) == 1
+    assert aborted[0]["detail"]["tier"] == "ollama"
+    assert aborted[0]["detail"]["reason"] == "exception"
+    # The invariant: no start without a matching close of either kind.
+    assert not _unpaired_call_ids(events)
+
+
+def test_hybrid_local_failure_leaves_no_dangling_call_id_on_empty_result(tmp_path):
+    """Same shape, but the local tier returns an empty/whitespace result
+    instead of raising — _complete_ollama's own close already ran for that
+    call_id before HybridProvider ever sees it, so no abort is needed (and
+    none must be emitted): still zero unpaired ids either way."""
+    log = EventLog(tmp_path)
+    ollama_post = _FakePost([_msg(content="   ")])   # empty/whitespace, no raise
+    ds_client = _FakeOllamaClient([_Msg(content='```json\n{"fallback": true}\n```')])
+    ds = _deepseek(client=ds_client)
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       post_fn=ollama_post)
+    p.event_log = log   # see comment in the sibling exception-path test above
+    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    events = _events_from(tmp_path)
+    starts = [e for e in events if e["type"] == "llm_call_start"]
+    ends = [e for e in events if e["type"] == "llm_call"]
+    aborted = [e for e in events if e["type"] == "llm_call_aborted"]
+    assert len(starts) == 2
+    assert len(ends) == 2          # the local attempt closed itself; no abort needed
+    assert len(aborted) == 0
+    assert not _unpaired_call_ids(events)
+
+
+def test_concurrent_hybrid_calls_leave_no_cross_thread_mispairing(tmp_path, monkeypatch):
+    """The shape HUNT_WAVE_WIDTH>1 actually produces: several hunt agents
+    sharing ONE provider instance and ONE EventLog, dispatched through a
+    ThreadPoolExecutor, each with a failing local tier falling back to
+    DeepSeek. This is exactly the race a shared "last open call_id" pointer
+    would get wrong (one thread's abort retiring a DIFFERENT thread's still
+    in-flight call_id — a mispaired close, which looks correct and is worse
+    than a dangling one). Every call_id generated locally and closed only
+    from its own stack frame can't do that: assert the invariant holds
+    across every concurrent call — no unpaired call_id, AND no call_id
+    closed by more than one event."""
+    # Keep every call actually attempting the local tier (not just the first
+    # LOCAL_DEAD_CONSECUTIVE_CAP of them before the breaker trips and later
+    # calls skip straight to "latched_off") so the race this test targets —
+    # concurrent threads each aborting their OWN ollama attempt — is actually
+    # exercised n times, not incidentally short-circuited.
+    monkeypatch.setattr("amaterasu.agent.ollama_provider.LOCAL_DEAD_CONSECUTIVE_CAP", 10_000)
+    log = EventLog(tmp_path)
+    ollama_post = _FakePost(raise_exc=ConnectionError("refused"))   # every attempt fails
+    n = 12
+    ds_client = _FakeOllamaClient(
+        [_Msg(content='```json\n{"fallback": true}\n```')] * (n + 4))
+    ds = _deepseek(client=ds_client)
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       post_fn=ollama_post)
+    p.event_log = log
+
+    def _call(i):
+        return p.complete(f"hunt it #{i}", model="deepseek-v4-flash",
+                          max_turns=5, timeout=30)
+
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        results = list(ex.map(_call, range(n)))
+    assert all('"fallback": true' in r for r in results)
+
+    events = _events_from(tmp_path)
+    starts = [e for e in events if e["type"] == "llm_call_start"]
+    ends = [e for e in events if e["type"] == "llm_call"]
+    aborted = [e for e in events if e["type"] == "llm_call_aborted"]
+    # 2 attempts per call (ollama fails, deepseek serves): n ollama aborts,
+    # n deepseek closes.
+    assert len(starts) == 2 * n
+    assert len(ends) == n
+    assert len(aborted) == n
+    # The real invariant: every call_id opened exactly once is closed by
+    # exactly one event (never zero — dangling; never more than one —
+    # mispaired/double-closed), and no close event's call_id is shared by
+    # two different start events.
+    assert not _unpaired_call_ids(events)
+    start_ids = [e["detail"]["call_id"] for e in starts]
+    close_ids = [e["detail"]["call_id"] for e in ends + aborted]
+    assert len(start_ids) == len(set(start_ids)), "a call_id was opened twice"
+    assert len(close_ids) == len(set(close_ids)), "a call_id was closed twice"
+    assert set(start_ids) == set(close_ids)
 
 
 def test_request_body_sends_think_false_and_num_ctx_predict():
@@ -405,7 +553,8 @@ class _Elog:
         self._current_host = None
         self._current_phase = None
 
-    def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
+    def emit(self, type, *, host=None, phase=None, detail=None, parent=None,
+             agent_id=None):
         self.events.append({"type": type, "detail": detail or {}})
         return "e0"
 

@@ -10,6 +10,8 @@ from amaterasu.agent.deepseek.agent_loop import run_loop
 from amaterasu.agent.deepseek.mcp_bridge import McpBridge
 from amaterasu.agent.deepseek.sandbox import docker_shell_exec
 from amaterasu.agent.deepseek.tools import ToolExecutor
+from amaterasu.agent.provider import (emit_llm_call_aborted, emit_llm_call_start,
+                                      new_call_id)
 from amaterasu.agent.scope_gate import ScopeGate
 
 _BASE_URL = "https://api.deepseek.com"
@@ -110,7 +112,8 @@ class DeepSeekProvider:
                                  detail={"status": "fatal", "reason": reason or "provider_error",
                                          "marker": marker[:120]})
 
-    def _emit_llm_call(self, model: str, usage_sink: list, thoughts_sink: list) -> None:
+    def _emit_llm_call(self, model: str, usage_sink: list, thoughts_sink: list,
+                       call_id: str | None = None) -> None:
         if self._event_log is None:
             return
         from amaterasu.agent.config import llm_cost_usd
@@ -122,8 +125,11 @@ class DeepSeekProvider:
             "llm_call",
             host=getattr(self._event_log, "_current_host", None),
             phase=getattr(self._event_log, "_current_phase", None),
+            agent_id=getattr(self._event_log, "_current_agent_id", None),
+            parent=getattr(self._event_log, "_current_parent_id", None),
             detail={
                 "model": model,
+                "call_id": call_id,
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
                 "cache_hit_tokens": cache_hit_tok,
@@ -202,6 +208,8 @@ class DeepSeekProvider:
         messages = [{"role": "user", "content": prompt}]
         usage_sink: list = []
         thoughts_sink: list = []
+        call_id = new_call_id()
+        emit_llm_call_start(self._event_log, call_id)
         try:
             text = run_loop(create_fn, self._executor, messages,
                             max_turns=max_turns, timeout=timeout,
@@ -215,13 +223,32 @@ class DeepSeekProvider:
                 # Latch so every later call short-circuits (above) instead of
                 # re-hitting the same unrecoverable error.
                 self._fatal = getattr(exc, "reason", "") or "fatal"
+            # Close THIS call's own call_id from this except block, using the
+            # local variable — never a shared/global read-back, so a
+            # concurrent caller sharing this provider/event log can never
+            # retire a different call's id.
+            emit_llm_call_aborted(self._event_log, call_id,
+                                 reason=getattr(exc, "reason", "") or "limit_hit",
+                                 tier="deepseek")
             return "", None
+        except Exception as exc:
+            # I2: any OTHER raise (network, decode, client timeout, ...)
+            # must still close this call_id -- emit_llm_call_aborted's own
+            # docstring promises every start ends in exactly one close,
+            # "never neither". Without this, the entity reads the
+            # misleading "◉ pensando" until liveness's 1800s defense-in-
+            # depth ceiling, not because that is the real mechanism.
+            emit_llm_call_aborted(self._event_log, call_id,
+                                 reason=f"{type(exc).__name__}: {exc}",
+                                 tier="deepseek")
+            raise
+
         self.last_thoughts = list(thoughts_sink)
         from amaterasu.agent.config import llm_cost_usd
         in_tok = sum(getattr(u, "prompt_tokens", 0) or 0 for u in usage_sink)
         out_tok = sum(getattr(u, "completion_tokens", 0) or 0 for u in usage_sink)
         self.last_cost_usd = llm_cost_usd(model, in_tok, out_tok)
-        self._emit_llm_call(model, usage_sink, thoughts_sink)
+        self._emit_llm_call(model, usage_sink, thoughts_sink, call_id)
         # num_turns == assistant turns spent, which is len(usage_sink) (one usage
         # record per turn) — the same count _emit_llm_call reports.
         return text, len(usage_sink)

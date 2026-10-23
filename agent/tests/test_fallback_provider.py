@@ -1,4 +1,115 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from amaterasu.agent.deepseek.provider import DeepSeekProvider
 from amaterasu.agent.fallback_provider import FallbackProvider
+from amaterasu.agent.provider import ClaudeCodeProvider
+from amaterasu.agent.telemetry import EventLog
+
+
+def _events_from(tmp_path) -> list[dict]:
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    return [json.loads(l) for l in lines]
+
+
+def _unpaired_call_ids(events: list[dict]) -> set:
+    """Every llm_call_start's call_id that has no matching llm_call OR
+    llm_call_aborted — the invariant this suite pins."""
+    opened = {e["detail"]["call_id"] for e in events if e["type"] == "llm_call_start"}
+    closed = {e["detail"]["call_id"] for e in events
+             if e["type"] in ("llm_call", "llm_call_aborted")}
+    return opened - closed
+
+
+class _DsMsg:
+    def __init__(self, content): self.content, self.tool_calls = content, None
+
+
+class _DsChoice:
+    def __init__(self, msg): self.message = msg
+
+
+class _DsResp:
+    def __init__(self, content):
+        self.choices = [_DsChoice(_DsMsg(content))]
+        self.usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5)
+
+
+class _DsClient:
+    """Mimics the OpenAI SDK shape DeepSeekProvider expects."""
+    def __init__(self, content):
+        self.content = content
+        self.chat = self
+        self.completions = self
+
+    def create(self, **kwargs):
+        return _DsResp(self.content)
+
+
+def _deepseek_fallback(event_log, result_json):
+    p = DeepSeekProvider([], client=_DsClient(result_json))
+    p.event_log = event_log
+    return p
+
+
+def test_primary_timeout_leaves_no_dangling_call_id(tmp_path):
+    """Real ClaudeCodeProvider primary (mocked subprocess.run raising a
+    timeout) + real DeepSeekProvider fallback: the primary's own except
+    block closes ITS OWN call_id with llm_call_aborted before FallbackProvider
+    ever falls through — the wrapper does nothing telemetry-special."""
+    log = EventLog(tmp_path)
+    prim = ClaudeCodeProvider()
+    fb = _deepseek_fallback(log, '```json\n{"ok": "DS ANSWER"}\n```')
+    p = FallbackProvider(prim, fb, primary_model="claude-opus-5-5",
+                         fallback_model="deepseek-v4-pro")
+    p.event_log = log   # propagates to prim/fb via _propagate_event_log
+
+    def boom(*a, **k):
+        raise __import__("subprocess").TimeoutExpired(cmd="claude", timeout=1)
+    with patch("amaterasu.agent.provider.subprocess.run", boom):
+        out = p.complete("x", model="m")
+    assert "DS ANSWER" in out
+
+    events = _events_from(tmp_path)
+    starts = [e for e in events if e["type"] == "llm_call_start"]
+    ends = [e for e in events if e["type"] == "llm_call"]
+    aborted = [e for e in events if e["type"] == "llm_call_aborted"]
+    assert len(starts) == 2
+    assert len(ends) == 1          # the deepseek fallback's own close
+    assert len(aborted) == 1       # the primary's own abandoned-attempt close
+    assert aborted[0]["detail"]["tier"] == "claude_code"
+    assert aborted[0]["detail"]["reason"] == "timeout"
+    assert not _unpaired_call_ids(events)
+
+
+def test_primary_whitespace_result_leaves_no_dangling_call_id(tmp_path):
+    """The primary genuinely completes and returns a real-but-whitespace
+    result — NOT abandonment, so it closes normally with a plain llm_call
+    (ClaudeCodeProvider's ordinary success path). FallbackProvider still
+    falls through (whitespace fails its own `.strip()` check), opening a
+    second, separately-paired call. Two complete pairs, zero aborts."""
+    log = EventLog(tmp_path)
+    prim = ClaudeCodeProvider()
+    fb = _deepseek_fallback(log, '```json\n{"ok": "DS ANSWER"}\n```')
+    p = FallbackProvider(prim, fb, primary_model="claude-opus-5-5",
+                         fallback_model="deepseek-v4-pro")
+    p.event_log = log
+
+    fake_result = SimpleNamespace(
+        stdout=json.dumps({"result": "   ", "num_turns": 1}), stderr="", returncode=0)
+    with patch("amaterasu.agent.provider.subprocess.run", return_value=fake_result):
+        out = p.complete("x", model="m")
+    assert "DS ANSWER" in out
+
+    events = _events_from(tmp_path)
+    starts = [e for e in events if e["type"] == "llm_call_start"]
+    ends = [e for e in events if e["type"] == "llm_call"]
+    aborted = [e for e in events if e["type"] == "llm_call_aborted"]
+    assert len(starts) == 2
+    assert len(ends) == 2          # both attempts closed normally — neither abandoned
+    assert len(aborted) == 0
+    assert not _unpaired_call_ids(events)
 
 
 class _P:   # minimal fake provider

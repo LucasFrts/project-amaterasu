@@ -1,0 +1,433 @@
+/* Cockpit layout — spec §11.
+ *
+ * Visual rules this file enforces:
+ *   - No border on the outer frame; the terminal edge IS the frame.
+ *     Grouping inside the screen is done with rules (─ / ╌), indentation
+ *     and whitespace, never a box.
+ *   - Borders are reserved for popups/modals (#direct-form below is the
+ *     one bordered element in the whole layout, and it is a popup).
+ *   - Spacing scale: xs=1 sm=2 md=4 lg=6 xl=8. Minimum 1 cell of padding
+ *     inside any border (prefer 2); 1 cell margin at the screen edges.
+ *   - Colors come from theme.py's STYLES (Textual tokens) applied to text
+ *     spans via `badge()` at render time — this file sets structural
+ *     tokens ($accent, $error, $warning, $text-muted, ...) on whole
+ *     widgets only where a persistent role (banner, rule) warrants it,
+ *     never as a substitute for a per-row badge.
+ *
+ * Breakpoints (driven by `theme.breakpoint_for`, applied by the app as a
+ * class on the screen — `.tiny` / `.narrow` / `.compact` / `.full` / `.wide`):
+ *   <40   tiny     message only, everything else hidden
+ *   40-60 narrow   single column; roster becomes a tab-toggled overlay
+ *   60-100 compact narrow roster + content, side by side
+ *   100-140 full   full roster + content
+ *   >140  wide     full layout + an extra context panel
+ */
+
+Screen {
+    margin: 1;
+}
+
+/* Chrome and StatusBar are plain `Widget` subclasses (no DEFAULT_CSS of
+ * their own) composed directly as top-level children of the Screen's
+ * implicit Vertical. A top-level child with no explicit `height` does not
+ * shrink-to-content here -- it greedily claims almost all remaining
+ * vertical space, starving `#main-split` (roster + content) down to a
+ * sliver and pushing the status bar below the visible viewport entirely.
+ * Every composed child of the Screen needs an explicit height; `#roster`
+ * and `#main-split` already had one, these two did not. */
+#chrome {
+    height: auto;
+}
+
+#statusbar {
+    height: 1;
+}
+
+#meta-line {
+    height: 1;
+    color: $text-muted;
+}
+
+#status-row {
+    height: 1;
+    margin-bottom: 1;
+}
+
+#phase-strip {
+    width: 1fr;
+}
+
+#spinner {
+    width: 3;
+}
+
+#thinking-banner {
+    height: 1;
+    color: $accent;
+}
+
+#stale-banner {
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    height: 1;
+    color: $warning;
+    text-style: bold;
+}
+
+#stale-banner.hidden {
+    display: none;
+}
+
+#error-banner {
+    height: 1;
+    color: $error;
+}
+
+#error-banner.hidden {
+    display: none;
+}
+
+#alert-banner {
+    height: 1;
+    color: $warning;
+}
+
+#alert-banner.hidden {
+    display: none;
+}
+
+/* The one bordered element in the layout: a popup, not a frame. */
+#direct-form {
+    height: auto;
+    border: round $accent;
+    padding: 1 2;
+}
+
+#direct-form.hidden {
+    display: none;
+}
+
+/* The credentials modal: the topmost transient layer (see
+ * app.py::action_close_direct_form's layering comment) -- a direct
+ * response to a critical human_needed alarm, so it sits over everything
+ * else, centered, with its own border like #direct-form above. */
+#cred-modal {
+    layer: overlay;
+    align: center middle;
+    width: 100%;
+    height: 100%;
+}
+
+#cred-modal.hidden {
+    display: none;
+}
+
+#credentials-modal {
+    width: auto;
+    height: auto;
+    border: round $accent;
+    padding: 1 2;
+    background: $surface;
+}
+
+/* The chat-action confirm card (Task 17) -- the TOPMOST transient layer
+ * of all (see app.py::action_close_direct_form's layering comment). Same
+ * centered-popup shape as #cred-modal/#direct-form above; a "destructive"
+ * proposal (pause/directive -- see widgets/confirm.py::DESTRUCTIVE_KINDS)
+ * gets a tinted background instead of the plain #surface every other
+ * modal uses, so the operator reads the card's own risk level before
+ * reading a single word of it. */
+#confirm-modal {
+    layer: overlay;
+    align: center middle;
+    width: 100%;
+    height: 100%;
+}
+
+#confirm-modal.hidden {
+    display: none;
+}
+
+#confirm-modal-widget {
+    width: auto;
+    height: auto;
+    border: round $accent;
+    padding: 1 2;
+    background: $surface;
+}
+
+#confirm-modal-widget.confirm-tinted {
+    border: round $warning;
+    background: $warning 20%;
+}
+
+/* The help overlay (I4) -- same centered-popup shape as #confirm-modal
+ * above, sitting ABOVE it (see app.py::action_close_direct_form's
+ * layering comment): purely informational, never any risk tint. */
+#help-overlay {
+    layer: overlay;
+    align: center middle;
+    width: 100%;
+    height: 100%;
+}
+
+#help-overlay.hidden {
+    display: none;
+}
+
+#help-overlay > VerticalScroll {
+    width: auto;
+    max-width: 80%;
+    height: auto;
+    max-height: 80%;
+    border: round $accent;
+    padding: 1 2;
+    background: $surface;
+}
+
+/* Grouping rules — "─"/"╌" separators instead of boxes. */
+.rule {
+    height: 1;
+    color: $text-muted;
+}
+
+.rule-soft {
+    height: 1;
+    color: $text-muted;
+    text-style: dim;
+}
+
+/* --- Roster + content split, responsive by breakpoint class --- */
+
+#main-split {
+    layout: horizontal;
+    height: 1fr;
+}
+
+#roster {
+    width: 30;
+    height: 1fr;
+    padding: 0 1;
+}
+
+/* The roster body scrolls (more hosts+agents than fit the terminal height
+ * must never be silently clipped) and #roster-footer -- outside the
+ * scroll, always on screen -- names how many rows are currently hidden. */
+#roster-scroll {
+    height: 1fr;
+}
+
+/* Defense in depth on top of roster.py's own per-row id truncation: a
+ * host/agent id must never wrap onto a second physical line (that broke
+ * the one-row-per-entity layout -- a hostname split mid-word, with its
+ * "parado ..." context landing on the next visual line, read like two
+ * separate rows). */
+#roster-body {
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#roster-footer {
+    height: 1;
+    color: $text-muted;
+    text-style: dim;
+}
+
+#content {
+    width: 1fr;
+    padding: 0 2;
+}
+
+/* tiny (<40): message only. Everything structural collapses away; a
+ * single Static with the current status line is all that remains. */
+Screen.tiny #main-split {
+    display: none;
+}
+
+Screen.tiny #status-row {
+    display: none;
+}
+
+Screen.tiny #message-only {
+    display: block;
+    padding: 0 1;
+}
+
+/* narrow (40-60): single column. Roster is not shown inline — it becomes
+ * a tab-toggled overlay (#roster-overlay), content takes the full width. */
+Screen.narrow #main-split {
+    layout: vertical;
+}
+
+Screen.narrow #roster {
+    display: none;
+}
+
+Screen.narrow #content {
+    width: 1fr;
+    padding: 0 1;
+}
+
+Screen.narrow #roster-overlay {
+    display: block;
+    layer: overlay;
+    width: 1fr;
+    height: 1fr;
+    background: $surface;
+    padding: 1 2;
+}
+
+Screen.narrow #roster-overlay.hidden {
+    display: none;
+}
+
+#roster-overlay-scroll {
+    height: 1fr;
+}
+
+#roster-overlay-body {
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#roster-overlay-footer {
+    height: 1;
+    color: $text-muted;
+    text-style: dim;
+}
+
+/* compact (60-100) and up: roster + content side by side. Roster width is
+ * computed in Python (`theme.roster_width`, clamp(total//3, 20, 36)) and
+ * applied at runtime — the fixed widths below are sane static fallbacks. */
+Screen.compact #roster {
+    display: block;
+    width: 20;
+}
+
+Screen.compact #roster-overlay {
+    display: none;
+}
+
+Screen.full #roster {
+    display: block;
+    width: 30;
+}
+
+Screen.full #roster-overlay {
+    display: none;
+}
+
+/* wide (>140): full layout plus an extra context panel. */
+Screen.wide #roster {
+    display: block;
+    width: 36;
+}
+
+Screen.wide #roster-overlay {
+    display: none;
+}
+
+Screen.wide #context-panel {
+    display: block;
+    width: 40;
+    padding: 0 2;
+    border-left: solid $border;
+}
+
+Screen.compact #context-panel,
+Screen.full #context-panel {
+    display: none;
+}
+
+/* Activity view (Task 8). One event = one line: nowrap + ellipsis keeps a
+ * row a single OptionList line, which is what lets the view keep the scroll
+ * offset exact when it evicts rows from the top. */
+ActivityView {
+    height: 1fr;
+}
+
+#activity-filter {
+    height: 1;
+    border: none;
+    padding: 0 1;
+}
+
+/* theme.STYLES["input_empty"] -> $text-muted: a filter that matches nothing
+ * looks dead instead of like an empty run. */
+#activity-filter.input-empty {
+    color: $text-muted;
+}
+
+#activity-list {
+    height: 1fr;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#activity-footer {
+    height: 1;
+}
+
+/* Findings view (Task 12). Same one-row-per-OptionList-line shape as
+ * Activity, for the same reason (exact scroll offset on eviction). */
+FindingsView {
+    height: 1fr;
+}
+
+#findings-list {
+    height: 1fr;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+/* Dimmed while the popup is open -- the list stays mounted (so the
+ * operator can still see which row the popup belongs to), it just reads
+ * visibly de-emphasized rather than vanishing behind the popup. */
+#findings-list.dimmed {
+    text-style: dim;
+    opacity: 0.6;
+}
+
+#findings-footer {
+    height: 1;
+    color: $text-muted;
+    text-style: dim;
+}
+
+/* The popup itself: a bordered overlay over the list, not a third pane
+ * (spec §6.3 -- below ~140 columns there is no room for one). Same
+ * bordered-popup convention `#direct-form` already establishes. */
+#findings-popup {
+    layer: overlay;
+    width: 80%;
+    height: auto;
+    max-height: 20;
+    border: round $accent;
+    padding: 1 2;
+    background: $surface;
+    offset: 10% 2;
+}
+
+#findings-popup.hidden {
+    display: none;
+}
+
+/* Leads view (Task 13). Same one-row-per-OptionList-line shape, no popup --
+ * the six columns the brief asks for are already the whole row. */
+LeadsView {
+    height: 1fr;
+}
+
+#leads-list {
+    height: 1fr;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#leads-footer {
+    height: 1;
+    color: $text-muted;
+    text-style: dim;
+}

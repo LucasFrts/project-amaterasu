@@ -74,8 +74,14 @@ def test_api_limit_returns_empty_and_emits_limit_hit(tmp_path):
     p = DeepSeekProvider(["api.t.com"], client=_BoomClient([]), event_log=log)
     out = p.complete("x", model="deepseek-v4-pro", max_turns=2, timeout=30)
     assert out == ""
-    rec = json.loads((tmp_path / "events.jsonl").read_text().splitlines()[0])
-    assert rec["type"] == "limit_hit"
+    recs = [json.loads(l) for l in (tmp_path / "events.jsonl").read_text().splitlines()]
+    # llm_call_start opens before the request even though the call then
+    # raises; this except block closes ITS OWN call_id with llm_call_aborted
+    # (never a bare dangling start) before returning.
+    assert [r["type"] for r in recs] == ["llm_call_start", "limit_hit", "llm_call_aborted"]
+    starts = [r for r in recs if r["type"] == "llm_call_start"]
+    aborted = [r for r in recs if r["type"] == "llm_call_aborted"]
+    assert starts[0]["detail"]["call_id"] == aborted[0]["detail"]["call_id"]
 
 
 def test_bridge_not_closed_by_complete():
@@ -146,9 +152,40 @@ class _RecLog:
         self._current_phase = "hunt"
         self._current_host = "api.x"
 
-    def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
+    def emit(self, type, *, host=None, phase=None, detail=None, parent=None,
+             agent_id=None):
         self.events.append({"type": type, "host": host, "phase": phase, "detail": detail or {}})
         return "e0"
+
+
+def test_complete_emits_llm_call_start_then_end_with_same_call_id(monkeypatch):
+    log = _RecLog()
+    prov = DeepSeekProvider([], client=_FakeClient([]), event_log=log)
+
+    def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
+                      usage_sink=None, **kw):
+        return "result"
+
+    monkeypatch.setattr("amaterasu.agent.deepseek.provider.run_loop", fake_run_loop)
+    prov.complete("hi", model="deepseek-chat")
+    starts = [e for e in log.events if e["type"] == "llm_call_start"]
+    ends = [e for e in log.events if e["type"] == "llm_call"]
+    assert len(starts) == len(ends) == 1
+    assert starts[0]["detail"]["call_id"] == ends[0]["detail"]["call_id"]
+
+
+def test_complete_emits_llm_call_start_even_when_run_loop_raises(monkeypatch):
+    log = _RecLog()
+    prov = DeepSeekProvider([], client=_FakeClient([]), event_log=log)
+
+    def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
+                      usage_sink=None, **kw):
+        raise LimitHit("insufficient balance")
+
+    monkeypatch.setattr("amaterasu.agent.deepseek.provider.run_loop", fake_run_loop)
+    prov.complete("hi", model="deepseek-chat")
+    assert any(e["type"] == "llm_call_start" for e in log.events)
+    assert not any(e["type"] == "llm_call" for e in log.events)
 
 
 def test_complete_emits_llm_call_summed(monkeypatch):
@@ -248,6 +285,28 @@ def test_complete_no_llm_call_on_limit_hit(monkeypatch):
     assert out == ""
     assert not any(e["type"] == "llm_call" for e in log.events)
     assert any(e["type"] == "limit_hit" for e in log.events)
+
+
+def test_complete_closes_llm_call_start_on_non_limithit_exception(monkeypatch):
+    """I2: a network/decode/client-timeout error (anything other than
+    LimitHit) must still close the call_id, not leave it dangling until
+    liveness's 1800s defense-in-depth ceiling. The old code only closed
+    on LimitHit."""
+    log = _RecLog()
+    prov = DeepSeekProvider([], client=_FakeClient([]), event_log=log)
+
+    def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
+                      usage_sink=None, **kw):
+        raise ConnectionError("network blew up")
+
+    monkeypatch.setattr("amaterasu.agent.deepseek.provider.run_loop", fake_run_loop)
+    with pytest.raises(ConnectionError):
+        prov.complete("hi", model="deepseek-chat")
+
+    starts = [e for e in log.events if e["type"] == "llm_call_start"]
+    aborted = [e for e in log.events if e["type"] == "llm_call_aborted"]
+    assert len(starts) == len(aborted) == 1
+    assert starts[0]["detail"]["call_id"] == aborted[0]["detail"]["call_id"]
 
 
 def test_complete_no_emit_when_no_event_log(monkeypatch):

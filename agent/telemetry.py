@@ -21,7 +21,46 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class _ThreadScoped:
+    """Descriptor: an EventLog attribute whose value is PER-THREAD, falling back
+    to a process-wide default for any thread that never set one.
+
+    Why a descriptor rather than a plain attribute: the four provider modules
+    read the agent identity off the EventLog with
+    `getattr(event_log, "_current_agent_id", None)` at emit time. A descriptor
+    keeps that read site (and every provider signature) completely unchanged
+    while making the value thread-isolated, so a wave of concurrent leads can
+    no longer overwrite each other's identity.
+
+    The process-wide default is whatever the EventLog's OWNING thread (the thread
+    that constructed it — the orchestrator's main thread) last set: a thread that
+    never set its own value reads that, so a set made outside any wave keeps the
+    `_current_host`-style global semantics, while a set made inside a wave worker
+    is authoritative for that worker alone and invisible to its siblings."""
+
+    def __init__(self, name: str):
+        self._name = name
+
+    def __get__(self, obj, owner=None):
+        if obj is None:
+            return self
+        v = getattr(obj._tls, self._name, _UNSET)
+        return obj._tls_default.get(self._name) if v is _UNSET else v
+
+    def __set__(self, obj, value) -> None:
+        setattr(obj._tls, self._name, value)
+        if threading.get_ident() == obj._owner_thread:
+            obj._tls_default[self._name] = value
+
+
 class EventLog:
+    # Thread-isolated agent identity (see _ThreadScoped). `_current_phase` /
+    # `_current_host` stay plain shared attributes on purpose: they are
+    # value-identical across a wave (every lead in one wave shares one
+    # `sub["host"]`) and the heartbeat thread reads them.
+    _current_agent_id = _ThreadScoped("_current_agent_id")
+    _current_parent_id = _ThreadScoped("_current_parent_id")
+
     def __init__(self, apex_dir: Path, *, notifier=None):
         self.path = Path(apex_dir) / "events.jsonl"
         self._notifier = notifier
@@ -31,9 +70,15 @@ class EventLog:
         self._stop = threading.Event()
         self._current_phase: str | None = None
         self._current_host: str | None = None
+        self._owner_thread = threading.get_ident()
+        self._tls = threading.local()
+        self._tls_default: dict[str, str | None] = {}
+        self._current_agent_id = None
+        self._current_parent_id = None
         self._seq = 0
         self._last_llm_call_id: str | None = None
         self._scrub_ctx: dict | None = None
+        self._agent_seq: dict[tuple[str, str], int] = {}
         if self.path.exists():
             self._seq = sum(
                 1 for l in self.path.read_text(encoding="utf-8").splitlines() if l.strip()
@@ -47,11 +92,16 @@ class EventLog:
 
     def emit(self, type: str, *, host: str | None = None,
               phase: str | None = None, detail: dict | None = None,
-              parent: str | None = None) -> str:
+              parent: str | None = None, agent_id: str | None = None) -> str:
         with self._lock:
             eid = f"e{self._seq}"
             rec = {"id": eid, "parent": parent, "ts": _now(), "host": host,
                    "phase": phase, "type": type, "detail": detail or {}}
+            if agent_id is not None:
+                # New (additive) field: omitted entirely when absent so existing
+                # logs/readers that don't know about it are unaffected — unlike
+                # `parent`, which has always been written (even as null).
+                rec["agent_id"] = agent_id
             line = json.dumps(rec) + "\n"
             if self._scrub_ctx:
                 line = _scrub_session(line, self._scrub_ctx)
@@ -74,7 +124,8 @@ class EventLog:
             return eid
 
     def subsystem(self, name: str, *, host: str | None = None,
-                  phase: str | None = None, **counters) -> None:
+                  phase: str | None = None, agent_id: str | None = None,
+                  parent: str | None = None, **counters) -> None:
         """Record that a pipeline subsystem ran, with the counters that prove it
         did work (`error=` marks a failure).
 
@@ -86,17 +137,78 @@ class EventLog:
         detail: dict = {"name": name}
         for k, v in counters.items():
             detail[k] = v if isinstance(v, (str, int, float, bool, type(None))) else repr(v)
-        self.emit("subsystem", host=host, phase=phase, detail=detail)
+        self.emit("subsystem", host=host, phase=phase, detail=detail,
+                  agent_id=agent_id, parent=parent)
 
-    def note_position(self, *, phase: str | None = None, host=_UNSET) -> None:
-        """Track current phase/host so heartbeats and provider events (llm_call/
-        tool_call read _current_host at emit time) carry live context. Passing
-        host=None explicitly clears it (back to global); omitting host leaves the
-        current host unchanged, so phase-only calls don't wipe it."""
+    def next_agent_id(self, role: str, host: str | None = None) -> str:
+        """Stable id for one dispatched agent's whole lifetime: "{role}:{host}:{seq}".
+        `seq` disambiguates two agents of the same role on the same host within one
+        run (e.g. two sequential hunt leads on the same host). Call once per
+        dispatched agent and reuse the same id on every event it emits."""
+        key = (role, host or "")
+        with self._lock:
+            self._agent_seq[key] = self._agent_seq.get(key, 0) + 1
+            seq = self._agent_seq[key]
+        return f"{role}:{host or ''}:{seq}"
+
+    def note_position(self, *, phase: str | None = None, host=_UNSET,
+                       agent_id=_UNSET, parent=_UNSET) -> None:
+        """Track current phase/host/agent so heartbeats and provider events
+        (llm_call/tool_call read _current_host/_current_agent_id at emit
+        time) carry live context. Passing host=None (or agent_id=None)
+        explicitly clears it (back to global); omitting either leaves it
+        unchanged, so a phase-only call doesn't wipe it.
+
+        `_current_agent_id`/`_current_parent_id` are set per dispatched lead
+        (orchestrator.py's wave worker, inside its own thread, right before it
+        hands control to the provider) so `emit_llm_call_start`/`_emit_llm_call`
+        can stamp the agent_id that lets the roster's thinking glyph (`◉`)
+        appear for an agent entity -- previously only host/phase ever reached
+        those events, so `aggregate._h_llm_call_start` resolved agent_ent=None
+        for every real run.
+
+        CONTRACT (I1 follow-up, corrected 2026-10-23) -- the agent identity is
+        NOT governed by the same rules as `_current_host`:
+          * It is THREAD-ISOLATED (`_ThreadScoped`). A set inside a wave worker
+            is visible only to that worker, so the `HUNT_WAVE_WIDTH`-wide wave
+            (default 4) can no longer collapse every lead's `llm_call*` events
+            onto the last writer's agent_id. Races on `_current_host` are
+            value-identical (one `sub["host"]` per wave, built in the
+            per-subdomain loop) -- races on agent_id are not, which is why
+            `_current_host` can stay a plain shared attribute and this cannot.
+          * It MUST be cleared when the lead ends (`clear_agent_identity()`, or
+            `note_position(agent_id=None, parent=None)`). It is deliberately
+            NOT sticky across phases: an identity left set would make
+            auth_hunt/strix_exploit/validate/report -- and the next host's
+            cve_analyst -- emit `llm_call`s stamped with a long-dead hunt
+            agent, which `aggregate._touch` then renders as live and thinking.
+            `host` keeps its `_UNSET`-sticky behaviour; the agent identity does
+            not."""
         if phase is not None:
             self._current_phase = phase
         if host is not _UNSET:
             self._current_host = host
+        if agent_id is not _UNSET:
+            self._current_agent_id = agent_id
+        if parent is not _UNSET:
+            # I1 follow-up: a provider's llm_call* events must carry the
+            # SAME parent (the lead's own agent_dispatch id) every other
+            # dispatch-tree event for this lead carries -- an agent_id
+            # with no parent breaks the causal-tree invariant
+            # agent/graph.py's build_graph() (and the TUI Reasoning
+            # view's tree mode) relies on for every agent_id-bearing
+            # event.
+            self._current_parent_id = parent
+
+    def clear_agent_identity(self) -> None:
+        """Drop THIS thread's agent identity (agent_id + parent) once the lead
+        that owned it is done. Without this, every later phase's provider calls
+        (auth_hunt/strix_exploit/validate/report, and the next host's
+        cve_analyst) keep emitting `llm_call*` stamped with a finished hunt
+        agent, which the TUI aggregator then resurrects as a live, thinking
+        entity. `phase`/`host` are untouched -- only the agent identity has a
+        lifetime this short."""
+        self.note_position(agent_id=None, parent=None)
 
     def last_llm_call_id(self) -> str | None:
         """Id of the most recently successfully-emitted llm_call event, or None.

@@ -67,7 +67,8 @@ def run_agent(role: str, body: str, in_scope: list[str], *, provider,
               model: str = DEFAULT_MODEL, max_turns: int = 40,
               timeout: int = HUNT_TIMEOUT, vuln_class=None, thinking=None,
               tools_on: bool = False, dedicated: bool = False,
-              skill_budget: int | None = None) -> dict:
+              skill_budget: int | None = None,
+              agent_id: str | None = None) -> dict:
     # Inject the specialized persona + matching A2 skill so the agent hunts with
     # its full role context, not just a one-word label.
     context = build_context(role, vuln_class, dedicated=dedicated,
@@ -86,4 +87,4 @@ def run_agent(role: str, body: str, in_scope: list[str], *, provider,
                                  timeout=timeout, tools_on=tools_on, thinking=thinking)
         turns_used = None
     return {"role": role, "raw": text, "data": extract_json(text),
-            "turns_used": turns_used}
+            "turns_used": turns_used, "agent_id": agent_id}

@@ -302,7 +302,9 @@ enumerates the phase-list ones explicitly). When you add a new entry to
    `phases = phases or PHASES` fallback — these already derive by reference;
    just confirm nobody inlined a literal.
 4. `agent/dsh_bridge.py`'s `run` subcommand — same by-reference-default shape.
-5. `agent/tui/app.py`'s phase strip — already reads `config.PHASES` directly.
+5. `agent/tui/widgets/chrome.py`'s phase strip (moved out of `agent/tui/app.py`
+   in the Task 7 shell decomposition, 2026-10-23) — already reads
+   `config.PHASES` directly.
 When you add a new tool, decide deliberately whether it belongs in
 `agent/mcp/arsenal_mcp_server.py`'s `EXPOSED` dict per the criteria above (check
 `avoid_when`/`what_for` in `tools.yaml` for writes/state-change/flood/DoS
@@ -340,8 +342,11 @@ current human-only set so an addition there needs an explicit, reviewed change.
   above), `replay`, `memory`, `capabilities`, `cve`, `chrome`. (`caido` is wired
   as a bridge inside `arsenal/strix_bridge.py`, not as its own top-level MCP
   server entry here.)
-- `dashboard/` — serves the derived graph (`/graph`, built by `agent/graph.py` from
-  `events.jsonl`) and accepts steering directives (`directives.jsonl`, drained at the
-  hunt boundary, scope-gated). `agent/cost_report.py` summarizes a run's cost/tool/loop
-  telemetry from the same events.
+- `agent/tui/` — the Textual cockpit, the single UI for attaching to a live or
+  finished hunt run (superseded the React/FastAPI web dashboard, retired
+  2026-10-23). Tails `events.jsonl` natively instead of a websocket stream; its
+  Reasoning view's causal tree reuses `agent/graph.py`'s `build_graph()`
+  derivation. Accepts steering directives (`directives.jsonl`, drained at the
+  hunt boundary, scope-gated). `agent/cost_report.py` summarizes a run's
+  cost/tool/loop telemetry from the same events. See `agent/tui/README.md`.
 ```

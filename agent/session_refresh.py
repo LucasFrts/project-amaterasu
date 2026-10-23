@@ -74,6 +74,10 @@ def ensure_fresh(apex_dir: Path, ctx: dict, *, probe_fn, refresh_fn, elog=None) 
     copilot_control.set_holder(apex_dir, "operator")
     reason = "token_dead" if _headless_refresh_enabled() else "cf_headless_refresh_disabled"
     if elog is not None:
+        # NOTE: do NOT add host=/agent_id= here -- "session_refresh" is not in
+        # config.PHASES, and aggregate._touch would store it on the host
+        # entity, making liveness.compute_status raise KeyError (see the
+        # LANDMINE comment in tui/aggregate.py::_touch).
         elog.emit("human_needed", phase="session_refresh",
                   detail={"reason": reason, "severity": "critical",
                           "action": "run: browser.py up <apex> --login, resolve "

@@ -3,6 +3,8 @@ import subprocess
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from amaterasu.agent import provider as prov
 from amaterasu.agent.provider import ClaudeCodeProvider, FakeProvider
 from amaterasu.agent.telemetry import EventLog
@@ -19,6 +21,41 @@ def test_fake_provider_default_when_exhausted():
     p = FakeProvider([])
     out = p.complete("x", model="m", max_turns=1, timeout=1, tools_on=False)
     assert "```json" in out                       # safe empty json default
+
+
+def test_fake_provider_emits_llm_call_start_then_end_with_same_call_id(tmp_path):
+    """--mock's telemetry shape must match production: a mock whose shape
+    differs can't verify the cockpit it exists to verify offline."""
+    log = EventLog(tmp_path)
+    p = FakeProvider(["resp-1"])
+    p.event_log = log
+    p.complete("x", model="m", max_turns=1, timeout=1, tools_on=False)
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    recs = [json.loads(l) for l in lines]
+    starts = [r for r in recs if r["type"] == "llm_call_start"]
+    ends = [r for r in recs if r["type"] == "llm_call"]
+    assert len(starts) == len(ends) == 1
+    assert starts[0]["detail"]["call_id"] == ends[0]["detail"]["call_id"]
+
+
+def test_llm_call_start_and_end_carry_the_dispatched_agent_id_and_parent(tmp_path):
+    """I1: emit_llm_call_start/_emit_llm_call used to stamp only host/phase
+    -- no agent_id ever reached an llm_call* event, so the TUI roster's
+    thinking glyph could never appear for an agent entity. Set via
+    note_position (an attribute beside _current_host, same convention),
+    the way orchestrator.py's per-lead wave worker sets it at dispatch."""
+    log = EventLog(tmp_path)
+    log.note_position(host="api.t.com", agent_id="hunt:api.t.com:1", parent="d1")
+    p = FakeProvider(["resp-1"])
+    p.event_log = log
+    p.complete("x", model="m", max_turns=1, timeout=1, tools_on=False)
+    recs = [json.loads(l) for l in (tmp_path / "events.jsonl").read_text().splitlines()]
+    starts = [r for r in recs if r["type"] == "llm_call_start"]
+    ends = [r for r in recs if r["type"] == "llm_call"]
+    assert starts[0]["agent_id"] == "hunt:api.t.com:1"
+    assert starts[0]["parent"] == "d1"
+    assert ends[0]["agent_id"] == "hunt:api.t.com:1"
+    assert ends[0]["parent"] == "d1"
 
 
 def test_claude_provider_builds_argv_and_parses_result(monkeypatch):
@@ -47,6 +84,33 @@ def test_claude_provider_timeout_returns_empty(monkeypatch):
         raise prov.subprocess.TimeoutExpired(cmd="claude", timeout=1)
     monkeypatch.setattr(prov.subprocess, "run", boom)
     assert ClaudeCodeProvider().complete("x", model="m", max_turns=1, timeout=1, tools_on=False) == ""
+
+
+def test_claude_provider_missing_binary_closes_llm_call_start(monkeypatch, tmp_path):
+    """A missing/unexecutable `claude` binary raises OSError
+    (FileNotFoundError), not TimeoutExpired -- the old except clause only
+    caught the timeout case, leaving llm_call_start open forever.
+
+    The call_id is closed AND the error RE-RAISED (same shape as the sibling
+    deepseek `except Exception`): swallowing it into ("", None) would make a
+    misconfigured legacy run look like a model that answered with nothing, in
+    every phase."""
+    def boom(*a, **k):
+        raise FileNotFoundError("claude: command not found")
+    monkeypatch.setattr(prov.subprocess, "run", boom)
+
+    log = EventLog(tmp_path)
+    p = ClaudeCodeProvider()
+    p.event_log = log
+    with pytest.raises(FileNotFoundError):
+        p.complete("x", model="m", max_turns=1, timeout=1, tools_on=False)
+
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    recs = [json.loads(l) for l in lines]
+    starts = [r for r in recs if r["type"] == "llm_call_start"]
+    aborted = [r for r in recs if r["type"] == "llm_call_aborted"]
+    assert len(starts) == len(aborted) == 1
+    assert starts[0]["detail"]["call_id"] == aborted[0]["detail"]["call_id"]
 
 
 class _CP:
@@ -108,10 +172,15 @@ def test_limit_hit_emits_event(tmp_path):
 
     assert out == ""
     lines = (tmp_path / "events.jsonl").read_text().splitlines()
-    assert len(lines) == 1
-    rec = json.loads(lines[0])
-    assert rec["type"] == "limit_hit"
-    assert "usage limit" in rec["detail"]["marker"]
+    recs = [json.loads(l) for l in lines]
+    # llm_call_start opens before the request; limit_hit is the diagnostic
+    # marker; llm_call_aborted closes THIS call's own call_id (never a bare
+    # dangling start, and never a normal llm_call close since it never
+    # reached _emit_llm_call).
+    assert [r["type"] for r in recs] == ["llm_call_start", "limit_hit", "llm_call_aborted"]
+    assert "usage limit" in recs[1]["detail"]["marker"]
+    assert recs[0]["detail"]["call_id"] == recs[2]["detail"]["call_id"]
+    assert recs[2]["detail"]["reason"] == "limit"
 
 
 class _RecLog:
@@ -120,9 +189,40 @@ class _RecLog:
         self._current_phase = "hunt"
         self._current_host = "api.x"
 
-    def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
+    def emit(self, type, *, host=None, phase=None, detail=None, parent=None,
+             agent_id=None):
         self.events.append({"type": type, "host": host, "phase": phase, "detail": detail or {}})
         return f"e{len(self.events)-1}"
+
+
+def test_llm_call_emits_start_then_end_with_same_call_id(monkeypatch):
+    log = _RecLog()
+    prov_inst = ClaudeCodeProvider(event_log=log)
+    fake_stdout = json.dumps({"is_error": False, "result": "ok", "num_turns": 1})
+    monkeypatch.setattr("amaterasu.agent.provider.subprocess.run",
+                        lambda *a, **k: SimpleNamespace(stdout=fake_stdout, stderr="", returncode=0))
+    prov_inst.complete("x", model="m")
+    starts = [e for e in log.events if e["type"] == "llm_call_start"]
+    ends = [e for e in log.events if e["type"] == "llm_call"]
+    assert len(starts) == len(ends) == 1
+    assert starts[0]["detail"]["call_id"] == ends[0]["detail"]["call_id"]
+
+
+def test_llm_call_start_emitted_even_when_call_raises(monkeypatch):
+    log = _RecLog()
+    prov_inst = ClaudeCodeProvider(event_log=log)
+
+    def boom(*a, **k):
+        raise prov.subprocess.TimeoutExpired(cmd="claude", timeout=1)
+    monkeypatch.setattr(prov.subprocess, "run", boom)
+    out = prov_inst.complete("x", model="m", max_turns=1, timeout=1, tools_on=False)
+    assert out == ""
+    starts = [e for e in log.events if e["type"] == "llm_call_start"]
+    # A provider that dies mid-call is a prime stall candidate — the open event
+    # must already be on disk when it happens, even though no llm_call (close)
+    # event ever follows.
+    assert len(starts) == 1
+    assert not any(e["type"] == "llm_call" for e in log.events)
 
 
 def test_complete_emits_llm_call_with_cost_and_tokens(monkeypatch):

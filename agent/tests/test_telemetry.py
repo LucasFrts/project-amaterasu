@@ -57,6 +57,62 @@ def test_note_position_host_set_kept_and_cleared(tmp_path):
     assert log._current_host is None
 
 
+def test_note_position_agent_id_and_parent_set_kept_and_cleared(tmp_path):
+    """agent_id/parent use the same _UNSET sentinel as host WITHIN one thread
+    (an omitted kwarg leaves it unchanged), but unlike host they are NOT sticky
+    across the run: the identity belongs to one dispatched lead and is dropped
+    by `clear_agent_identity()` when that lead ends."""
+    log = EventLog(tmp_path)
+    log.note_position(agent_id="hunt:api.t.com:1", parent="d1")
+    assert log._current_agent_id == "hunt:api.t.com:1"
+    assert log._current_parent_id == "d1"
+    # phase-only call must NOT wipe either (same sentinel point as host)
+    log.note_position(phase="hunt")
+    assert log._current_agent_id == "hunt:api.t.com:1"
+    assert log._current_parent_id == "d1"
+    log.note_position(agent_id=None, parent=None)
+    assert log._current_agent_id is None
+    assert log._current_parent_id is None
+    # the lead-end clear is the supported way to say the same thing
+    log.note_position(agent_id="hunt:api.t.com:2", parent="d2")
+    log.clear_agent_identity()
+    assert log._current_agent_id is None
+    assert log._current_parent_id is None
+    # ... and it leaves phase/host alone: only the agent identity is this short-lived
+    log.note_position(host="api.t.com", phase="hunt")
+    log.note_position(agent_id="hunt:api.t.com:3", parent="d3")
+    log.clear_agent_identity()
+    assert log._current_host == "api.t.com"
+    assert log._current_phase == "hunt"
+
+
+def test_agent_identity_is_thread_isolated(tmp_path):
+    """Two threads setting the identity on ONE EventLog must not see each
+    other's value -- this is what keeps a HUNT_WAVE_WIDTH-wide wave from
+    stamping every lead's llm_call* events with the last writer's agent_id."""
+    log = EventLog(tmp_path)
+    log.note_position(agent_id="main:0", parent="d0")
+    seen: dict[str, tuple] = {}
+    gate = threading.Barrier(3)
+
+    def worker(n: int):
+        log.note_position(agent_id=f"hunt:h:{n}", parent=f"d{n}")
+        gate.wait(timeout=5)          # both threads have now written
+        seen[f"w{n}"] = (log._current_agent_id, log._current_parent_id)
+
+    ts = [threading.Thread(target=worker, args=(i,)) for i in (1, 2)]
+    for t in ts:
+        t.start()
+    gate.wait(timeout=5)
+    for t in ts:
+        t.join(timeout=5)
+
+    assert seen["w1"] == ("hunt:h:1", "d1")
+    assert seen["w2"] == ("hunt:h:2", "d2")
+    # the owning thread's own value survived both workers untouched
+    assert (log._current_agent_id, log._current_parent_id) == ("main:0", "d0")
+
+
 def test_health_done_when_session_end_reason_done(tmp_path):
     events = tmp_path / "events.jsonl"
     _write_lines(events, [
@@ -305,11 +361,18 @@ def test_emit_human_needed_non_critical_does_not_notify(tmp_path):
     assert rec.calls == []
 
 
-def test_emit_finding_notifies(tmp_path):
+def test_emit_confirmed_finding_notifies(tmp_path):
     rec = _RecordingNotifier()
     log = EventLog(tmp_path, notifier=rec)
-    log.emit("finding", detail={"vuln_class": "sqli"})
+    log.emit("finding", detail={"vuln_class": "sqli", "confirmed": True})
     assert len(rec.calls) == 1
+
+
+def test_emit_unconfirmed_candidate_does_not_notify(tmp_path):
+    rec = _RecordingNotifier()
+    log = EventLog(tmp_path, notifier=rec)
+    log.emit("finding", detail={"vuln_class": "sqli", "confirmed": False})
+    assert rec.calls == []
 
 
 def test_emit_default_notifier_is_none_and_never_shells_out(tmp_path):
@@ -324,3 +387,261 @@ def test_emit_notifier_exception_does_not_break_emit(tmp_path):
     log = EventLog(tmp_path, notifier=_Boom())
     eid = log.emit("finding", detail={"vuln_class": "sqli"})
     assert eid
+
+
+def test_emit_records_agent_id_and_parent(tmp_path):
+    log = EventLog(tmp_path)
+    root = log.emit("phase_start", phase="hunt")
+    child = log.emit("tool_run", agent_id="hunt:api.example.com:1", parent=root)
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    rec = json.loads(lines[-1])
+    assert child == rec["id"]
+    assert rec["agent_id"] == "hunt:api.example.com:1"
+    assert rec["parent"] == root
+
+
+def test_emit_omits_agent_id_when_absent(tmp_path):
+    # back-compat: old readers must not see a null agent_id key appear.
+    log = EventLog(tmp_path)
+    log.emit("recon_done")
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    rec = json.loads(lines[-1])
+    assert "agent_id" not in rec
+
+
+def test_next_agent_id_formats_role_host_seq(tmp_path):
+    log = EventLog(tmp_path)
+    assert log.next_agent_id("hunt", "api.example.com") == "hunt:api.example.com:1"
+    assert log.next_agent_id("hunt", "api.example.com") == "hunt:api.example.com:2"
+    # a different host starts its own sequence
+    assert log.next_agent_id("hunt", "other.example.com") == "hunt:other.example.com:1"
+
+
+def test_next_agent_id_is_thread_safe_no_duplicate_under_concurrency(tmp_path):
+    # M1: a non-atomic get-then-set on _agent_seq would let two threads
+    # both read the same counter value before either writes it back, and
+    # both return the same id, silently merging two distinct agents in
+    # the roster. A plain dict rarely straddles a GIL switch between its
+    # `.get()` and `[key] =` in practice, so this widens the race window
+    # deliberately: a dict subclass that sleeps inside `__setitem__` (the
+    # write half of the get-then-set this bug was in) guarantees two
+    # threads that already read the same old value both get to write
+    # their (identical) new value if the surrounding code has no lock of
+    # its own -- `next_agent_id` must supply that lock itself.
+    import threading
+    import time
+
+    class SlowSetDict(dict):
+        def __setitem__(self, *a, **kw):
+            time.sleep(0.01)
+            super().__setitem__(*a, **kw)
+
+    log = EventLog(tmp_path)
+    log._agent_seq = SlowSetDict(log._agent_seq)
+    ids: list[str] = []
+    ids_lock = threading.Lock()
+
+    def worker():
+        agent_id = log.next_agent_id("hunt", "api.example.com")
+        with ids_lock:
+            ids.append(agent_id)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(ids) == len(set(ids)) == 8
+
+
+def test_subsystem_passes_through_agent_id(tmp_path):
+    log = EventLog(tmp_path)
+    log.subsystem("impact_validation", host="api.t.com", phase="validate",
+                  agent_id="validate:api.t.com:1", ran=True)
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    rec = json.loads(lines[-1])
+    assert rec["agent_id"] == "validate:api.t.com:1"
+
+
+def test_subsystem_passes_through_parent(tmp_path):
+    log = EventLog(tmp_path)
+    root = log.emit("reasoning", host="api.t.com", phase="hunt")
+    log.subsystem("impact_validation", host="api.t.com", phase="validate",
+                  parent=root, ran=True)
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    rec = json.loads(lines[-1])
+    assert rec["parent"] == root
+
+
+def test_mock_run_emits_connected_agent_tree(monkeypatch, tmp_path):
+    """A --mock-equivalent (FakeProvider) run over a seeded lead must give every
+    dispatched hunt agent a stable agent_id and a real causal parent — the two
+    fields the TUI roster/causal-tree views depend on (CLAUDE.md spec §5.1)."""
+    from amaterasu.agent.orchestrator import run as _run
+    from amaterasu.agent.provider import FakeProvider
+    from amaterasu.agent import replay as replay_mod
+
+    # None of this test's hosts exist on the real network — default every
+    # reachability probe (host-root + per-lead) to reachable, same fixture
+    # test_orchestrator.py uses for its own hunt-loop tests.
+    monkeypatch.setattr(
+        replay_mod, "build_send_fn",
+        lambda *a, **k: (lambda m, u, h, b: {"status": 200, "headers": {}, "body": ""}))
+
+    class _Res:
+        def __init__(self, out): self.stdout = out
+
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+
+    provider = FakeProvider([
+        '```json\n[{"vuln_class":"lfi","signal":"seeded","confidence":0.9,"evidence":""}]\n```',
+        '```json\n[{"vuln_class":"lfi","url":"https://api.t.com/x","poc":"curl x",'
+        '"proof_note":"file contents leaked",'
+        '"request":"GET /x HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
+        '```json\n{"confirmed":true,"severity":"high","poc":"curl https://api.t.com/x"}\n```',
+        '```json\n{}\n```',
+    ])
+    seed = [{"url": "https://api.t.com/x", "param": "q", "vuln_class": "lfi", "impact_tier": 0}]
+    from amaterasu.agent import orchestrator as _orch
+    monkeypatch.setattr(_orch, "HUNT_WAVE_WIDTH", 1)
+    apex = _run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+                seed_surface=seed, max_hunts=4)
+
+    events = parse_events(apex.dir / "events.jsonl")
+    hunts = [e for e in events if e.get("agent_id", "").startswith("hunt:")]
+    assert hunts, "hunt agents must carry agent_id"
+    assert all(e.get("parent") for e in hunts), "every hunt event needs a parent edge"
+
+    # I1: the provider's own llm_call_start/llm_call events must be among
+    # the agent_id-bearing hunt events too -- this is what finally lets
+    # the TUI roster's thinking glyph (`◉`) appear for an agent entity,
+    # not just a host entity.
+    hunt_llm_events = [e for e in hunts if e["type"] in ("llm_call_start", "llm_call")]
+    assert hunt_llm_events, "no llm_call* event carried a hunt agent_id"
+
+    # the candidate above gets promoted -> a "validate" agent also dispatches
+    # off the same lead; its events must carry identity too.
+    validates = [e for e in events if e.get("agent_id", "").startswith("validate:")]
+    assert validates, "validate agent must carry agent_id"
+    assert all(e.get("parent") for e in validates), "every validate event needs a parent edge"
+
+
+def test_triage_batch_dispatch_carries_agent_id(tmp_path):
+    """Task 2 scope extension: the triage_batch agent (agent/triage.py's dispatch,
+    tagged at its orchestrator.py call site since triage.py owns no EventLog) must
+    carry a stable agent_id, same as hunt/validate above."""
+    from amaterasu.agent.orchestrator import run as _run
+    from amaterasu.agent.provider import FakeProvider
+
+    class _Res:
+        def __init__(self, out): self.stdout = out
+
+    def runner_fn(tool, target):
+        hosts_by_target = {"t.com": "a.t.com\nb.t.com\n"}
+        return _Res(hosts_by_target.get(target, "")) if tool == "subfinder" else _Res("")
+
+    provider = FakeProvider([
+        '```json\n[{"host": "a.t.com", "suspected": []},'
+        '{"host": "b.t.com", "suspected": []}]\n```',
+    ])
+    apex = _run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+                phases=["recon", "fingerprint", "triage"])
+
+    events = parse_events(apex.dir / "events.jsonl")
+    batches = [e for e in events if e["type"] == "triage_batch"]
+    assert batches and all(e.get("agent_id", "").startswith("triage_batch:") for e in batches)
+    # one agent covered both hosts -- same id on every row, not a fabricated
+    # identity per host for what was really one dispatched agent.
+    assert len({e["agent_id"] for e in batches}) == 1
+    assert all(e.get("parent") for e in batches)   # unchanged: parent = the llm_call id
+
+
+def test_cve_analyst_subsystem_carries_agent_id(tmp_path, monkeypatch):
+    """Task 2 scope extension: the cve_analyst agent (agent/cve_analyst.py's
+    dispatch, tagged at its orchestrator.py call site) must carry agent_id."""
+    import json as _json
+    from amaterasu.agent.orchestrator import run as _run
+    from amaterasu.agent.provider import FakeProvider
+    from amaterasu.agent.cve_match import _fp_products
+    import amaterasu.agent.cve_match as cve_match_mod
+
+    # fp_products is read via module attribute (cve_match_mod.fp_products(fp)),
+    # not an injectable run() kwarg — patch it directly, same as the existing
+    # cve_analyst wiring tests in test_orchestrator_phases.py.
+    monkeypatch.setattr(cve_match_mod, "fp_products", _fp_products)
+
+    host = "vuln.t.com"
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir()
+    sub_dir = apex_dir / host
+    sub_dir.mkdir()
+    (apex_dir / "state.json").write_text(_json.dumps({
+        "name": "t.com", "phase": "init", "created": "2026-01-01T00:00:00Z",
+        "scope": {"in": ["*.t.com"], "out": []},
+        "subdomains": [{"host": host, "live": True, "tech": ["nginx"], "tier": "core"}],
+        "intel": [], "confirmed": [],
+    }))
+    (sub_dir / "state.json").write_text(_json.dumps({
+        "host": host, "phase": "init", "surface": [],
+        "fingerprint": {"status_code": 200,
+                        "server": {"webserver": "", "tech": [],
+                                  "versions": {"nginx": "1.18.0"}},
+                        "client": {"frameworks": []}, "js": {"endpoints": []}},
+        "context_cves": [], "suspected": [], "tested": [], "candidates": [],
+        "confirmed": [],
+    }))
+
+    provider = FakeProvider(['[{"cve_id": "CVE-2099-1", "verdict": "plausible"}]'])
+    apex = _run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+                provider=provider, runner_fn=lambda tool, target: _Res(""),
+                query_fn=lambda t: [], phases=["cve_analyst"])
+
+    events = parse_events(apex.dir / "events.jsonl")
+    cves = [e for e in events if e.get("type") == "subsystem"
+            and e.get("detail", {}).get("name") == "cve_analyst"]
+    assert cves and all(e.get("agent_id", "").startswith("cve_analyst:") for e in cves)
+
+
+class _Res:
+    def __init__(self, out): self.stdout = out
+
+
+def test_explore_bot_dispatch_carries_agent_id_and_parent(tmp_path, monkeypatch):
+    """Task 2 scope extension: explore_bot's dispatch marker + agent_id, and the
+    identity forwarded into explore_host() (which perceive_think_act.run_loop
+    needs to tag its own per-iteration 'explore_step' events — the signal that
+    distinguishes 'thinking' from 'stalled' between browser actions)."""
+    from amaterasu.agent.orchestrator import run as _run
+    from amaterasu.agent.blackboard import Apex
+    from amaterasu.agent.provider import FakeProvider
+
+    apex_seed = Apex(tmp_path / "t.com")
+    apex_seed.add_subdomain("api.t.com", live=True, tech=[])
+    apex_seed.subdomain("api.t.com").set_fingerprint({"server": {"tech": ["nginx"]}})
+    apex_seed.save()
+
+    seen_kwargs = {}
+
+    def fake_explore_host(host, *, scope_gate, provider, sd, **kw):
+        seen_kwargs["agent_id"] = kw.get("agent_id")
+        seen_kwargs["parent"] = kw.get("parent")
+        return {"status": "completed", "surface_added": 0, "suspected_added": 0, "why": "ok"}
+
+    monkeypatch.setattr("amaterasu.agent.explore_bot.explore_host", fake_explore_host)
+
+    provider = FakeProvider([])
+    apex = _run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+                provider=provider, runner_fn=lambda tool, target: None,
+                query_fn=lambda t: [], phases=["explore_bot"])
+
+    assert seen_kwargs["agent_id"] and seen_kwargs["agent_id"].startswith("explore_bot:")
+    assert seen_kwargs["parent"]   # the dispatch marker's id
+
+    events = parse_events(apex.dir / "events.jsonl")
+    subsys = [e for e in events if e.get("type") == "subsystem"
+              and e.get("detail", {}).get("name") == "explore_bot"]
+    assert subsys and subsys[0]["agent_id"] == seen_kwargs["agent_id"]

@@ -41,7 +41,12 @@ class NullNotifier:
 def should_desktop_notify(event_type: str, detail: dict) -> bool:
     if event_type == "human_needed":
         return (detail or {}).get("severity") == "critical"
-    return event_type == "finding"
+    if event_type == "finding":
+        # `orchestrator.py` emits `finding` for BOTH a validate-confirmed
+        # finding (`confirmed: True`) and an unconfirmed hunt-phase candidate
+        # (`confirmed: False`). Only the former is worth interrupting for.
+        return bool((detail or {}).get("confirmed"))
+    return False
 
 
 def format_alert(event_type: str, host: str | None, detail: dict) -> tuple[str, str]:

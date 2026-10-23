@@ -98,6 +98,13 @@ class FallbackProvider:
                 return out, turns
         except Exception:
             reason = "exception"
+        # Falling through to the fallback now. The primary closes its own
+        # llm_call_start itself, from its own stack frame, before this point
+        # is ever reached: a real provider (ClaudeCodeProvider/DeepSeekProvider)
+        # emits llm_call_aborted from its own except/timeout/limit branches on
+        # a genuine failure, or a normal llm_call if it merely returned an
+        # empty-but-complete result. This wrapper does nothing telemetry-special
+        # — it only decides whether to fall through, same as before this task.
         self._emit_fallback(reason)
         try:
             out, turns = self._complete_ex(

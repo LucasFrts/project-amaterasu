@@ -29,8 +29,6 @@ packages = [
     "amaterasu.arsenal",
     "amaterasu.rag",
     "amaterasu.plugin",
-    "amaterasu.dashboard",
-    "amaterasu.dashboard.backend",
     "amaterasu.tools",
     "amaterasu.tools.bbd_scraper",
     "amaterasu.tools.watchstack_scraper",

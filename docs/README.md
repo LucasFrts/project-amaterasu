@@ -62,14 +62,19 @@ The only IP cover — host runs no VPN. Config: `arsenal/egress/`.
   `specs/2026-06-29-egress-coherence-hardening-design.md`.
 - Operational: `egress-bringup.md`, `egress-poc-evidence.md`.
 
-### Dashboard + telemetry
-Node-web map + cost report. Code: `agent/graph.py`, `agent/cost_report.py`, `dashboard/`.
+### TUI cockpit + telemetry
+Live Textual terminal cockpit (tails `events.jsonl`, no server/database) + cost
+report. Code: `agent/graph.py`, `agent/cost_report.py`, `agent/tui/`. Superseded
+the earlier web dashboard (FastAPI + frontend, retired 2026-10-23); the specs
+below predate that move and describe the dashboard-era design this cockpit
+replaced.
 - `specs/2026-06-18-telemetry-dashboard-design.md`,
   `specs/2026-06-30-dashboard-flow-storyline-redesign-design.md`,
   `specs/2026-06-30-map-flow-redesign-design.md`,
   `specs/2026-07-02-flow-map-hierarchical-clustering-design.md`,
-  `specs/2026-07-02-triage-cost-and-reasoning-visibility-design.md`.
-- See also `dashboard/README.md`.
+  `specs/2026-07-02-triage-cost-and-reasoning-visibility-design.md`,
+  `.superpowers/sdd/2026-10-23-tui-cockpit-redesign/` — the cockpit's own design.
+- See also `agent/tui/README.md`.
 
 ### Provider, models, senior consult
 - `specs/2026-06-26-amaterasu-deepseek-provider-design.md` — DeepSeek default provider.
