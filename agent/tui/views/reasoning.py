@@ -1092,7 +1092,13 @@ class ReasoningView(Widget):
         ctx = NarrationContext()
         real = [ev for ev in events if isinstance(ev, dict)]
         paragraphs = narrate_all(real, ctx)
-        agent_ids = {ev["agent_id"] for ev in real if ev.get("agent_id")}
+        # sorted(): simultaneous stall/recovery/ended paragraphs must come
+        # out in the same order on every call -- iterating a set here
+        # means that order depends on hash randomization (PYTHONHASHSEED),
+        # so the same run attached twice could narrate its stalls in a
+        # different order each time. Nondeterminism in the one view meant
+        # to be trusted on re-read costs more than this fix.
+        agent_ids = sorted({ev["agent_id"] for ev in real if ev.get("agent_id")})
         for agent_id in agent_ids:
             entity = _agent_entity_state(agent_id, real)
             if entity.last_event_ts is None:

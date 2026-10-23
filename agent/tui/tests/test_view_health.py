@@ -163,6 +163,17 @@ def test_ferramentas_includes_lead_unreachable():
     assert "api.example.com/x" in s.text
 
 
+def test_ferramentas_empty_text_does_not_name_timeout_as_its_own_category():
+    # "timeout" is never tracked separately -- it is only ever a value
+    # `degraded_tools[tool]["reason"]` happens to take, already covered by
+    # "ferramenta degradada". The old text named it as a third category
+    # the fold does not actually maintain -- an empty state must not
+    # advertise coverage that doesn't exist.
+    s = section("ferramentas", empty_state)
+    assert s.lines == []
+    assert "timeout" not in s.empty_text.lower()
+
+
 # -- loops ---------------------------------------------------------------------
 
 def test_loops_shows_reason_and_consecutive_count():

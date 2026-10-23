@@ -235,7 +235,11 @@ def _build_travados(state, *, now: float, run_ended: bool) -> Section:
 
 
 def _build_ferramentas(state, **_) -> Section:
-    empty = ("Nenhuma ferramenta degradada, lead inalcançável ou timeout "
+    # "timeout" is not a third, separately-tracked category here -- it is
+    # only ever a value `degraded_tools[tool]["reason"]` can take, already
+    # covered by "ferramenta degradada" below. The empty-state text must
+    # not advertise a category the fold does not maintain.
+    empty = ("Nenhuma ferramenta degradada ou lead inalcançável "
              "registrado nesta execução.")
     lines: list[str] = []
     for tool, detail in state.health.degraded_tools.items():

@@ -792,6 +792,25 @@ def test_recovery_paragraph_fires_once_when_a_stalled_agent_speaks_again():
         sum("voltou a falar" in m for _nid, m in rows2) == sum("voltou a falar" in m for _nid, m in rows)
 
 
+def test_simultaneous_stall_paragraphs_are_in_sorted_agent_order():
+    """Deferred minor: simultaneous stall paragraphs used to iterate a
+    `set` of agent ids, so their relative order depended on hash
+    randomization -- the same cached events re-rendered on a later tick
+    (or re-attached in a fresh process) could narrate the stalls in a
+    different order. Pins a stable, sorted order instead."""
+    v = ReasoningView()
+    v.mode = "narrative"
+    agent_ids = ["hunt:zebra:1", "hunt:mike:1", "hunt:alpha:1", "hunt:yankee:1"]
+    events = [
+        {"type": "tool_run", "id": f"e{i}", "ts": _iso(_ANCHOR), "agent_id": agent_id,
+         "phase": "hunt", "detail": {"tool": "sqlmap"}}
+        for i, agent_id in enumerate(agent_ids)
+    ]
+    paragraphs = v._build_narrative_paragraphs(events, _ANCHOR + 300)  # past the 240s "hunt" threshold
+    stall_agent_order = [p.agent_id for p in paragraphs if p.tone == "stalled"]
+    assert stall_agent_order == sorted(agent_ids)
+
+
 # -- f filter on a stall row (the gap named in the Task 10 report) ---------
 
 def test_f_filters_on_a_selected_stall_row(tmp_path):
