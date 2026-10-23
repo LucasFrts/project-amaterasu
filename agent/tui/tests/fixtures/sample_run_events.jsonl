@@ -27,3 +27,4 @@
 {"type": "phase_change", "ts": "2026-01-01T01:02:25Z", "host": "alpha.example.com", "phase": "report", "detail": {"from": "validate", "new": "report"}}
 {"type": "phase_change", "ts": "2026-01-01T01:02:26Z", "host": "alpha.example.com", "phase": "hunt", "detail": {"from": "report", "new": "hunt"}}
 {"type": "heartbeat", "ts": "2026-01-01T01:03:00Z", "host": "alpha.example.com", "agent_id": "hunt:alpha:1", "phase": "hunt", "detail": {}}
+{"type": "finding", "ts": "2026-01-01T01:03:30Z", "host": "alpha.example.com", "agent_id": "hunt:alpha:1", "phase": "hunt", "detail": {"vuln_class": "ssrf", "confirmed": false}}

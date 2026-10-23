@@ -76,7 +76,18 @@ today (see `aggregate.py`'s own docstring on `save_snapshot`).
     pane.
   - `2` **Thinking** — the `reasoning` timeline (also doubles as the
     evidence viewer above).
-  - `3` **Findings** — the `finding` event feed.
+  - `3` **Findings** (`views/findings.py`, Task 12) — one row per
+    `RunState.findings` entry: vuln class · host · severity · 7-Question
+    Gate state. A gate-passed finding and an unreviewed candidate render
+    with a visibly different badge style, glyph AND label (never color
+    alone) — the one thing this view must never blur. `enter` opens a
+    popup over the dimmed list (`widgets/popup.py`) with evidence, PoC
+    path and scope-audit result, each stated explicitly ("indisponível")
+    when absent rather than left blank; a candidate's popup never prints
+    a "questions satisfied" line, since the gate has not run on it yet.
+    `esc` closes the popup first (one layer per press), then quits —
+    Findings has no further layer beneath the popup, unlike Activity's
+    filter.
   - `4` **Hosts** — one row per host (from the apex `state.json`'s
     `subdomains`, or discovered from the event stream if that's absent),
     via `telemetry.host_phase` / `telemetry.host_health`.

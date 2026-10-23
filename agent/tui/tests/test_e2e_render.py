@@ -484,3 +484,66 @@ def test_e2e_live_run_hides_the_stale_banner(tmp_path):
             assert "hidden" in stale_banner.classes
 
     _run(go())
+
+
+def test_e2e_findings_view_shows_gate_state_and_popup_opens(tmp_path):
+    """Task 12 wiring proof: the fixture's real `finding` events (two
+    gate-passed, one unconfirmed candidate appended for this test) reach
+    the rendered `FindingsView` -- not just `aggregate.RunState.findings`
+    in isolation -- and opening one row's detail actually dims the list
+    and shows the popup on screen, through the real app, not the view
+    tested standalone (see `test_view_findings.py` for that half)."""
+    _seed_from_fixture(tmp_path, apex="e2e-findings")
+
+    async def go():
+        from amaterasu.agent.tui.views.findings import FindingsView
+
+        app = CockpitApp("e2e-findings", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("3")
+            await pilot.pause()
+            assert app.query_one("#views", ContentSwitcher).current == "findings-view"
+
+            view = app.query_one("#findings-view", FindingsView)
+            rows = view.rows()
+            assert len(rows) == 3, "all three fixture findings must reach the view"
+            texts = [r.text for r in rows]
+            assert any("7Q aprovado" in t for t in texts), "no confirmed finding rendered"
+            assert any("candidato" in t for t in texts), "no candidate finding rendered"
+            # The distinction is unmissable in more than text: style+glyph
+            # also differ between a gate-passed row and a candidate row.
+            passed_row = next(r for r in rows if r.gate_passed)
+            candidate_row = next(r for r in rows if not r.gate_passed)
+            assert passed_row.badge_style != candidate_row.badge_style
+            assert passed_row.badge_glyph != candidate_row.badge_glyph
+
+            option_list = app.query_one("#findings-list", OptionList)
+            await pilot.pause()
+            option_list.highlighted = 0
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert view.popup_open is True
+            assert view.list_dimmed is True
+            assert "dimmed" in option_list.classes
+            popup = app.query_one("#findings-popup", Static)
+            assert "hidden" not in popup.classes
+            popup_text = str(popup.render())
+            # Whichever row `enter` opened, its popup must state SOME gate
+            # label -- "7Q" is the one substring guaranteed present either
+            # way (aprovado or candidato), so this assertion holds
+            # regardless of which row index 0 happens to be after render.
+            assert "7Q" in popup_text
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert view.popup_open is False
+            assert "dimmed" not in option_list.classes
+            assert "hidden" in app.query_one("#findings-popup", Static).classes
+            # One `esc` only ever closes ONE layer -- the app must still be
+            # running (closing the popup must not also have quit it).
+            assert app.is_running
+
+    _run(go())

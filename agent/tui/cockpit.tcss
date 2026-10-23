@@ -291,3 +291,47 @@ ActivityView {
 #activity-footer {
     height: 1;
 }
+
+/* Findings view (Task 12). Same one-row-per-OptionList-line shape as
+ * Activity, for the same reason (exact scroll offset on eviction). */
+FindingsView {
+    height: 1fr;
+}
+
+#findings-list {
+    height: 1fr;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+/* Dimmed while the popup is open -- the list stays mounted (so the
+ * operator can still see which row the popup belongs to), it just reads
+ * visibly de-emphasized rather than vanishing behind the popup. */
+#findings-list.dimmed {
+    text-style: dim;
+    opacity: 0.6;
+}
+
+#findings-footer {
+    height: 1;
+    color: $text-muted;
+    text-style: dim;
+}
+
+/* The popup itself: a bordered overlay over the list, not a third pane
+ * (spec §6.3 -- below ~140 columns there is no room for one). Same
+ * bordered-popup convention `#direct-form` already establishes. */
+#findings-popup {
+    layer: overlay;
+    width: 80%;
+    height: auto;
+    max-height: 20;
+    border: round $accent;
+    padding: 1 2;
+    background: $surface;
+    offset: 10% 2;
+}
+
+#findings-popup.hidden {
+    display: none;
+}

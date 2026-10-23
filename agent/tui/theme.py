@@ -49,6 +49,15 @@ STYLES: dict[str, str] = {
     # Scope / safety gate
     "gate_allowed": "$success",
     "gate_denied": "$error",
+    # Review-gate state (views/findings.py): the 7-Question Gate has
+    # passed this item vs. it is still an unreviewed candidate. Distinct
+    # names from "finding_confirmed"/"evidence_weak" above on purpose --
+    # those are about evidence STRENGTH, this is about whether the gate
+    # has run at all, and conflating the two is exactly the "unreviewed
+    # candidate reads like a completed finding" defect this view exists
+    # to prevent.
+    "gate_passed": "$success",
+    "gate_pending": "$warning",
     # Input / empty states
     "input_empty": "$text-muted",
     "input_active": "$boost",

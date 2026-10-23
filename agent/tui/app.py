@@ -33,8 +33,6 @@ from textual.widgets import (
     DataTable,
     Input,
     Label,
-    ListItem,
-    ListView,
     OptionList,
     Static,
 )
@@ -48,6 +46,7 @@ from amaterasu.agent.tui.liveness import RUN_ENDED_SILENCE_S, STATUS_LABELS, com
 from amaterasu.agent.tui.thinking import compose_thinking
 from amaterasu.agent.tui.views.activity import ActivityView
 from amaterasu.agent.tui.views.activity import RING_CAPACITY as ACTIVITY_VIEW_RING_CAPACITY
+from amaterasu.agent.tui.views.findings import FindingsView
 from amaterasu.agent.tui.views.reasoning import ReasoningView, lane_width_for_terminal, render_chain_text
 from amaterasu.agent.tui.views.reasoning import RING_CAPACITY as REASONING_VIEW_RING_CAPACITY
 from amaterasu.agent.tui.widgets.chrome import Chrome, _fmt_phase_strip
@@ -65,12 +64,9 @@ _fmt_phase_strip = _fmt_phase_strip
 # wants the whole run, but the in-process ring still caps retention.
 RING_CAPACITY = 2000
 
-# On-screen caps for the incrementally-appended list views. Eviction removes
-# the OLDEST mounted row (`ListView.pop(0)`), never a clear()+rebuild, so
-# scroll position and selection on the remaining rows are untouched.
-# (Activity has its own cap -- ActivityView.RING_CAPACITY, imported above as
-# ACTIVITY_VIEW_RING_CAPACITY -- since it owns its own row model now.)
-FINDINGS_CAP = 200
+# On-screen cap for the incrementally-appended Thinking line buffer.
+# (Activity and Findings each own their own row model and their own cap --
+# ActivityView.RING_CAPACITY / views.findings.RING_CAPACITY, respectively.)
 THINKING_CAP = 100
 
 # Views, in the order the number keys select them.
@@ -175,7 +171,6 @@ class CockpitApp(App):
         self.source = EventSource(self.events_path)
         self.events: deque[dict] = deque(maxlen=RING_CAPACITY)
         self._thinking_lines: deque[str] = deque(maxlen=THINKING_CAP)
-        self._findings_count = 0
 
         self.aggregator: Aggregator | None = None
         self.state: RunState = RunState.empty()
@@ -209,7 +204,7 @@ class CockpitApp(App):
                 with ContentSwitcher(initial="activity-view", id="views"):
                     yield ActivityView(id="activity-view")
                     yield VerticalScroll(Static(id="thinking-body"), id="thinking-view")
-                    yield ListView(id="findings-view")
+                    yield FindingsView(id="findings-view")
                     yield DataTable(id="hosts-view")
                     yield VerticalScroll(Static(id="cost-body"), id="cost-view")
                     yield ReasoningView(id="reasoning-view")
@@ -314,9 +309,6 @@ class CockpitApp(App):
                 self._set_alert(alert)
             self._append_thinking(ring_events)
 
-        if agg_events:
-            self._append_findings(agg_events)
-
         current = self.query_one("#views", ContentSwitcher).current
         if current == "activity-view" and ring_events:
             # Tick only the visible view (spec §9 item 4) -- Activity's own
@@ -351,6 +343,8 @@ class CockpitApp(App):
             self._rerender_chain()
         elif current == "cost-view" and agg_events:
             self._refresh_cost()
+        elif current == "findings-view" and agg_events:
+            self._refresh_findings()
 
     # -- chrome / roster / status bar ------------------------------------------
 
@@ -489,50 +483,16 @@ class CockpitApp(App):
             "\n".join(self._thinking_lines) if self._thinking_lines
             else "(nenhum evento de raciocínio registrado)")
 
-    def _append_findings(self, new_events: list[dict]) -> None:
-        view = self.query_one("#findings-view", ListView)
-        added = False
-        for ev in new_events:
-            if ev.get("type") != "finding":
-                continue
-            detail = ev.get("detail") or {}
-            label = (f"{ev.get('host') or '?'} :: "
-                     f"{detail.get('vuln_class', detail.get('class', '?'))} - "
-                     f"{detail.get('summary', detail.get('title', ''))}")
-            view.append(ListItem(Label(label)))
-            self._findings_count += 1
-            added = True
-        if not added:
+    def _refresh_findings(self) -> None:
+        """Feed `FindingsView` the current `self.state` (`RunState`
+        carries `findings` already folded by the aggregator — see
+        `views/findings.py`'s module docstring for why this view takes
+        the whole state rather than a raw event slice, unlike Activity)."""
+        try:
+            view = self.query_one("#findings-view", FindingsView)
+        except NoMatches:
             return
-        excess = self._findings_count - FINDINGS_CAP
-        if excess > 0:
-            self._evict_oldest(view, excess)
-            self._findings_count -= excess
-
-    @staticmethod
-    def _evict_oldest(view: ListView, excess: int, parallel_list: list | None = None) -> None:
-        """Remove the oldest `excess` rows from `view`, preserving scroll
-        position and selection on everything that survives.
-
-        Removes each already-captured child widget directly
-        (`Widget.remove()`), never `ListView.pop(0)` called `excess` times
-        in a loop: `pop()` re-queries "the current first ListItem" at call
-        time, and its own removal is async (deferred to the next DOM
-        update) -- looping it before the first removal has actually landed
-        targets the same stale "first item" every time and silently drops
-        all but one real eviction (observed: a 250-row cold-fold catch-up
-        left 249 rows mounted instead of capping at 200). Slicing
-        `view.children` once up front captures `excess` *distinct* widget
-        objects, so each is removed exactly once regardless of how fast
-        Textual processes the removals. `parallel_list`, if given, is
-        trimmed from the front by the same count so it stays index-aligned
-        with the surviving rows."""
-        if excess <= 0:
-            return
-        for widget in list(view.children[:excess]):
-            widget.remove()
-        if parallel_list is not None:
-            del parallel_list[:excess]
+        view.update(self.state)
 
     def _refresh_hosts(self) -> None:
         table = self.query_one("#hosts-view", DataTable)
@@ -661,6 +621,8 @@ class CockpitApp(App):
             self._refresh_cost()
         elif view_id == "reasoning-view":
             self._refresh_reasoning()
+        elif view_id == "findings-view":
+            self._refresh_findings()
         self._focus_view(view_id)
 
     def _focus_view(self, view_id: str) -> None:
@@ -691,7 +653,7 @@ class CockpitApp(App):
             elif view_id == "hosts-view":
                 self.query_one("#hosts-view", DataTable).focus()
             elif view_id == "findings-view":
-                self.query_one("#findings-view", ListView).focus()
+                self.query_one("#findings-view", FindingsView).focus_list()
             elif view_id == "reasoning-view":
                 self.query_one("#reasoning-view", ReasoningView).focus_list()
             else:
@@ -717,11 +679,10 @@ class CockpitApp(App):
         self.events.clear()
         self._thinking_lines.clear()
         self.query_one("#activity-view", ActivityView).update([])
-        self.query_one("#findings-view", ListView).clear()
-        self._findings_count = 0
         self.aggregator = Aggregator()
         self.aggregator.cold_fold(self.events_path)
         self.state = self.aggregator.state
+        self._refresh_findings()
         self._agg_source = self._make_agg_source()
         self._poll()
 
@@ -759,6 +720,22 @@ class CockpitApp(App):
         overlay = self.query_one("#roster-overlay")
         if self._bp == "narrow" and "hidden" not in overlay.classes:
             overlay.add_class("hidden")
+            return
+        # Next layer, peer to the decision chain: the Findings popup. Only
+        # meaningful while Findings is the visible view (the chain and the
+        # popup can never both be open -- `ContentSwitcher` shows exactly
+        # one view at a time). `FindingsView.on_escape()` is Task 12's own
+        # layered-escape contract ("esc closes the popup, then quits"):
+        # with a popup open it closes it and consumes the key (return,
+        # same as every other layer above); with no popup open it reports
+        # nothing left for IT to dismiss, and this is the one view with no
+        # further layer beneath it (unlike Activity's filter below), so
+        # the "then quits" half is enacted here, not inside the view.
+        if self.query_one("#views", ContentSwitcher).current == "findings-view":
+            view = self.query_one("#findings-view", FindingsView)
+            if view.on_escape():
+                return
+            self.action_quit()
             return
         # Lowest layer: the Activity filter. It is a mode of the view, not a
         # transient overlay, so it backs out LAST -- and in two steps of its
@@ -844,6 +821,14 @@ class CockpitApp(App):
         if row is None:
             return
         self._open_evidence((row.raw.get("detail") or {}).get("result_ref"))
+
+    @on(OptionList.OptionSelected, "#findings-list")
+    def _findings_selected(self, event: OptionList.OptionSelected) -> None:
+        """`enter` on a finding row: open its popup detail (Task 12, spec
+        §6.3). `option_index` is already the same index `FindingsView`
+        indexes its own `visible_rows()` by, so it is passed straight
+        through with no translation."""
+        self.query_one("#findings-view", FindingsView).open_detail(event.option_index)
 
     @on(OptionList.OptionSelected, "#reasoning-list")
     def _reasoning_selected(self, event: OptionList.OptionSelected) -> None:
