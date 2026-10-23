@@ -302,19 +302,29 @@ def test_action_with_fabricated_citation_produces_no_card_at_all(spy_controls):
     assert spy_controls.calls == []
 
 
-def test_grounded_action_with_empty_text_survives(spy_controls):
-    """Minor fix (coordinator re-review): `not text or not cited` used to
-    share one branch, so a GROUNDED proposal (real citations) with merely
-    empty prose also lost its action -- over-narrow, since the stated
-    drop criterion is missing evidence, and evidence was present. The
-    action must survive; only the (empty) narrative text is reported as
-    unusable."""
+def test_grounded_but_textless_action_produces_no_card(spy_controls):
+    """An action needs BOTH evidence and a narrative, for two different
+    reasons. Here evidence is present (a real citation) but there is no
+    prose: no card, because the operator would be approving a verb and a
+    hostname on trust with nothing to read. The error names the
+    NARRATIVE as the missing half, not the evidence."""
     a = ChatSession(
         ProviderProposingPauseWithEmptyTextButRealCitation(), _state()).propose("pausa")
-    assert a.action is not None
-    assert a.action.kind == "pause"
+    assert a.action is None
     assert a.text == ""
     assert a.error is not None
+    assert "explicação" in a.error and "sem evidência" not in a.error
+    assert spy_controls.calls == []
+
+
+def test_textful_but_ungrounded_action_names_evidence_as_the_missing_half(spy_controls):
+    """The other half, separately: prose present, no valid citation. No
+    card, and the error names the EVIDENCE as what failed -- not the
+    narrative -- so the two reasons are distinguishable."""
+    a = ChatSession(ProviderProposingPauseWithNoCitation(), _state()).propose("pausa")
+    assert a.action is None
+    assert a.error is not None
+    assert "sem evidência" in a.error and "explicação" not in a.error
     assert spy_controls.calls == []
 
 

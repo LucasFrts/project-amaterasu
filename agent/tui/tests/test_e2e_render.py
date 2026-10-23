@@ -1436,6 +1436,57 @@ def test_e2e_ungrounded_proposal_opens_no_card_at_all(tmp_path):
     _run(go())
 
 
+def test_e2e_grounded_but_textless_proposal_opens_no_card_at_all(tmp_path):
+    """The second requirement, at app level: a proposal needs a narrative
+    as well as evidence. Real citation, empty prose -> the confirm modal
+    never leaves `hidden`, and the error row says the explanation is what
+    was missing."""
+    import json as _json
+
+    from amaterasu.agent.provider import FakeProvider
+    from amaterasu.agent.tui.views.reasoning import ReasoningView
+
+    apex_dir = tmp_path / "e2e-textless"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    (apex_dir / "events.jsonl").write_text(_json.dumps(
+        {"type": "session_start", "id": "s1", "ts": "2026-01-01T00:00:00Z",
+         "phase": "recon", "detail": {}}) + "\n", encoding="utf-8")
+    canned = _json.dumps({
+        "text": "", "cited_event_ids": ["s1"],
+        "action": {"kind": "pause", "target": "e2e-textless"},
+    })
+    provider = FakeProvider(responses=[canned])
+
+    async def go():
+        app = CockpitApp("e2e-textless", targets_dir=tmp_path, provider=provider)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            await pilot.press(*"pausa a execucao")
+            await pilot.press("enter")
+            for _ in range(20):
+                await pilot.pause()
+                await asyncio.sleep(0.02)
+                if not app._chat_inflight:
+                    break
+            else:
+                raise AssertionError("answer never landed")
+
+            assert "hidden" in app.query_one("#confirm-modal").classes
+            assert app._pending_action is None
+            assert not (apex_dir / "copilot-control.json").exists()
+            assert app.query_one("#reasoning-chat-input", Input).disabled is False
+            view = app.query_one("#reasoning-view", ReasoningView)
+            text = "\n".join(m for _nid, m in view.visible_rows())
+            assert "explicação" in text
+
+    _run(go())
+
+
 def test_e2e_provider_exception_leaves_chat_input_usable(tmp_path):
     """New Important (coordinator re-review): `_chat_inflight` was only
     cleared in `_apply_chat_answer`, reached via `call_from_thread` --

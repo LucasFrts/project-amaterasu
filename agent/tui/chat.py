@@ -538,21 +538,25 @@ class ChatSession:
         if not cited:
             answer = Answer(
                 text="", cited_event_ids=[], action=None, cost=cost, latency_s=latency,
-                error="sem evidência citável nos eventos consultados — resposta descartada",
+                error="sem evidência citável nos eventos consultados — resposta "
+                      "descartada (uma proposta sem evidência é um palpite, não uma conclusão)",
                 model=self.model, context_event_count=len(ctx.events))
             self._log(question, answer, ctx)
             return answer
         if not text:
-            # Grounded (real, in-context citations) but the provider sent
-            # no prose. The criterion for dropping an action is missing
-            # EVIDENCE, and evidence is present here -- so the action
-            # survives; only the (empty) text is reported as unusable,
-            # with an error that says what is actually wrong rather than
-            # the "no evidence" message above.
+            # Grounded but textless: ALSO no card. An action needs BOTH
+            # requirements, each for its own reason -- evidence, because
+            # an ungrounded proposal is a guess wearing the clothes of a
+            # conclusion (the `not cited` branch above); and a narrative,
+            # because the card's whole value is that the operator can
+            # read WHY before pressing `enter`. Without it he approves a
+            # verb and a hostname on trust, the very trust this cockpit
+            # exists to stop asking for. The error says which one failed.
             answer = Answer(
-                text="", cited_event_ids=cited, action=action, cost=cost,
+                text="", cited_event_ids=cited, action=None, cost=cost,
                 latency_s=latency,
-                error="resposta do provedor veio sem texto — texto descartado",
+                error="proposta descartada: a resposta citou evidência, mas veio sem "
+                      "explicação — sem narrativa não há o que o operador ler antes de confirmar",
                 model=self.model, context_event_count=len(ctx.events))
             self._log(question, answer, ctx)
             return answer
