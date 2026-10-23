@@ -111,6 +111,14 @@ class CostState:
     # length-10 slice) — this is the true total, fixing app.py:238's bug
     # where `len(top_calls)` was displayed labelled "llm calls".
     llm_calls: int = 0
+    # The cockpit's OWN model usage (a future "ask about this run" chat
+    # feature — no such feature exists yet; see `views/cost.py`'s module
+    # docstring). No `_HANDLERS` entry folds anything into this field today
+    # — it is a named gap, not a derived or estimated figure, kept
+    # structurally separate from `cost_by_phase`/`cost_by_host` so a later
+    # chat-cost event can never be accidentally merged into the pipeline's
+    # own spend.
+    chat_cost_usd: float = 0.0
 
 
 @dataclass

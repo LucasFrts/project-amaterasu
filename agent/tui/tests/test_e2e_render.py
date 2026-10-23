@@ -825,3 +825,103 @@ def test_e2e_health_view_survives_a_framework_paint_with_leftover_height():
             assert app.is_running
 
     _run(go())
+
+
+def test_e2e_cost_view_shows_real_run_cost_not_wrong_count(tmp_path):
+    """Task 15 wiring proof: the composed app, fed the real fixture, shows
+    the Cost view's fixed `llm calls` count from `RunState.cost.llm_calls`
+    -- not `len(cost.top_calls)`, the old bug (`app.py:238`'s pre-fix
+    `_refresh_cost`). The fixture alone has only 2 `llm_call` events, which
+    would make `llm_calls` and `len(top_calls)` COINCIDE (both 2) -- a
+    mutation check confirmed this: reverting to `len(cost.top_calls)`
+    against the bare fixture still passed. 11 more `llm_call` events are
+    appended below so the real total (13) diverges from the capped top-10
+    slice `top_calls` caps at (10), which is the only way this test can
+    actually fail on that revert rather than pass for the wrong reason."""
+    import json
+    dest = _seed_from_fixture(tmp_path, apex="e2e-cost-count")
+    with dest.open("a") as f:
+        for i in range(11):
+            f.write(json.dumps({
+                "type": "llm_call", "ts": f"2026-01-01T01:02:{i:02d}Z",
+                "host": "alpha.example.com", "agent_id": "hunt:alpha:1", "phase": "hunt",
+                "detail": {"call_id": f"extra{i}", "cost_usd": 0.01, "input_tokens": 10,
+                           "output_tokens": 5, "num_turns": 1},
+            }) + "\n")
+
+    async def go():
+        app = CockpitApp("e2e-cost-count", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            app.action_show_view("cost-view")
+            await pilot.pause()
+            from amaterasu.agent.tui.views.cost import CostView
+            view = app.query_one("#cost-view", CostView)
+            text = view.render_text()
+            assert app.state.cost.llm_calls == 13
+            assert len(app.state.cost.top_calls) == 10
+            # Anchored to the label, not a bare substring -- a bare "13"
+            # also appears elsewhere in this view (the per-phase breakdown
+            # legitimately says "13 chamadas" too), which is exactly the
+            # "mutation check passes for the wrong reason" trap the brief
+            # warns about: a first attempt at this assertion (`"13" in
+            # text`) kept passing against the `len(top_calls)` mutation
+            # below because of that unrelated coincidence.
+            assert f"não capped): {app.state.cost.llm_calls}" in text
+            assert "não capped): 10" not in text
+            assert "llm calls: 5" not in text
+            # The bug fix is label-shaped, not count-shaped (see docstring
+            # above) -- this pins the actual string the old pane rendered,
+            # so reverting back to `f"llm calls: {len(cost.top_calls)}"`
+            # fails here even when the fixture's own `top_calls` count
+            # happens to coincide with the real total.
+            assert "llm calls:" not in text
+
+    _run(go())
+
+
+def test_e2e_cost_view_shows_phase_and_host_breakdown_from_real_events(tmp_path):
+    """Wiring proof for the nine discarded fields: `cost_by_phase`/
+    `cost_by_host` from the real fixture's `llm_call` events (`phase:
+    "hunt"`, hosts `alpha.example.com`/`beta.example.com`) reach the
+    rendered view through the real `Aggregator` fold -- not a synthetic
+    `RunState` built by the test."""
+    _seed_from_fixture(tmp_path, apex="e2e-cost-breakdown")
+
+    async def go():
+        app = CockpitApp("e2e-cost-breakdown", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            app.action_show_view("cost-view")
+            await pilot.pause()
+            from amaterasu.agent.tui.views.cost import CostView
+            view = app.query_one("#cost-view", CostView)
+            text = view.render_text()
+            assert "hunt" in text
+            assert "alpha.example.com" in text and "beta.example.com" in text
+            # Real recorded totals from the fixture's two llm_call events
+            # (0.1234 + 0.0876), not a hand-picked round number.
+            assert "0.2110" in text
+
+    _run(go())
+
+
+def test_e2e_cost_view_survives_a_framework_paint_with_leftover_height():
+    """Same `_render()`-shadow trap `HealthView`'s own e2e test guards
+    against (see above) -- this view must not shadow Textual's zero-arg
+    `Widget._render()` paint hook either."""
+    from textual.app import App
+    from amaterasu.agent.tui.views.cost import CostView
+
+    class Solo(App):
+        def compose(self):
+            yield CostView(id="c")
+
+    async def go():
+        app = Solo()
+        async with app.run_test(size=(80, 30)) as pilot:
+            await pilot.pause()
+            await pilot.pause()
+            assert app.is_running
+
+    _run(go())

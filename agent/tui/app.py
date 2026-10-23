@@ -46,6 +46,7 @@ from amaterasu.agent.tui.liveness import RUN_ENDED_SILENCE_S, STATUS_LABELS, com
 from amaterasu.agent.tui.thinking import compose_thinking
 from amaterasu.agent.tui.views.activity import ActivityView
 from amaterasu.agent.tui.views.activity import RING_CAPACITY as ACTIVITY_VIEW_RING_CAPACITY
+from amaterasu.agent.tui.views.cost import CostView
 from amaterasu.agent.tui.views.findings import FindingsView
 from amaterasu.agent.tui.views.health import HealthView
 from amaterasu.agent.tui.views.leads import LeadsView
@@ -224,7 +225,7 @@ class CockpitApp(App):
                     yield VerticalScroll(Static(id="thinking-body"), id="thinking-view")
                     yield FindingsView(id="findings-view")
                     yield DataTable(id="hosts-view")
-                    yield VerticalScroll(Static(id="cost-body"), id="cost-view")
+                    yield CostView(id="cost-view")
                     yield ReasoningView(id="reasoning-view")
                     yield LeadsView(id="leads-view")
                     yield HealthView(id="health-view")
@@ -571,14 +572,17 @@ class CockpitApp(App):
             table.add_row(host_id, ent.phase, label)
 
     def _refresh_cost(self) -> None:
-        cost = self.state.cost
-        lines = [
-            f"llm calls: {cost.llm_calls}",
-            f"leads without verdict: {cost.leads_without_verdict}",
-            f"budget reclaimed: {cost.budget.get('reclaimed', 0)}",
-            f"tool_frequency: {sorted(cost.tool_frequency.keys())}",
-        ]
-        self.query_one("#cost-body", Static).update("\n".join(lines))
+        """Feed `CostView` the current `self.state` -- same `run_ended`
+        convention every other liveness-adjacent view in this shell uses
+        (see `_refresh_leads`/`_refresh_health` above). Replaces the old
+        inline pane that labelled `len(cost.top_calls)` "llm calls" (a
+        capped top-10 slice, not the real count) and discarded 9 other
+        already-computed `CostState` fields -- see `views/cost.py`."""
+        try:
+            view = self.query_one("#cost-view", CostView)
+        except NoMatches:
+            return
+        view.update(self.state, run_ended=self._run_ended())
 
     def _refresh_reasoning(self) -> None:
         """Feed `ReasoningView` the most recent `REASONING_VIEW_RING_CAPACITY`
@@ -723,8 +727,8 @@ class CockpitApp(App):
             elif view_id == "reasoning-view":
                 self.query_one("#reasoning-view", ReasoningView).focus_list()
             else:
-                # thinking-view / cost-view: plain `Static` bodies, nothing
-                # meaningful to focus -- clearing focus explicitly still
+                # thinking-view / cost-view / health-view: plain text bodies,
+                # nothing meaningful to focus -- clearing focus explicitly still
                 # prevents the steal (confirmed empirically: an explicit
                 # `set_focus(None)` sticks exactly like an explicit
                 # `.focus()` call does).
