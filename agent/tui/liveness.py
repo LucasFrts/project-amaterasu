@@ -45,6 +45,17 @@ PHASE_THRESHOLDS: dict[str, int] = {
     "report": 120,
 }
 
+# Fallback for any phase token not in `PHASE_THRESHOLDS` -- a non-canonical
+# pseudo-phase (e.g. "senior", stamped by `_run_consult` on agent/host
+# entities for the duration of a senior consult) or a malformed/None phase
+# that still reached this lookup. The lookup below is total by construction
+# (`.get(..., DEFAULT_THRESHOLD)`), so a new non-canonical token can never
+# raise `KeyError` and poison an entity's status for the rest of the run;
+# it degrades to this ceiling instead of crashing the render loop. Matches
+# `strix_exploit`/`config.SENIOR_TIMEOUT` (300s) -- the senior consult is
+# the one known caller today, and 300s is already its own wall-clock bound.
+DEFAULT_THRESHOLD = 300
+
 # Defense in depth on `open_llm_call`. Correct event pairing (a start closed
 # by EITHER `llm_call` or `llm_call_aborted`) is the caller's job, done
 # before this dataclass is ever built — but one unpaired event escaping
@@ -285,7 +296,7 @@ def compute_status(
     if entity.has_verdict:
         return "inactive", ""
 
-    threshold = PHASE_THRESHOLDS[entity.phase]
+    threshold = PHASE_THRESHOLDS.get(entity.phase, DEFAULT_THRESHOLD)
     if elapsed > threshold:
         return "stalled", _format_stalled(elapsed)
 

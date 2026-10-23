@@ -163,6 +163,34 @@ def test_every_phase_has_a_threshold():
         assert phase in PHASE_THRESHOLDS, f"missing threshold for phase {phase!r}"
 
 
+def test_no_stale_or_extra_threshold_keys():
+    # Reverse direction of the check above: a key in PHASE_THRESHOLDS that
+    # is not a canonical phase is either stale (the phase was renamed/removed
+    # from config.PHASES) or a non-canonical pseudo-phase token that should
+    # go through DEFAULT_THRESHOLD instead of earning its own entry.
+    extra = set(PHASE_THRESHOLDS) - set(config.PHASES)
+    assert extra == set(), f"PHASE_THRESHOLDS has non-canonical keys: {extra}"
+
+
+def test_unknown_phase_token_falls_through_to_default_threshold_not_keyerror():
+    # C1: a non-canonical phase (e.g. "senior", stamped by `_run_consult`
+    # for the duration of a senior consult) must not raise KeyError and
+    # poison the entity's status for the rest of the run.
+    s, _ = compute_status(
+        state(phase="senior", last_event_ts=now - 10, has_verdict=False), now
+    )
+    assert s == "active"
+
+
+def test_phase_none_falls_through_to_default_threshold_not_keyerror():
+    # The dataclass signature permits phase=None; the lookup must stay
+    # total even for that case.
+    s, _ = compute_status(
+        state(phase=None, last_event_ts=now - 10, has_verdict=False), now
+    )
+    assert s == "active"
+
+
 def test_open_llm_call_past_ceiling_falls_through_to_normal_logic():
     # Defense in depth: an open call older than LLM_CALL_CEILING_S must stop
     # reading as "thinking" and fall through to the ordinary threshold
