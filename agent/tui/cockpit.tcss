@@ -1,0 +1,190 @@
+/* Cockpit layout — spec §11.
+ *
+ * Visual rules this file enforces:
+ *   - No border on the outer frame; the terminal edge IS the frame.
+ *     Grouping inside the screen is done with rules (─ / ╌), indentation
+ *     and whitespace, never a box.
+ *   - Borders are reserved for popups/modals (#direct-form below is the
+ *     one bordered element in the whole layout, and it is a popup).
+ *   - Spacing scale: xs=1 sm=2 md=4 lg=6 xl=8. Minimum 1 cell of padding
+ *     inside any border (prefer 2); 1 cell margin at the screen edges.
+ *   - Colors come from theme.py's STYLES (Textual tokens) applied to text
+ *     spans via `badge()` at render time — this file sets structural
+ *     tokens ($accent, $error, $warning, $text-muted, ...) on whole
+ *     widgets only where a persistent role (banner, rule) warrants it,
+ *     never as a substitute for a per-row badge.
+ *
+ * Breakpoints (driven by `theme.breakpoint_for`, applied by the app as a
+ * class on the screen — `.tiny` / `.narrow` / `.compact` / `.full` / `.wide`):
+ *   <40   tiny     message only, everything else hidden
+ *   40-60 narrow   single column; roster becomes a tab-toggled overlay
+ *   60-100 compact narrow roster + content, side by side
+ *   100-140 full   full roster + content
+ *   >140  wide     full layout + an extra context panel
+ */
+
+Screen {
+    margin: 1;
+}
+
+#status-row {
+    height: 1;
+    margin-bottom: 1;
+}
+
+#phase-strip {
+    width: 1fr;
+}
+
+#spinner {
+    width: 3;
+}
+
+#thinking-banner {
+    height: 1;
+    color: $accent;
+}
+
+#error-banner {
+    height: 1;
+    color: $error;
+}
+
+#error-banner.hidden {
+    display: none;
+}
+
+#alert-banner {
+    height: 1;
+    color: $warning;
+}
+
+#alert-banner.hidden {
+    display: none;
+}
+
+/* The one bordered element in the layout: a popup, not a frame. */
+#direct-form {
+    height: auto;
+    border: round $accent;
+    padding: 1 2;
+}
+
+#direct-form.hidden {
+    display: none;
+}
+
+/* Grouping rules — "─"/"╌" separators instead of boxes. */
+.rule {
+    height: 1;
+    color: $text-muted;
+}
+
+.rule-soft {
+    height: 1;
+    color: $text-muted;
+    text-style: dim;
+}
+
+/* --- Roster + content split, responsive by breakpoint class --- */
+
+#main-split {
+    layout: horizontal;
+    height: 1fr;
+}
+
+#roster {
+    width: 30;
+    padding: 0 1;
+}
+
+#content {
+    width: 1fr;
+    padding: 0 2;
+}
+
+/* tiny (<40): message only. Everything structural collapses away; a
+ * single Static with the current status line is all that remains. */
+Screen.tiny #main-split {
+    display: none;
+}
+
+Screen.tiny #status-row {
+    display: none;
+}
+
+Screen.tiny #message-only {
+    display: block;
+    padding: 0 1;
+}
+
+/* narrow (40-60): single column. Roster is not shown inline — it becomes
+ * a tab-toggled overlay (#roster-overlay), content takes the full width. */
+Screen.narrow #main-split {
+    layout: vertical;
+}
+
+Screen.narrow #roster {
+    display: none;
+}
+
+Screen.narrow #content {
+    width: 1fr;
+    padding: 0 1;
+}
+
+Screen.narrow #roster-overlay {
+    display: block;
+    layer: overlay;
+    width: 1fr;
+    height: 1fr;
+    background: $surface;
+    padding: 1 2;
+}
+
+Screen.narrow #roster-overlay.hidden {
+    display: none;
+}
+
+/* compact (60-100) and up: roster + content side by side. Roster width is
+ * computed in Python (`theme.roster_width`, clamp(total//3, 20, 36)) and
+ * applied at runtime — the fixed widths below are sane static fallbacks. */
+Screen.compact #roster {
+    display: block;
+    width: 20;
+}
+
+Screen.compact #roster-overlay {
+    display: none;
+}
+
+Screen.full #roster {
+    display: block;
+    width: 30;
+}
+
+Screen.full #roster-overlay {
+    display: none;
+}
+
+/* wide (>140): full layout plus an extra context panel. */
+Screen.wide #roster {
+    display: block;
+    width: 36;
+}
+
+Screen.wide #roster-overlay {
+    display: none;
+}
+
+Screen.wide #context-panel {
+    display: block;
+    width: 40;
+    padding: 0 2;
+    border-left: solid $border;
+}
+
+Screen.compact #context-panel,
+Screen.full #context-panel {
+    display: none;
+}
