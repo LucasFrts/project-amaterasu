@@ -57,6 +57,22 @@ def test_note_position_host_set_kept_and_cleared(tmp_path):
     assert log._current_host is None
 
 
+def test_note_position_agent_id_and_parent_set_kept_and_cleared(tmp_path):
+    """I1: agent_id/parent follow the same sentinel convention as host --
+    an omitted kwarg leaves it unchanged, an explicit None clears it."""
+    log = EventLog(tmp_path)
+    log.note_position(agent_id="hunt:api.t.com:1", parent="d1")
+    assert log._current_agent_id == "hunt:api.t.com:1"
+    assert log._current_parent_id == "d1"
+    # phase-only call must NOT wipe either (same sentinel point as host)
+    log.note_position(phase="hunt")
+    assert log._current_agent_id == "hunt:api.t.com:1"
+    assert log._current_parent_id == "d1"
+    log.note_position(agent_id=None, parent=None)
+    assert log._current_agent_id is None
+    assert log._current_parent_id is None
+
+
 def test_health_done_when_session_end_reason_done(tmp_path):
     events = tmp_path / "events.jsonl"
     _write_lines(events, [
@@ -458,6 +474,13 @@ def test_mock_run_emits_connected_agent_tree(monkeypatch, tmp_path):
     hunts = [e for e in events if e.get("agent_id", "").startswith("hunt:")]
     assert hunts, "hunt agents must carry agent_id"
     assert all(e.get("parent") for e in hunts), "every hunt event needs a parent edge"
+
+    # I1: the provider's own llm_call_start/llm_call events must be among
+    # the agent_id-bearing hunt events too -- this is what finally lets
+    # the TUI roster's thinking glyph (`◉`) appear for an agent entity,
+    # not just a host entity.
+    hunt_llm_events = [e for e in hunts if e["type"] in ("llm_call_start", "llm_call")]
+    assert hunt_llm_events, "no llm_call* event carried a hunt agent_id"
 
     # the candidate above gets promoted -> a "validate" agent also dispatches
     # off the same lead; its events must carry identity too.

@@ -553,7 +553,8 @@ class _Elog:
         self._current_host = None
         self._current_phase = None
 
-    def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
+    def emit(self, type, *, host=None, phase=None, detail=None, parent=None,
+             agent_id=None):
         self.events.append({"type": type, "detail": detail or {}})
         return "e0"
 

@@ -3680,6 +3680,24 @@ def _phase_hunt(rs: RunState) -> None:
                 continue
             _briefing = rs.strategist.current_briefing() if rs.strategist else ""
             def _run_one(p, _b=_briefing):
+                # I1: stamp THIS lead's own agent_id before it makes any
+                # provider call, so emit_llm_call_start/_emit_llm_call can
+                # attribute the call to the right agent entity -- without
+                # this, no llm_call* event ever carried an agent_id, so
+                # the TUI roster's thinking glyph (`◉`) could never appear
+                # for an agent. Best-effort, telemetry-only (never read
+                # back for any hunt-logic decision, so it carries none of
+                # the "a wave worker must never read shared state"
+                # concern the snapshot comment below is about): under
+                # HUNT_WAVE_WIDTH>1 this is the SAME EventLog instance's
+                # shared attribute every concurrent lead's own worker
+                # thread also writes, same caveat `_current_host` already
+                # has at host granularity -- a call's own event still
+                # carries whichever agent_id happened to be current at
+                # that exact emit, so a brief cross-attribution is
+                # possible but never a crash or a stuck state.
+                elog.note_position(agent_id=p.get("agent_id"),
+                                   parent=p.get("dispatch_id"))
                 return _hunt_one_lead(
                     p["item"], on_lap=p["on_lap"], resumed=p["resumed"],
                     host_mem=p["host_mem"], session=_host_session, briefing=_b,

@@ -13,7 +13,7 @@ trust that is the cockpit's entire reason to exist.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from amaterasu.agent import config
@@ -171,7 +171,15 @@ class EntityState:
     last_event_ts: float | None
     last_event_type: str | None
     has_verdict: bool = False
-    open_llm_call: bool = False
+    # I1: a SET of open call_ids, not a bool. With HUNT_WAVE_WIDTH>1,
+    # several leads can share one host entity (and, once agent_id reaches
+    # llm_call* events, possibly the same agent entity across a retry
+    # path) -- a bare bool meant call B's close cleared call A's still-
+    # open flag. `compute_status` only ever checks truthiness
+    # (`if entity.open_llm_call and ...`), which an empty-vs-nonempty set
+    # satisfies identically to False/True, so this is a non-breaking
+    # field-type change for every reader except the field's own writer.
+    open_llm_call: set[str] = field(default_factory=set)
     open_mcp_retry: bool = False
     spawned_ts: float | None = None
 

@@ -36,6 +36,26 @@ def test_fake_provider_emits_llm_call_start_then_end_with_same_call_id(tmp_path)
     assert starts[0]["detail"]["call_id"] == ends[0]["detail"]["call_id"]
 
 
+def test_llm_call_start_and_end_carry_the_dispatched_agent_id_and_parent(tmp_path):
+    """I1: emit_llm_call_start/_emit_llm_call used to stamp only host/phase
+    -- no agent_id ever reached an llm_call* event, so the TUI roster's
+    thinking glyph could never appear for an agent entity. Set via
+    note_position (an attribute beside _current_host, same convention),
+    the way orchestrator.py's per-lead wave worker sets it at dispatch."""
+    log = EventLog(tmp_path)
+    log.note_position(host="api.t.com", agent_id="hunt:api.t.com:1", parent="d1")
+    p = FakeProvider(["resp-1"])
+    p.event_log = log
+    p.complete("x", model="m", max_turns=1, timeout=1, tools_on=False)
+    recs = [json.loads(l) for l in (tmp_path / "events.jsonl").read_text().splitlines()]
+    starts = [r for r in recs if r["type"] == "llm_call_start"]
+    ends = [r for r in recs if r["type"] == "llm_call"]
+    assert starts[0]["agent_id"] == "hunt:api.t.com:1"
+    assert starts[0]["parent"] == "d1"
+    assert ends[0]["agent_id"] == "hunt:api.t.com:1"
+    assert ends[0]["parent"] == "d1"
+
+
 def test_claude_provider_builds_argv_and_parses_result(monkeypatch):
     captured = {}
 
@@ -162,7 +182,8 @@ class _RecLog:
         self._current_phase = "hunt"
         self._current_host = "api.x"
 
-    def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
+    def emit(self, type, *, host=None, phase=None, detail=None, parent=None,
+             agent_id=None):
         self.events.append({"type": type, "host": host, "phase": phase, "detail": detail or {}})
         return f"e{len(self.events)-1}"
 

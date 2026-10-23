@@ -322,9 +322,15 @@ class Aggregator:
 
     def _h_llm_call_start(self, ev, ts, host_ent, agent_ent) -> None:
         targets = self._open_call_targets(host_ent, agent_ent)
-        for e in targets:
-            e.open_llm_call = True
         call_id = (ev.get("detail") or {}).get("call_id")
+        # I1: record THIS call's own id on each target entity, not a bare
+        # flag -- with HUNT_WAVE_WIDTH>1, several leads can share one host
+        # entity. A fallback synthetic id still disambiguates two starts
+        # with no call_id at all (pre-call_id logs), rather than letting
+        # them collapse into one flag either.
+        tracking_id = call_id or f"_anon:{id(ev)}"
+        for e in targets:
+            e.open_llm_call.add(tracking_id)
         if call_id:
             self._open_calls[call_id] = targets
 
@@ -334,7 +340,20 @@ class Aggregator:
         if targets is None:
             targets = self._open_call_targets(host_ent, agent_ent)
         for e in targets:
-            e.open_llm_call = False
+            if call_id:
+                # I1: discard only THIS call's id -- a sibling call still
+                # open on a shared entity (same host, concurrent lead)
+                # must stay marked open. `discard` (not `remove`) so a
+                # close with no matching open id (already closed) is a
+                # no-op rather than a KeyError.
+                e.open_llm_call.discard(call_id)
+            else:
+                # No call_id to correlate by (malformed/pre-call_id
+                # event) -- can't disambiguate which open call this
+                # closes, so fall back to the old flat-flag behavior
+                # (clear everything) rather than leaking a phantom
+                # tracking id forever.
+                e.open_llm_call.clear()
 
     def _h_llm_call(self, ev, ts, host_ent, agent_ent) -> None:
         self._close_call(ev, host_ent, agent_ent)

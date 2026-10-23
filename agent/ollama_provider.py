@@ -190,6 +190,8 @@ class _OllamaCaller:
             "llm_call",
             host=getattr(self._event_log, "_current_host", None),
             phase=getattr(self._event_log, "_current_phase", None),
+            agent_id=getattr(self._event_log, "_current_agent_id", None),
+            parent=getattr(self._event_log, "_current_parent_id", None),
             detail={"model": self._ollama_model, "call_id": call_id,
                     "input_tokens": in_tok,
                     "output_tokens": out_tok,

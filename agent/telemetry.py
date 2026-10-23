@@ -31,6 +31,8 @@ class EventLog:
         self._stop = threading.Event()
         self._current_phase: str | None = None
         self._current_host: str | None = None
+        self._current_agent_id: str | None = None
+        self._current_parent_id: str | None = None
         self._seq = 0
         self._last_llm_call_id: str | None = None
         self._scrub_ctx: dict | None = None
@@ -107,15 +109,42 @@ class EventLog:
             seq = self._agent_seq[key]
         return f"{role}:{host or ''}:{seq}"
 
-    def note_position(self, *, phase: str | None = None, host=_UNSET) -> None:
-        """Track current phase/host so heartbeats and provider events (llm_call/
-        tool_call read _current_host at emit time) carry live context. Passing
-        host=None explicitly clears it (back to global); omitting host leaves the
-        current host unchanged, so phase-only calls don't wipe it."""
+    def note_position(self, *, phase: str | None = None, host=_UNSET,
+                       agent_id=_UNSET, parent=_UNSET) -> None:
+        """Track current phase/host/agent so heartbeats and provider events
+        (llm_call/tool_call read _current_host/_current_agent_id at emit
+        time) carry live context. Passing host=None (or agent_id=None)
+        explicitly clears it (back to global); omitting either leaves it
+        unchanged, so a phase-only call doesn't wipe it.
+
+        I1: `_current_agent_id` is set per dispatched lead (orchestrator.py's
+        wave worker, inside its own thread, right before it hands control to
+        the provider) so `emit_llm_call_start`/`_emit_llm_call` can stamp the
+        agent_id that finally lets the roster's thinking glyph (`◉`) appear
+        for an agent entity -- previously only host/phase ever reached those
+        events, so `aggregate._h_llm_call_start` resolved agent_ent=None for
+        every real run. Same caveat as `_current_host`: this is shared
+        mutable state on one EventLog instance, read by whichever thread
+        happens to be making a provider call at that moment -- correct for
+        the common case (one lead, one thread, note_position called right
+        before its own provider call) but not strictly thread-isolated
+        under HUNT_WAVE_WIDTH>1, exactly like `_current_host` already is."""
         if phase is not None:
             self._current_phase = phase
         if host is not _UNSET:
             self._current_host = host
+        if agent_id is not _UNSET:
+            self._current_agent_id = agent_id
+        if parent is not _UNSET:
+            # I1 follow-up: a provider's llm_call* events must carry the
+            # SAME parent (the lead's own agent_dispatch id) every other
+            # dispatch-tree event for this lead carries -- an agent_id
+            # with no parent breaks the causal-tree invariant
+            # agent/graph.py's build_graph() (and the TUI Reasoning
+            # view's tree mode) relies on for every agent_id-bearing
+            # event.
+            self._current_parent_id = parent
+
 
     def last_llm_call_id(self) -> str | None:
         """Id of the most recently successfully-emitted llm_call event, or None.

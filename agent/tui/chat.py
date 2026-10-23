@@ -317,7 +317,8 @@ class _CostCapture:
         self._current_host = None
         self._current_phase = None
 
-    def emit(self, type_, *, host=None, phase=None, detail=None) -> None:
+    def emit(self, type_, *, host=None, phase=None, detail=None,
+             agent_id=None, parent=None) -> None:
         if type_ == "llm_call":
             self.calls.append(detail or {})
 

@@ -251,7 +251,7 @@ def test_dispatched_agent_keeps_original_spawned_ts_after_its_own_first_event():
     # spawned at the dispatch marker, not re-stamped by the agent's own event.
     assert ent.spawned_ts == pytest.approx(1792749601.0)
     assert ent.last_event_ts == pytest.approx(1792749605.0)
-    assert ent.open_llm_call is True
+    assert bool(ent.open_llm_call) is True  # non-empty set of open call_ids
 
 
 def test_host_entity_always_has_spawned_ts():
@@ -487,6 +487,34 @@ def test_snapshot_resume_then_apply_equals_single_pass_fold(tmp_path):
     assert len(resumed.state.cost.top_calls) == 1
 
 
+def test_two_overlapping_calls_on_the_same_host_dont_clobber_each_other():
+    """I1: with HUNT_WAVE_WIDTH>1, two leads on the SAME host can have
+    concurrent llm_call_start events open at once. Closing call B must
+    NOT clear call A's still-open flag -- the exact bug a bare bool had."""
+    a = Aggregator()
+    a.apply([
+        _ev("llm_call_start", host="api.example.com", phase="hunt",
+            detail={"call_id": "call-A"}),
+        _ev("llm_call_start", host="api.example.com", phase="hunt",
+            detail={"call_id": "call-B"}),
+    ])
+    host = a.state.hosts["api.example.com"]
+    assert host.open_llm_call == {"call-A", "call-B"}
+
+    a.apply([
+        _ev("llm_call", host="api.example.com", phase="hunt",
+            detail={"call_id": "call-B"}),
+    ])
+    assert host.open_llm_call == {"call-A"}, \
+        "closing call-B must not clear call-A's still-open flag"
+
+    a.apply([
+        _ev("llm_call_aborted", host="api.example.com", phase="hunt",
+            detail={"call_id": "call-A", "reason": "x", "tier": "y"}),
+    ])
+    assert host.open_llm_call == set()
+
+
 def test_snapshot_resume_keeps_open_llm_call_pairing(tmp_path):
     targets, path = _apex_dir(tmp_path)
     start = _ev("llm_call_start", host="h.example.com", phase="hunt",
@@ -498,9 +526,9 @@ def test_snapshot_resume_keeps_open_llm_call_pairing(tmp_path):
     a.cold_fold(path)
     a.save_snapshot()
     resumed = load_snapshot("example.com", targets_dir=targets)
-    assert resumed.state.hosts["h.example.com"].open_llm_call is True
+    assert bool(resumed.state.hosts["h.example.com"].open_llm_call) is True
     resumed.apply([end])
-    assert resumed.state.hosts["h.example.com"].open_llm_call is False
+    assert bool(resumed.state.hosts["h.example.com"].open_llm_call) is False
 
 
 def test_snapshot_rejected_for_same_size_different_content(tmp_path):

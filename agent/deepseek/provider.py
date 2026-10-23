@@ -125,6 +125,8 @@ class DeepSeekProvider:
             "llm_call",
             host=getattr(self._event_log, "_current_host", None),
             phase=getattr(self._event_log, "_current_phase", None),
+            agent_id=getattr(self._event_log, "_current_agent_id", None),
+            parent=getattr(self._event_log, "_current_parent_id", None),
             detail={
                 "model": model,
                 "call_id": call_id,

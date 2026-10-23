@@ -58,6 +58,8 @@ def emit_llm_call_start(event_log, call_id: str) -> None:
     event_log.emit("llm_call_start",
                     host=getattr(event_log, "_current_host", None),
                     phase=getattr(event_log, "_current_phase", None),
+                    agent_id=getattr(event_log, "_current_agent_id", None),
+                    parent=getattr(event_log, "_current_parent_id", None),
                     detail={"call_id": call_id})
 
 
@@ -90,6 +92,8 @@ def emit_llm_call_aborted(event_log, call_id: str, *, reason: str, tier: str) ->
     event_log.emit("llm_call_aborted",
                     host=getattr(event_log, "_current_host", None),
                     phase=getattr(event_log, "_current_phase", None),
+                    agent_id=getattr(event_log, "_current_agent_id", None),
+                    parent=getattr(event_log, "_current_parent_id", None),
                     detail={"call_id": call_id, "reason": reason, "tier": tier})
 
 
@@ -148,6 +152,8 @@ class ClaudeCodeProvider:
         self.event_log.emit("llm_call",
                             host=getattr(self.event_log, "_current_host", None),
                             phase=getattr(self.event_log, "_current_phase", None),
+                            agent_id=getattr(self.event_log, "_current_agent_id", None),
+                                parent=getattr(self.event_log, "_current_parent_id", None),
                             detail={"model": model,
                                     "call_id": call_id,
                                     "input_tokens": usage.get("input_tokens"),
@@ -264,6 +270,8 @@ class FakeProvider:
             self.event_log.emit("llm_call",
                                 host=getattr(self.event_log, "_current_host", None),
                                 phase=getattr(self.event_log, "_current_phase", None),
+                                agent_id=getattr(self.event_log, "_current_agent_id", None),
+                                parent=getattr(self.event_log, "_current_parent_id", None),
                                 detail={"model": model, "call_id": call_id})
         if self._responses:
             return self._responses.pop(0)
