@@ -191,7 +191,46 @@ def test_emit_llm_call_includes_thoughts_detail():
                                                   _current_host=None, _current_phase=None))
     p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
     assert events, "expected an llm_call event to be emitted"
-    assert "thoughts" in events[0]["detail"]
+    # The lambda only captures kwargs, not the positional event type (llm_call_start
+    # fires first, closing llm_call second) — find the one carrying "thoughts".
+    with_thoughts = [e for e in events if "thoughts" in e["detail"]]
+    assert with_thoughts, "expected a llm_call event with thoughts in its detail"
+
+
+def test_ollama_served_call_emits_llm_call_start_then_end_with_same_call_id():
+    events = []
+
+    def _emit(type, *, host=None, phase=None, detail=None, **kw):
+        events.append({"type": type, "detail": detail or {}})
+    ollama_post = _FakePost([_msg(content='```json\n{"ok": true}\n```')])
+    ds = _deepseek()
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       post_fn=ollama_post,
+                       event_log=SimpleNamespace(emit=_emit, _current_host=None,
+                                                  _current_phase=None))
+    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    starts = [e for e in events if e["type"] == "llm_call_start"]
+    ends = [e for e in events if e["type"] == "llm_call"]
+    assert len(starts) == len(ends) == 1
+    assert starts[0]["detail"]["call_id"] == ends[0]["detail"]["call_id"]
+
+
+def test_ollama_served_call_emits_llm_call_start_even_when_post_fn_raises():
+    events = []
+
+    def _emit(type, *, host=None, phase=None, detail=None, **kw):
+        events.append({"type": type, "detail": detail or {}})
+    ollama_post = _FakePost(raise_exc=ConnectionError("refused"))
+    ds_client = _FakeOllamaClient([_Msg(content='```json\n{"fallback": true}\n```')])
+    ds = _deepseek(client=ds_client)
+    p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
+                       post_fn=ollama_post,
+                       event_log=SimpleNamespace(emit=_emit, _current_host=None,
+                                                  _current_phase=None))
+    # The local post_fn raises, so HybridProvider falls back to DeepSeek — but
+    # the llm_call_start for the failed local attempt must still be on disk.
+    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    assert any(e["type"] == "llm_call_start" for e in events)
 
 
 def test_request_body_sends_think_false_and_num_ctx_predict():

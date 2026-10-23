@@ -10,6 +10,7 @@ from amaterasu.agent.deepseek.agent_loop import run_loop
 from amaterasu.agent.deepseek.mcp_bridge import McpBridge
 from amaterasu.agent.deepseek.sandbox import docker_shell_exec
 from amaterasu.agent.deepseek.tools import ToolExecutor
+from amaterasu.agent.provider import emit_llm_call_start, new_call_id
 from amaterasu.agent.scope_gate import ScopeGate
 
 _BASE_URL = "https://api.deepseek.com"
@@ -110,7 +111,8 @@ class DeepSeekProvider:
                                  detail={"status": "fatal", "reason": reason or "provider_error",
                                          "marker": marker[:120]})
 
-    def _emit_llm_call(self, model: str, usage_sink: list, thoughts_sink: list) -> None:
+    def _emit_llm_call(self, model: str, usage_sink: list, thoughts_sink: list,
+                       call_id: str | None = None) -> None:
         if self._event_log is None:
             return
         from amaterasu.agent.config import llm_cost_usd
@@ -124,6 +126,7 @@ class DeepSeekProvider:
             phase=getattr(self._event_log, "_current_phase", None),
             detail={
                 "model": model,
+                "call_id": call_id,
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
                 "cache_hit_tokens": cache_hit_tok,
@@ -202,6 +205,8 @@ class DeepSeekProvider:
         messages = [{"role": "user", "content": prompt}]
         usage_sink: list = []
         thoughts_sink: list = []
+        call_id = new_call_id()
+        emit_llm_call_start(self._event_log, call_id)
         try:
             text = run_loop(create_fn, self._executor, messages,
                             max_turns=max_turns, timeout=timeout,
@@ -221,7 +226,7 @@ class DeepSeekProvider:
         in_tok = sum(getattr(u, "prompt_tokens", 0) or 0 for u in usage_sink)
         out_tok = sum(getattr(u, "completion_tokens", 0) or 0 for u in usage_sink)
         self.last_cost_usd = llm_cost_usd(model, in_tok, out_tok)
-        self._emit_llm_call(model, usage_sink, thoughts_sink)
+        self._emit_llm_call(model, usage_sink, thoughts_sink, call_id)
         # num_turns == assistant turns spent, which is len(usage_sink) (one usage
         # record per turn) — the same count _emit_llm_call reports.
         return text, len(usage_sink)

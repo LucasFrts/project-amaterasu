@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import uuid
 from typing import Protocol
 
 
@@ -37,6 +38,27 @@ def _matched_marker(text: str) -> str | None:
 
 def _is_limit_text(text: str) -> bool:
     return _matched_marker(text) is not None
+
+
+def new_call_id() -> str:
+    """Short id pairing one llm_call_start with its closing llm_call. Shared
+    across providers (deepseek/provider.py, ollama_provider.py import this)
+    so every provider's open/close pair uses the same id shape."""
+    return uuid.uuid4().hex[:12]
+
+
+def emit_llm_call_start(event_log, call_id: str) -> None:
+    """Open half of the llm_call_start/llm_call pair. Emitted BEFORE the
+    request so an agent sitting in a long inference — or one that dies
+    mid-call — still leaves a trace that distinguishes "thinking" from
+    "stalled" (liveness.py pairs this with the closing llm_call by call_id).
+    A no-op when event_log is None, same as every other provider emission."""
+    if event_log is None:
+        return
+    event_log.emit("llm_call_start",
+                    host=getattr(event_log, "_current_host", None),
+                    phase=getattr(event_log, "_current_phase", None),
+                    detail={"call_id": call_id})
 
 
 # Hands granted to tool-using agents (hunt/validate). Burp is the preferred
@@ -87,7 +109,7 @@ class ClaudeCodeProvider:
         if self.event_log is not None:
             self.event_log.emit("limit_hit", detail={"marker": marker})
 
-    def _emit_llm_call(self, model: str, obj: dict) -> None:
+    def _emit_llm_call(self, model: str, obj: dict, call_id: str) -> None:
         if self.event_log is None:
             return
         usage = obj.get("usage") or {}
@@ -95,6 +117,7 @@ class ClaudeCodeProvider:
                             host=getattr(self.event_log, "_current_host", None),
                             phase=getattr(self.event_log, "_current_phase", None),
                             detail={"model": model,
+                                    "call_id": call_id,
                                     "input_tokens": usage.get("input_tokens"),
                                     "output_tokens": usage.get("output_tokens"),
                                     "cost_usd": obj.get("total_cost_usd"),
@@ -119,6 +142,8 @@ class ClaudeCodeProvider:
                     "--allowedTools", ",".join(self.allowed_tools)]
         if not tools_on:
             cmd.append("--disable-slash-commands")
+        call_id = new_call_id()
+        emit_llm_call_start(self.event_log, call_id)
         try:
             p = subprocess.run(cmd, capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=timeout)
@@ -144,7 +169,7 @@ class ClaudeCodeProvider:
         if marker:
             self._emit_limit(marker)
             return "", None
-        self._emit_llm_call(model, obj)
+        self._emit_llm_call(model, obj, call_id)
         return result, obj.get("num_turns")
 
 

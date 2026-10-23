@@ -30,6 +30,7 @@ from amaterasu.agent.config import (LOCAL_DEAD_CONSECUTIVE_CAP, MODEL_CHEAP,
                                     OLLAMA_CTX_SAFETY_MARGIN, OLLAMA_NUM_CTX,
                                     OLLAMA_NUM_PREDICT, llm_cost_usd)
 from amaterasu.agent.deepseek.agent_loop import run_loop
+from amaterasu.agent.provider import emit_llm_call_start, new_call_id
 
 
 def _default_post(url: str, body: dict) -> dict:
@@ -179,7 +180,8 @@ class _OllamaCaller:
             return _adapt_message(post_fn(url, body))
         return create_fn
 
-    def _emit_llm_call(self, usage_sink: list, thoughts_sink: list) -> None:
+    def _emit_llm_call(self, usage_sink: list, thoughts_sink: list,
+                       call_id: str | None = None) -> None:
         if self._event_log is None:
             return
         in_tok = sum(getattr(u, "prompt_tokens", 0) or 0 for u in usage_sink)
@@ -188,7 +190,8 @@ class _OllamaCaller:
             "llm_call",
             host=getattr(self._event_log, "_current_host", None),
             phase=getattr(self._event_log, "_current_phase", None),
-            detail={"model": self._ollama_model, "input_tokens": in_tok,
+            detail={"model": self._ollama_model, "call_id": call_id,
+                    "input_tokens": in_tok,
                     "output_tokens": out_tok,
                     "cost_usd": llm_cost_usd(self._ollama_model, in_tok, out_tok),
                     "num_turns": len(usage_sink),
@@ -202,6 +205,8 @@ class _OllamaCaller:
         messages = [{"role": "user", "content": prompt}]
         usage_sink: list = []
         thoughts_sink: list = []
+        call_id = new_call_id()
+        emit_llm_call_start(self._event_log, call_id)
         # num_ctx bounds prompt+generation TOGETHER, and Ollama's native /api/chat
         # truncates silently (no error) from the front when a turn's prompt
         # crosses it — the worst failure mode, since it can drop the system/skill
@@ -220,7 +225,7 @@ class _OllamaCaller:
         out_tok = sum(getattr(u, "completion_tokens", 0) or 0 for u in usage_sink)
         self._deepseek.last_cost_usd = llm_cost_usd(self._ollama_model, in_tok, out_tok)
         self._deepseek.last_thoughts = list(thoughts_sink)
-        self._emit_llm_call(usage_sink, thoughts_sink)
+        self._emit_llm_call(usage_sink, thoughts_sink, call_id)
         # num_turns == assistant turns spent == len(usage_sink) (one per turn).
         return text, len(usage_sink)
 

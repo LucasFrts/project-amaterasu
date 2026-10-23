@@ -108,10 +108,11 @@ def test_limit_hit_emits_event(tmp_path):
 
     assert out == ""
     lines = (tmp_path / "events.jsonl").read_text().splitlines()
-    assert len(lines) == 1
-    rec = json.loads(lines[0])
-    assert rec["type"] == "limit_hit"
-    assert "usage limit" in rec["detail"]["marker"]
+    recs = [json.loads(l) for l in lines]
+    # llm_call_start opens before the request; limit_hit is the only close-side
+    # event here (a limit notice never reaches _emit_llm_call).
+    assert [r["type"] for r in recs] == ["llm_call_start", "limit_hit"]
+    assert "usage limit" in recs[1]["detail"]["marker"]
 
 
 class _RecLog:
@@ -123,6 +124,36 @@ class _RecLog:
     def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
         self.events.append({"type": type, "host": host, "phase": phase, "detail": detail or {}})
         return f"e{len(self.events)-1}"
+
+
+def test_llm_call_emits_start_then_end_with_same_call_id(monkeypatch):
+    log = _RecLog()
+    prov_inst = ClaudeCodeProvider(event_log=log)
+    fake_stdout = json.dumps({"is_error": False, "result": "ok", "num_turns": 1})
+    monkeypatch.setattr("amaterasu.agent.provider.subprocess.run",
+                        lambda *a, **k: SimpleNamespace(stdout=fake_stdout, stderr="", returncode=0))
+    prov_inst.complete("x", model="m")
+    starts = [e for e in log.events if e["type"] == "llm_call_start"]
+    ends = [e for e in log.events if e["type"] == "llm_call"]
+    assert len(starts) == len(ends) == 1
+    assert starts[0]["detail"]["call_id"] == ends[0]["detail"]["call_id"]
+
+
+def test_llm_call_start_emitted_even_when_call_raises(monkeypatch):
+    log = _RecLog()
+    prov_inst = ClaudeCodeProvider(event_log=log)
+
+    def boom(*a, **k):
+        raise prov.subprocess.TimeoutExpired(cmd="claude", timeout=1)
+    monkeypatch.setattr(prov.subprocess, "run", boom)
+    out = prov_inst.complete("x", model="m", max_turns=1, timeout=1, tools_on=False)
+    assert out == ""
+    starts = [e for e in log.events if e["type"] == "llm_call_start"]
+    # A provider that dies mid-call is a prime stall candidate — the open event
+    # must already be on disk when it happens, even though no llm_call (close)
+    # event ever follows.
+    assert len(starts) == 1
+    assert not any(e["type"] == "llm_call" for e in log.events)
 
 
 def test_complete_emits_llm_call_with_cost_and_tokens(monkeypatch):

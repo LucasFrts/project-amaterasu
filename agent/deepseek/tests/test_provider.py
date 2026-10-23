@@ -74,8 +74,9 @@ def test_api_limit_returns_empty_and_emits_limit_hit(tmp_path):
     p = DeepSeekProvider(["api.t.com"], client=_BoomClient([]), event_log=log)
     out = p.complete("x", model="deepseek-v4-pro", max_turns=2, timeout=30)
     assert out == ""
-    rec = json.loads((tmp_path / "events.jsonl").read_text().splitlines()[0])
-    assert rec["type"] == "limit_hit"
+    recs = [json.loads(l) for l in (tmp_path / "events.jsonl").read_text().splitlines()]
+    # llm_call_start opens before the request even though the call then raises.
+    assert [r["type"] for r in recs] == ["llm_call_start", "limit_hit"]
 
 
 def test_bridge_not_closed_by_complete():
@@ -149,6 +150,36 @@ class _RecLog:
     def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
         self.events.append({"type": type, "host": host, "phase": phase, "detail": detail or {}})
         return "e0"
+
+
+def test_complete_emits_llm_call_start_then_end_with_same_call_id(monkeypatch):
+    log = _RecLog()
+    prov = DeepSeekProvider([], client=_FakeClient([]), event_log=log)
+
+    def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
+                      usage_sink=None, **kw):
+        return "result"
+
+    monkeypatch.setattr("amaterasu.agent.deepseek.provider.run_loop", fake_run_loop)
+    prov.complete("hi", model="deepseek-chat")
+    starts = [e for e in log.events if e["type"] == "llm_call_start"]
+    ends = [e for e in log.events if e["type"] == "llm_call"]
+    assert len(starts) == len(ends) == 1
+    assert starts[0]["detail"]["call_id"] == ends[0]["detail"]["call_id"]
+
+
+def test_complete_emits_llm_call_start_even_when_run_loop_raises(monkeypatch):
+    log = _RecLog()
+    prov = DeepSeekProvider([], client=_FakeClient([]), event_log=log)
+
+    def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
+                      usage_sink=None, **kw):
+        raise LimitHit("insufficient balance")
+
+    monkeypatch.setattr("amaterasu.agent.deepseek.provider.run_loop", fake_run_loop)
+    prov.complete("hi", model="deepseek-chat")
+    assert any(e["type"] == "llm_call_start" for e in log.events)
+    assert not any(e["type"] == "llm_call" for e in log.events)
 
 
 def test_complete_emits_llm_call_summed(monkeypatch):
