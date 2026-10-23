@@ -142,6 +142,32 @@ today (see `aggregate.py`'s own docstring on `save_snapshot`).
 | `h` | toggle full-history (`EventSource.reset_full` + re-poll from byte 0) |
 | `q` | quit |
 
+## Pause ("pausa pendente")
+
+`p` (and a chat-confirmed `pause` proposal, Task 17) write the pause
+immediately via `controls.pause` -> `copilot_control.set_holder`, but that
+file write does not itself stop anything — the orchestrator only ever
+CHECKS it at a `copilot_control.pause_wait()` call site, and a hunt wave
+between two of those can run for minutes. Until a real `"paused"` event
+lands (emitted by `pause_wait`'s own `emit_fn` the instant the orchestrator
+actually blocks), the status bar shows `pausa pendente — aguardando fim de
+<phase>` rather than claiming "paused" — an honest "not yet", never an
+optimistic one.
+
+**Known coverage gap, not a bug:** as of this writing, `orchestrator.py`
+only calls `pause_wait()` at the START of the `hunt`, `auth_hunt`, and
+`strix_exploit` phases — there is no checkpoint for `recon`, `fingerprint`,
+`triage`, `battery`, `cve_analyst`, `validate`, or `report`. A pause
+requested while the run is in one of those un-checkpointed phases stays
+"pendente" until the run reaches `hunt`/`auth_hunt`/`strix_exploit` — and if
+the run finishes (or those phases are skipped via `--phases`) before it
+ever reaches one, the pause never takes effect and "pausa pendente" never
+clears on its own. This is honest behavior (the indicator never claims an
+effect the data doesn't support), but it means a pause can look stuck for a
+long time, or forever, on a run whose remaining phases don't include one of
+the three checkpointed ones. Confirm the run reached the finished state (or
+one of the three checkpointed phases) before assuming a pause has hung.
+
 ## Phase 2 (deferred)
 
 Raw probe HTTP request/response inspection (viewing the actual wire traffic

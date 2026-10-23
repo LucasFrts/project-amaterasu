@@ -130,6 +130,29 @@ def ProviderProposingMalformedAction():
     })
 
 
+def ProviderProposingPauseWithNoCitation():
+    """A well-formed `pause` action, but `cited_event_ids` names nothing
+    real (either absent, empty, or a fabricated id) -- the narrative
+    text fails the SAME anti-goal A2 citation gate `ask()` already
+    enforces, and the action must be dropped right alongside it, never
+    shown on its own."""
+    return _FixedProvider({
+        "text": "vou pausar a execução agora.",
+        "cited_event_ids": [],
+        "action": {"kind": "pause", "target": "example.com",
+                   "summary_pt": "pausar sem evidência"},
+    })
+
+
+def ProviderProposingDirectiveWithFabricatedCitation():
+    return _FixedProvider({
+        "text": "vou dirigir a caça.",
+        "cited_event_ids": ["not-a-real-id"],
+        "action": {"kind": "directive", "target": "api.example.com",
+                   "args": {"vuln_class": "ssrf"}},
+    })
+
+
 def ProviderProposingDirectiveWithNoHost():
     """A `directive` naming no concrete target -- just as unsafe to pass
     through as an unsupported verb."""
@@ -241,6 +264,29 @@ def test_malformed_action_payload_is_dropped_not_passed_through(spy_controls):
     assert a.action is None
     assert a.error is None
     assert a.text == "ok"
+    assert spy_controls.calls == []
+
+
+def test_action_without_citation_produces_no_card_at_all(spy_controls):
+    """Important #1 (coordinator review): the citation gate must not be
+    bypassed for the action. A well-formed proposal with NO valid cited
+    ids must drop the action outright (never flag it on the card) --
+    same anti-goal A2 enforcement `ask()` already applies to the
+    narrative text, now closed for the one door that skipped it."""
+    a = ChatSession(ProviderProposingPauseWithNoCitation(), _state()).propose("pausa isso")
+    assert a.action is None
+    assert a.error is not None
+    assert spy_controls.calls == []
+
+
+def test_action_with_fabricated_citation_produces_no_card_at_all(spy_controls):
+    """Same gate, a different way to fail it: a citation naming an id
+    that does not exist in the context handed to the provider is
+    rejected exactly like no citation at all."""
+    a = ChatSession(
+        ProviderProposingDirectiveWithFabricatedCitation(), _state()).propose("dirige")
+    assert a.action is None
+    assert a.error is not None
     assert spy_controls.calls == []
 
 

@@ -523,14 +523,21 @@ class ChatSession:
             return answer
 
         # Anti-goal A2, same as `ask()`: an answer with no real, in-context
-        # citation never reaches the caller as text. A validly-proposed
-        # action is still attached on the card even when the narrative
-        # text is discarded -- the action's OWN fields (kind/target/args)
-        # are the model's structured output, not a citable claim, so the
-        # citation gate governs the prose, not whether a card is shown.
+        # citation never reaches the caller as text -- AND an action is
+        # dropped right alongside it, never merely flagged. Reviewed and
+        # rejected: showing the action anyway with a "no evidence" label
+        # on the card. An operator approves a card because it names a
+        # specific, plausible target; a warning label competes against
+        # that plausibility at precisely the moment it is weakest -- a
+        # concrete host in front of him and a one-key confirm. The cost of
+        # dropping it outright is almost nothing (he asks again); an
+        # ungrounded action is not a degraded action, it is a guess
+        # wearing the same clothes as a conclusion, and the narrative it
+        # came from was already judged unfit to display -- the action
+        # must not get a door the text itself was refused.
         if not text or not cited:
             answer = Answer(
-                text="", cited_event_ids=[], action=action, cost=cost, latency_s=latency,
+                text="", cited_event_ids=[], action=None, cost=cost, latency_s=latency,
                 error="sem evidência citável nos eventos consultados — resposta descartada",
                 model=self.model, context_event_count=len(ctx.events))
             self._log(question, answer, ctx)

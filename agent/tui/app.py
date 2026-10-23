@@ -241,6 +241,13 @@ class CockpitApp(App):
         # would read as "nothing happened").
         self._pause_pending: bool = False
         self._pause_wait_phase: str | None = None
+        # Task 17 fix: serializes chat `propose()` calls -- one request
+        # in flight at a time, so a second question submitted before the
+        # first resolves can never race it for `_pending_action` (which
+        # would silently discard the first proposal with no `_log_action`
+        # record of the drop). Set the instant a question is accepted;
+        # cleared, unconditionally, the instant its answer is applied.
+        self._chat_inflight: bool = False
         self.source = EventSource(self.events_path)
         self.events: deque[dict] = deque(maxlen=RING_CAPACITY)
         self._thinking_lines: deque[str] = deque(maxlen=THINKING_CAP)
@@ -1004,6 +1011,21 @@ class CockpitApp(App):
         input_widget.value = ""
         if not question:
             return
+        if self._chat_inflight:
+            # Serialized, not raced (Task 17 fix): a second question
+            # while one is still outstanding would let ITS answer's
+            # `_open_confirm` silently overwrite `_pending_action` out
+            # from under the first proposal, with no `_log_action`
+            # record of the discard -- the one drop path in this task
+            # that would otherwise leave no trace, undercutting "every
+            # action originating here is recorded" exactly where a
+            # proposal never got a decision either way. One request in
+            # flight at a time; the input stays disabled (see below)
+            # until the current one resolves, so this branch is a
+            # defensive backstop, not the primary guard.
+            return
+        self._chat_inflight = True
+        input_widget.disabled = True
         view = self.query_one("#reasoning-view", ReasoningView)
         idx = view.add_chat_question(question)
         focus_host, focus_agent = view.chat_focus()
@@ -1040,6 +1062,15 @@ class CockpitApp(App):
         self.call_from_thread(self._apply_chat_answer, idx, answer)
 
     def _apply_chat_answer(self, idx: int, answer) -> None:
+        # Cleared unconditionally, before any early return below -- a
+        # request that landed with the Reasoning view no longer mounted
+        # must still release the serialization lock, or no later
+        # question could ever be submitted again.
+        self._chat_inflight = False
+        try:
+            self.query_one("#reasoning-chat-input", Input).disabled = False
+        except NoMatches:
+            pass
         if answer.cost is not None and self.aggregator is not None:
             prior = self.aggregator.state.cost.chat_cost_usd or 0.0
             self.aggregator.state.cost.chat_cost_usd = prior + answer.cost

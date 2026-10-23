@@ -1182,3 +1182,99 @@ def test_e2e_confirm_card_closes_credentials_modal_when_it_opens_over_it(tmp_pat
             assert app._pending_action is None
 
     _run(go())
+
+
+def test_e2e_second_chat_question_while_one_inflight_is_ignored_not_raced(tmp_path):
+    """Task 17 fix (Important #2, coordinator review): a second question
+    submitted before the first's answer lands must never race it for
+    `_pending_action` -- that race is the one drop path in this task
+    that would leave no `_log_action` record at all. `_chat_inflight`
+    serializes requests (one in flight at a time) and the chat input is
+    disabled for the duration, so the second submission here is simply
+    not accepted: no second question row, no silently discarded
+    proposal."""
+    import json as _json
+    import threading
+
+    from amaterasu.agent.tui.views.reasoning import ReasoningView
+
+    apex_dir = tmp_path / "e2e-serialize"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    (apex_dir / "events.jsonl").write_text(_json.dumps(
+        {"type": "session_start", "id": "s1", "ts": "2026-01-01T00:00:00Z",
+         "phase": "recon", "detail": {}}) + "\n", encoding="utf-8")
+    canned = _json.dumps({"text": "ok.", "cited_event_ids": ["s1"]})
+
+    class _GatedProvider:
+        """A `FakeProvider`-shaped stand-in that BLOCKS inside
+        `complete()` until the test releases it -- a plain `FakeProvider`
+        answers so fast (no real I/O) that the real worker thread can
+        finish before the test ever gets a chance to observe the
+        "inflight" window at all, which is exactly the race this test
+        exists to pin deterministically rather than hope-for."""
+        event_log = None
+
+        def __init__(self, response: str) -> None:
+            self._response = response
+            self._release = threading.Event()
+
+        def allow(self) -> None:
+            self._release.set()
+
+        def complete(self, prompt, **kwargs):
+            self._release.wait(timeout=10)
+            return self._response
+
+    provider = _GatedProvider(canned)
+
+    async def go():
+        app = CockpitApp("e2e-serialize", targets_dir=tmp_path, provider=provider)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            view = app.query_one("#reasoning-view", ReasoningView)
+            input_widget = app.query_one("#reasoning-chat-input", Input)
+
+            await pilot.press(*"primeira pergunta")
+            await pilot.press("enter")
+            await pilot.pause()
+
+            # The worker thread is now blocked inside `provider.complete()`
+            # -- a real, observable "inflight" window, not a guess about
+            # how fast a fake provider happens to answer.
+            assert app._chat_inflight is True
+            assert input_widget.disabled is True
+            assert len(view._chat_messages) == 1
+
+            # Drive the submit handler directly (a disabled `Input`
+            # shouldn't even emit `Submitted`, but this pins the
+            # `_chat_inflight` backstop too, not just the UI-level
+            # disablement) with a second question while the first is
+            # still outstanding.
+            class _FakeSubmitted:
+                value = "segunda pergunta"
+
+            app._submit_chat_question(_FakeSubmitted())
+            await pilot.pause()
+
+            # Ignored, not raced: still exactly one question row, no
+            # second provider call in flight.
+            assert len(view._chat_messages) == 1
+
+            provider.allow()
+            for _ in range(20):
+                await pilot.pause()
+                if not app._chat_inflight:
+                    break
+            else:
+                raise AssertionError("first answer never landed")
+
+            assert input_widget.disabled is False
+            assert len(view._chat_messages) == 1
+            assert view._chat_messages[0]["question"] == "primeira pergunta"
+
+    _run(go())
