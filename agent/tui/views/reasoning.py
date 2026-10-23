@@ -241,19 +241,18 @@ def _build_tree(events: list[dict], *, apex: str = "run") -> AgentTree:
     return AgentTree(_nodes=nodes, _root_ids=roots)
 
 
-def _status_badge(agent_id: str, events: list[dict], now: float) -> Text:
-    """Liveness badge for one agent's tree row -- reuses `liveness.GLYPHS`
-    and `compute_status` (never redefined here), routed through
-    `theme.badge()` so color stays confined to this one span.
-
-    Builds the same `EntityState` fields `aggregate.py`'s incremental fold
-    builds (`has_verdict`, `open_llm_call`, `spawned_ts` off a dispatch
-    marker when the agent has no event of its own yet) by scanning this
-    agent's events directly -- without these, only 3 of the 5 `Status`
-    values (`active`/`stalled`/the zero-signal branch of `stalled`) were
-    ever reachable, since `open_llm_call`/`has_verdict` stayed False and
-    a childless-but-dispatched agent had no `spawned_ts` at all (caught by
-    parametrizing every status through this function in the test file)."""
+def _agent_entity_state(agent_id: str, events: list[dict]) -> EntityState:
+    """Full `EntityState` for one agent, scanning its whole event history --
+    not just its last event. Shared by `_status_badge` (tree rows) and
+    `_narrative_paragraphs` (the stall-augmentation in narrative mode):
+    without scanning the full history, `has_verdict`/`open_llm_call` stay
+    False and a childless-but-dispatched agent has no `spawned_ts` at all,
+    which silently collapses 3 of the 5 `Status` values onto "stalled" --
+    exactly the gap `test_status_badge_covers_every_liveness_status...`
+    caught for `_status_badge` in Task 9's review; `_narrative_paragraphs`
+    would have reintroduced the identical bug (an `inactive`/`thinking`
+    agent wrongly narrated as `stalled`) if it built its own
+    last-event-only `EntityState` instead of sharing this one."""
     last_ts = None
     first_ts = None
     phase = None
@@ -293,12 +292,19 @@ def _status_badge(agent_id: str, events: list[dict], now: float) -> Text:
                 first_ts = ts if first_ts is None else min(first_ts, ts)
             if ev.get("phase"):
                 phase = ev["phase"]
-    entity = EntityState(
+    return EntityState(
         kind="agent", id=agent_id, phase=phase or "hunt",
         last_event_ts=last_ts, last_event_type=None,
         has_verdict=has_verdict, open_llm_call=open_llm_call,
         spawned_ts=first_ts,
     )
+
+
+def _status_badge(agent_id: str, events: list[dict], now: float) -> Text:
+    """Liveness badge for one agent's tree row -- reuses `liveness.GLYPHS`
+    and `compute_status` (never redefined here), routed through
+    `theme.badge()` so color stays confined to this one span."""
+    entity = _agent_entity_state(agent_id, events)
     status, context = compute_status(entity, now)
     glyph = GLYPHS[status]
     style = f"agent_{status}"
@@ -793,25 +799,29 @@ def _narrative_paragraphs(events: list[dict], now: float) -> list["Paragraph"]:
     `narrate_stall()` paragraph per agent the liveness model currently
     reads as `stalled` -- appended last (it is a statement about "now",
     not about when the agent's last real event happened). Zero LLM calls:
-    `narrate_all`/`narrate_stall` are pure templating (see `narrate.py`)."""
+    `narrate_all`/`narrate_stall` are pure templating (see `narrate.py`).
+
+    Liveness is computed via `_agent_entity_state` (the agent's FULL event
+    history), not just its last event -- using only the last event here
+    would silently mislabel an `inactive` (verdict already in) or
+    `thinking` (open LLM call) agent as `stalled`, the same bug class
+    `_status_badge` was fixed for in Task 9's review."""
     ctx = NarrationContext()
-    paragraphs = narrate_all([ev for ev in events if isinstance(ev, dict)], ctx)
-    last_event_by_agent: dict[str, dict] = {}
-    for ev in events:
-        if isinstance(ev, dict) and ev.get("agent_id"):
-            last_event_by_agent[ev["agent_id"]] = ev
-    for agent_id, last_ev in last_event_by_agent.items():
-        last_ts = _parse_ts(last_ev.get("ts"))
-        if last_ts is None:
-            continue
-        entity = EntityState(
-            kind="agent", id=agent_id, phase=last_ev.get("phase") or "hunt",
-            last_event_ts=last_ts, last_event_type=last_ev.get("type"),
-        )
+    real = [ev for ev in events if isinstance(ev, dict)]
+    paragraphs = narrate_all(real, ctx)
+    agent_ids = {ev["agent_id"] for ev in real if ev.get("agent_id")}
+    for agent_id in agent_ids:
+        entity = _agent_entity_state(agent_id, real)
+        if entity.last_event_ts is None:
+            continue  # no own event -- _status_badge's "starting" path, not narrated here
         status, _context = compute_status(entity, now)
         if status == "stalled":
+            last_ev = max(
+                (ev for ev in real if ev.get("agent_id") == agent_id),
+                key=lambda ev: _parse_ts(ev.get("ts")) or float("-inf"),
+            )
             paragraphs.append(narrate_stall(
-                agent_id=agent_id, silent_for=now - last_ts,
+                agent_id=agent_id, silent_for=now - entity.last_event_ts,
                 last_type=last_ev.get("type") or "?",
                 source_event_id=last_ev.get("id"),
             ))
