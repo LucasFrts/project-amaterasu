@@ -47,11 +47,17 @@ def _ev(etype: str, *, eid: str, ts: float, host: str = _HOST,
 # -- fixtures -----------------------------------------------------------------
 
 def full_chain_events() -> list[dict]:
-    """One lead with all six stages present, built from the real event
-    shapes (field names/placement copied off the actual `elog.emit(...)`
-    call sites, not guessed)."""
+    """Five of six stages present, built from the real event shapes
+    (field names/placement copied off the actual `elog.emit(...)` call
+    sites, not guessed). `sinal` has no real telemetry to source from
+    today (see the module note above `chain_for`), so even this
+    otherwise-complete lead legitimately shows it missing -- `b1` below
+    is a DECOY: a weak-tier battery_oracle for this exact (host,
+    vuln_class), present specifically to prove `sinal` does NOT light up
+    off it (that proxy was tried and rejected -- it double-counts against
+    `evidencia`, which legitimately sources from the SAME event type)."""
     return [
-        # sinal: the battery's weak-tier signal for this (host, vuln_class)
+        # decoy for sinal -- must NOT satisfy it (see docstring above)
         _ev("battery_oracle", eid="b1", ts=_ANCHOR, detail={
             "vuln_class": _VCLASS, "tier": "weak", "url": "/v1/users/42"}),
         # teoria + aposta: the strategist's reflection on this host/class
@@ -90,7 +96,8 @@ def full_chain_events() -> list[dict]:
 def mid_hunt_events() -> list[dict]:
     """The lead is dispatched and has forged payloads, but the hunt is
     still open -- no hunt_verdict, no consult, and the strategist hasn't
-    reflected on it yet either."""
+    reflected on it yet either. `b1` is the same sinal-decoy as
+    `full_chain_events()` (see its docstring)."""
     return [
         _ev("battery_oracle", eid="b1", ts=_ANCHOR, detail={
             "vuln_class": _VCLASS, "tier": "weak", "url": "/v1/users/42"}),
@@ -145,14 +152,21 @@ def test_chain_navigation_wraps_across_leads():
 # the assertion actually exercises the wiring, not just a fixture that
 # happens to already look right.
 
-def test_sinal_sourced_from_weak_battery_oracle():
+def test_sinal_has_no_real_telemetry_source_today():
+    """Coordinator ruling (fix round 1): `sinal` must NOT proxy off
+    battery_oracle, even a weak-tier one for the lead's exact
+    (host, vuln_class) -- that double-counts against `evidencia`
+    (same event type) and is the exact bug class this branch exists to
+    stamp out: a stage reading as corroborated when it is really one
+    event read twice. `full_chain_events()`'s `b1` is precisely that
+    weak-tier decoy, and this stays missing with or without it."""
     events = full_chain_events()
     c = chain_for(events, _LEAD)
-    assert c.stage("sinal").present
-    assert "weak" not in c.stage("sinal").lines[0]  # narrated prose, not a raw field dump
+    assert c.stage("sinal").present is False
+    assert "sinal" in c.missing_stages()
 
-    without_signal = [e for e in events if e["id"] != "b1"]
-    c2 = chain_for(without_signal, _LEAD)
+    without_decoy = [e for e in events if e["id"] != "b1"]
+    c2 = chain_for(without_decoy, _LEAD)
     assert c2.stage("sinal").present is False
     assert "sinal" in c2.missing_stages()
 
@@ -233,15 +247,15 @@ def test_unknown_lead_key_degrades_to_fully_missing_not_a_crash():
 
 def test_stage_overflow_is_capped_and_reported_not_silently_dropped():
     events = [
-        _ev("battery_oracle", eid=f"b{i}", ts=_ANCHOR + i, detail={
-            "vuln_class": _VCLASS, "tier": "weak", "url": f"/v1/users/{i}"})
-        for i in range(8)
-    ] + [
-        _ev("agent_dispatch", eid="disp1", ts=_ANCHOR + 100, agent_id=_AGENT,
+        _ev("agent_dispatch", eid="disp1", ts=_ANCHOR, agent_id=_AGENT,
             detail={"vuln_class": _VCLASS, "lead_key": _LEAD, "agent_id": _AGENT}),
+    ] + [
+        _ev("battery_oracle", eid=f"b{i}", ts=_ANCHOR + 1 + i, detail={
+            "vuln_class": _VCLASS, "tier": "strong", "url": f"/v1/users/{i}"})
+        for i in range(8)
     ]
     c = chain_for(events, _LEAD)
-    stage = c.stage("sinal")
+    stage = c.stage("evidencia")
     assert stage.present
     assert len(stage.lines) <= 4
     assert stage.hidden == 4  # 8 matches, 4 shown
@@ -254,6 +268,17 @@ def test_render_states_missing_stages_explicitly():
     assert "veredicto" in text
     assert "nenhum evento real" in text or "a execução terminou" in text
     assert "Estágios ausentes" in text
+
+
+def test_render_names_the_sinal_gap_as_a_telemetry_gap_not_a_blank():
+    """Coordinator ruling: the missing-sinal text must be specific enough
+    to be actionable -- it must say the RUN never recorded a signal
+    (a telemetry gap), not read as a generic "nothing happened yet" that
+    could be misread as the hunter skipping a step."""
+    text = render_chain_text(chain_for(full_chain_events(), _LEAD))
+    sinal_line = next(l for l in text.splitlines() if l.startswith("[sinal]"))
+    assert "o run não registrou sinal" in sinal_line
+    assert "nenhum evento real sustenta este estágio ainda" not in sinal_line
 
 
 def test_render_on_ended_run_never_implies_the_lead_is_still_open():

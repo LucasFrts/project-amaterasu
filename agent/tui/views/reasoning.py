@@ -487,14 +487,34 @@ def _build_lanes(
 #     authz candidates `battery/authz_leads.py` detects are routed straight
 #     into `impact_validation.impact_check()` without their own telemetry.
 #     So the brief's literal "sinal <- fingerprint + authz_leads" has NO
-#     backing event in a real `events.jsonl` to source from. The closest
-#     real proxy is a WEAK-tier `battery_oracle` for this (host, vuln_class)
-#     -- `_battery_signals_to_surface()` is the actual code that promotes a
-#     weak battery signal into a warm hunt lead, which is the real-world
-#     mechanism "there is a signal here worth hunting" describes. A lead
-#     that started cold (no battery signal at all behind it -- most leads,
-#     in practice) honestly shows "sinal" MISSING, which is the correct
-#     answer given what the pipeline actually emits, not a gap in this view.
+#     backing event in a real `events.jsonl` to source from, full stop.
+#     `sinal` is therefore left with NO event source below -- it reads
+#     MISSING for every lead today, which is the true state of the
+#     telemetry, not a gap in this view. A first instinct (REJECTED on
+#     review) was to proxy it off a WEAK-tier `battery_oracle` for this
+#     (host, vuln_class): that is wrong on two counts, not one -- it
+#     double-counts (the same event already backs `evidencia` below, so
+#     one event would read as two independent stages corroborating each
+#     other when there is only one), and it is the identical bug class
+#     this branch has spent its whole length fighting (four optimistic
+#     liveness states, a pessimistic mirror, a cross-view contradiction, a
+#     blank screen 2709 tests called healthy): the display asserting
+#     something the system did not actually record. A stage honestly
+#     marked missing is information; a stage filled with the nearest
+#     available event is misinformation that looks like information.
+#     KNOWN FOLLOW-UP (not done here -- a pipeline change, not a cockpit
+#     one, and this branch is near the end of its plan): the real fix is
+#     an actual `fingerprint`/`authz_leads` emit, attributable per
+#     (host, vuln_class) or `lead_key`. Candidate call sites, one grep
+#     away: `agent/fingerprint.py` has no `elog` param anywhere in its
+#     public functions -- it would need one threaded in from
+#     `orchestrator.py`'s fingerprint-phase caller, emitting per detected
+#     tech/vuln-class signal; `agent/battery/authz_leads.py:detect()`
+#     returns candidate dicts with no telemetry call at all -- an
+#     `elog.emit("authz_leads", host=..., detail={"vuln_class": "idor",
+#     "url": ..., "param": ...})` could be added right where
+#     `orchestrator.py` calls `_authz_detect(...)` (~line 1351, inside
+#     `_run_battery`) for each candidate it returns.
 #   - `evidencia` additionally draws on the per-lead `evidence` event (the
 #     7-Q gate's own verdict on a candidate) -- it is not in the brief's
 #     list, but it is the ONE evidence-shaped event that carries `lead_key`
@@ -523,6 +543,24 @@ STAGE_LABELS: dict[str, str] = {
 # screen (`ChainStage.hidden`) rather than an unbounded dump of every
 # battery_oracle probe this host ever ran for this class.
 STAGE_LINE_LIMIT = 4
+
+# Stage-specific missing-stage text, where the generic "no event yet"
+# phrasing would be less actionable than naming WHAT is actually missing.
+# `sinal` is the standing case: it is not that the agent skipped a step,
+# it is that nothing in the pipeline emits this signal today (see the
+# module note above) -- the operator needs to read that as a telemetry
+# gap, not as "the hunter never looked for a signal here".
+_MISSING_STAGE_TEXT: dict[str, str] = {
+    "sinal": (
+        "o run não registrou sinal para esse lead — hoje nem o "
+        "fingerprint nem a detecção de leads de authz emitem esse "
+        "evento (lacuna de telemetria conhecida, não um agente que "
+        "pulou a etapa)."
+    ),
+}
+_DEFAULT_MISSING_STAGE_TEXT = (
+    "nenhum evento real sustenta este estágio ainda; nada foi inventado aqui."
+)
 
 
 @dataclass
@@ -621,16 +659,13 @@ def chain_for(events: list[dict], lead_key: str, *, run_ended: bool = False) -> 
 
     ctx = NarrationContext()
 
-    # sinal -- see module note: the real proxy for "fingerprint + authz_leads"
-    # is the deterministic battery's WEAK-tier signal for this class.
-    sinal_evs = []
-    if host and vuln_class:
-        sinal_evs = [
-            ev for ev in real if ev.get("type") == "battery_oracle"
-            and ev.get("host") == host
-            and (ev.get("detail") or {}).get("vuln_class") == vuln_class
-            and (ev.get("detail") or {}).get("tier") == "weak"
-        ]
+    # sinal -- see module note: fingerprint/authz_leads emit no event of
+    # their own, and battery_oracle is DELIBERATELY not reused here (it
+    # already backs evidencia -- reusing it would double-count one event
+    # as two independent stages). No real source exists today, so this
+    # stage is unconditionally empty -- it reads MISSING, honestly,
+    # rather than being filled with the nearest available event.
+    sinal_evs: list[dict] = []
 
     # teoria / aposta -- the strategist reasons per HOST, not per lead_key;
     # `director`'s reprioritize/drop and `reflection`'s focus both name a
@@ -757,8 +792,8 @@ def render_chain_text(chain: Chain) -> str:
                     "registrado para este lead.")
             else:
                 out.append(
-                    f"[{label}] — nenhum evento real sustenta este estágio "
-                    "ainda; nada foi inventado aqui.")
+                    f"[{label}] — "
+                    f"{_MISSING_STAGE_TEXT.get(stg.name, _DEFAULT_MISSING_STAGE_TEXT)}")
             out.append("")
             continue
         out.append(f"[{label}]")
