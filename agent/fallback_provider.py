@@ -14,6 +14,8 @@ uses its own construction-time `primary_model` (opus) and `fallback_model`
 """
 from __future__ import annotations
 
+from amaterasu.agent.provider import abort_dangling_llm_call
+
 
 class FallbackProvider:
     def __init__(self, primary, fallback, *, primary_model: str,
@@ -98,6 +100,14 @@ class FallbackProvider:
                 return out, turns
         except Exception:
             reason = "exception"
+        # Falling through to the fallback now — if the primary's own
+        # llm_call_start is still open (it raised, or returned empty via a
+        # path that never reached its own close, e.g. ClaudeCodeProvider's
+        # timeout/is_error/limit branches), it would otherwise dangle forever.
+        # A no-op when the primary already closed its own pair (e.g. it
+        # returned a real-but-whitespace result through its normal success
+        # path) — nothing to abort there.
+        abort_dangling_llm_call(self._event_log, reason=reason, tier="primary")
         self._emit_fallback(reason)
         try:
             out, turns = self._complete_ex(

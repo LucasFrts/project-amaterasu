@@ -30,7 +30,8 @@ from amaterasu.agent.config import (LOCAL_DEAD_CONSECUTIVE_CAP, MODEL_CHEAP,
                                     OLLAMA_CTX_SAFETY_MARGIN, OLLAMA_NUM_CTX,
                                     OLLAMA_NUM_PREDICT, llm_cost_usd)
 from amaterasu.agent.deepseek.agent_loop import run_loop
-from amaterasu.agent.provider import emit_llm_call_start, new_call_id
+from amaterasu.agent.provider import (abort_dangling_llm_call, emit_llm_call_start,
+                                      new_call_id)
 
 
 def _default_post(url: str, body: dict) -> dict:
@@ -325,8 +326,20 @@ class HybridProvider(_OllamaCaller):
                     self._local_health_warned = False
                     return text, turns
                 reason = "empty"
+                # The attempt succeeded technically — _complete_ollama's own
+                # _emit_llm_call already ran unconditionally after run_loop
+                # returned (even with empty text), so this llm_call_start is
+                # already closed. Nothing to abort.
             except Exception:
                 reason = "exception"   # any failure -> DeepSeek, no retry
+                # run_loop raised INSIDE _complete_ollama before its own
+                # _emit_llm_call could run — that llm_call_start is still
+                # open on disk. Close it now (abort_dangling_llm_call reads
+                # the id back off the event log itself) so every start ends
+                # in exactly one of llm_call (served) or llm_call_aborted
+                # (abandoned) — never neither.
+                abort_dangling_llm_call(self._event_log, reason="exception",
+                                        tier="ollama")
         if reason in ("empty", "exception"):   # a cheap-tier local failure, not a tier skip
             self._local_dead_streak += 1
             if (self._local_dead_streak >= LOCAL_DEAD_CONSECUTIVE_CAP

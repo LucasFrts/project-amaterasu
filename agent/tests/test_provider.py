@@ -21,6 +21,21 @@ def test_fake_provider_default_when_exhausted():
     assert "```json" in out                       # safe empty json default
 
 
+def test_fake_provider_emits_llm_call_start_then_end_with_same_call_id(tmp_path):
+    """--mock's telemetry shape must match production: a mock whose shape
+    differs can't verify the cockpit it exists to verify offline."""
+    log = EventLog(tmp_path)
+    p = FakeProvider(["resp-1"])
+    p.event_log = log
+    p.complete("x", model="m", max_turns=1, timeout=1, tools_on=False)
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    recs = [json.loads(l) for l in lines]
+    starts = [r for r in recs if r["type"] == "llm_call_start"]
+    ends = [r for r in recs if r["type"] == "llm_call"]
+    assert len(starts) == len(ends) == 1
+    assert starts[0]["detail"]["call_id"] == ends[0]["detail"]["call_id"]
+
+
 def test_claude_provider_builds_argv_and_parses_result(monkeypatch):
     captured = {}
 

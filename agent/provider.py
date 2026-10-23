@@ -61,6 +61,50 @@ def emit_llm_call_start(event_log, call_id: str) -> None:
                     detail={"call_id": call_id})
 
 
+def emit_llm_call_aborted(event_log, call_id: str, *, reason: str, tier: str) -> None:
+    """Closes a llm_call_start whose attempt was ABANDONED (not completed) by
+    a delegation wrapper falling through to a different child provider —
+    HybridProvider's local-tier failure, FallbackProvider's primary failure.
+
+    The attempt really happened and really burned wall-clock, so this is a
+    close event, not a suppression of the open one: hiding the abandoned
+    attempt would erase evidence of a slow/dying tier from the cost/latency
+    views, and would recreate the "went quiet, no evidence why" gap this
+    telemetry exists to close. Every llm_call_start must end in exactly one
+    of llm_call (served) or llm_call_aborted (abandoned) — never neither.
+
+    `reason` is why the attempt was abandoned (e.g. "exception", "empty");
+    `tier` is which child provider was abandoned (e.g. "ollama", "primary")."""
+    if event_log is None:
+        return
+    event_log.emit("llm_call_aborted",
+                    host=getattr(event_log, "_current_host", None),
+                    phase=getattr(event_log, "_current_phase", None),
+                    detail={"call_id": call_id, "reason": reason, "tier": tier})
+
+
+def abort_dangling_llm_call(event_log, *, reason: str, tier: str) -> None:
+    """Closes the most recently opened, still-unclosed llm_call_start (via
+    EventLog.last_open_call_id()) with a llm_call_aborted carrying the same
+    call_id — for a delegation wrapper (HybridProvider, FallbackProvider)
+    that just abandoned a child provider's in-flight attempt and has no
+    other way to learn that attempt's internally-generated call_id.
+
+    A no-op when event_log is None, or when the last-opened call was already
+    closed (e.g. the child returned "" without raising — its own llm_call
+    close already ran, so there's nothing dangling to abort)."""
+    if event_log is None:
+        return
+    # Defensive like every other event_log access in this module (getattr for
+    # _current_host/_current_phase): minimal test-double event logs across the
+    # suite implement only emit()/subsystem(), not this accessor.
+    get_open = getattr(event_log, "last_open_call_id", None)
+    call_id = get_open() if get_open is not None else None
+    if call_id is None:
+        return
+    emit_llm_call_aborted(event_log, call_id, reason=reason, tier=tier)
+
+
 # Hands granted to tool-using agents (hunt/validate). Burp is the preferred
 # request path (auditable); rag_search is ad-hoc retrieval; hackerone is intel.
 DEFAULT_ALLOWED = ["Bash(curl:*)", "Bash(python3:*)", "Bash(jq:*)",
@@ -200,10 +244,12 @@ class FakeProvider:
         self.last_kwargs = {"model": model, "max_turns": max_turns, "timeout": timeout,
                             "tools_on": tools_on, "thinking": thinking}
         if self.event_log is not None:
+            call_id = new_call_id()
+            emit_llm_call_start(self.event_log, call_id)
             self.event_log.emit("llm_call",
                                 host=getattr(self.event_log, "_current_host", None),
                                 phase=getattr(self.event_log, "_current_phase", None),
-                                detail={"model": model})
+                                detail={"model": model, "call_id": call_id})
         if self._responses:
             return self._responses.pop(0)
         return "```json\n{}\n```"
