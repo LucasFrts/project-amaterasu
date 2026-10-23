@@ -18,6 +18,7 @@ from amaterasu.agent.tui.narrate import (
     Paragraph,
     narrate,
     narrate_all,
+    narrate_recovery,
     narrate_stall,
     register,
 )
@@ -50,8 +51,56 @@ def test_narration_is_first_person_portuguese():
 
 
 def test_stalled_agent_narration_states_the_inference_and_its_basis():
+    """The duration and the inference are stated in plain Portuguese; the
+    raw `mcp_retry` type token must NOT leak into the sentence verbatim --
+    the agent says what it DID ("tentar chamar uma ferramenta..."), not
+    the internal event-type identifier. The raw event stays one `↵` away
+    (via `source_event_id`), which is where an identifier like that belongs."""
     p = narrate_stall(agent_id="hunt:www:3", silent_for=840, last_type="mcp_retry")
-    assert "14 minutos" in p.text and "mcp_retry" in p.text and p.tone == "stalled"
+    assert "14 minutos" in p.text
+    assert "mcp_retry" not in p.text
+    assert "tentar chamar uma ferramenta" in p.text
+    assert p.tone == "stalled"
+
+
+def test_stalled_agent_narration_of_an_unknown_last_type_is_still_honest_prose():
+    """A `last_type` with no entry in `_ACTIONS` still must not leak the
+    raw token as if it were a verb -- the fallback phrasing names the type
+    but frames it explicitly as "an event I can't describe", the same
+    honesty rule the generic renderer follows."""
+    p = narrate_stall(agent_id="hunt:x:1", silent_for=120, last_type="some_future_type")
+    assert "2 minutos" in p.text
+    assert "não sei descrever" in p.text
+    assert p.tone == "stalled"
+
+
+def test_recovery_paragraph_is_a_distinct_neutral_statement():
+    p = narrate_recovery(agent_id="hunt:www:3", silent_for=840)
+    assert "voltou a falar" in p.text
+    assert "14 minutos" in p.text
+    assert p.tone == "neutral"
+
+
+def test_narration_never_embeds_a_raw_snake_case_detail_value():
+    """Sweep: for every priority renderer, a snake_case value fed through
+    a field it reads must come out humanized (spaces, not underscores) --
+    never verbatim inside the sentence. Catches the exact failure mode
+    the coordinator flagged (`mcp_retry` leaking into prose) across every
+    renderer that echoes a `detail` value, not just `narrate_stall`."""
+    import re as _re
+
+    snake_cases = {
+        "hunt_verdict": {"type": "hunt_verdict", "id": "a", "detail": {"outcome": "needs_more_evidence"}},
+        "impact_check": {"type": "impact_check", "id": "b", "detail": {"vuln_class": "broken_access_control", "verdict": "idor_confirmed"}},
+        "policy_deny": {"type": "policy_deny", "id": "c", "detail": {"reason": "out_of_scope_host"}},
+        "payload_forge": {"type": "payload_forge", "id": "d", "detail": {"vuln_class": "ssrf_blind", "n_scenarios": 2}},
+        "lead_unreachable": {"type": "lead_unreachable", "id": "e", "detail": {"lead_key": "/x", "reason": "connection_refused"}},
+        "tool_degraded": {"type": "tool_degraded", "id": "f", "detail": {"tool": "burp_proxy"}},
+    }
+    leak = _re.compile(r"\b[a-z0-9]+(?:_[a-z0-9]+)+\b")
+    for etype, event in snake_cases.items():
+        p = narrate(event, ctx)
+        assert not leak.search(p.text), f"{etype} leaked a raw snake_case token: {p.text!r}"
 
 
 def test_unregistered_event_type_gets_readable_generic_text_not_none():
@@ -113,10 +162,14 @@ def test_priority_list_is_really_all_registered():
     assert set(_PRIORITY_EVENTS) <= set(REGISTRY)
 
 
-def test_generic_fallback_reports_the_detail_it_has():
+def test_generic_fallback_names_the_type_without_a_kv_dump():
+    """The generic fallback must read as honest prose ("I saw an event I
+    can't describe"), not a `k=v` log-line dump with Portuguese words
+    glued around it -- that is the exact leak the coordinator flagged."""
     p = narrate({"type": "mystery", "id": "m", "detail": {"a": 1, "b": 2}}, ctx)
     assert "mystery" in p.text
-    assert "a=1" in p.text
+    assert "não sei descrever" in p.text
+    assert "a=1" not in p.text
 
 
 def test_generic_fallback_handles_missing_detail():

@@ -60,7 +60,13 @@ from textual.widgets.option_list import Option
 from amaterasu.agent import graph as agent_graph
 from amaterasu.agent.tui import theme
 from amaterasu.agent.tui.liveness import GLYPHS, EntityState, compute_status
-from amaterasu.agent.tui.narrate import NarrationContext, Paragraph, narrate_all, narrate_stall
+from amaterasu.agent.tui.narrate import (
+    NarrationContext,
+    Paragraph,
+    narrate_all,
+    narrate_recovery,
+    narrate_stall,
+)
 
 Mode = Literal["tree", "lanes", "narrative", "chat"]
 
@@ -459,10 +465,21 @@ class ReasoningView(Widget):
     implemented yet" placeholder, never a crash or a blank screen.
 
     Narrative mode (`narrate.py`, zero LLM calls): every cached event
-    becomes one `Paragraph` via `narrate_all()`, plus one synthetic
-    `narrate_stall()` paragraph per agent the liveness model currently
-    reads as `stalled` -- the operator sees the agent's own last line AND
-    the cockpit's inference about its silence, not just one or the other.
+    becomes one `Paragraph` via `narrate_all()`. On top of that, ONE
+    synthetic stall paragraph per STALL EPISODE (not one per tick) --
+    `_build_narrative_paragraphs` tracks, per agent, whether it was
+    already stalled on the previous call; the first tick of a new episode
+    calls `narrate_stall()` and pins a baseline (`_agent_stall_tracking`),
+    every later tick while still stalled reuses that same baseline so the
+    row's "há N minutos" keeps counting up in place instead of the feed
+    accumulating one near-identical paragraph per tick (fix round 1: the
+    first version of this view did exactly that, which buried the signal
+    in its own restatement). The other side is told too: the tick an agent
+    stops reading `stalled` after an episode, `narrate_recovery()` adds a
+    distinct "voltou a falar" paragraph rather than letting the stall
+    paragraph merely stop appearing, which the operator would otherwise
+    have to notice by absence.
+
     `f` filters the feed down to one agent (the one behind the selected
     row), toggled off by pressing it again. The feed auto-follows the tail
     (`▾ ao vivo`, shown in the footer) and pauses the instant the operator
@@ -494,6 +511,13 @@ class ReasoningView(Widget):
         # currently auto-scrolling to the tail (see `_refresh_narrative_view`).
         self._narrative_filter: str = ""
         self._narrative_follow: bool = True
+        # Per-agent stall episode tracking (Task 10, fix round 1): one
+        # stall paragraph per EPISODE, not one per tick -- `baseline_ts`
+        # pins the episode's start so "há N minutos" keeps counting from
+        # the same origin while the row's text refreshes in place, and a
+        # `False`/absent entry lets a transition back out of "stalled" be
+        # told as a distinct recovery paragraph. See `_build_narrative_paragraphs`.
+        self._agent_stall_tracking: dict[str, dict] = {}
 
     def compose(self) -> ComposeResult:
         yield OptionList(id="reasoning-list")
@@ -549,6 +573,62 @@ class ReasoningView(Widget):
             agent = (ev or {}).get("agent_id") if ev else None
             self._narrative_filter = agent or node_id or ""
         self.update(self._events, width=self._lane_width)
+
+    def _build_narrative_paragraphs(self, events: list[dict], now: float) -> list[Paragraph]:
+        """Every cached event narrated, in order, PLUS the stall-episode
+        logic documented on the class docstring: one `narrate_stall()`
+        paragraph per agent currently stalled, reusing the SAME episode
+        baseline on every tick the episode continues (so the row's
+        duration refreshes in place instead of the feed gaining a new,
+        near-identical paragraph every tick), and one `narrate_recovery()`
+        paragraph the tick an episode ends.
+
+        Liveness is computed via `_agent_entity_state` (an agent's FULL
+        event history, not just its last event) -- using only the last
+        event would silently mislabel an `inactive`/`thinking` agent as
+        `stalled`, the same bug class `_status_badge` was fixed for."""
+        ctx = NarrationContext()
+        real = [ev for ev in events if isinstance(ev, dict)]
+        paragraphs = narrate_all(real, ctx)
+        agent_ids = {ev["agent_id"] for ev in real if ev.get("agent_id")}
+        for agent_id in agent_ids:
+            entity = _agent_entity_state(agent_id, real)
+            if entity.last_event_ts is None:
+                continue  # no own event yet -- _status_badge's "starting" path, not narrated here
+            status, _context = compute_status(entity, now)
+            state = self._agent_stall_tracking.get(agent_id)
+            if status == "stalled":
+                if state is None or not state.get("stalled"):
+                    # First tick of a NEW episode -- pin the baseline so
+                    # later ticks keep counting from the same origin
+                    # instead of each tick re-measuring from its own,
+                    # ever-later "last own event" (which is unchanged
+                    # anyway while silent, but pinning makes the intent
+                    # explicit and survives a future refactor).
+                    last_ev = _last_event_for_agent(real, agent_id)
+                    state = {
+                        "stalled": True,
+                        "baseline_ts": entity.last_event_ts,
+                        "last_type": (last_ev.get("type") if last_ev else None) or "?",
+                        "source_event_id": last_ev.get("id") if last_ev else None,
+                        "ts": last_ev.get("ts") if last_ev else None,
+                    }
+                    self._agent_stall_tracking[agent_id] = state
+                paragraphs.append(narrate_stall(
+                    agent_id=agent_id, silent_for=now - state["baseline_ts"],
+                    last_type=state["last_type"],
+                    source_event_id=state["source_event_id"], ts=state["ts"],
+                ))
+            else:
+                if state is not None and state.get("stalled"):
+                    last_ev = _last_event_for_agent(real, agent_id)
+                    paragraphs.append(narrate_recovery(
+                        agent_id=agent_id, silent_for=now - state["baseline_ts"],
+                        source_event_id=last_ev.get("id") if last_ev else None,
+                        ts=last_ev.get("ts") if last_ev else None,
+                    ))
+                self._agent_stall_tracking[agent_id] = {"stalled": False}
+        return paragraphs
 
     # -- pure data path (the test seam) --------------------------------------
 
@@ -634,7 +714,7 @@ class ReasoningView(Widget):
         elif self.mode == "narrative":
             self._cache_events(events)
             recent = events[-RING_CAPACITY:]
-            paragraphs = _narrative_paragraphs(recent, now)
+            paragraphs = self._build_narrative_paragraphs(recent, now)
             if self._narrative_filter:
                 paragraphs = [p for p in paragraphs if p.agent_id == self._narrative_filter]
             self._rows = [
@@ -794,38 +874,14 @@ def _fmt_narrative_ts(raw: object) -> str:
     return raw[11:19]
 
 
-def _narrative_paragraphs(events: list[dict], now: float) -> list["Paragraph"]:
-    """Every cached event narrated, in order, PLUS one synthetic
-    `narrate_stall()` paragraph per agent the liveness model currently
-    reads as `stalled` -- appended last (it is a statement about "now",
-    not about when the agent's last real event happened). Zero LLM calls:
-    `narrate_all`/`narrate_stall` are pure templating (see `narrate.py`).
-
-    Liveness is computed via `_agent_entity_state` (the agent's FULL event
-    history), not just its last event -- using only the last event here
-    would silently mislabel an `inactive` (verdict already in) or
-    `thinking` (open LLM call) agent as `stalled`, the same bug class
-    `_status_badge` was fixed for in Task 9's review."""
-    ctx = NarrationContext()
-    real = [ev for ev in events if isinstance(ev, dict)]
-    paragraphs = narrate_all(real, ctx)
-    agent_ids = {ev["agent_id"] for ev in real if ev.get("agent_id")}
-    for agent_id in agent_ids:
-        entity = _agent_entity_state(agent_id, real)
-        if entity.last_event_ts is None:
-            continue  # no own event -- _status_badge's "starting" path, not narrated here
-        status, _context = compute_status(entity, now)
-        if status == "stalled":
-            last_ev = max(
-                (ev for ev in real if ev.get("agent_id") == agent_id),
-                key=lambda ev: _parse_ts(ev.get("ts")) or float("-inf"),
-            )
-            paragraphs.append(narrate_stall(
-                agent_id=agent_id, silent_for=now - entity.last_event_ts,
-                last_type=last_ev.get("type") or "?",
-                source_event_id=last_ev.get("id"),
-            ))
-    return paragraphs
+def _last_event_for_agent(events: list[dict], agent_id: str) -> dict | None:
+    """The most recent (by `ts`) event owned by `agent_id`, or `None` if it
+    has none in `events`. Shared by `ReasoningView._build_narrative_paragraphs`
+    for both the stall-episode baseline and the recovery paragraph."""
+    own = [ev for ev in events if ev.get("agent_id") == agent_id]
+    if not own:
+        return None
+    return max(own, key=lambda ev: _parse_ts(ev.get("ts")) or float("-inf"))
 
 
 def _narrative_markup(p: "Paragraph") -> str:

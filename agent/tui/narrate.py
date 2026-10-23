@@ -25,6 +25,7 @@ written fresh in first-person Portuguese.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Callable, Literal
 
@@ -79,6 +80,16 @@ def register(event_type: str) -> Callable[[Renderer], Renderer]:
 
 # -- shared helpers -----------------------------------------------------------
 
+_SNAKE = re.compile(r"\b[a-z0-9]+(?:_[a-z0-9]+)+\b")
+
+
+def _humanize(value: object) -> str:
+    """Strip identifier-looking snake_case tokens down to plain words
+    ("out_of_scope" -> "out of scope") so a raw internal name never lands
+    inside a Portuguese sentence as if it were prose."""
+    return _SNAKE.sub(lambda m: m.group(0).replace("_", " "), str(value))
+
+
 def _agent(ev: dict) -> str | None:
     return ev.get("agent_id") or ev.get("host")
 
@@ -116,7 +127,7 @@ def _r_hunt_start(ev: dict, ctx: NarrationContext) -> Paragraph:
 def _r_battery_oracle(ev: dict, ctx: NarrationContext) -> Paragraph:
     d = ev.get("detail") or {}
     tier = d.get("tier", "?")
-    scenario = d.get("scenario") or d.get("class") or "o cenário"
+    scenario = _humanize(d.get("scenario") or d.get("class") or "o cenário")
     if tier == "strong":
         return _p(
             ev,
@@ -163,15 +174,11 @@ def _r_reflection(ev: dict, ctx: NarrationContext) -> Paragraph:
     d = ev.get("detail") or {}
     focus = d.get("focus")
     bet = d.get("impact_bet")
-    trigger = d.get("trigger")
-    text = "Parei pra refletir sobre o alvo"
-    if trigger:
-        text += f" (motivo: {trigger})"
-    text += "."
+    text = "Parei pra refletir sobre o alvo."
     if focus:
-        text += f" Minha nova teoria foca em {focus}."
+        text += f" Minha nova teoria foca em {_humanize(focus)}."
     if bet:
-        text += f" Minha aposta de impacto: {bet}."
+        text += f" Minha aposta de impacto: {_humanize(bet)}."
     return _p(ev, text)
 
 
@@ -190,26 +197,26 @@ def _r_hunt_verdict(ev: dict, ctx: NarrationContext) -> Paragraph:
             ev, f"Fechei o lead{lead_txt} no limite de turnos — não deu pra "
             "provar nada antes do budget acabar.", "weak",
         )
-    return _p(ev, f"Fechei o lead{lead_txt} sem confirmar nada: {outcome}.")
+    return _p(ev, f"Fechei o lead{lead_txt} sem confirmar nada ({_humanize(outcome)}).")
 
 
 @register("impact_check")
 def _r_impact_check(ev: dict, ctx: NarrationContext) -> Paragraph:
     d = ev.get("detail") or {}
-    vclass = d.get("vuln_class") or "esse candidato"
+    vclass = _humanize(d.get("vuln_class") or "esse candidato")
     verdict = d.get("verdict")
     conf = d.get("confidence")
     refused = d.get("refused")
     if refused:
         return _p(
             ev, f"Tentei validar o impacto de {vclass} com replay de "
-            f"autorização, mas recusei: {refused}.", "weak",
+            f"autorização, mas recusei: {_humanize(refused)}.", "weak",
         )
     conf_txt = f" (confiança {conf})" if conf is not None else ""
     if verdict:
         return _p(
             ev, f"Repeti a mesma requisição como outra identidade pra provar "
-            f"{vclass}: o veredito é {verdict}{conf_txt}.", "finding",
+            f"{vclass}: o veredito é {_humanize(verdict)}{conf_txt}.", "finding",
         )
     return _p(
         ev, f"Repeti a mesma requisição como outra identidade pra provar "
@@ -220,7 +227,7 @@ def _r_impact_check(ev: dict, ctx: NarrationContext) -> Paragraph:
 @register("policy_deny")
 def _r_policy_deny(ev: dict, ctx: NarrationContext) -> Paragraph:
     d = ev.get("detail") or {}
-    reason = d.get("reason") or d.get("action") or "fora do que posso fazer"
+    reason = _humanize(d.get("reason") or d.get("action") or "fora do que posso fazer")
     return _p(
         ev, f"Fui bloqueado pelo gate de política: {reason}. Não insisti — "
         "regra é regra.", "weak",
@@ -230,7 +237,7 @@ def _r_policy_deny(ev: dict, ctx: NarrationContext) -> Paragraph:
 @register("consult")
 def _r_consult(ev: dict, ctx: NarrationContext) -> Paragraph:
     d = ev.get("detail") or {}
-    reason = d.get("reason")
+    reason = _humanize(d["reason"]) if d.get("reason") else None
     advice = d.get("advice")
     text = "Travei e chamei o consultor sênior"
     if reason:
@@ -244,7 +251,7 @@ def _r_consult(ev: dict, ctx: NarrationContext) -> Paragraph:
 @register("payload_forge")
 def _r_payload_forge(ev: dict, ctx: NarrationContext) -> Paragraph:
     d = ev.get("detail") or {}
-    vclass = d.get("vuln_class") or "esse lead"
+    vclass = _humanize(d.get("vuln_class") or "esse lead")
     n = d.get("n_scenarios")
     n_txt = n if n is not None else "alguns"
     if d.get("cache_hit"):
@@ -260,10 +267,11 @@ def _r_payload_forge(ev: dict, ctx: NarrationContext) -> Paragraph:
 
 @register("loop_detected")
 def _r_loop_detected(ev: dict, ctx: NarrationContext) -> Paragraph:
-    d = ev.get("detail") or {}
-    kind = d.get("kind", "repetição")
+    # `detail.kind` is deliberately not read -- it is an internal label
+    # ("retry", "lead_cycle"), and no phrasing of it reads as prose rather
+    # than a leaked identifier. The raw event is one `↵` away.
     return _p(
-        ev, f"Percebi que entrei em loop ({kind}) — repetindo a mesma coisa "
+        ev, "Percebi que entrei em loop — repetindo a mesma coisa "
         "sem progresso. Vou parar antes de queimar mais budget com isso.",
         "stalled",
     )
@@ -272,7 +280,7 @@ def _r_loop_detected(ev: dict, ctx: NarrationContext) -> Paragraph:
 @register("tool_degraded")
 def _r_tool_degraded(ev: dict, ctx: NarrationContext) -> Paragraph:
     d = ev.get("detail") or {}
-    tool = d.get("tool", "a ferramenta")
+    tool = _humanize(d.get("tool", "a ferramenta"))
     return _p(
         ev, f"{tool} degradou — não está respondendo como deveria. Vou "
         "seguir sem contar com ela por agora.", "weak",
@@ -283,14 +291,14 @@ def _r_tool_degraded(ev: dict, ctx: NarrationContext) -> Paragraph:
 def _r_lead_unreachable(ev: dict, ctx: NarrationContext) -> Paragraph:
     d = ev.get("detail") or {}
     lead = d.get("lead_key") or "esse lead"
-    reason = d.get("reason") or "não consegui alcançar"
+    reason = _humanize(d.get("reason") or "não consegui alcançar")
     return _p(ev, f"Desisti de {lead}: {reason}.", "weak")
 
 
 @register("human_needed")
 def _r_human_needed(ev: dict, ctx: NarrationContext) -> Paragraph:
     d = ev.get("detail") or {}
-    reason = d.get("reason") or d.get("summary") or "preciso de uma decisão humana"
+    reason = _humanize(d.get("reason") or d.get("summary") or "preciso de uma decisão humana")
     return _p(ev, f"Parei e preciso de alguém aqui: {reason}.", "stalled")
 
 
@@ -302,19 +310,14 @@ def _generic(ev: dict, ctx: NarrationContext) -> Paragraph:
     visible instead of silently dropped (the brief's binding constraint:
     "a type with no registered renderer falls to a generic renderer that
     still reads as prose and never returns None")."""
-    etype = ev.get("type") or "evento desconhecido"
-    d = ev.get("detail") or {}
-    if d:
-        bits = ", ".join(f"{k}={d[k]}" for k in sorted(d)[:3])
-        text = (
-            f"Aconteceu um evento do tipo '{etype}' que eu ainda não sei "
-            f"narrar bem — pelo detalhe que tenho: {bits}."
-        )
-    else:
-        text = (
-            f"Aconteceu um evento do tipo '{etype}', sem detalhe — não tenho "
-            "muito pra contar sobre ele."
-        )
+    etype = ev.get("type") or "desconhecido"
+    # Deliberately NO detail keys/values here: a bare `k=v` dump is a log
+    # line with prose around it. The honest phrasing is "I saw an event I
+    # can't describe yet"; the raw event is one `↵` away.
+    text = (
+        f"Registrei um evento do tipo '{etype}' que eu ainda não sei "
+        "descrever — o evento bruto está a um ↵ de distância."
+    )
     return _p(ev, text)
 
 
@@ -350,23 +353,71 @@ def narrate_all(events: list[dict], ctx: NarrationContext) -> list[Paragraph]:
     return out
 
 
+_ACTIONS: dict[str, str] = {
+    "mcp_retry": "tentar chamar uma ferramenta de novo depois de uma falha",
+    "tool_run": "rodar uma ferramenta",
+    "tool_call": "chamar uma ferramenta",
+    "llm_call_start": "pedir uma resposta ao modelo — e ela não chegou",
+    "llm_call": "receber uma resposta do modelo",
+    "llm_call_aborted": "pedir algo ao modelo, mas a chamada foi abortada",
+    "agent_dispatch": "abrir outro agente",
+    "reasoning": "pensar sobre o próximo passo",
+    "consult": "consultar o sênior",
+    "hunt_start": "pegar um lead",
+    "battery_oracle": "avaliar o resultado de um teste da bateria",
+    "payload_forge": "forjar payloads de teste",
+    "policy_deny": "esbarrar no gate de política",
+    "tool_degraded": "notar uma ferramenta degradada",
+}
+
+
+def _describe_action(last_type: str) -> str:
+    """What the agent DID, in words -- never the raw type token, except
+    through the honest unknown-type phrasing."""
+    known = _ACTIONS.get(last_type)
+    if known:
+        return known
+    return f"registrar um evento do tipo '{last_type}' que eu não sei descrever ainda"
+
+
+def _minutes(seconds: float) -> str:
+    m = int(round(seconds / 60))
+    return f"{m} minuto" if m == 1 else f"{m} minutos"
+
+
 def narrate_stall(
     agent_id: str, silent_for: float, last_type: str, *,
-    source_event_id: str | None = None,
+    source_event_id: str | None = None, ts: str | None = None,
 ) -> Paragraph:
     """A synthetic paragraph for an agent currently read as stalled by
     `liveness.compute_status` -- states the INFERENCE (it stopped) and its
-    BASIS (how long, and what it last tried), per the brief: the operator
+    BASIS (how long, and what it last did), per the brief: the operator
     must be able to tell what the cockpit knows from what it infers.
-    `source_event_id` lets a caller still link `↵` to the agent's own last
-    real event when it has one; `None` is honest when there isn't one."""
-    minutes = int(round(silent_for / 60))
+    `ts` is the moment of the TRANSITION into stalled (so the caller can
+    place the paragraph once, in chronological position, and just refresh
+    `silent_for` in place on later ticks). `source_event_id` lets a caller
+    link `↵` to the agent's own last real event; `None` is honest when
+    there isn't one."""
     text = (
-        f"Esse agente não fala nada há {minutes} minutos. A última coisa "
-        f"que ele tentou foi {last_type}, e não ouvi mais nada depois disso. "
-        "Pelo que dá pra ver daqui, ele travou, não está pensando."
+        f"Esse agente não fala nada há {_minutes(silent_for)}. A última "
+        f"coisa que ele fez foi {_describe_action(last_type)}; depois disso, "
+        "silêncio. Pelo que dá pra ver daqui, ele travou, não está pensando."
     )
     return Paragraph(
-        ts=None, agent_id=agent_id, text=text, tone="stalled",
+        ts=ts, agent_id=agent_id, text=text, tone="stalled",
+        source_event_id=source_event_id,
+    )
+
+
+def narrate_recovery(
+    agent_id: str, silent_for: float, *,
+    source_event_id: str | None = None, ts: str | None = None,
+) -> Paragraph:
+    """The other side of `narrate_stall`: a stalled agent spoke again.
+    A NEW paragraph, so the operator reads the recovery instead of having
+    to infer it from the stall paragraph merely stopping."""
+    return Paragraph(
+        ts=ts, agent_id=agent_id, tone="neutral",
+        text=f"Esse agente voltou a falar depois de {_minutes(silent_for)} parado.",
         source_event_id=source_event_id,
     )

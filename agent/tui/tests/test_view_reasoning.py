@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from textual.widgets import OptionList
@@ -638,3 +638,145 @@ def test_narrative_footer_says_when_rows_are_hidden():
     # test is about PAGE_LIMIT truncation, not liveness.
     v.update(events, now=_ANCHOR + n + 1)
     assert v.hidden_count() == 5
+
+
+# -- stall episode, not one-paragraph-per-tick (fix round 1) ----------------
+
+def test_stall_paragraph_is_one_episode_not_one_per_tick():
+    """The defining fix: a stalled agent's narration must stay ONE row
+    across many ticks with zero new events, its duration text refreshing
+    in place -- never a growing pile of near-identical paragraphs. Pins
+    the exact bug the coordinator's review flagged."""
+    v = ReasoningView()
+    v.mode = "narrative"
+    events = [
+        {"type": "tool_run", "id": "e1", "ts": _iso(_ANCHOR), "agent_id": "hunt:www:3",
+         "phase": "hunt", "detail": {"tool": "sqlmap"}},
+    ]
+    row_counts = []
+    texts = []
+    for tick in range(5):
+        now = _ANCHOR + 300 + tick * 60  # well past the 240s "hunt" threshold, advancing
+        v.update(events, now=now)
+        rows = v.visible_rows()
+        row_counts.append(len(rows))
+        stall_rows = [m for _nid, m in rows if "não fala nada" in m]
+        assert len(stall_rows) == 1, "exactly one stall row, never more, on every tick"
+        texts.append(stall_rows[0])
+    assert len(set(row_counts)) == 1, "row count must not grow tick over tick"
+    assert texts[0] != texts[-1], "the duration text itself must still refresh"
+
+
+def test_stall_paragraph_keeps_the_same_baseline_duration_origin():
+    """The duration must count from the ORIGINAL stall transition, not
+    re-measure from whatever the agent's last event happens to be each
+    tick (which is unchanged anyway here, but pinning the baseline is
+    what the class docstring promises and what makes the "one episode"
+    model explicit rather than accidental)."""
+    v = ReasoningView()
+    v.mode = "narrative"
+    events = [
+        {"type": "tool_run", "id": "e1", "ts": _iso(_ANCHOR), "agent_id": "hunt:www:3",
+         "phase": "hunt", "detail": {"tool": "sqlmap"}},
+    ]
+    v.update(events, now=_ANCHOR + 300)
+    first = next(m for _nid, m in v.visible_rows() if "não fala nada" in m)
+    v.update(events, now=_ANCHOR + 360)
+    second = next(m for _nid, m in v.visible_rows() if "não fala nada" in m)
+    assert "5 minutos" in first
+    assert "6 minutos" in second
+
+
+def test_recovery_paragraph_fires_once_when_a_stalled_agent_speaks_again():
+    """The other side the coordinator asked for: when a stalled agent
+    produces a new event, the feed must show a distinct recovery
+    paragraph instead of the stall paragraph just silently vanishing."""
+    v = ReasoningView()
+    v.mode = "narrative"
+    stalled_events = [
+        {"type": "tool_run", "id": "e1", "ts": _iso(_ANCHOR), "agent_id": "hunt:www:3",
+         "phase": "hunt", "detail": {"tool": "sqlmap"}},
+    ]
+    v.update(stalled_events, now=_ANCHOR + 300)
+    assert any("não fala nada" in m for _nid, m in v.visible_rows())
+
+    recovered_events = stalled_events + [
+        {"type": "tool_run", "id": "e2", "ts": _iso(_ANCHOR + 301), "agent_id": "hunt:www:3",
+         "phase": "hunt", "detail": {"tool": "sqlmap"}},
+    ]
+    v.update(recovered_events, now=_ANCHOR + 302)
+    rows = v.visible_rows()
+    assert not any("não fala nada" in m for _nid, m in rows), "stall row must clear on recovery"
+    assert any("voltou a falar" in m for _nid, m in rows), "a distinct recovery paragraph must appear"
+
+    # And it does not keep reappearing once the agent is simply active again.
+    v.update(recovered_events, now=_ANCHOR + 303)
+    rows2 = v.visible_rows()
+    assert sum("voltou a falar" in m for _nid, m in rows2) == 0 or \
+        sum("voltou a falar" in m for _nid, m in rows2) == sum("voltou a falar" in m for _nid, m in rows)
+
+
+# -- f filter on a stall row (the gap named in the Task 10 report) ---------
+
+def test_f_filters_on_a_selected_stall_row(tmp_path):
+    """Closes the gap the Task 10 report flagged: pressing `f` with a
+    STALL paragraph selected (not an ordinary event row) must still
+    filter the feed down to that row's agent, via the same
+    `raw_event_for()` resolution path -- a stall row's node id is its
+    episode's baseline event id, which resolves back to an event carrying
+    the right `agent_id`.
+
+    Seeds real wall-clock timestamps (not the fixed `_ANCHOR` epoch other
+    tests use) because this goes through the LIVE app, whose poll loop
+    keeps re-feeding `ReasoningView` from its own real-time event source
+    on every tick (`await pilot.pause()` lets that timer fire) -- an
+    injected fake event list would just get overwritten by the next poll
+    tick, as confirmed while writing this test."""
+    apex_dir = tmp_path / "demo"
+    now_dt = datetime.now(timezone.utc)
+
+    def _ts(delta_s: float) -> str:
+        return (now_dt + timedelta(seconds=delta_s)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    _seed(apex_dir, [
+        {"type": "tool_run", "id": "e1", "ts": _ts(-3600), "host": "a.example.com",
+         "phase": "hunt", "agent_id": "hunt:a:1", "detail": {"tool": "sqlmap"}},
+        {"type": "hunt_start", "id": "e2", "ts": _ts(-2), "host": "b.example.com",
+         "phase": "hunt", "agent_id": "hunt:b:2", "detail": {"lead": "/b"}},
+    ])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("6")
+            await pilot.press("t")
+            await pilot.press("t")
+            await pilot.pause()
+            view = app.query_one("#reasoning-view", ReasoningView)
+            assert view.mode == "narrative"
+
+            rows = view.visible_rows()
+            stall_idx = next(i for i, (_nid, m) in enumerate(rows) if "não fala nada" in m)
+            ol = view.query_one("#reasoning-list", OptionList)
+            ol.highlighted = stall_idx
+            stall_node_id = view.node_id_at(stall_idx)
+            expected_agent = view.raw_event_for(stall_node_id)["agent_id"]
+            assert expected_agent == "hunt:a:1"
+
+            await pilot.press("f")
+            await pilot.pause()
+            assert view._narrative_filter == "hunt:a:1"
+            remaining_agents = {
+                view.raw_event_for(nid)["agent_id"] for nid, _ in view.visible_rows()
+            }
+            assert remaining_agents == {"hunt:a:1"}
+
+            await pilot.press("f")
+            await pilot.pause()
+            assert view._narrative_filter == ""
+            remaining_agents_cleared = {
+                view.raw_event_for(nid)["agent_id"] for nid, _ in view.visible_rows()
+            }
+            assert remaining_agents_cleared == {"hunt:a:1", "hunt:b:2"}
+    _run(go())
