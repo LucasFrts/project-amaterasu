@@ -71,6 +71,33 @@ LLM_CALL_CEILING_S = 1800
 # of it.
 MCP_RETRY_CEILING_S = 120
 
+# A run is "ended" (not merely quiet) once the single most recent
+# timestamp anywhere in it is older than this. Deliberately NOT
+# `max(PHASE_THRESHOLDS.values())` (300s / 5min) -- that is too tight: the
+# existing G1 regression test simulates one genuinely stalled agent at
+# 840s (14min) of silence mid-`hunt`, which must still read `stalled`, not
+# `inactive` ("the run is over"). The real ceiling to clear is every OTHER
+# liveness ceiling in this module, not just the phase thresholds --
+# `LLM_CALL_CEILING_S` (1800s/30min) is the single longest one anywhere
+# here, chosen as comfortably above the longest real call/retry the system
+# ever lets run. Doubling it (3600s/1h) gives a run-ended threshold that:
+# (a) is unambiguously past every legitimate retry/backoff/watchdog window
+# the rest of this module accounts for, so a genuinely still-working run
+# never gets mislabelled `inactive`; (b) still catches the real case this
+# was built for -- a run whose last event is 102 DAYS old reads `encerrado`
+# the same as one 2 hours old; the exact boundary between "very stalled"
+# and "ended" only has to be somewhere comfortably past an hour, not
+# precisely tuned, because nothing this cockpit watches runs for an hour
+# without emitting a single event while still alive. This is the signal
+# `compute_status`'s `run_ended` parameter is built from (see
+# `app.py::CockpitApp._run_ended`, which reads the live entity timestamps,
+# not a separately-tracked fold field, so a test or a future live-patch
+# path updating an entity's `last_event_ts` directly is reflected here
+# without a re-fold) -- INDEPENDENT of any single entity's own computed
+# status, so threading it into `compute_status` cannot create a
+# circularity where an entity's label depends on other entities' labels.
+RUN_ENDED_SILENCE_S = 2 * LLM_CALL_CEILING_S
+
 # Defense in depth on `starting`. An agent that was dispatched and has
 # produced NOT ONE event — not even a dispatch/session-start marker — is a
 # *stronger* stall signal than one that went quiet mid-phase: at least the
@@ -119,20 +146,71 @@ class EntityState:
     spawned_ts: float | None = None
 
 
-def _format_minutes(seconds: float) -> str:
-    minutes = int(round(seconds / 60))
-    return f"parado {minutes}m"
+def format_duration(seconds: float) -> str:
+    """A bounded, human-scale duration: minutes, then hours, then days —
+    and a phrase, not a number, past that. `parado 147320m` (102 days,
+    verbatim from a real run's roster) is unreadable; the operator needs
+    the MAGNITUDE at a glance, not an exact count nobody can place. The
+    boundaries intentionally round at the unit that keeps the number small
+    (<60 of it) rather than converting at a fixed cutoff, so e.g. 90
+    minutes reads "2h", not "90m"."""
+    minutes = seconds / 60
+    if minutes < 60:
+        return f"{max(1, round(minutes))}m"
+    hours = minutes / 60
+    if hours < 48:
+        return f"{round(hours)}h"
+    days = hours / 24
+    if days < 60:
+        return f"{round(days)}d"
+    # Absurdly old (two months+ of silence): a number of days stops being
+    # a magnitude anyone can place either -- a phrase reads as what it is.
+    return "há muito tempo"
 
 
-def compute_status(entity: EntityState, now: float) -> tuple[Status, str]:
+def _format_stalled(seconds: float) -> str:
+    return f"parado {format_duration(seconds)}"
+
+
+def _format_ended(seconds: float) -> str:
+    return f"encerrado {format_duration(seconds)}"
+
+
+def compute_status(
+    entity: EntityState, now: float, *, run_ended: bool = False
+) -> tuple[Status, str]:
     """Return `(status, context)` for one entity at wall-clock time `now`.
+
+    `run_ended` is computed ONCE for the whole run (off `RunState.
+    last_event_ts`, the run's single most recent event across every host
+    and agent — see `RUN_ENDED_SILENCE_S`), never from another entity's own
+    status, so passing it in here cannot create a dependency cycle between
+    entities. It changes nothing about which branch below fires — every
+    entity's own elapsed silence is bounded below by the run's global
+    silence (no entity can have a MORE recent event than the whole run
+    does), so if the run is old enough to count as ended, every entity was
+    already going to land on `stalled` (or the starting-past-ceiling
+    sub-case) on its own. `run_ended` only changes what that terminal
+    outcome is CALLED: `inactive`/"encerrado", never `stalled`/"parado".
+
+    This is the fix for a real, screen-visible lie: a finished run (no
+    `session_end` is required or assumed — the stripchat.com repro this
+    was found against has none in its last session, it just stops) was
+    rendering its hosts as `■ ... parado 147320m` and the status bar as
+    "N travados" — the cockpit's loudest alarm, firing on nothing. `■`
+    ("stalled") means "an agent is here, working, and has stopped making
+    progress" — that claim is false once the run itself is over; there is
+    no agent sitting there failing. `inactive`/○ is the honest reading:
+    the entity is silent because the run ended, not because it got stuck.
 
     Precedence (pinned by tests, do not reorder):
       1. `starting`  — spawned, no own event yet, itself still within
                         `STARTING_CEILING_S` of `spawned_ts` (defense in
-                        depth). Past the ceiling, reads `stalled`
-                        directly (no phase-threshold hop). `spawned_ts is
-                        None` too (zero evidence of life) reads `stalled`.
+                        depth). Past the ceiling, reads `stalled` (or, if
+                        `run_ended`, `inactive`) directly — no
+                        phase-threshold hop. `spawned_ts is None` too
+                        (zero evidence of life) reads `stalled`/`inactive`
+                        the same way.
       2. `thinking`   — an open LLM call, itself still within
                         `LLM_CALL_CEILING_S` (defense in depth).
       3. busy-but-quiet — an open MCP retry, itself still within
@@ -141,13 +219,19 @@ def compute_status(entity: EntityState, now: float) -> tuple[Status, str]:
                         events), not `stalled`.
       4. `inactive`   — a verdict is already present; silence past this
                         point means "finished", not "gave up".
-      5. `stalled`    — silent past this phase's threshold, no verdict.
+      5. `stalled`/`inactive` — silent past this phase's threshold, no
+                        verdict; `inactive` (not `stalled`) if `run_ended`.
       6. `active`     — none of the above; recently/normally active.
     """
     if entity.last_event_ts is None:
         if entity.spawned_ts is None:
             # Neither an event nor a spawn time: zero evidence of life, so no
-            # optimistic label. Pessimistic and honest beats a confident lie.
+            # optimistic label. Pessimistic and honest beats a confident lie
+            # -- UNLESS the run itself is over, in which case "stalled" is
+            # just as dishonest as "active" would be: there is no run left
+            # to be stuck in.
+            if run_ended:
+                return "inactive", "encerrado"
             return "stalled", "sem sinal"
         elapsed = now - entity.spawned_ts
         if elapsed <= STARTING_CEILING_S:
@@ -155,7 +239,9 @@ def compute_status(entity: EntityState, now: float) -> tuple[Status, str]:
         # Past the ceiling with zero events ever: silence is total, from
         # spawn. No per-phase threshold hop (those measure silence since a
         # last event this entity never had).
-        return "stalled", _format_minutes(elapsed)
+        if run_ended:
+            return "inactive", _format_ended(elapsed)
+        return "stalled", _format_stalled(elapsed)
     else:
         elapsed = now - entity.last_event_ts
 
@@ -170,6 +256,8 @@ def compute_status(entity: EntityState, now: float) -> tuple[Status, str]:
 
     threshold = PHASE_THRESHOLDS[entity.phase]
     if elapsed > threshold:
-        return "stalled", _format_minutes(elapsed)
+        if run_ended:
+            return "inactive", _format_ended(elapsed)
+        return "stalled", _format_stalled(elapsed)
 
     return "active", ""

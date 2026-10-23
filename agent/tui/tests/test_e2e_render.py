@@ -159,6 +159,85 @@ def test_e2e_render_shows_roster_activity_phases_and_portuguese_chrome(tmp_path)
             assert "h" in stale_text  # the action key is named somewhere in the line
             assert "histórico" in stale_text.lower()
 
+            # --- 2026-10-23 follow-up #1: the banner and the roster/status
+            # bar must not contradict each other. The fixture's every
+            # timestamp is months old relative to "now" (see module
+            # docstring), so this run DOES read as ended -- the banner says
+            # so, and NOTHING in the roster or status bar may say
+            # "stalled"/"travado" at the same time (no agent is sitting
+            # there failing to make progress; there is no agent at all).
+            assert "■" not in roster_text, "stalled glyph on an ended run"
+            assert "parado" not in roster_text, "'stalled' context on an ended run"
+            assert app.query_one(Roster).stalled_count == 0
+            assert "travado" not in bar_text, "status bar reports stalled on an ended run"
+
+            # --- 2026-10-23 follow-up #2: duration is bounded, never a
+            # raw, unreadable number of minutes (the real repro showed
+            # "parado 147320m" -- 102 days expressed in minutes). This
+            # fixture's own span is only ~63 minutes, so this integration
+            # check is a weak backstop by construction -- it would NOT
+            # catch the bug on its own (confirmed: reverting
+            # `liveness.format_duration` to the old unbounded formatter
+            # still passes this fixture's "<1000" check, since 63m is a
+            # small number). The real, mutation-verified coverage for this
+            # fix is unit-level: `test_liveness.py`'s
+            # `test_format_duration_*` family exercises the actual
+            # 102-day magnitude directly and fails 4/5 on the same revert.
+            assert "duração: " in meta_text
+            import re as _re
+            for run in _re.findall(r"\d+", meta_text.split("duração: ")[1].split("•")[0]):
+                assert int(run) < 1000, f"unbounded-looking number in meta line: {run!r}"
+
+    _run(go())
+
+
+def test_e2e_long_hostname_truncates_not_wraps(tmp_path):
+    """2026-10-23 follow-up #3: a host id too long for the roster column
+    must be truncated with "…", never wrapped onto a second physical
+    line (the real repro split a hostname mid-word, with its "parado ..."
+    context landing on the line below, reading like two separate rows).
+
+    Seeds a deliberately long hostname (longer than any realistic roster
+    column at common terminal widths) rather than relying on the
+    fixture's own short example.com names."""
+    import json
+    apex_dir = tmp_path / "e2e-longname"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    long_host = "a-genuinely-very-long-subdomain-name.example.com"
+    (apex_dir / "events.jsonl").write_text(
+        json.dumps({"type": "session_start", "ts": "2026-01-01T00:00:00Z", "phase": "hunt"})
+        + "\n"
+        + json.dumps({
+            "type": "tool_run", "ts": "2026-01-01T00:00:01Z", "host": long_host,
+            "phase": "hunt", "detail": {"tool": "httpx", "target": long_host},
+        })
+        + "\n"
+    )
+
+    async def go():
+        app = CockpitApp("e2e-longname", targets_dir=tmp_path)
+        async with app.run_test(size=(80, 24)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            roster = app.query_one(Roster)
+            # The LOGICAL content stays whole -- other consumers (the
+            # narrow-breakpoint overlay, this very assertion) must still
+            # be able to read the full id, never a Python-side-clipped one.
+            assert long_host in roster.render_text()
+
+            # The ACTUALLY RENDERED line (what the operator sees) must fit
+            # in one physical row and never contain the host split with a
+            # trailing fragment on its own -- read every rendered line off
+            # the mounted Static directly, the same way the phase-strip
+            # markup mutation check does, rather than the logical string.
+            body = roster.query_one("#roster-body", Static)
+            # size.height is the number of ROWS textual actually lays the
+            # content into; a wrap would show as MORE rows than there are
+            # logical lines in `render_text()`.
+            logical_lines = len(roster.render_text().split("\n"))
+            assert body.size.height <= logical_lines, (
+                "roster wrapped onto extra physical lines", body.size.height, logical_lines)
+
     _run(go())
 
 

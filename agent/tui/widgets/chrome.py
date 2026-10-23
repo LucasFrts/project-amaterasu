@@ -19,7 +19,9 @@ from textual.widget import Widget
 from textual.widgets import LoadingIndicator, Static
 
 from amaterasu.agent import config
+from amaterasu.agent.tui import theme
 from amaterasu.agent.tui.aggregate import RunState
+from amaterasu.agent.tui.liveness import format_duration
 
 
 def _fmt_phase_strip(phases: list[str], current: str | None) -> str:
@@ -42,36 +44,34 @@ def _fmt_phase_strip(phases: list[str], current: str | None) -> str:
 def _fmt_meta_line(
     *,
     apex: str | None,
-    elapsed_s: float | None,
+    duration_s: float | None,
     cost_usd: float,
     findings_count: int,
 ) -> str:
     """The run-identity line that replaces Textual's default `Header`
     ("CockpitApp" + a clock). Portuguese, operator-facing. Fields are
     everything cheaply and deterministically available off `RunState` +
-    the app's own `apex`/wall clock — `egress` is deliberately NOT
-    included here: no event in the current `events.jsonl` schema carries
-    it, so showing it would mean inventing data rather than reading it
-    (see the integration-fix report's design-question section)."""
-    mins, secs = divmod(int(elapsed_s or 0), 60)
-    hours, mins = divmod(mins, 60)
-    elapsed = f"{hours}h{mins:02d}m" if hours else f"{mins}m{secs:02d}s"
+    the app's own `apex` — `egress` is deliberately NOT included here: no
+    event in the current `events.jsonl` schema carries it, so showing it
+    would mean inventing data rather than reading it (see the
+    integration-fix report's design-question section).
+
+    `duration_s` is the RUN's own duration (`RunState.last_event_ts -
+    first_event_ts`, both parsed off the events' own `ts`), not how long
+    this cockpit process has been attached to it. The first version of
+    this line called that field "tempo" while actually measuring
+    cockpit-attach wall-clock time — a label that claimed something the
+    number did not mean. `None` (no parseable event timestamp folded yet)
+    renders as "—", never a fabricated "0m". Uses `liveness.
+    format_duration` — the same bounded minutes→hours→days→phrase scale
+    the roster's "parado"/"encerrado" context uses, for the same reason:
+    a run can legitimately be as old as the log it's reading, and an
+    unbounded number stops being readable long before 102 days."""
+    duration = format_duration(duration_s) if duration_s is not None else "—"
     return (
-        f"alvo: {apex or '—'}  •  tempo: {elapsed}  •  "
+        f"alvo: {apex or '—'}  •  duração: {duration}  •  "
         f"custo: ${cost_usd:.2f}  •  achados: {findings_count}"
     )
-
-
-def _truncate(text: str, width: int) -> str:
-    """Truncate `text` to at most `width` columns, marking the cut with an
-    ellipsis. Never raises on a degenerate (<=0) width."""
-    if width <= 0:
-        return ""
-    if len(text) <= width:
-        return text
-    if width == 1:
-        return text[:1]
-    return text[: width - 1] + "…"
 
 
 class Chrome(Widget):
@@ -101,7 +101,7 @@ class Chrome(Widget):
         yield Static("", id="alert-banner", classes="hidden")
 
     def render_phase_strip(self) -> str:
-        return _truncate(_fmt_phase_strip(config.PHASES, self._phase), self.width_hint)
+        return theme.truncate(_fmt_phase_strip(config.PHASES, self._phase), self.width_hint)
 
     def update(
         self,
@@ -110,26 +110,39 @@ class Chrome(Widget):
         running: bool,
         thinking: str,
         apex: str | None = None,
-        elapsed_s: float | None = None,
         stale: bool = False,
     ) -> None:
         """Redraw from a `RunState` snapshot plus the derived values the
         caller already computed (`running` drives the spinner, `thinking`
-        is the one-line banner from `thinking.compose_thinking`, `apex`/
-        `elapsed_s` feed the meta line — see `_fmt_meta_line`).
+        is the one-line banner from `thinking.compose_thinking`). `apex`
+        feeds the meta line alongside `state.first_event_ts`/
+        `last_event_ts` (the run's own duration — see `_fmt_meta_line`);
+        there is no separate `elapsed_s` parameter any more, because the
+        one that used to exist here measured how long THIS COCKPIT
+        PROCESS had been attached, not the run, while the field was
+        labelled "tempo" (run time) — a label that claimed something the
+        number did not mean. The run's own duration lives on `state`
+        already (folded off the events themselves), so there is nothing
+        left for the caller to compute or pass in.
 
-        `stale=True` (the caller passes `not running`, computed off the
-        FULL cold-folded state, never the live-tail ring alone) surfaces a
-        standing, Portuguese banner naming the `h` ("Histórico completo")
-        action. The live-tail event source deliberately starts at the last
-        `session_start` (correct for tailing a run that is still writing),
-        but for a finished or long-stalled run that means the visible feed
-        can be almost empty while the file holds thousands of prior
-        events — and an almost-empty screen is indistinguishable from a
-        quiet-but-healthy run, which is exactly the ambiguity this cockpit
-        exists to remove. Controller ruling, 2026-10-23 integration-fix
-        pass: starting at the last session stays; the gap must say so on
-        screen instead of rendering silently incomplete.
+        `stale=True` (the caller passes `run_ended`, computed off the
+        FULL cold-folded state's `last_event_ts`, never the live-tail ring
+        alone) surfaces a standing, Portuguese banner naming the `h`
+        ("Histórico completo") action. The live-tail event source
+        deliberately starts at the last `session_start` (correct for
+        tailing a run that is still writing), but for a finished or
+        long-stalled run that means the visible feed can be almost empty
+        while the file holds thousands of prior events — and an
+        almost-empty screen is indistinguishable from a quiet-but-healthy
+        run, which is exactly the ambiguity this cockpit exists to remove.
+        Controller ruling, 2026-10-23 integration-fix pass: starting at
+        the last session stays; the gap must say so on screen instead of
+        rendering silently incomplete. The SAME `run_ended` boolean this
+        caller passes here is also threaded into `liveness.compute_status`
+        (via `Roster.update(..., run_ended=...)` and the Hosts view) so
+        the banner and the roster/status-bar never contradict each other
+        again — a run cannot simultaneously be "encerrada" here and
+        "2 travados" eleven lines down.
 
         Every string reaching a `Static.update()` here is passed through
         `rich.markup.escape` first — `Static` parses its argument as
@@ -139,8 +152,11 @@ class Chrome(Widget):
         (see `_fmt_phase_strip`'s docstring)."""
         self._phase = state.phase or None
         cost_usd = sum(b.get("cost_usd") or 0.0 for b in state.cost.cost_by_phase.values())
+        duration_s = None
+        if state.first_event_ts is not None and state.last_event_ts is not None:
+            duration_s = state.last_event_ts - state.first_event_ts
         meta = _fmt_meta_line(
-            apex=apex, elapsed_s=elapsed_s, cost_usd=cost_usd,
+            apex=apex, duration_s=duration_s, cost_usd=cost_usd,
             findings_count=len(state.findings))
         try:
             self.query_one("#meta-line", Static).update(_escape_markup(meta))
@@ -151,7 +167,7 @@ class Chrome(Widget):
             stale_banner = self.query_one("#stale-banner", Static)
             if stale:
                 stale_banner.update(
-                    "execução encerrada ou parada — mostrando apenas desde o "
+                    "execução encerrada — mostrando apenas desde o "
                     "último início de sessão; pressione h para ver o histórico completo")
             stale_banner.set_class(not stale, "hidden")
         except NoMatches:

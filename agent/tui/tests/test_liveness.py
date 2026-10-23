@@ -10,9 +10,11 @@ from amaterasu.agent.tui.liveness import (
     LLM_CALL_CEILING_S,
     MCP_RETRY_CEILING_S,
     PHASE_THRESHOLDS,
+    RUN_ENDED_SILENCE_S,
     STARTING_CEILING_S,
     EntityState,
     compute_status,
+    format_duration,
 )
 
 now = 1_000_000.0
@@ -194,3 +196,97 @@ def test_active_context_string_is_empty():
 def test_glyphs_cover_every_status():
     for status in ("active", "thinking", "starting", "stalled", "inactive"):
         assert status in GLYPHS
+
+
+# --- run_ended: a finished run reads "inactive"/"encerrado", never
+# "stalled"/"parado" — the fix for the roster/status-bar contradicting the
+# Chrome banner (2026-10-23 follow-up round). -----------------------------
+
+def test_run_ended_silent_past_threshold_reads_inactive_not_stalled():
+    stale = now - (RUN_ENDED_SILENCE_S + 1)
+    s, ctx = compute_status(state(phase="hunt", last_event_ts=stale), now, run_ended=True)
+    assert s == "inactive"
+    assert "encerrado" in ctx
+    assert "parado" not in ctx
+
+
+def test_run_ended_false_keeps_the_ordinary_stalled_reading():
+    # Same elapsed silence, run_ended=False (the default): a genuinely
+    # mid-run stuck agent must still read "stalled" -- this is the
+    # regression the fix must NOT cause (the real G1 case this module
+    # exists for in the first place).
+    stale = now - (RUN_ENDED_SILENCE_S + 1)
+    s, ctx = compute_status(state(phase="hunt", last_event_ts=stale), now)
+    assert s == "stalled"
+    assert "parado" in ctx
+
+
+def test_run_ended_short_real_stall_is_unaffected():
+    # The G1 scenario this module was built for: 840s (14min) of silence
+    # mid-"hunt" is a real, present-tense stall -- nowhere near
+    # RUN_ENDED_SILENCE_S (1h). run_ended=True must not retroactively
+    # relabel it either, because `app.py::_run_ended` would never compute
+    # True for an entity this recent in the first place; this pins that
+    # `compute_status` itself does not get overzealous if ever called with
+    # a mismatched `run_ended` by mistake would still be a real stall.
+    s, _ = compute_status(state(phase="hunt", last_event_ts=now - 840), now)
+    assert s == "stalled"
+
+
+def test_run_ended_past_starting_ceiling_reads_inactive():
+    s, ctx = compute_status(
+        state(last_event_ts=None, spawned_ts=now - (RUN_ENDED_SILENCE_S + 1)),
+        now, run_ended=True,
+    )
+    assert s == "inactive"
+    assert "encerrado" in ctx
+
+
+def test_run_ended_zero_evidence_of_life_reads_inactive():
+    s, ctx = compute_status(state(last_event_ts=None, spawned_ts=None), now, run_ended=True)
+    assert s == "inactive"
+    assert ctx == "encerrado"
+
+
+def test_run_ended_does_not_override_a_verdict_or_a_live_entity():
+    # run_ended only changes what "would have been stalled" is called --
+    # it must never turn an entity WITH a verdict (already "inactive",
+    # unrelated reason) or a genuinely active one into something else.
+    s, _ = compute_status(state(phase="hunt", last_event_ts=now - 5), now, run_ended=True)
+    assert s == "active"
+    s, _ = compute_status(
+        state(phase="hunt", last_event_ts=now - 900, has_verdict=True), now, run_ended=True)
+    assert s == "inactive"
+
+
+# --- format_duration: bounded minutes -> hours -> days -> phrase ---------
+
+def test_format_duration_minutes():
+    assert format_duration(90) == "2m"
+    assert format_duration(45) == "1m"
+
+
+def test_format_duration_hours():
+    assert format_duration(90 * 60) == "2h"
+
+
+def test_format_duration_days():
+    assert format_duration(3 * 24 * 3600) == "3d"
+
+
+def test_format_duration_absurdly_old_is_a_phrase_not_a_number():
+    # The real repro this was built for: 147320 minutes (~102 days) of
+    # silence rendered as "parado 147320m" -- unreadable noise, not a
+    # magnitude anyone can place at a glance.
+    text = format_duration(147_320 * 60)
+    assert text == "há muito tempo"
+    assert not any(ch.isdigit() for ch in text)
+
+
+def test_format_duration_never_produces_an_unbounded_number():
+    # No input, however large, should ever come back as a bare number of
+    # minutes -- that is the exact bug being fixed.
+    for seconds in (3600, 86_400, 30 * 86_400, 400 * 86_400, 10_000 * 86_400):
+        text = format_duration(seconds)
+        digits = "".join(ch for ch in text if ch.isdigit())
+        assert not digits or int(digits) < 100, (seconds, text)

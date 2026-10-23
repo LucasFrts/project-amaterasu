@@ -79,6 +79,25 @@ def roster_width(total: int) -> int:
     return max(20, min(36, total // 3))
 
 
+def truncate(text: str, width: int) -> str:
+    """Truncate `text` to at most `width` columns, marking the cut with a
+    single "…". Never raises on a degenerate (<=0) width. The one
+    truncation convention for the whole cockpit — `widgets/chrome.py`'s
+    phase strip and `widgets/roster.py`'s host/agent labels both route
+    through this rather than each growing their own copy (chrome.py did,
+    once; this is that logic promoted here so roster.py could reuse it
+    instead of wrapping mid-word, which was itself a bug: a long host name
+    wrapping onto a second line broke the one-row-per-entity layout the
+    roster's eviction/sort logic assumes)."""
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    if width == 1:
+        return text[:1]
+    return text[: width - 1] + "…"
+
+
 def colors_enabled(env: Mapping[str, str]) -> bool:
     """Whether color should render, honoring `NO_COLOR` and `TERM=dumb`.
 

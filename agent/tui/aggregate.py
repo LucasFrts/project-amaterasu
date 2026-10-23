@@ -137,6 +137,14 @@ class RunState:
     health: HealthState = field(default_factory=HealthState)
     event_count: int = 0
     phase: str = ""
+    # The run's own first/last event wall-clock time (parsed off the
+    # events' own `ts`, never the cockpit process's clock) — used for the
+    # real run duration (Chrome's meta line) and for `run_ended`
+    # (liveness.RUN_ENDED_SILENCE_S past `last_event_ts` means nothing in
+    # the run can still be legitimately working). `None` until at least
+    # one event with a parseable `ts` has been folded.
+    first_event_ts: float | None = None
+    last_event_ts: float | None = None
 
     @staticmethod
     def empty() -> "RunState":
@@ -423,6 +431,9 @@ class Aggregator:
             ts = self._last_ts
         else:
             self._last_ts = ts
+            self.state.last_event_ts = ts
+            if self.state.first_event_ts is None:
+                self.state.first_event_ts = ts
         if ev.get("phase"):
             self.state.phase = ev["phase"]
 

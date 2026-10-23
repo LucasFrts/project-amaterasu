@@ -137,6 +137,16 @@ Screen {
     height: 1fr;
 }
 
+/* Defense in depth on top of roster.py's own per-row id truncation: a
+ * host/agent id must never wrap onto a second physical line (that broke
+ * the one-row-per-entity layout -- a hostname split mid-word, with its
+ * "parado ..." context landing on the next visual line, read like two
+ * separate rows). */
+#roster-body {
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
 #roster-footer {
     height: 1;
     color: $text-muted;
@@ -193,6 +203,11 @@ Screen.narrow #roster-overlay.hidden {
 
 #roster-overlay-scroll {
     height: 1fr;
+}
+
+#roster-overlay-body {
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
 }
 
 #roster-overlay-footer {

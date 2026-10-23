@@ -65,7 +65,9 @@ class Roster(Widget):
             yield Static(id="roster-body")
         yield Static(id="roster-footer")
 
-    def update(self, state: RunState, *, now: float | None = None) -> None:
+    def update(
+        self, state: RunState, *, now: float | None = None, run_ended: bool = False
+    ) -> None:
         now = time.time() if now is None else now
         # `markup_lines` is Textual markup (`[$token]...[/]`) for the
         # mounted Static -- Textual's own markup parser resolves `$token`
@@ -94,12 +96,29 @@ class Roster(Widget):
             # footer below) -- when it can't, a stalled entity must still be
             # the one row the operator sees without pressing anything, never
             # the one that happened to scroll off because its id sorts late.
-            rows = [(eid, *compute_status(entities[eid], now)) for eid in entities]
+            rows = [(eid, *compute_status(entities[eid], now, run_ended=run_ended))
+                    for eid in entities]
             rows.sort(key=lambda r: (0 if r[1] == "stalled" else 1, r[0]))
             for entity_id, status, ctx in rows:
                 if status == "stalled":
                     stalled += 1
                 glyph = GLYPHS[status]
+                # No Python-side truncation of `label` here on purpose: a
+                # host/agent id must never WRAP onto a second physical
+                # line (a long hostname splitting mid-word, with its
+                # "parado 102d"/"encerrado ..." context landing on the
+                # line below, read like two separate roster rows) -- but
+                # clipping it in the logical content this method builds
+                # would make `render_text()`/`self.markup_text` lossy
+                # (several tests, and the overlay body, read the full
+                # un-clipped id off them). Both are solved instead at
+                # render time by `#roster-body`/`#roster-overlay-body`'s
+                # CSS (`text-wrap: nowrap; text-overflow: ellipsis;` in
+                # cockpit.tcss) -- the same convention `#activity-list`
+                # already uses -- which crops the actually-rendered line
+                # to the real column width with a single "…", never a
+                # wrap, while the full id stays intact in every string
+                # this widget hands to a caller or a test.
                 label = f"{entity_id} {ctx}".strip()
                 badge = theme.badge(_STYLE_FOR_STATUS[status], glyph, label)
                 plain_lines.append(f"  {badge.plain}")

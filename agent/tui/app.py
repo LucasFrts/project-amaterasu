@@ -43,7 +43,7 @@ from amaterasu.agent.notify import format_alert
 from amaterasu.agent.tui import controls, theme
 from amaterasu.agent.tui.aggregate import Aggregator, RunState, load_snapshot
 from amaterasu.agent.tui.datasource import EventSource
-from amaterasu.agent.tui.liveness import compute_status
+from amaterasu.agent.tui.liveness import RUN_ENDED_SILENCE_S, compute_status
 from amaterasu.agent.tui.thinking import compose_thinking
 from amaterasu.agent.tui.views.activity import ActivityView
 from amaterasu.agent.tui.views.activity import RING_CAPACITY as ACTIVITY_VIEW_RING_CAPACITY
@@ -178,11 +178,6 @@ class CockpitApp(App):
         self._bp = "compact"
         self._resize_timer = None
         self._pending_width = self._width
-        # Wall-clock anchor for the Chrome meta line's "tempo" field — the
-        # operator's elapsed-watching-this-cockpit time, not the run's own
-        # duration (the log may be hours old by the time this mounts; see
-        # `events_path`'s `session_start` handling in `datasource.py`).
-        self._started_at = time.time()
 
     # -- layout ------------------------------------------------------------
 
@@ -222,10 +217,10 @@ class CockpitApp(App):
                 yield Static(id="roster-overlay-body")
             yield Static(id="roster-overlay-footer")
         with Vertical(id="direct-form", classes="hidden"):
-            yield Label("Direct the hunt (seed_host required)")
-            yield Input(placeholder="seed_host (required)", id="direct-host", disabled=True)
-            yield Input(placeholder="vuln_class (optional)", id="direct-vuln", disabled=True)
-            yield Input(placeholder="hint (optional)", id="direct-hint", disabled=True)
+            yield Label("Dirigir a caça (seed_host obrigatório)")
+            yield Input(placeholder="seed_host (obrigatório)", id="direct-host", disabled=True)
+            yield Input(placeholder="vuln_class (opcional)", id="direct-vuln", disabled=True)
+            yield Input(placeholder="hint (opcional)", id="direct-hint", disabled=True)
         # No `yield Footer()` — see the comment above `Chrome` in this method.
 
     def on_mount(self) -> None:
@@ -337,11 +332,51 @@ class CockpitApp(App):
 
     # -- chrome / roster / status bar ------------------------------------------
 
-    def _is_running(self) -> bool:
+    def _run_ended(self) -> bool:
+        """The run itself — not any one entity — is over: the single most
+        recent timestamp any host or agent currently carries (its own
+        `last_event_ts`, or `spawned_ts` for one with no event of its own
+        yet) is older than `RUN_ENDED_SILENCE_S` (the longest per-phase
+        stall threshold any phase tolerates).
+
+        Deliberately reads the LIVE entity state (`self.state.hosts`/
+        `agents`), never `RunState.last_event_ts` (the fold's own
+        file-level bookkeeping, used for Chrome's duration field) — an
+        entity's timestamps are the one place a caller can legitimately
+        update liveness without a full re-fold (tests do this; so, in
+        principle, could a future live-patch path), and `RunState.
+        last_event_ts` would otherwise go stale the moment that happens,
+        silently reintroducing the exact contradiction this method exists
+        to remove. Taking the max across every entity's own last-known
+        timestamp means it is never possible for the roster to know about
+        a more recent moment than this method does.
+
+        Also never calls `compute_status` itself — only raw timestamps —
+        so it cannot form a dependency cycle with `compute_status`'s own
+        `run_ended` parameter (see that function's docstring). This is
+        the one, single source of truth both the Chrome banner and every
+        `compute_status` call below read from, which is what keeps them
+        from ever contradicting each other again (the bug this method was
+        added to fix: the banner said "encerrada" while the roster showed
+        "■ ... parado" and the status bar said "2 travados" for the same
+        run, eleven lines apart)."""
         now = time.time()
+        newest: float | None = None
         for store in (self.state.hosts, self.state.agents):
             for ent in store.values():
-                status, _ = compute_status(ent, now)
+                for t in (ent.last_event_ts, ent.spawned_ts):
+                    if t is not None and (newest is None or t > newest):
+                        newest = t
+        if newest is None:
+            return False
+        return (now - newest) > RUN_ENDED_SILENCE_S
+
+    def _is_running(self) -> bool:
+        now = time.time()
+        run_ended = self._run_ended()
+        for store in (self.state.hosts, self.state.agents):
+            for ent in store.values():
+                status, _ = compute_status(ent, now, run_ended=run_ended)
                 if status in ("active", "thinking", "starting"):
                     return True
         return False
@@ -351,7 +386,7 @@ class CockpitApp(App):
         try:
             self.query_one(Chrome).update(
                 self.state, running=running, thinking=self._last_thinking_text,
-                apex=self.apex, elapsed_s=time.time() - self._started_at, stale=not running)
+                apex=self.apex, stale=self._run_ended())
         except NoMatches:
             pass
 
@@ -360,7 +395,7 @@ class CockpitApp(App):
             roster = self.query_one(Roster)
         except NoMatches:
             return
-        roster.update(self.state)
+        roster.update(self.state, run_ended=self._run_ended())
         self._stalled_count = roster.stalled_count
         try:
             self.query_one("#roster-overlay-body", Static).update(roster.markup_text)
@@ -472,9 +507,10 @@ class CockpitApp(App):
         table = self.query_one("#hosts-view", DataTable)
         table.clear()
         now = time.time()
+        run_ended = self._run_ended()
         for host_id in sorted(self.state.hosts):
             ent = self.state.hosts[host_id]
-            status, _ = compute_status(ent, now)
+            status, _ = compute_status(ent, now, run_ended=run_ended)
             table.add_row(host_id, ent.phase, status)
 
     def _refresh_cost(self) -> None:
