@@ -363,6 +363,16 @@ def test_subsystem_passes_through_agent_id(tmp_path):
     assert rec["agent_id"] == "validate:api.t.com:1"
 
 
+def test_subsystem_passes_through_parent(tmp_path):
+    log = EventLog(tmp_path)
+    root = log.emit("reasoning", host="api.t.com", phase="hunt")
+    log.subsystem("impact_validation", host="api.t.com", phase="validate",
+                  parent=root, ran=True)
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    rec = json.loads(lines[-1])
+    assert rec["parent"] == root
+
+
 def test_mock_run_emits_connected_agent_tree(monkeypatch, tmp_path):
     """A --mock-equivalent (FakeProvider) run over a seeded lead must give every
     dispatched hunt agent a stable agent_id and a real causal parent — the two
@@ -403,3 +413,127 @@ def test_mock_run_emits_connected_agent_tree(monkeypatch, tmp_path):
     hunts = [e for e in events if e.get("agent_id", "").startswith("hunt:")]
     assert hunts, "hunt agents must carry agent_id"
     assert all(e.get("parent") for e in hunts), "every hunt event needs a parent edge"
+
+    # the candidate above gets promoted -> a "validate" agent also dispatches
+    # off the same lead; its events must carry identity too.
+    validates = [e for e in events if e.get("agent_id", "").startswith("validate:")]
+    assert validates, "validate agent must carry agent_id"
+    assert all(e.get("parent") for e in validates), "every validate event needs a parent edge"
+
+
+def test_triage_batch_dispatch_carries_agent_id(tmp_path):
+    """Task 2 scope extension: the triage_batch agent (agent/triage.py's dispatch,
+    tagged at its orchestrator.py call site since triage.py owns no EventLog) must
+    carry a stable agent_id, same as hunt/validate above."""
+    from amaterasu.agent.orchestrator import run as _run
+    from amaterasu.agent.provider import FakeProvider
+
+    class _Res:
+        def __init__(self, out): self.stdout = out
+
+    def runner_fn(tool, target):
+        hosts_by_target = {"t.com": "a.t.com\nb.t.com\n"}
+        return _Res(hosts_by_target.get(target, "")) if tool == "subfinder" else _Res("")
+
+    provider = FakeProvider([
+        '```json\n[{"host": "a.t.com", "suspected": []},'
+        '{"host": "b.t.com", "suspected": []}]\n```',
+    ])
+    apex = _run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+                phases=["recon", "fingerprint", "triage"])
+
+    events = parse_events(apex.dir / "events.jsonl")
+    batches = [e for e in events if e["type"] == "triage_batch"]
+    assert batches and all(e.get("agent_id", "").startswith("triage_batch:") for e in batches)
+    # one agent covered both hosts -- same id on every row, not a fabricated
+    # identity per host for what was really one dispatched agent.
+    assert len({e["agent_id"] for e in batches}) == 1
+    assert all(e.get("parent") for e in batches)   # unchanged: parent = the llm_call id
+
+
+def test_cve_analyst_subsystem_carries_agent_id(tmp_path, monkeypatch):
+    """Task 2 scope extension: the cve_analyst agent (agent/cve_analyst.py's
+    dispatch, tagged at its orchestrator.py call site) must carry agent_id."""
+    import json as _json
+    from amaterasu.agent.orchestrator import run as _run
+    from amaterasu.agent.provider import FakeProvider
+    from amaterasu.agent.cve_match import _fp_products
+    import amaterasu.agent.cve_match as cve_match_mod
+
+    # fp_products is read via module attribute (cve_match_mod.fp_products(fp)),
+    # not an injectable run() kwarg — patch it directly, same as the existing
+    # cve_analyst wiring tests in test_orchestrator_phases.py.
+    monkeypatch.setattr(cve_match_mod, "fp_products", _fp_products)
+
+    host = "vuln.t.com"
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir()
+    sub_dir = apex_dir / host
+    sub_dir.mkdir()
+    (apex_dir / "state.json").write_text(_json.dumps({
+        "name": "t.com", "phase": "init", "created": "2026-01-01T00:00:00Z",
+        "scope": {"in": ["*.t.com"], "out": []},
+        "subdomains": [{"host": host, "live": True, "tech": ["nginx"], "tier": "core"}],
+        "intel": [], "confirmed": [],
+    }))
+    (sub_dir / "state.json").write_text(_json.dumps({
+        "host": host, "phase": "init", "surface": [],
+        "fingerprint": {"status_code": 200,
+                        "server": {"webserver": "", "tech": [],
+                                  "versions": {"nginx": "1.18.0"}},
+                        "client": {"frameworks": []}, "js": {"endpoints": []}},
+        "context_cves": [], "suspected": [], "tested": [], "candidates": [],
+        "confirmed": [],
+    }))
+
+    provider = FakeProvider(['[{"cve_id": "CVE-2099-1", "verdict": "plausible"}]'])
+    apex = _run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+                provider=provider, runner_fn=lambda tool, target: _Res(""),
+                query_fn=lambda t: [], phases=["cve_analyst"])
+
+    events = parse_events(apex.dir / "events.jsonl")
+    cves = [e for e in events if e.get("type") == "subsystem"
+            and e.get("detail", {}).get("name") == "cve_analyst"]
+    assert cves and all(e.get("agent_id", "").startswith("cve_analyst:") for e in cves)
+
+
+class _Res:
+    def __init__(self, out): self.stdout = out
+
+
+def test_explore_bot_dispatch_carries_agent_id_and_parent(tmp_path, monkeypatch):
+    """Task 2 scope extension: explore_bot's dispatch marker + agent_id, and the
+    identity forwarded into explore_host() (which perceive_think_act.run_loop
+    needs to tag its own per-iteration 'explore_step' events — the signal that
+    distinguishes 'thinking' from 'stalled' between browser actions)."""
+    from amaterasu.agent.orchestrator import run as _run
+    from amaterasu.agent.blackboard import Apex
+    from amaterasu.agent.provider import FakeProvider
+
+    apex_seed = Apex(tmp_path / "t.com")
+    apex_seed.add_subdomain("api.t.com", live=True, tech=[])
+    apex_seed.subdomain("api.t.com").set_fingerprint({"server": {"tech": ["nginx"]}})
+    apex_seed.save()
+
+    seen_kwargs = {}
+
+    def fake_explore_host(host, *, scope_gate, provider, sd, **kw):
+        seen_kwargs["agent_id"] = kw.get("agent_id")
+        seen_kwargs["parent"] = kw.get("parent")
+        return {"status": "completed", "surface_added": 0, "suspected_added": 0, "why": "ok"}
+
+    monkeypatch.setattr("amaterasu.agent.explore_bot.explore_host", fake_explore_host)
+
+    provider = FakeProvider([])
+    apex = _run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+                provider=provider, runner_fn=lambda tool, target: None,
+                query_fn=lambda t: [], phases=["explore_bot"])
+
+    assert seen_kwargs["agent_id"] and seen_kwargs["agent_id"].startswith("explore_bot:")
+    assert seen_kwargs["parent"]   # the dispatch marker's id
+
+    events = parse_events(apex.dir / "events.jsonl")
+    subsys = [e for e in events if e.get("type") == "subsystem"
+              and e.get("detail", {}).get("name") == "explore_bot"]
+    assert subsys and subsys[0]["agent_id"] == seen_kwargs["agent_id"]

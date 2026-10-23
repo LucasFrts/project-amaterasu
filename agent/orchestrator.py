@@ -541,7 +541,7 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
     _skip = impact_validation.skip_reason(cand, identities=identities,
                                           send_fn=replay_send_fn)
     elog.subsystem("impact_validation", host=sub["host"], phase="validate",
-                   agent_id=_agent_id,
+                   agent_id=_agent_id, parent=parent,
                    vuln_class=str(cand.get("vuln_class") or "")[:80],
                    ran=_skip is None, skipped=_skip or "")
     if _skip is None:
@@ -563,7 +563,7 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
     # across two measured runs before it got this same telemetry.
     _xss_skip = xss_probe.skip_reason(cand, send_fn=replay_send_fn)
     elog.subsystem("xss_probe", host=sub["host"], phase="validate",
-                   agent_id=_agent_id,
+                   agent_id=_agent_id, parent=parent,
                    vuln_class=str(cand.get("vuln_class") or "")[:80],
                    ran=_xss_skip is None, skipped=_xss_skip or "")
     if _xss_skip is None:
@@ -581,7 +581,7 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
     # ground truth for a concurrency race.
     _race_skip = race_validation.skip_reason(cand, send_fn=replay_send_fn)
     elog.subsystem("race_validation", host=sub["host"], phase="validate",
-                   agent_id=_agent_id,
+                   agent_id=_agent_id, parent=parent,
                    vuln_class=str(cand.get("vuln_class") or "")[:80],
                    ran=_race_skip is None, skipped=_race_skip or "")
     if _race_skip is None:
@@ -1223,9 +1223,12 @@ def _forge_scenarios(item, sd, *, ledger, in_scope, provider, model, elog, host)
         return []
     try:
         fp = sd.state.get("fingerprint", {}) or {}
+        # Telemetry identity (additive): one agent_id per payload_smith dispatch.
+        _agent_id = _safe_agent_id(elog, "payload_smith", host) if elog is not None else None
         scenarios = pf.forge(item, fp, host=host, provider=provider,
                              in_scope=in_scope, ledger=ledger, model=model,
-                             thinking=think("payload_smith"), elog=elog)
+                             thinking=think("payload_smith"), elog=elog,
+                             agent_id=_agent_id)
         if scenarios:
             sd.set_scenarios(pf.forge_key(host, item.get("vuln_class") or "", fp),
                              scenarios)
@@ -1943,16 +1946,29 @@ def _phase_explore_bot(rs: RunState) -> None:
         # an unbounded number of real multi-iteration explore_host() runs.
         if not sd.state.get("fingerprint"):
             continue
+        # Telemetry identity (additive): one agent_id per explore_host() dispatch
+        # (it may run several flow_cap attempts internally — one agent, one id),
+        # with a dispatch marker as its causal parent. Especially load-bearing
+        # here: run_loop's per-iteration "explore_step" events (perceive_think_act)
+        # are the only way to tell this agent "thinking" (a slow LLM call between
+        # browser actions) apart from "stalled", since the wrap-up subsystem event
+        # below fires only once, after the whole host is done.
+        _agent_id = _safe_agent_id(rs.elog, "explore_bot", sub["host"])
+        _dispatch_id = rs.elog.emit("agent_dispatch", host=sub["host"], phase="explore_bot",
+                                    detail={"agent_id": _agent_id})
         try:
             result = explore_bot_mod.explore_host(
                 sub["host"], scope_gate=rs.gate, provider=explore_provider,
-                sd=sd, event_log=rs.elog, backend_factory=_explore_backend_factory)
+                sd=sd, event_log=rs.elog, backend_factory=_explore_backend_factory,
+                agent_id=_agent_id, parent=_dispatch_id)
         except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
             rs.elog.emit("explore_bot_error", host=sub["host"], phase="explore_bot",
+                         agent_id=_agent_id, parent=_dispatch_id,
                          detail={"error": repr(exc)})
             continue
         n_explore_bot += 1
         rs.elog.subsystem("explore_bot", host=sub["host"], phase="explore_bot",
+                          agent_id=_agent_id,
                           status=result.get("status"),
                           surface_added=result.get("surface_added", 0),
                           suspected_added=result.get("suspected_added", 0))
@@ -1985,6 +2001,8 @@ def _phase_cve_analyst(rs: RunState) -> None:
             tool_playbook_mod.recommend_tools(fp))
         analyst_model = cve_analyst_model(has_cve_lead=bool(candidates),
                                            on_signal=CVE_PRO_ON_SIGNAL, override=rs.model)
+        # Telemetry identity (additive): one agent_id per cve_analyst dispatch.
+        _agent_id = _safe_agent_id(rs.elog, "cve_analyst", sub["host"])
         # confirm is not a parameter of run(); pass False (safe default: no
         # destructive/aggressive tool calls from the analyst).
         definitive = cve_analyst_mod.run_cve_analyst(
@@ -1992,6 +2010,7 @@ def _phase_cve_analyst(rs: RunState) -> None:
             provider=rs.provider, model=analyst_model, confirm=False,
             fp_products=fp_prods)
         rs.elog.subsystem("cve_analyst", host=sub["host"], phase="cve_analyst",
+                          agent_id=_agent_id,
                           candidates=len(candidates), fp_products=len(fp_prods),
                           definitive=len(definitive or []), model=analyst_model)
         # Carry msf_note from the annotated candidates onto the matching
@@ -2192,6 +2211,11 @@ def _phase_triage(rs: RunState) -> None:
                         else batch_model)
 
         rs.elog.note_position(host=None)   # cross-host batch — no single "current host"
+        # Telemetry identity (additive): ONE agent_id for the whole batch call —
+        # it genuinely is one dispatched triage agent covering every host below,
+        # not N separate agents, so giving each host row its own id would
+        # fabricate identities nothing actually ran under.
+        _agent_id = _safe_agent_id(rs.elog, "triage_batch", None)
         results = triage_mod.run_triage_batch(
             batch_items, in_scope=rs.in_scope, provider=rs.provider,
             model=batch_model, context_text=rs.context_text)
@@ -2317,7 +2341,7 @@ def _phase_triage(rs: RunState) -> None:
                     rs.elog.emit("policy_deny", host=sub["host"], phase="triage",
                                  detail={"tool": "nmap", "category": "probe"})
             rs.elog.emit("triage_batch", host=sub["host"], phase="triage",
-                         parent=llm_call_id,
+                         parent=llm_call_id, agent_id=_agent_id,
                          detail={"batch_hosts": batch_hosts, "model": actual_model,
                                  "requested_model": batch_model,
                                  "suspected_count": len(suspected)})

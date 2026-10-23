@@ -194,9 +194,9 @@ def _revalidate_cached(cached, vuln_class: str) -> list[dict]:
     return out[:PAYLOAD_MAX_SCENARIOS]
 
 
-def _emit_rejections(elog, host: str, vc: str, rejected) -> None:
+def _emit_rejections(elog, host: str, vc: str, rejected, *, agent_id=None) -> None:
     for s, rule in rejected or []:
-        elog.emit("payload_rejected", host=host, phase="hunt",
+        elog.emit("payload_rejected", host=host, phase="hunt", agent_id=agent_id,
                   detail={"rule": rule, "vuln_class": vc,
                           "payload": str((s or {}).get("payload"))[:120]
                           if isinstance(s, dict) else "",
@@ -281,7 +281,7 @@ def scope_filter(scenarios, in_scope) -> tuple[list[dict], list[tuple[dict, str]
 
 def forge(item: dict, fingerprint: dict, *, host: str, provider, in_scope: list[str],
           ledger: ForgeLedger, model: str, thinking=None, elog=None,
-          run_agent=_run_agent) -> list[dict]:
+          run_agent=_run_agent, agent_id: str | None = None) -> list[dict]:
     """Ranked test scenarios for this lead, or [] (never raises)."""
     try:
         vc = normalize_vuln_class(str(item.get("vuln_class") or ""))
@@ -297,10 +297,10 @@ def forge(item: dict, fingerprint: dict, *, host: str, provider, in_scope: list[
             safe, oos = scope_filter(safe, in_scope)
             safe = _merge_kb_seeds(safe, vc, fingerprint, item, in_scope)
             if elog is not None:
-                elog.emit("payload_forge", host=host, phase="hunt",
+                elog.emit("payload_forge", host=host, phase="hunt", agent_id=agent_id,
                           detail={"key": key, "cache_hit": True,
                                   "vuln_class": vc, "n_scenarios": len(safe)})
-                _emit_rejections(elog, host, vc, oos)
+                _emit_rejections(elog, host, vc, oos, agent_id=agent_id)
             return safe
         if not ledger.admit():
             return []
@@ -322,13 +322,13 @@ def forge(item: dict, fingerprint: dict, *, host: str, provider, in_scope: list[
         ledger.cache_put(key, allowed)               # cache the LLM base ONLY
         allowed = _merge_kb_seeds(allowed, vc, fingerprint, item, in_scope)
         if elog is not None:
-            elog.emit("payload_forge", host=host, phase="hunt",
+            elog.emit("payload_forge", host=host, phase="hunt", agent_id=agent_id,
                       detail={"key": key, "cache_hit": False, "vuln_class": vc,
                               "model": model, "n_base": len(base),
                               "n_after_mutate": len(grown),
                               "n_rejected": len(rejected),
                               "n_scenarios": len(allowed)})
-            _emit_rejections(elog, host, vc, rejected)
+            _emit_rejections(elog, host, vc, rejected, agent_id=agent_id)
         return allowed
     except Exception:
         return []        # the forge NEVER breaks a hunt

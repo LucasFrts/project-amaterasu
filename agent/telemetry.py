@@ -81,7 +81,7 @@ class EventLog:
 
     def subsystem(self, name: str, *, host: str | None = None,
                   phase: str | None = None, agent_id: str | None = None,
-                  **counters) -> None:
+                  parent: str | None = None, **counters) -> None:
         """Record that a pipeline subsystem ran, with the counters that prove it
         did work (`error=` marks a failure).
 
@@ -93,7 +93,8 @@ class EventLog:
         detail: dict = {"name": name}
         for k, v in counters.items():
             detail[k] = v if isinstance(v, (str, int, float, bool, type(None))) else repr(v)
-        self.emit("subsystem", host=host, phase=phase, detail=detail, agent_id=agent_id)
+        self.emit("subsystem", host=host, phase=phase, detail=detail,
+                  agent_id=agent_id, parent=parent)
 
     def next_agent_id(self, role: str, host: str | None = None) -> str:
         """Stable id for one dispatched agent's whole lifetime: "{role}:{host}:{seq}".

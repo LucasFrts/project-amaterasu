@@ -255,10 +255,29 @@ class LoopResult:
     why: str
 
 
+def _emit_step(event_log, *, host: str, agent_id, parent, step_index: int,
+               decision, acted: bool, blocked_reason) -> None:
+    """Best-effort per-iteration telemetry (additive, never raises): the only
+    signal that distinguishes this agent "thinking" (a slow LLM call between
+    iterations) from "stalled" (stuck/hung), since run_loop can otherwise run
+    many iterations between its caller's single wrap-up event."""
+    if event_log is None:
+        return
+    try:
+        event_log.emit("explore_step", host=host, phase="explore_bot",
+                       agent_id=agent_id, parent=parent,
+                       detail={"iteration": step_index,
+                               "action": getattr(decision, "action", None),
+                               "acted": acted, "blocked_reason": blocked_reason})
+    except Exception:
+        pass  # telemetry must never break the loop
+
+
 def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHEAP,
              backend_factory=get_browser_backend, max_iterations: int = 25,
              no_progress_limit: int = 4, jitter_fn=None, rate_tracker=None,
-             auth_ctx: dict | None = None, event_log=None) -> LoopResult:
+             auth_ctx: dict | None = None, event_log=None,
+             agent_id: str | None = None, parent: str | None = None) -> LoopResult:
     if jitter_fn is None:
         jitter_fn = default_jitter
     if rate_tracker is None:
@@ -305,6 +324,9 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
                         "acted": False, "blocked_reason": None}
                 steps.append(step)
                 history.append(step)
+                _emit_step(event_log, host=host, agent_id=agent_id, parent=parent,
+                          step_index=i, decision=decision, acted=False,
+                          blocked_reason=None)
                 status = "completed"
                 why = "model decided to stop"
                 break
@@ -320,6 +342,9 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
             }
             steps.append(step)
             history.append(step)
+            _emit_step(event_log, host=host, agent_id=agent_id, parent=parent,
+                      step_index=i, decision=decision, acted=act_result["acted"],
+                      blocked_reason=act_result["blocked_reason"])
 
             new_facts = decision.new_knowledge or []
             for fact in new_facts:

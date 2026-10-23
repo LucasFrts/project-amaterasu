@@ -31,6 +31,13 @@ class ForgeCtx:
     run_agent: Callable
     forge_fn: Callable = pf.forge
     thinking: object | None = None
+    # Telemetry identity (additive) — forwarded to forge_fn so a payload_smith
+    # dispatch run through the battery path (not yet wired live; _run_battery in
+    # orchestrator.py always passes forge_ctx=None today) still carries identity
+    # the moment it is. elog is optional: forge_fn already no-ops its own
+    # telemetry when elog is None.
+    elog: object | None = None
+    agent_id: str | None = None
 
 
 def _base_url(host: str) -> str:
@@ -70,6 +77,7 @@ def assemble(*, host: str, fingerprint: dict, endpoints: list[dict],
                     item, fingerprint, host=host, provider=forge_ctx.provider,
                     in_scope=in_scope, ledger=forge_ctx.ledger, model=forge_ctx.model,
                     thinking=forge_ctx.thinking, run_agent=forge_ctx.run_agent,
+                    elog=forge_ctx.elog, agent_id=forge_ctx.agent_id,
                 )
             except Exception:
                 out = []
