@@ -42,7 +42,7 @@ folds anything into it today -- there is no real "cockpit asks the model
 about this run" event type anywhere in `agent/*.py` (checked by grep, not
 assumed; `views/reasoning.py`'s "chat" mode is an unrelated reuse of the
 word for the decision-chain zoom). It renders as a NAMED, always-present
-line (default `$0.00`) specifically so that whenever a real chat feature
+line (default `None` = rendered as the named gap "não medido", never a formatted zero) specifically so that whenever a real chat feature
 starts spending money, that spend has its own place to land and can never
 be silently folded into the pipeline's own cost the way the brief warns
 against.
@@ -153,8 +153,13 @@ class CostView(Widget):
         emit("Geral")
         line(f"chamadas LLM (total real, não capped): {cost.llm_calls}")
         line(f"leads sem veredito: {cost.leads_without_verdict}")
-        line(f"custo do chat (cockpit, separado do custo da execução): "
-             f"{_money(cost.chat_cost_usd)}")
+        if cost.chat_cost_usd is None:
+            # NAMED GAP, not a zero: nothing measures the chat's spend yet.
+            line("custo do chat (cockpit, separado do custo da execução): "
+                 "não medido — nenhum evento de custo do chat é registrado ainda")
+        else:
+            line(f"custo do chat (cockpit, separado do custo da execução): "
+                 f"{_money(cost.chat_cost_usd)}")
         blank()
 
         # -- custo por fase ---------------------------------------------------

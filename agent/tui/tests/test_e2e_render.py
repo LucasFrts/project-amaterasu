@@ -902,6 +902,9 @@ def test_e2e_cost_view_shows_phase_and_host_breakdown_from_real_events(tmp_path)
             # Real recorded totals from the fixture's two llm_call events
             # (0.1234 + 0.0876), not a hand-picked round number.
             assert "0.2110" in text
+            # Chat spend is unmeasured in a real run: a named gap, not "$0".
+            chat = [ln for ln in text.splitlines() if "chat" in ln.lower()]
+            assert len(chat) == 1 and "não medido" in chat[0] and "$" not in chat[0]
 
     _run(go())
 

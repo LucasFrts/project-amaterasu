@@ -117,8 +117,9 @@ class CostState:
     # — it is a named gap, not a derived or estimated figure, kept
     # structurally separate from `cost_by_phase`/`cost_by_host` so a later
     # chat-cost event can never be accidentally merged into the pipeline's
-    # own spend.
-    chat_cost_usd: float = 0.0
+    # own spend. `None` means NOT MEASURED (a formatted 0.0 would read as
+    # a real measurement of zero spend); only a float is ever a measurement.
+    chat_cost_usd: float | None = None
 
 
 @dataclass

@@ -178,3 +178,23 @@ def test_a_capped_list_says_it_is_capped():
     v.update(state_with(budget={"alloc": {}, "reclaimed": 0, "abandoned": many}))
     t = v.render_text()
     assert "mais" in t
+
+
+def test_unmeasured_chat_cost_is_a_named_gap_not_a_zero():
+    """`None` (the default) must NOT render as a dollar figure: `$0.0000`
+    would read as a measured zero, but nothing measures chat spend yet."""
+    v = CostView()
+    v.update(empty_state)
+    chat = [ln for ln in v.render_text().splitlines() if "chat" in ln.lower()]
+    assert len(chat) == 1
+    assert "não medido" in chat[0]
+    assert "$" not in chat[0]
+
+
+def test_measured_zero_chat_cost_is_still_a_number():
+    """An explicit 0.0 IS a measurement, and must stay distinguishable
+    from the unmeasured gap."""
+    v = CostView()
+    v.update(state_with_chat_cost(0.0))
+    chat = [ln for ln in v.render_text().splitlines() if "chat" in ln.lower()]
+    assert "$0.0000" in chat[0] and "não medido" not in chat[0]
