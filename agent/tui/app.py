@@ -41,7 +41,12 @@ from amaterasu.agent import config
 from amaterasu.agent.notify import format_alert
 from amaterasu.agent.tui import controls, theme
 from amaterasu.agent.tui.aggregate import Aggregator, RunState, load_snapshot
-from amaterasu.agent.tui.chat import ChatSession, ChatState, default_provider
+from amaterasu.agent.tui.chat import (
+    DEFAULT_MODEL as _CHAT_DEFAULT_MODEL,
+    ChatSession,
+    ChatState,
+    resolve_chat_provider,
+)
 from amaterasu.agent.tui.datasource import EventSource
 from amaterasu.agent.tui.liveness import RUN_ENDED_SILENCE_S, STATUS_LABELS, compute_status
 from amaterasu.agent.tui.thinking import compose_thinking
@@ -188,12 +193,22 @@ class CockpitApp(App):
         self.apex_dir = Path(targets_dir) / apex if targets_dir else config.TARGETS_DIR / apex
         self.events_path = self.apex_dir / "events.jsonl"
         # The chat panel's OWN usage ledger (Task 16) -- NEVER `events_path`
-        # itself. `provider` is injected (tests pass a `FakeProvider`); the
-        # real default (`default_provider()`) is a plain, tool-less
-        # `claude -p` call, constructed lazily so importing/instantiating
-        # this app never requires the `claude` CLI to exist.
+        # itself. `provider` is injected (tests pass a `FakeProvider`,
+        # always paired with the generic `chat.DEFAULT_MODEL`); when it is
+        # `None` (the real run), the provider AND its matching model tier
+        # are resolved together, lazily, from `config.DEFAULT_PROVIDER` --
+        # see `chat.resolve_chat_provider()` -- so the header the operator
+        # reads always describes the provider this run is actually
+        # configured to use, never a pinned one that quietly diverges from
+        # it. `self._chat_model` stays `None` until that resolution runs
+        # (or is set alongside an injected `provider`, below).
         self.cockpit_log_path = self.apex_dir / "cockpit.jsonl"
         self._chat_provider = provider
+        # An injected provider (tests) is always paired with the generic
+        # cheap-tier label -- it's a test double, so there's no "real
+        # provider" to pair it against. `None` means "not yet resolved";
+        # `_run_chat_ask` resolves both together on first real use.
+        self._chat_model: str | None = _CHAT_DEFAULT_MODEL if provider is not None else None
         # lead_key of the decision chain shown in the Detail pane, or None
         # when it shows anything else. Drives `n` and the hint swap.
         self._chain_lead: str | None = None
@@ -927,10 +942,16 @@ class CockpitApp(App):
         rest of the cockpit while it waits."""
         state = ChatState(events=events, focus_host=focus_host, focus_agent=focus_agent)
         provider = self._chat_provider
+        model = self._chat_model
         if provider is None:
-            provider = default_provider()
+            # Resolved together, from THIS repo's own configuration --
+            # see `chat.resolve_chat_provider()`'s own docstring for why
+            # the pairing matters (a mismatched model id either breaks
+            # the real provider or silently mislabels the header).
+            provider, model = resolve_chat_provider()
             self._chat_provider = provider
-        session = ChatSession(provider, state, log_path=self.cockpit_log_path)
+            self._chat_model = model
+        session = ChatSession(provider, state, model=model, log_path=self.cockpit_log_path)
         answer = session.ask(question)
         self.call_from_thread(self._apply_chat_answer, idx, answer)
 

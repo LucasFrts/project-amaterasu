@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 
+from amaterasu.agent import config
 from amaterasu.agent.provider import FakeProvider
 from amaterasu.agent.tui.chat import (
     MAX_CONTEXT_EVENTS,
@@ -17,6 +18,7 @@ from amaterasu.agent.tui.chat import (
     ChatSession,
     ChatState,
     build_context,
+    resolve_chat_provider,
 )
 
 
@@ -201,6 +203,49 @@ def test_cost_is_a_named_gap_when_the_provider_never_measures_it():
     })])
     a = ChatSession(provider, state).ask("q")
     assert a.cost is None
+
+
+# -- provider/model resolution follows the repo's own configuration -------
+
+def test_resolve_chat_provider_follows_the_configured_default_provider():
+    """Whatever `config.DEFAULT_PROVIDER` actually is (this repo's default
+    is "hybrid" per CLAUDE.md), the chat panel must resolve a provider for
+    THAT path, not a provider the rest of the system was never configured
+    to use. Would fail if this module pinned e.g. `ClaudeCodeProvider`
+    unconditionally."""
+    provider, model = resolve_chat_provider()
+    if config.DEFAULT_PROVIDER == "hybrid":
+        from amaterasu.agent.ollama_provider import HybridProvider
+        assert isinstance(provider, HybridProvider)
+        assert model == config.MODEL_CHEAP
+    elif config.DEFAULT_PROVIDER == "deepseek":
+        from amaterasu.agent.deepseek.provider import DeepSeekProvider
+        assert isinstance(provider, DeepSeekProvider)
+        assert model == config.MODEL_CHEAP
+    elif config.DEFAULT_PROVIDER == "claude-code":
+        from amaterasu.agent.provider import ClaudeCodeProvider
+        assert isinstance(provider, ClaudeCodeProvider)
+        assert model == config.MODEL_HAIKU_FALLBACK
+
+
+def test_resolve_chat_provider_never_grants_real_shell_execution():
+    """DeepSeek-family providers (the default `hybrid` path routes through
+    one) always offer a shell-tool schema to the model -- there is no
+    config knob to omit it (`agent/deepseek/tools.py`'s own allowlist is
+    documented as "not yet enforced"). The chat panel's own `shell_exec`
+    override is the real backstop: even if the model calls the tool, it
+    must never actually run a command."""
+    provider, _model = resolve_chat_provider()
+    ds = getattr(provider, "_deepseek", provider)
+    executor = getattr(ds, "_executor", None)
+    if executor is None:
+        return  # claude-code path: no tool executor exists at all
+    result = executor._shell_exec("echo should-never-run")
+    assert "desabilitadas" in result
+    assert "should-never-run" not in result
+    # Defense in depth: even if the refusal above were ever removed, the
+    # scope gate must still be fail-closed (no in-scope host at all).
+    assert ds._gate.in_patterns == []
 
 
 def test_no_citations_available_means_no_answer_even_with_fluent_text():

@@ -38,12 +38,18 @@ from pathlib import Path
 
 from amaterasu.agent import config
 
-# Cheap tier by default (brief: "the cheap model tier by default") -- an
-# ask-about-this-run question never needs the mid/heavy tier the pipeline
-# reserves for real hunting judgment. Reuses the existing named constant
-# (the Claude-side cheap/fallback model already used elsewhere) rather than
-# inventing a second "cheap" concept.
-DEFAULT_MODEL = config.MODEL_HAIKU_FALLBACK
+# Cheap tier by default (brief: "the cheap model tier by default"). This is
+# the repo-WIDE cheap-tier constant -- the same one `config.PHASE_MODELS`
+# and every other caller resolves for cheap work (`agent/config.py`'s
+# `MODEL_CHEAP` is `DS_FLASH`) -- not a Claude-specific id pinned
+# independently of whatever provider this run is actually configured to
+# use. `resolve_chat_provider()` below pairs a provider with the model id
+# that ACTUALLY matches it (DeepSeek-family providers want `MODEL_CHEAP`;
+# the legacy `claude-code` path wants a Claude model id); this constant is
+# only the generic fallback used when no such pairing applies -- e.g. a
+# test that injects its own provider and never asks this module to
+# resolve one.
+DEFAULT_MODEL = config.MODEL_CHEAP
 
 # Hard caps on how many raw events are ever placed in the prompt -- "context
 # is retrieved, not dumped" (brief). These bound token cost even against an
@@ -348,12 +354,66 @@ class ChatSession:
             pass
 
 
-def default_provider():
-    """The cockpit's own default provider when none is injected: a plain
-    `claude -p` call with NO mcp config and NO tools (`tools_on=False` on
-    every `ask()` call regardless) -- the chat panel has no tool capability
-    to misuse in the first place, which is a stronger guarantee than
-    trusting an allowlist. Imported lazily so importing this module never
-    requires the `claude` CLI to exist."""
+def _refuse_tool_call(command: str) -> str:
+    """Installed as a DeepSeek-family provider's `shell_exec` for the chat
+    panel. `ToolExecutor.schemas()` ALWAYS includes a shell-tool schema --
+    `allowed_tools` is documented in `agent/deepseek/tools.py` itself as
+    "reserved for a future per-tool allowlist; not yet enforced", so there
+    is no way to construct a DeepSeekProvider/HybridProvider/OllamaProvider
+    that doesn't OFFER a shell tool to the model. This function is what
+    actually runs if the model calls it anyway: it executes nothing and
+    returns a plain refusal. Belt-and-suspenders with `in_scope=[]` below
+    (fail-closed for any out-of-scope HOST named in a command) -- scope_gate
+    only screens for out-of-scope hosts in the command text, not whether a
+    command touches the local filesystem at all, so the real backstop is
+    this function, not the scope gate."""
+    return ("ERRO: este painel de chat é somente leitura — chamadas de "
+            "ferramenta estão desabilitadas; nenhum comando foi executado.")
+
+
+def resolve_chat_provider():
+    """`(provider, model)` resolved from THIS REPO'S OWN configuration
+    (`config.DEFAULT_PROVIDER`, default `"hybrid"` -- see CLAUDE.md and
+    `agent/orchestrator.py::_make_provider`, which this mirrors), never a
+    provider/model pair pinned independently of it. The brief's "cheap
+    model tier by default" means the cheap tier of WHATEVER the run is
+    actually configured to use -- a hardcoded Claude id would make the
+    header's cost/latency correctly describe a path the system was never
+    configured to take, which is worse than an honestly wrong number.
+
+    Every DeepSeek-family branch (`deepseek`/`hybrid`/`ollama`) is
+    constructed with `shell_exec=_refuse_tool_call` and `in_scope=[]` --
+    this panel never sends attack traffic and never confirms anything, by
+    contract, with no exception for whatever the configured provider would
+    otherwise let a tool-using hunt agent do. The `claude-code` legacy
+    path is tool-less by construction (no `mcp_config` is ever passed), so
+    it needs no such hardening. An unrecognized `DEFAULT_PROVIDER` (future
+    config drift) falls back to `claude-code` rather than raising -- a
+    chat panel that can't answer surfaces as `Answer.error`, which the
+    operator can act on; one that crashes the whole cockpit over an
+    unrecognized provider name would not.
+
+    Imported lazily throughout so importing this module never requires
+    the `claude` CLI, a DeepSeek API key, or an Ollama install to exist."""
+    name = config.DEFAULT_PROVIDER
+    if name == "deepseek":
+        from amaterasu.agent.deepseek.provider import DeepSeekProvider
+        return DeepSeekProvider([], shell_exec=_refuse_tool_call), config.MODEL_CHEAP
+    if name == "hybrid":
+        from amaterasu.agent.config import OLLAMA_BASE_URL, OLLAMA_MODEL
+        from amaterasu.agent.deepseek.provider import DeepSeekProvider
+        from amaterasu.agent.ollama_provider import HybridProvider
+        ds = DeepSeekProvider([], shell_exec=_refuse_tool_call)
+        return (HybridProvider(ds, base_url=OLLAMA_BASE_URL, model=OLLAMA_MODEL),
+                config.MODEL_CHEAP)
+    if name == "ollama":
+        from amaterasu.agent.config import OLLAMA_BASE_URL, OLLAMA_MODEL
+        from amaterasu.agent.deepseek.provider import DeepSeekProvider
+        from amaterasu.agent.ollama_provider import OllamaProvider
+        ds = DeepSeekProvider([], shell_exec=_refuse_tool_call)
+        return (OllamaProvider(ds, base_url=OLLAMA_BASE_URL, model=OLLAMA_MODEL),
+                config.MODEL_CHEAP)
+    # "claude-code", or an unrecognized name -- the always-available,
+    # tool-less-by-construction fallback.
     from amaterasu.agent.provider import ClaudeCodeProvider
-    return ClaudeCodeProvider()
+    return ClaudeCodeProvider(), config.MODEL_HAIKU_FALLBACK
