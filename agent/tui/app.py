@@ -125,7 +125,20 @@ _STATUS_HINTS_CHAIN = f"n próx lead  {_VIEW_RANGE_HINT}  q sai"
 def _alert_message_for(new_events: list[dict]) -> str | None:
     """Banner text for the most recent alert-worthy event in a poll batch, else None.
     Every human_needed shows a banner (critical or not); confirmed findings too.
-    Routine events never do. Desktop paging is a separate, stricter gate (notify)."""
+    Routine events never do. Desktop paging is a separate, stricter gate (notify).
+
+    NOT wired into the live poll path any more (Task 18) -- this was the
+    exact transient-line-the-next-record-overwrites behavior that task
+    replaced: a confirmed finding now raises `Chrome`'s own persistent
+    banner (`Chrome.on_state()`, called from `_refresh_chrome()`), a
+    critical `human_needed` opens the credentials modal
+    (`_maybe_open_human_needed_modal()`), and a non-critical `human_needed`
+    or an unconfirmed `finding` candidate alerts nowhere at all -- matching
+    `agent.notify`'s policy (desktop paging is critical-`human_needed` or
+    confirmed-`finding` only; everything else is TUI-only, and this task
+    narrows the TUI banner to the same bar). Kept only because
+    `test_app_smoke.py` still exercises it directly as a pure formatting
+    helper; it is otherwise dead code in this module."""
     message = None
     for ev in new_events:
         etype = ev.get("type")
@@ -174,6 +187,11 @@ class CockpitApp(App):
         # action, `check_action` returns False and the key falls through
         # to the focused widget exactly as if this binding didn't exist.
         Binding("enter", "confirm_pending_action", "Confirmar", show=False, priority=True),
+        # Acknowledges the persistent confirmed-finding banner (Task 18).
+        # Harmless when no alert is up (`Chrome.acknowledge()` is a no-op
+        # in that case) -- same "safe to press any time" posture as every
+        # other single-letter binding in this list.
+        Binding("a", "acknowledge_alert", "Confirmar achado", show=False),
         Binding("p", "pause_run", "Pausar"),
         Binding("r", "resume_run", "Retomar"),
         Binding("d", "toggle_direct_form", "Direto"),
@@ -410,9 +428,14 @@ class CockpitApp(App):
         self._render_statusbar()
 
         if ring_events:
-            alert = _alert_message_for(ring_events)
-            if alert:
-                self._set_alert(alert)
+            # Task 18: critical human_needed opens the credentials modal
+            # (never a banner); the confirmed-finding banner itself is
+            # raised by `_refresh_chrome()` -> `Chrome.on_state()` above,
+            # off the full current `self.state.findings`, not off this
+            # one poll batch -- so a confirmed finding already on record
+            # when the cockpit first attaches is caught too, not only one
+            # that arrives after.
+            self._maybe_open_human_needed_modal(ring_events)
             self._append_thinking(ring_events)
 
         current = self.query_one("#views", ContentSwitcher).current
@@ -526,9 +549,52 @@ class CockpitApp(App):
     def _refresh_chrome(self) -> None:
         running = self._is_running()
         try:
-            self.query_one(Chrome).update(
-                self.state, running=running, thinking=self._last_thinking_text,
-                apex=self.apex, end_evidence=self._run_end_evidence())
+            chrome = self.query_one(Chrome)
+        except NoMatches:
+            return
+        chrome.update(
+            self.state, running=running, thinking=self._last_thinking_text,
+            apex=self.apex, end_evidence=self._run_end_evidence())
+        # Task 18: the confirmed-finding alert is re-derived from the WHOLE
+        # current `state.findings` every time chrome refreshes (not just
+        # off a freshly-polled batch) -- so a confirmed finding already on
+        # record the moment the cockpit attaches raises the banner too,
+        # and `Chrome.on_state()`'s own count-vs-acked comparison makes a
+        # repeat call here (every tick, whether or not anything changed) a
+        # safe no-op once the operator has acknowledged it.
+        chrome.on_state(self.state)
+
+    def _maybe_open_human_needed_modal(self, new_events: list[dict]) -> None:
+        """Task 18, third trigger: a `human_needed` record marked critical
+        opens the credentials modal -- the actionable response this
+        cockpit already built for exactly this alarm (`c` /
+        `action_open_credentials_modal`, gated on `HealthView.
+        has_actionable_human_needed`) -- instead of the old one-line
+        banner the next record silently overwrote, leaving the job
+        blocked with no visible reason. Fires on NEWLY-tailed events only
+        (`new_events`, never the whole history), and never on a finished
+        run (nothing is actionable once the job has ended). Does not
+        reopen/clobber an already-open modal -- a second critical arriving
+        while the operator is mid-response to the first must not blow
+        away what they have already typed."""
+        if self._run_ended():
+            return
+        for ev in new_events:
+            if ev.get("type") != "human_needed":
+                continue
+            if (ev.get("detail") or {}).get("severity") != "critical":
+                continue
+            try:
+                already_open = "hidden" not in self.query_one("#cred-modal").classes
+            except NoMatches:
+                return
+            if not already_open:
+                self.action_open_credentials_modal()
+            return
+
+    def action_acknowledge_alert(self) -> None:
+        try:
+            self.query_one(Chrome).acknowledge()
         except NoMatches:
             pass
 
@@ -1351,11 +1417,6 @@ class CockpitApp(App):
         self.query_one("#thinking-body", Static).update(text)
         self.action_show_view("thinking-view")
         self._render_statusbar()
-
-    def _set_alert(self, message: str) -> None:
-        banner = self.query_one("#alert-banner", Static)
-        banner.update(message)
-        banner.set_class(not message, "hidden")
 
     def _set_error(self, message: str) -> None:
         banner = self.query_one("#error-banner", Static)

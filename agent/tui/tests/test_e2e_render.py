@@ -669,6 +669,20 @@ def test_e2e_health_view_renders_real_events_in_every_section(tmp_path):
         async with app.run_test(size=(120, 38)) as pilot:
             for _ in range(3):
                 await pilot.pause()
+
+            # Task 18: a critical human_needed now opens the credentials
+            # modal AUTOMATICALLY the moment it is folded, rather than
+            # waiting for the operator to notice and press `c` -- close it
+            # here so the rest of this test's own manual-open/close
+            # exercise (further down) still proves `c`/`esc` work on their
+            # own merits, undisturbed by the auto-open this fixture's
+            # appended critical alarm now also triggers.
+            assert "hidden" not in app.query_one("#cred-modal").classes, (
+                "critical human_needed must auto-open the credentials modal")
+            await pilot.press("escape")
+            await pilot.pause()
+            assert "hidden" in app.query_one("#cred-modal").classes
+
             await pilot.press("8")
             await pilot.pause()
             assert app.query_one("#views", ContentSwitcher).current == "health-view"
@@ -790,6 +804,15 @@ def test_e2e_health_humano_reachable_on_short_terminal_with_every_section_full(t
         async with app.run_test(size=(100, 14)) as pilot:
             for _ in range(3):
                 await pilot.pause()
+
+            # Task 18: the critical human_needed appended above now opens
+            # the credentials modal automatically -- close it first so `8`
+            # actually reaches the view-switch binding instead of being
+            # typed into the modal's (focused) input field.
+            await pilot.press("escape")
+            await pilot.pause()
+            assert "hidden" in app.query_one("#cred-modal").classes
+
             await pilot.press("8")
             await pilot.pause()
             scroll = app.query_one("#health-scroll", VerticalScroll)

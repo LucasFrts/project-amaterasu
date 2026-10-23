@@ -19,6 +19,7 @@ from textual.widget import Widget
 from textual.widgets import LoadingIndicator, Static
 
 from amaterasu.agent import config
+from amaterasu.agent.notify import format_alert
 from amaterasu.agent.tui import theme
 from amaterasu.agent.tui.aggregate import RunState
 from amaterasu.agent.tui.liveness import format_duration
@@ -89,6 +90,21 @@ class Chrome(Widget):
         super().__init__(name=name, id=id, classes=classes)
         self.width_hint = width
         self._phase: str | None = None
+        # Task 18 alert state. `_alert_visible` is a plain Python flag, not
+        # a DOM read -- `Chrome(width=N)` is explicitly supported unmounted
+        # (see `update()`'s own NoMatches guard below), and a test
+        # constructing one that way must still be able to read it.
+        self._alert_visible = False
+        self._alert_kind: str | None = None
+        # How many CONFIRMED findings (`detail["confirmed"]` truthy)
+        # `on_state()` has folded as of its most recent call, and how many
+        # of those the operator has acknowledged ("a") -- see `on_state()`
+        # and `acknowledge()`. `RunState.findings` is append-only
+        # (aggregate.py), so a count comparison is enough to tell "a NEW
+        # confirmed finding landed" from "the same ones are still there"
+        # without tracking individual finding identities.
+        self._confirmed_finding_count = 0
+        self._acked_through = 0
 
     def compose(self) -> ComposeResult:
         yield Static("", id="meta-line")
@@ -102,6 +118,81 @@ class Chrome(Widget):
 
     def render_phase_strip(self) -> str:
         return theme.truncate(_fmt_phase_strip(config.PHASES, self._phase), self.width_hint)
+
+    @property
+    def alert_visible(self) -> bool:
+        """Whether the persistent alert banner is currently showing."""
+        return self._alert_visible
+
+    def alert(self, kind: str, text: str) -> None:
+        """Raise the one-slot alert banner. `kind` is one of
+        `{"finding", "stalled", "human_needed"}` per the task-18 interface,
+        kept on `self._alert_kind` for a future caller that wants to tell
+        them apart -- today only `on_state()` ever calls this, and only
+        with `"finding"` (a newly confirmed finding): `"stalled"` renders
+        in the status bar / Health view instead (it is a continuous
+        condition, not a one-off event a one-slot banner model fits), and
+        a critical `"human_needed"` opens the credentials modal instead of
+        a banner (see `app.py`'s `_maybe_open_human_needed_modal` for why:
+        a one-line banner the next record overwrites, with no way to
+        respond, is the exact defect this task exists to fix)."""
+        self._alert_kind = kind
+        self._alert_visible = True
+        try:
+            banner = self.query_one("#alert-banner", Static)
+            banner.update(_escape_markup(text))
+            banner.remove_class("hidden")
+        except NoMatches:
+            # Not mounted yet -- same posture as `update()`'s own guard.
+            pass
+
+    def acknowledge(self) -> None:
+        """Dismiss the alert banner (bound to `a` in app.py).
+
+        Records how many confirmed findings have been folded as of THIS
+        acknowledgement (`_acked_through`), so a later `on_state()` call
+        that re-folds the SAME confirmed findings (nothing new happened)
+        never re-raises the banner -- only a confirmed finding past this
+        count does. An acknowledged banner stays acknowledged."""
+        self._acked_through = self._confirmed_finding_count
+        self._alert_visible = False
+        self._alert_kind = None
+        try:
+            banner = self.query_one("#alert-banner", Static)
+            banner.update("")
+            banner.add_class("hidden")
+        except NoMatches:
+            pass
+
+    def on_state(self, state: RunState) -> None:
+        """Confirmed-finding alert trigger (Task 18, spec §10) — the only
+        one of the three alert triggers Chrome itself raises (the other
+        two are the status bar's stall count / Health view's `travados`
+        section, and the credentials modal; see app.py).
+
+        Matches `agent.notify`'s desktop policy by INTENT, not by calling
+        `should_desktop_notify` directly: that function's own docstring
+        commits to "confirmed finding events" reaching the desktop, but
+        `aggregate.py`'s `_h_finding` folds BOTH the real validate-phase
+        confirmed finding AND an unconfirmed hunt-phase candidate
+        (`detail={"confirmed": False}`, `orchestrator.py`'s hunt loop)
+        under the identical `"finding"` event type -- calling
+        `should_desktop_notify("finding", ...)` here would (as written
+        today) return True for either one, which is exactly what this
+        task's correctness bar forbids: an unconfirmed candidate must not
+        alert. So this reads `detail["confirmed"]` directly, the one bit
+        `should_desktop_notify` does not itself check, rather than
+        reproducing a second, looser copy of its gate.
+
+        `RunState.findings` is append-only, so a plain count of the
+        confirmed ones is enough to detect a genuinely new one without
+        tracking individual finding identities."""
+        confirmed = [f for f in state.findings if f.get("confirmed")]
+        self._confirmed_finding_count = len(confirmed)
+        if self._confirmed_finding_count > self._acked_through:
+            latest = confirmed[-1]
+            _title, body = format_alert("finding", latest.get("host"), latest)
+            self.alert("finding", body)
 
     def update(
         self,
