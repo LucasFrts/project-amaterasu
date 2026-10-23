@@ -209,6 +209,23 @@ def test_no_event_agent_from_dispatch_marker_has_spawned_ts(tmp_path):
     assert ent.spawned_ts is not None
 
 
+def test_dispatched_agent_keeps_original_spawned_ts_after_its_own_first_event():
+    a = Aggregator()
+    a.apply([
+        _ev("agent_dispatch", host="api.example.com", phase="senior",
+            ts="2026-10-23T10:00:01Z",
+            detail={"agent_id": "senior:api.example.com:1"}),
+        _ev("llm_call_start", host="api.example.com", phase="senior",
+            ts="2026-10-23T10:00:05Z", agent_id="senior:api.example.com:1",
+            detail={"call_id": "cX"}),
+    ])
+    ent = a.state.agents["senior:api.example.com:1"]
+    # spawned at the dispatch marker, not re-stamped by the agent's own event.
+    assert ent.spawned_ts == pytest.approx(1792749601.0)
+    assert ent.last_event_ts == pytest.approx(1792749605.0)
+    assert ent.open_llm_call is True
+
+
 def test_host_entity_always_has_spawned_ts():
     a = Aggregator()
     a.apply([_ev("tool_run", host="api.example.com", phase="hunt",
