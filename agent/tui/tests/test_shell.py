@@ -1,0 +1,270 @@
+"""Tests for the shell: Chrome, Roster, StatusBar + app.py's poll/breakpoint
+wiring.
+
+Spec §4, Task 7. The brief's own pseudocode (`Cockpit(state=...)`,
+`screen.render_text()`) does not match real Textual APIs — the app class is
+`CockpitApp` (pre-existing, kept for the 54 tests that already import it by
+that name) and a mounted `Screen` has no `render_text()`. These tests cover
+the same behaviors the pseudocode names, against the real API surface:
+  - G1: a stalled agent is visible in the Roster without navigating.
+  - The status bar's three-zone contract: center truncates, hints never do.
+  - The phase strip truncates instead of overflowing.
+  - The poll path never calls `telemetry.parse_events` / `cost_report.analyze_run`.
+  - An empty run still names an action in the status bar (Review Focus 3).
+  - A <40-column terminal shows the narrow message, not a squeezed layout
+    (Review Focus 4).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+
+from amaterasu.agent.tui.aggregate import RunState
+from amaterasu.agent.tui.app import CockpitApp
+from amaterasu.agent.tui.liveness import EntityState
+from amaterasu.agent.tui.widgets.chrome import Chrome
+from amaterasu.agent.tui.widgets.roster import Roster
+from amaterasu.agent.tui.widgets.statusbar import StatusBar
+
+TIMEOUT = 15
+
+
+def _run(coro):
+    return asyncio.run(asyncio.wait_for(coro, timeout=TIMEOUT))
+
+
+def _seed(apex_dir, events):
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    path = apex_dir / "events.jsonl"
+    with path.open("w", encoding="utf-8") as f:
+        for ev in events:
+            f.write(json.dumps(ev) + "\n")
+    return path
+
+
+# --- G1: stalled agent visible in the roster without navigating -----------
+
+def test_stalled_agent_visible_without_navigating(tmp_path):
+    _seed(tmp_path / "demo", [
+        {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"},
+        {"type": "agent_dispatch", "ts": "2026-10-23T00:00:00Z", "host": "www.example.com",
+         "phase": "hunt", "detail": {"agent_id": "hunt:www:1"}},
+        {"type": "tool_run", "ts": "2026-10-23T00:00:01Z", "host": "www.example.com",
+         "agent_id": "hunt:www:1", "phase": "hunt",
+         "detail": {"tool": "curl", "target": "www.example.com", "exit": 0}},
+    ])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            # The agent's last event was 840s ago (past hunt's 240s stall
+            # threshold) -- force that without waiting for real time. The
+            # host stays fresh so exactly one entity (the agent) is stalled.
+            import time as _time
+            app.state.hosts["www.example.com"].last_event_ts = _time.time()
+            agent_ent = app.state.agents["hunt:www:1"]
+            agent_ent.last_event_ts = _time.time() - 840
+            app._refresh_roster()
+            app._render_statusbar()
+
+            roster_text = app.query_one(Roster).render_text()
+            assert "■" in roster_text
+            assert "hunt:www:1" in roster_text
+
+            bar_text = app.query_one(StatusBar).render_text()
+            assert "1 travado" in bar_text
+
+    _run(go())
+
+
+def test_roster_is_mounted_beside_content_not_behind_a_view_switch(tmp_path):
+    # G1's whole point: the roster is not one of the ContentSwitcher views
+    # the operator must press 1-5 to reach.
+    _seed(tmp_path / "demo", [{"type": "session_start", "ts": "2026-10-23T00:00:00Z"}])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            roster = app.query_one(Roster)
+            assert roster.display is not False
+            from textual.widgets import ContentSwitcher
+            switcher = app.query_one("#views", ContentSwitcher)
+            assert roster not in list(switcher.query(Roster))
+
+    _run(go())
+
+
+# --- StatusBar three-zone contract -----------------------------------------
+
+def test_status_bar_truncates_center_before_hints():
+    bar = StatusBar(width=60)
+    bar.update(left="● hunting", center="x" * 200, right="? ajuda")
+    text = bar.render_text()
+    assert text.endswith("? ajuda")
+    assert len(text) <= 60 + 1  # the ellipsis may push one char past width
+
+
+def test_status_bar_never_drops_left_or_right_zones():
+    bar = StatusBar(width=20)
+    bar.update(left="● hunting", center="y" * 200, right="? ajuda")
+    text = bar.render_text()
+    assert text.startswith("● hunting")
+    assert text.endswith("? ajuda")
+
+
+# --- Chrome phase strip truncation ------------------------------------------
+
+def test_phase_strip_truncates_instead_of_overflowing():
+    assert len(Chrome(width=50).render_phase_strip()) <= 50
+
+
+def test_phase_strip_fits_untruncated_at_a_generous_width():
+    from amaterasu.agent import config
+    strip = Chrome(width=1000).render_phase_strip()
+    for phase in config.PHASES:
+        assert phase in strip
+
+
+# --- Poll path must not call the perf-regression functions -----------------
+
+def test_poll_does_not_call_parse_events_or_analyze_run(tmp_path, monkeypatch):
+    from amaterasu.agent import cost_report, telemetry
+
+    def boom(*a, **k):
+        raise AssertionError("poll path must not call this -- perf regression")
+
+    monkeypatch.setattr(telemetry, "parse_events", boom)
+    monkeypatch.setattr(cost_report, "analyze_run", boom)
+
+    apex_dir = tmp_path / "demo"
+    path = _seed(apex_dir, [
+        {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "recon"},
+        {"type": "tool_run", "ts": "2026-10-23T00:00:01Z", "host": "h.example.com",
+         "phase": "recon", "detail": {"tool": "httpx", "target": "h.example.com", "exit": 0}},
+    ])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            # Append a new event after mount (cold_fold already ran at
+            # mount with the module-under-test's own telemetry/cost_report
+            # intact; the assertion that matters is the *tick*, below).
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "type": "tool_run", "ts": "2026-10-23T00:00:02Z",
+                    "host": "h.example.com", "phase": "recon",
+                    "detail": {"tool": "nuclei", "target": "h.example.com", "exit": 0},
+                }) + "\n")
+            worker = app._poll()
+            await worker.wait()
+            await pilot.pause()
+
+    _run(go())
+
+
+# --- Review Focus 3: empty run still names an action ------------------------
+
+def test_empty_run_renders_named_action_not_blank(tmp_path):
+    _seed(tmp_path / "demo", [])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            text = app.query_one(StatusBar).render_text()
+            assert text.strip()
+            assert "5" in text  # the always-present "1-5 trocar vista" hint
+
+    _run(go())
+
+
+def test_run_state_empty_has_no_hosts_or_agents():
+    state = RunState.empty()
+    assert state.hosts == {} and state.agents == {} and state.event_count == 0
+
+
+# --- Review Focus 4: a <40-column terminal shows the narrow message --------
+
+def test_resize_below_forty_columns_shows_message(tmp_path):
+    _seed(tmp_path / "demo", [{"type": "session_start", "ts": "2026-10-23T00:00:00Z"}])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test(size=(30, 20)) as pilot:
+            await pilot.pause()
+            await pilot.pause()  # let the resize debounce timer fire
+            assert app.screen.has_class("tiny")
+            from textual.widgets import Static
+            message = app.query_one("#message-only", Static)
+            assert message.display is True
+            assert "estreito" in str(message.render())
+
+    _run(go())
+
+
+def test_resize_to_a_wide_terminal_shows_the_roster_at_full_width(tmp_path):
+    _seed(tmp_path / "demo", [{"type": "session_start", "ts": "2026-10-23T00:00:00Z"}])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test(size=(150, 40)) as pilot:
+            await pilot.pause()
+            await pilot.pause()
+            assert app.screen.has_class("wide")
+            message = app.query_one("#message-only")
+            assert message.display is False
+
+    _run(go())
+
+
+# --- cockpit.tcss mounts cleanly (a TCSS syntax error must fail in CI) -----
+
+def test_cockpit_tcss_mounts_without_error(tmp_path):
+    _seed(tmp_path / "demo", [{"type": "session_start", "ts": "2026-10-23T00:00:00Z"}])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            assert app.screen is not None
+
+    _run(go())
+
+
+# --- Scroll position / selection survive an incremental append -------------
+
+def test_activity_view_appends_without_losing_existing_items(tmp_path):
+    apex_dir = tmp_path / "demo"
+    path = _seed(apex_dir, [
+        {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "recon"},
+        {"type": "tool_run", "ts": "2026-10-23T00:00:01Z", "host": "h.example.com",
+         "phase": "recon", "detail": {"tool": "httpx", "target": "h.example.com", "exit": 0}},
+    ])
+
+    async def go():
+        from textual.widgets import ListView
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            view = app.query_one("#activity-view", ListView)
+            first_item = view.children[0]
+            view.index = 0
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "type": "tool_run", "ts": "2026-10-23T00:00:02Z",
+                    "host": "h.example.com", "phase": "recon",
+                    "detail": {"tool": "nuclei", "target": "h.example.com", "exit": 0},
+                }) + "\n")
+            worker = app._poll()
+            await worker.wait()
+            await pilot.pause()
+            # The original row widget is still the same object (never
+            # cleared and rebuilt) and the selection index is unchanged.
+            assert view.children[0] is first_item
+            assert view.index == 0
+            assert len(view.children) == 2
+
+    _run(go())

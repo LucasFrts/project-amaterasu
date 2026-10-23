@@ -109,10 +109,14 @@ def test_eval_default_pipeline_runs_the_full_canonical_phase_list(tmp_path, monk
 
 
 def test_tui_phase_strip_reads_the_canonical_list_by_reference():
-    """`agent/tui/app.py` renders the live cockpit's phase strip from
-    `config.PHASES` directly. Guard against someone inlining a parallel copy
-    of the phase list there instead of importing it."""
-    src = (_PKG / "agent" / "tui" / "app.py").read_text()
+    """`agent/tui/widgets/chrome.py` renders the live cockpit's phase strip
+    from `config.PHASES` directly. Guard against someone inlining a parallel
+    copy of the phase list there instead of importing it.
+
+    The phase strip moved out of `agent/tui/app.py` into this widget in the
+    shell-decomposition task (Task 7, 2026-10-23) — see CLAUDE.md's wiring
+    checklist item 5, updated in the same commit to point here."""
+    src = (_PKG / "agent" / "tui" / "widgets" / "chrome.py").read_text()
     assert "config.PHASES" in src
 
 

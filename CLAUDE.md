@@ -302,7 +302,9 @@ enumerates the phase-list ones explicitly). When you add a new entry to
    `phases = phases or PHASES` fallback — these already derive by reference;
    just confirm nobody inlined a literal.
 4. `agent/dsh_bridge.py`'s `run` subcommand — same by-reference-default shape.
-5. `agent/tui/app.py`'s phase strip — already reads `config.PHASES` directly.
+5. `agent/tui/widgets/chrome.py`'s phase strip (moved out of `agent/tui/app.py`
+   in the Task 7 shell decomposition, 2026-10-23) — already reads
+   `config.PHASES` directly.
 When you add a new tool, decide deliberately whether it belongs in
 `agent/mcp/arsenal_mcp_server.py`'s `EXPOSED` dict per the criteria above (check
 `avoid_when`/`what_for` in `tools.yaml` for writes/state-change/flood/DoS

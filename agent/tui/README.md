@@ -18,19 +18,57 @@ If `targets/<apex>/` doesn't exist yet, it prints a friendly
 `no run found for <apex>` and exits non-zero instead of opening an empty
 screen.
 
+## Shell (Task 7)
+
+`app.py` is a thin shell: compose, the poll worker, bindings, and view
+switching. Everything that renders is a widget under `widgets/`:
+
+- `widgets/chrome.py` — the phase strip, spinner, thinking banner and the
+  error/alert banners.
+- `widgets/roster.py` — the **permanently visible** host/agent roster, with
+  liveness computed by `liveness.compute_status`. This is not one of the
+  number-key views; it is mounted beside them (`#main-split` in
+  `cockpit.tcss`) so a stalled agent is visible without the operator
+  pressing anything (spec's G1).
+- `widgets/statusbar.py` — the fixed three-zone status line (left: phase/
+  health, center: the stalled count or the current thinking line, right:
+  key hints). The right zone never truncates; center is the one zone
+  allowed to lose content on a narrow terminal.
+
+State comes from `aggregate.Aggregator`: a `cold_fold` once at mount, then
+`apply()` on just the newly-tailed events every poll tick. **The poll path
+never calls `telemetry.parse_events` or `cost_report.analyze_run`** — that
+was measured at 105.8ms of every 300ms tick on a real 8.4MB/18,973-event
+log; see the Task 7 report for the before/after numbers. Layout is
+responsive via `theme.breakpoint_for` (`<40` tiny / `40-60` narrow /
+`60-100` compact / `100-140` full / `>140` wide), applied as a class on the
+`Screen` from a ~50ms-debounced resize handler.
+
+**`Aggregator.save_snapshot()` limitation:** it raises `RuntimeError` if
+called after any `apply()` — it is only valid immediately after a fresh
+`cold_fold`. The cockpit's poll loop therefore never calls it; snapshotting
+mid-run is not supported by this module as written. A future resumable-
+snapshot feature would need `Aggregator` to track enough state to re-key
+itself after incremental `apply()` calls, which it deliberately does not do
+today (see `aggregate.py`'s own docstring on `save_snapshot`).
+
 ## What it shows
 
 - **Header / phase strip** — `config.PHASES`, with the current phase
   (most recent event carrying a `phase`) bracketed, and a spinner that
-  animates only while `telemetry.compute_health_from(...)` reports
-  `"running"` — the one thing on screen that's always obviously alive.
-- **Thinking banner** — one line from `thinking.compose_thinking`, redrawn
+  animates only while at least one host or agent reads `active`/`thinking`/
+  `starting` per `liveness.compute_status` — the one thing on screen
+  that's always obviously alive.
+- **Roster** — always visible beside the content views; see "Shell" above.
+- **Thinking banner / status bar center** — one line from
+  `thinking.compose_thinking` over just the newly-tailed events, redrawn
   every ~300ms as new events are drained from `EventSource.poll()` into a
   bounded in-memory ring buffer (2000 events) so a long run can't grow the
   process without bound. The ring only feeds the Activity/Thinking feeds;
-  **Health, Hosts and Cost are computed over the whole `events.jsonl` file**
-  (`telemetry.parse_events`), not the capped ring, so `h` (full-history) and
-  long runs stay accurate for those views regardless of the ring cap.
+  **Hosts and Cost are read off the incrementally-folded `RunState`**
+  (`aggregate.Aggregator`), not a full-file rescan, so `h` (full-history)
+  re-folds the whole file once (an explicit, rare, operator-triggered
+  reset) and long runs otherwise stay cheap per tick regardless of log size.
 - **Views (number keys select; Activity is the default):**
   - `1` **Activity** — the `tool_run` feed (host, tool, target, exit code).
     `enter` on a row opens the evidence file the event recorded

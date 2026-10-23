@@ -2,23 +2,29 @@
 
 Attaches read-only (plus the existing pause/resume/direct controls — no new
 state store) to a run's `targets/<apex>/` directory and tails its
-`events.jsonl`. Pure rendering + the thin control wrappers in
-`agent/tui/controls.py`; all event-shape decisions (health, phase, thinking
-line) are delegated to the already-tested modules in `agent/telemetry.py`,
-`agent/cost_report.py` and `agent/tui/{datasource,thinking}.py`.
+`events.jsonl`. This module is the shell: compose, the poll worker, key
+bindings and view switching. Everything that renders is a widget —
+`widgets/chrome.py` (phase strip + spinner + thinking line + banners),
+`widgets/roster.py` (the always-visible host/agent liveness roster — G1:
+the operator must see a stalled agent without pressing anything) and
+`widgets/statusbar.py` (the fixed three-zone status line). State comes from
+`aggregate.Aggregator`, folded incrementally — the poll path never re-parses
+the whole event log or recomputes the whole cost report on a tick (that was
+105.8ms of every 300ms tick on a real run; see `agent/tui/README.md`).
 
 See `agent/tui/README.md` for what each view shows and the keybindings.
 """
 from __future__ import annotations
 
+import time
 from collections import deque
 from pathlib import Path
 
-from textual import on
+from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.reactive import reactive
+from textual.css.query import NoMatches
 from textual.widgets import (
     ContentSwitcher,
     DataTable,
@@ -28,20 +34,37 @@ from textual.widgets import (
     Label,
     ListItem,
     ListView,
-    LoadingIndicator,
     Static,
 )
 
-from amaterasu.agent import config, cost_report, telemetry
+from amaterasu.agent import config
 from amaterasu.agent.notify import format_alert
-from amaterasu.agent.tui import controls
+from amaterasu.agent.tui import controls, theme
+from amaterasu.agent.tui.aggregate import Aggregator, RunState, load_snapshot
 from amaterasu.agent.tui.datasource import EventSource
+from amaterasu.agent.tui.liveness import compute_status
 from amaterasu.agent.tui.thinking import compose_thinking
+from amaterasu.agent.tui.widgets.chrome import Chrome, _fmt_phase_strip
+from amaterasu.agent.tui.widgets.roster import Roster
+from amaterasu.agent.tui.widgets.statusbar import StatusBar
+
+# Re-exported for the pre-existing test that imports it from this module
+# (test_app_smoke.py:test_phase_strip_lists_config_phases) — the canonical
+# implementation now lives in widgets/chrome.py, which is also the phase
+# strip's new home per CLAUDE.md's wiring checklist item 5.
+_fmt_phase_strip = _fmt_phase_strip
 
 # Bound how many events the cockpit keeps in memory — this is a live tail,
 # not a historian; `h` (reset_full) re-reads from byte 0 if the operator
 # wants the whole run, but the in-process ring still caps retention.
 RING_CAPACITY = 2000
+
+# On-screen caps for the incrementally-appended list views. Eviction removes
+# the OLDEST mounted row (`ListView.pop(0)`), never a clear()+rebuild, so
+# scroll position and selection on the remaining rows are untouched.
+ACTIVITY_CAP = 200
+FINDINGS_CAP = 200
+THINKING_CAP = 100
 
 # Views, in the order the number keys select them.
 VIEW_IDS = ("activity-view", "thinking-view", "findings-view", "hosts-view", "cost-view")
@@ -49,17 +72,14 @@ VIEW_KEYS = {"1": "activity-view", "2": "thinking-view", "3": "findings-view",
              "4": "hosts-view", "5": "cost-view"}
 
 POLL_INTERVAL = 0.3  # seconds — within the 250-500ms band the brief asks for.
-
-
-def _fmt_phase_strip(phases: list[str], current: str | None) -> str:
-    """Render the phase strip, bracketing the current phase."""
-    parts = []
-    for p in phases:
-        parts.append(f"[{p}]" if p == current else p)
-    return "  ".join(parts) if parts else "(no phases)"
-
+RESIZE_DEBOUNCE = 0.05  # seconds — ~50ms, per the brief.
 
 _BANNER_TYPES = ("human_needed", "finding")
+
+# Short on purpose: the status bar's right zone never truncates (see
+# widgets/statusbar.py), so a verbose hint string would permanently starve
+# the center zone's budget on any realistic terminal width.
+_STATUS_HINTS = "1-5 vista  p pausa  r retoma  d dirige  h hist  q sai"
 
 
 def _alert_message_for(new_events: list[dict]) -> str | None:
@@ -79,18 +99,7 @@ def _alert_message_for(new_events: list[dict]) -> str | None:
 class CockpitApp(App):
     """Textual app attached to one live (or finished) hunt run."""
 
-    CSS = """
-    #status-row { height: 1; }
-    #phase-strip { width: 1fr; }
-    #spinner { width: 3; }
-    #thinking-banner { height: 1; color: $accent; }
-    #error-banner { height: 1; color: $error; }
-    #error-banner.hidden { display: none; }
-    #alert-banner { height: 1; color: $warning; }
-    #alert-banner.hidden { display: none; }
-    #direct-form { height: auto; border: round $accent; padding: 0 1; }
-    #direct-form.hidden { display: none; }
-    """
+    CSS_PATH = "cockpit.tcss"
 
     BINDINGS = [
         Binding("1", "show_view('activity-view')", "Activity"),
@@ -106,9 +115,6 @@ class CockpitApp(App):
         Binding("q", "quit", "Quit"),
     ]
 
-    current_phase: reactive[str | None] = reactive(None)
-    health: reactive[str] = reactive("idle")
-
     def __init__(self, apex: str, *, targets_dir: Path | None = None) -> None:
         super().__init__()
         self.apex = apex
@@ -119,133 +125,317 @@ class CockpitApp(App):
         # Parallel list of result_ref strings for each row currently shown
         # in the Activity ListView, indexed the same way.
         self._activity_refs: list[str | None] = []
-        # Whole-run records (parsed from the file, NOT the capped ring) for
-        # Health / Hosts / Cost, so `h` and long runs stay accurate.
-        self._full_records: list[dict] = []
+        self._thinking_lines: deque[str] = deque(maxlen=THINKING_CAP)
+        self._findings_count = 0
+
+        self.aggregator: Aggregator | None = None
+        self.state: RunState = RunState.empty()
+        self._agg_source: EventSource | None = None
+        self._last_thinking_text = "idle"
+        self._stalled_count = 0
+
+        self._width = 80
+        self._resize_timer = None
+        self._pending_width = self._width
 
     # -- layout ------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
-        with Horizontal(id="status-row"):
-            yield Static(_fmt_phase_strip(config.PHASES, None), id="phase-strip")
-            yield LoadingIndicator(id="spinner")
-        yield Static("idle", id="thinking-banner")
-        yield Static("", id="error-banner", classes="hidden")
-        yield Static("", id="alert-banner", classes="hidden")
+        yield Chrome(id="chrome", width=self._width)
+        with Horizontal(id="main-split"):
+            yield Roster(id="roster")
+            with Vertical(id="content"):
+                with ContentSwitcher(initial="activity-view", id="views"):
+                    yield ListView(id="activity-view")
+                    yield VerticalScroll(Static(id="thinking-body"), id="thinking-view")
+                    yield ListView(id="findings-view")
+                    yield DataTable(id="hosts-view")
+                    yield VerticalScroll(Static(id="cost-body"), id="cost-view")
+            with Vertical(id="context-panel"):
+                yield Static("", id="context-panel-body")
+        yield StatusBar(id="statusbar", width=self._width)
+        yield Static(
+            "terminal muito estreito — redimensione para ao menos 40 colunas",
+            id="message-only",
+        )
+        with Vertical(id="roster-overlay", classes="hidden"):
+            yield Label("Hosts/Agentes")
+            yield Static(id="roster-overlay-body")
         with Vertical(id="direct-form", classes="hidden"):
             yield Label("Direct the hunt (seed_host required)")
             yield Input(placeholder="seed_host (required)", id="direct-host", disabled=True)
             yield Input(placeholder="vuln_class (optional)", id="direct-vuln", disabled=True)
             yield Input(placeholder="hint (optional)", id="direct-hint", disabled=True)
-        with ContentSwitcher(initial="activity-view", id="views"):
-            yield ListView(id="activity-view")
-            yield VerticalScroll(Static(id="thinking-body"), id="thinking-view")
-            yield ListView(id="findings-view")
-            yield DataTable(id="hosts-view")
-            yield VerticalScroll(Static(id="cost-body"), id="cost-view")
         yield Footer()
 
     def on_mount(self) -> None:
         self.query_one("#hosts-view", DataTable).add_columns("host", "phase", "health")
+        self._load_initial_state()
+        self._apply_breakpoint(self.size.width)
         self._poll()
         self.set_interval(POLL_INTERVAL, self._poll)
         # Keys 1-5/p/r/d/h/q must reach the app bindings, never a form field.
         self.query_one("#activity-view", ListView).focus()
 
-    # -- polling / rendering -------------------------------------------------
+    # -- initial state / aggregator wiring -----------------------------------
 
+    def _load_initial_state(self) -> None:
+        agg = load_snapshot(self.apex, targets_dir=self.apex_dir.parent)
+        if agg is None:
+            agg = Aggregator()
+            agg.cold_fold(self.events_path)
+        self.aggregator = agg
+        self.state = agg.state
+        self._agg_source = self._make_agg_source()
+        self._refresh_chrome()
+        self._refresh_roster()
+        self._render_statusbar()
+
+    def _make_agg_source(self) -> EventSource:
+        """A tail cursor that continues exactly where the aggregator's last
+        full fold (or a loaded snapshot) left off. `datasource.EventSource`
+        has no public "resume at a given offset" constructor (it is kept
+        unchanged per the brief) — this pokes the same private `_last_size`
+        that `EventSource.reset_full()` already manipulates from the
+        outside, so a second full pass over the file is never needed just
+        to start tailing where the fold stopped."""
+        src = EventSource(self.events_path, from_session_start=False)
+        src._last_size = self.aggregator._folded_offset or 0
+        return src
+
+    # -- polling (off the UI thread) -------------------------------------------
+
+    @work(exclusive=True, thread=True)
     def _poll(self) -> None:
-        new_events = self.source.poll()
-        self.events.extend(new_events)
-        records = list(self.events)
-        if new_events or not self._full_records:
-            self._full_records = telemetry.parse_events(self.events_path)
-        full = self._full_records
+        ring_events = self.source.poll()
+        agg_events = self._agg_source.poll() if self._agg_source else []
+        self.call_from_thread(self._apply_poll_result, ring_events, agg_events)
 
-        for ev in reversed(records):
-            if ev.get("phase"):
-                self.current_phase = ev["phase"]
-                break
+    def _apply_poll_result(self, ring_events: list[dict], agg_events: list[dict]) -> None:
+        """Runs on the UI thread (via `call_from_thread`). Folds only the
+        newly-tailed events — never `telemetry.parse_events` or
+        `cost_report.analyze_run` — and routes redraws to the visible view."""
+        if ring_events:
+            self.events.extend(ring_events)
+        if agg_events:
+            self.aggregator.apply(agg_events)
+            self.state = self.aggregator.state
 
-        self.health = telemetry.compute_health_from(full) if full else "idle"
+        if ring_events:
+            self._last_thinking_text = compose_thinking(
+                ring_events, phase=self.state.phase or None)
 
-        self.query_one("#phase-strip", Static).update(
-            _fmt_phase_strip(config.PHASES, self.current_phase))
-        spinner = self.query_one("#spinner", LoadingIndicator)
-        spinner.display = self.health == "running"
+        self._refresh_chrome()
+        self._refresh_roster()
+        self._render_statusbar()
 
-        self.query_one("#thinking-banner", Static).update(
-            compose_thinking(records, phase=self.current_phase))
-
-        if new_events:
-            alert = _alert_message_for(new_events)
+        if ring_events:
+            alert = _alert_message_for(ring_events)
             if alert:
                 self._set_alert(alert)
-            self._refresh_activity(records)
-            self._refresh_thinking_view(records)
-            self._refresh_findings(full)
-            self._refresh_hosts(full)
-            self._refresh_cost(full)
+            self._append_activity(ring_events)
+            self._append_thinking(ring_events)
 
-    def _refresh_activity(self, records: list[dict]) -> None:
-        tool_runs = [e for e in records if e.get("type") == "tool_run"]
+        if agg_events:
+            self._append_findings(agg_events)
+
+        current = self.query_one("#views", ContentSwitcher).current
+        if current == "hosts-view" and (ring_events or agg_events):
+            self._refresh_hosts()
+        elif current == "cost-view" and agg_events:
+            self._refresh_cost()
+
+    # -- chrome / roster / status bar ------------------------------------------
+
+    def _is_running(self) -> bool:
+        now = time.time()
+        for store in (self.state.hosts, self.state.agents):
+            for ent in store.values():
+                status, _ = compute_status(ent, now)
+                if status in ("active", "thinking", "starting"):
+                    return True
+        return False
+
+    def _refresh_chrome(self) -> None:
+        try:
+            self.query_one(Chrome).update(
+                self.state, running=self._is_running(), thinking=self._last_thinking_text)
+        except NoMatches:
+            pass
+
+    def _refresh_roster(self) -> None:
+        try:
+            roster = self.query_one(Roster)
+        except NoMatches:
+            return
+        roster.update(self.state)
+        self._stalled_count = roster.stalled_count
+
+    def _render_statusbar(self) -> None:
+        try:
+            bar = self.query_one(StatusBar)
+        except NoMatches:
+            return
+        left = f"● {self.state.phase or 'idle'}"
+        if self._stalled_count:
+            unidade = "travado" if self._stalled_count == 1 else "travados"
+            center = f"{self._stalled_count} {unidade}"
+        elif self.state.event_count == 0:
+            center = "aguardando eventos"
+        else:
+            center = self._last_thinking_text
+        bar.update(left=left, center=center, right=_STATUS_HINTS)
+
+    # -- incremental content views ----------------------------------------------
+
+    def _append_activity(self, new_events: list[dict]) -> None:
         view = self.query_one("#activity-view", ListView)
-        view.clear()
-        self._activity_refs = []
-        for ev in tool_runs[-200:]:
+        added = False
+        for ev in new_events:
+            if ev.get("type") != "tool_run":
+                continue
             detail = ev.get("detail") or {}
             label = (f"{ev.get('host') or '?'} :: {detail.get('tool', '?')} "
                      f"-> {detail.get('target', '?')} (exit {detail.get('exit')})")
             view.append(ListItem(Label(label)))
             self._activity_refs.append(detail.get("result_ref"))
+            added = True
+        if not added:
+            return
+        self._evict_oldest(view, len(self._activity_refs) - ACTIVITY_CAP, self._activity_refs)
 
-    def _refresh_thinking_view(self, records: list[dict]) -> None:
-        reasoning = [e for e in records if e.get("type") == "reasoning"]
-        lines = []
-        for ev in reasoning[-100:]:
+    def _append_thinking(self, new_events: list[dict]) -> None:
+        added = False
+        for ev in new_events:
+            if ev.get("type") != "reasoning":
+                continue
             detail = ev.get("detail") or {}
-            lines.append(f"[{ev.get('ts', '?')}] {ev.get('host') or '-'}: "
-                          f"{detail.get('summary', '')}")
+            self._thinking_lines.append(
+                f"[{ev.get('ts', '?')}] {ev.get('host') or '-'}: {detail.get('summary', '')}")
+            added = True
+        if not added:
+            return
         self.query_one("#thinking-body", Static).update(
-            "\n".join(lines) if lines else "(no reasoning events yet)")
+            "\n".join(self._thinking_lines) if self._thinking_lines
+            else "(no reasoning events yet)")
 
-    def _refresh_findings(self, records: list[dict]) -> None:
-        findings = [e for e in records if e.get("type") == "finding"]
+    def _append_findings(self, new_events: list[dict]) -> None:
         view = self.query_one("#findings-view", ListView)
-        view.clear()
-        for ev in findings[-200:]:
+        added = False
+        for ev in new_events:
+            if ev.get("type") != "finding":
+                continue
             detail = ev.get("detail") or {}
             label = (f"{ev.get('host') or '?'} :: "
                      f"{detail.get('vuln_class', detail.get('class', '?'))} - "
                      f"{detail.get('summary', detail.get('title', ''))}")
             view.append(ListItem(Label(label)))
+            self._findings_count += 1
+            added = True
+        if not added:
+            return
+        excess = self._findings_count - FINDINGS_CAP
+        if excess > 0:
+            self._evict_oldest(view, excess)
+            self._findings_count -= excess
 
-    def _refresh_hosts(self, records: list[dict]) -> None:
-        host_states = self.source.load_host_states(self.apex_dir)
-        hosts = [hs.get("host") for hs in host_states if hs.get("host")]
-        if not hosts:
-            hosts = sorted({e["host"] for e in records if e.get("host")})
+    @staticmethod
+    def _evict_oldest(view: ListView, excess: int, parallel_list: list | None = None) -> None:
+        """Remove the oldest `excess` rows from `view`, preserving scroll
+        position and selection on everything that survives.
+
+        Removes each already-captured child widget directly
+        (`Widget.remove()`), never `ListView.pop(0)` called `excess` times
+        in a loop: `pop()` re-queries "the current first ListItem" at call
+        time, and its own removal is async (deferred to the next DOM
+        update) -- looping it before the first removal has actually landed
+        targets the same stale "first item" every time and silently drops
+        all but one real eviction (observed: a 250-row cold-fold catch-up
+        left 249 rows mounted instead of capping at 200). Slicing
+        `view.children` once up front captures `excess` *distinct* widget
+        objects, so each is removed exactly once regardless of how fast
+        Textual processes the removals. `parallel_list`, if given (e.g.
+        `_activity_refs`), is trimmed from the front by the same count so
+        it stays index-aligned with the surviving rows."""
+        if excess <= 0:
+            return
+        for widget in list(view.children[:excess]):
+            widget.remove()
+        if parallel_list is not None:
+            del parallel_list[:excess]
+
+    def _refresh_hosts(self) -> None:
         table = self.query_one("#hosts-view", DataTable)
         table.clear()
-        for host in hosts:
-            table.add_row(host, telemetry.host_phase(records, host),
-                          telemetry.host_health(records, host))
+        now = time.time()
+        for host_id in sorted(self.state.hosts):
+            ent = self.state.hosts[host_id]
+            status, _ = compute_status(ent, now)
+            table.add_row(host_id, ent.phase, status)
 
-    def _refresh_cost(self, records: list[dict]) -> None:
-        report = cost_report.analyze_run(records)
+    def _refresh_cost(self) -> None:
+        cost = self.state.cost
         lines = [
-            f"llm calls (top): {len(report.get('top_calls', []))}",
-            f"leads without verdict: {report.get('leads_without_verdict', 0)}",
-            f"budget reclaimed: {report.get('budget', {}).get('reclaimed', 0)}",
-            f"tool_frequency: {sorted(report.get('tool_frequency', {}).keys())}",
+            f"llm calls: {cost.llm_calls}",
+            f"leads without verdict: {cost.leads_without_verdict}",
+            f"budget reclaimed: {cost.budget.get('reclaimed', 0)}",
+            f"tool_frequency: {sorted(cost.tool_frequency.keys())}",
         ]
         self.query_one("#cost-body", Static).update("\n".join(lines))
+
+    # -- responsive breakpoints -------------------------------------------------
+
+    def on_resize(self, event) -> None:
+        self._pending_width = event.size.width
+        if self._resize_timer is not None:
+            self._resize_timer.stop()
+        self._resize_timer = self.set_timer(RESIZE_DEBOUNCE, self._debounced_resize)
+
+    def _debounced_resize(self) -> None:
+        self._apply_breakpoint(self._pending_width)
+
+    def _apply_breakpoint(self, width: int) -> None:
+        self._width = width
+        bp = theme.breakpoint_for(width)
+        screen = self.screen
+        for cls in ("tiny", "narrow", "compact", "full", "wide"):
+            screen.set_class(cls == bp, cls)
+        try:
+            self.query_one("#message-only", Static).display = (bp == "tiny")
+        except NoMatches:
+            pass
+        try:
+            self.query_one("#context-panel").display = (bp == "wide")
+        except NoMatches:
+            pass
+        try:
+            self.query_one("#roster").styles.width = theme.roster_width(width)
+        except NoMatches:
+            pass
+        try:
+            chrome = self.query_one(Chrome)
+        except NoMatches:
+            chrome = None
+        if chrome is not None:
+            chrome.width_hint = width
+            self._refresh_chrome()
+        try:
+            bar = self.query_one(StatusBar)
+        except NoMatches:
+            bar = None
+        if bar is not None:
+            bar.width_hint = width
+            self._render_statusbar()
 
     # -- actions -------------------------------------------------------------
 
     def action_show_view(self, view_id: str) -> None:
         self.query_one("#views", ContentSwitcher).current = view_id
+        if view_id == "hosts-view":
+            self._refresh_hosts()
+        elif view_id == "cost-view":
+            self._refresh_cost()
 
     def action_pause_run(self) -> None:
         controls.pause(self.apex_dir)
@@ -258,6 +448,15 @@ class CockpitApp(App):
     def action_toggle_history(self) -> None:
         self.source.reset_full()
         self.events.clear()
+        self._thinking_lines.clear()
+        self._activity_refs.clear()
+        self.query_one("#activity-view", ListView).clear()
+        self.query_one("#findings-view", ListView).clear()
+        self._findings_count = 0
+        self.aggregator = Aggregator()
+        self.aggregator.cold_fold(self.events_path)
+        self.state = self.aggregator.state
+        self._agg_source = self._make_agg_source()
         self._poll()
 
     def _set_direct_form(self, show: bool) -> None:
@@ -301,8 +500,8 @@ class CockpitApp(App):
 
     def _open_evidence(self, idx: int | None) -> None:
         # Invariant: _activity_refs length always equals the Activity ListView
-        # row count -- both are built from the same tool_runs[-200:] slice in
-        # _refresh_activity, so a future edit to one slice must update the other.
+        # row count -- both are built from the same tool_run events in
+        # _append_activity, so a future edit to one must update the other.
         if idx is None or idx >= len(self._activity_refs):
             return
         ref = self._activity_refs[idx]
