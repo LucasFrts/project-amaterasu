@@ -132,6 +132,37 @@ Screen {
     background: $surface;
 }
 
+/* The chat-action confirm card (Task 17) -- the TOPMOST transient layer
+ * of all (see app.py::action_close_direct_form's layering comment). Same
+ * centered-popup shape as #cred-modal/#direct-form above; a "destructive"
+ * proposal (pause/directive -- see widgets/confirm.py::DESTRUCTIVE_KINDS)
+ * gets a tinted background instead of the plain #surface every other
+ * modal uses, so the operator reads the card's own risk level before
+ * reading a single word of it. */
+#confirm-modal {
+    layer: overlay;
+    align: center middle;
+    width: 100%;
+    height: 100%;
+}
+
+#confirm-modal.hidden {
+    display: none;
+}
+
+#confirm-modal-widget {
+    width: auto;
+    height: auto;
+    border: round $accent;
+    padding: 1 2;
+    background: $surface;
+}
+
+#confirm-modal-widget.confirm-tinted {
+    border: round $warning;
+    background: $warning 20%;
+}
+
 /* Grouping rules — "─"/"╌" separators instead of boxes. */
 .rule {
     height: 1;

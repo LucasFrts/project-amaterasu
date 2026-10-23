@@ -37,6 +37,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from amaterasu.agent import config
+from amaterasu.agent.scope_gate import ScopeGate
+from amaterasu.agent.tui import controls
 
 # Cheap tier by default (brief: "the cheap model tier by default"). This is
 # the repo-WIDE cheap-tier constant -- the same one `config.PHASE_MODELS`
@@ -68,6 +70,56 @@ _SYSTEM_PROMPT = (
     "Se os eventos fornecidos não sustentam uma resposta, responda "
     '{"text": "", "cited_event_ids": []}.'
 )
+
+# Task 17 (spec §8.1): the system prompt `ChatSession.propose()` uses instead
+# of `_SYSTEM_PROMPT` above. Same read-only/cite-everything contract, PLUS
+# the one new capability this task adds -- naming, never executing, a single
+# action for the operator to confirm. The v1 allowlist is spelled out
+# in-prompt so a well-behaved model self-restricts, but `_resolve_action()`
+# is the REAL enforcement: a model that ignores this prompt and proposes
+# anything else is refused by code below, never by trusting this text.
+_PROPOSE_SYSTEM_PROMPT = (
+    "Você é um painel de perguntas e respostas sobre uma execução de "
+    "hunting automatizado. Responda SOMENTE com base nos eventos "
+    "fornecidos abaixo -- nunca invente nada que não esteja neles. Toda "
+    "resposta precisa citar os ids dos eventos que você realmente usou. "
+    "Você NUNCA executa nada -- você só pode, no máximo, PROPOR uma única "
+    "ação para o operador confirmar, e somente uma destas três: \"pause\" "
+    "(pausar a execução), \"resume\" (retomar a execução) ou \"directive\" "
+    "(dirigir a caça para um host, com classe de vulnerabilidade e dica "
+    "opcionais). Nenhuma outra ação existe -- nunca proponha abandonar um "
+    "lead, reiniciar um agente, ou qualquer outra coisa. Responda com JSON "
+    "estrito, nada antes ou depois: "
+    '{"text": "...", "cited_event_ids": ["...", "..."], '
+    '"action": {"kind": "pause|resume|directive", "target": "...", '
+    '"args": {"vuln_class": "...", "hint": "..."}, "summary_pt": "..."} '
+    "ou null caso não haja proposta}. "
+    "Se os eventos fornecidos não sustentam uma resposta, responda "
+    '{"text": "", "cited_event_ids": [], "action": null}.'
+)
+
+# v1 scope (spec §8.1, this task's brief, verbatim): exactly these three.
+# "abandon lead" and "restart agent" are deliberately excluded -- neither
+# has an execution path today. Anything outside this tuple is dropped by
+# `_resolve_action()` with a plain Portuguese explanation, never passed
+# through regardless of how confidently the model proposed it.
+ALLOWED_ACTION_KINDS = ("pause", "resume", "directive")
+
+
+@dataclass
+class ProposedAction:
+    """An action proposed from chat -- NEVER executed by this module.
+    `kind` is restricted to `ALLOWED_ACTION_KINDS`; `target` names the
+    EXACT host/run the action would act on (a terminal has no undo, so
+    the card this feeds must never be vague about what it touches);
+    `args` carries kind-specific extras (`directive`'s `vuln_class`/
+    `hint`); `summary_pt` is the model's own one-line Portuguese gloss,
+    shown alongside the structured fields, never in place of them."""
+
+    kind: str
+    target: str
+    args: dict = field(default_factory=dict)
+    summary_pt: str = ""
 
 
 def _wall_clock() -> float:
@@ -149,8 +201,8 @@ def build_context(
     return Context(events=kept, truncated=truncated)
 
 
-def _build_prompt(question: str, ctx: Context) -> str:
-    lines = [_SYSTEM_PROMPT, "", f"Pergunta do operador: {question}", "", "Eventos:"]
+def _build_prompt(question: str, ctx: Context, *, system_prompt: str = _SYSTEM_PROMPT) -> str:
+    lines = [system_prompt, "", f"Pergunta do operador: {question}", "", "Eventos:"]
     for ev in ctx.events:
         lines.append(json.dumps({
             "id": ev.get("id"), "ts": ev.get("ts"), "type": ev.get("type"),
@@ -162,12 +214,14 @@ def _build_prompt(question: str, ctx: Context) -> str:
     return "\n".join(lines)
 
 
-def _parse_provider_answer(raw: str) -> tuple[str, list[str]] | None:
-    """Best-effort JSON extraction out of a provider's raw text -- some
-    providers wrap JSON in a ```json fence (the same shape `FakeProvider`'s
-    own default elsewhere in this codebase uses). Returns `None` (never
-    raises) when nothing parseable comes back -- `ask()` treats that
-    exactly like "no citation", not a crash."""
+def _extract_json_obj(raw: str) -> dict | None:
+    """Best-effort JSON-object extraction out of a provider's raw text --
+    some providers wrap JSON in a ```json fence (the same shape
+    `FakeProvider`'s own default elsewhere in this codebase uses). Returns
+    `None` (never raises) when nothing parseable comes back. Shared by
+    both `_parse_provider_answer()` and `_parse_provider_propose_answer()`
+    below so the two never drift into parsing the same wire shape two
+    different ways."""
     text = (raw or "").strip()
     if text.startswith("```"):
         text = text.strip("`")
@@ -178,12 +232,70 @@ def _parse_provider_answer(raw: str) -> tuple[str, list[str]] | None:
         obj = json.loads(text)
     except (ValueError, TypeError):
         return None
-    if not isinstance(obj, dict):
+    return obj if isinstance(obj, dict) else None
+
+
+def _parse_provider_answer(raw: str) -> tuple[str, list[str]] | None:
+    """`(text, cited_event_ids)` out of a provider's raw JSON text, or
+    `None` (never raises) when nothing parseable comes back -- `ask()`
+    treats that exactly like "no citation", not a crash."""
+    obj = _extract_json_obj(raw)
+    if obj is None:
         return None
     cited = obj.get("cited_event_ids") or []
     if not isinstance(cited, list):
         return None
     return str(obj.get("text") or ""), [str(c) for c in cited]
+
+
+def _parse_provider_propose_answer(raw: str) -> tuple[str, list[str], dict | None] | None:
+    """Same as `_parse_provider_answer()`, plus the raw (unvalidated)
+    `action` dict a `propose()` call's provider may have attached. A
+    malformed `action` (present but not a JSON object) degrades to "no
+    action proposed" rather than failing the whole parse -- a model that
+    gets the action shape wrong must never crash the narrative answer
+    alongside it."""
+    obj = _extract_json_obj(raw)
+    if obj is None:
+        return None
+    cited = obj.get("cited_event_ids") or []
+    if not isinstance(cited, list):
+        return None
+    action_raw = obj.get("action")
+    if action_raw is not None and not isinstance(action_raw, dict):
+        action_raw = None
+    return str(obj.get("text") or ""), [str(c) for c in cited], action_raw
+
+
+def _resolve_action(action_raw: dict | None) -> tuple[ProposedAction | None, str | None]:
+    """Validates a provider's raw `action` dict against the v1 allowlist,
+    in CODE -- this is the actual enforcement `_PROPOSE_SYSTEM_PROMPT`
+    only asks the model to self-restrict to.
+
+    Returns `(None, None)` when no action was proposed at all;
+    `(ProposedAction, None)` for a well-formed proposal of an allowed
+    kind; `(None, rejected_kind)` for anything else (an unsupported verb,
+    or an allowed verb with no concrete target to show on a card) -- the
+    caller turns that `rejected_kind` into a plain Portuguese refusal,
+    in code, never by passing the raw proposal through."""
+    if not action_raw:
+        return None, None
+    kind = action_raw.get("kind")
+    if not isinstance(kind, str) or not kind:
+        return None, "desconhecida"
+    if kind not in ALLOWED_ACTION_KINDS:
+        return None, kind
+    target = str(action_raw.get("target") or "").strip()
+    if not target:
+        # An allowed verb with nothing concrete to act on names nothing a
+        # card could show -- refused exactly like an unsupported verb.
+        return None, kind
+    args = action_raw.get("args")
+    if not isinstance(args, dict):
+        args = {}
+    summary_pt = str(action_raw.get("summary_pt") or "")
+    return ProposedAction(kind=kind, target=target, args=dict(args),
+                           summary_pt=summary_pt), None
 
 
 class _CostCapture:
@@ -246,6 +358,13 @@ class Answer:
     # in the header line regardless of success/failure, per the brief:
     # "each answer states how many events it drew on".
     context_event_count: int = 0
+    # Task 17: a `ProposedAction` the model named, for the operator to
+    # confirm -- `None` from every `ask()` call (that method never parses
+    # one) and from any `propose()` call where no action was proposed, was
+    # rejected as out-of-v1-scope, or was malformed. Never executed by
+    # this module; see `execute_confirmed_action()` below for the one path
+    # that turns a CONFIRMED `ProposedAction` into a real effect.
+    action: ProposedAction | None = None
 
 
 class ChatSession:
@@ -325,6 +444,100 @@ class ChatSession:
 
         answer = Answer(
             text=text, cited_event_ids=cited, cost=cost, latency_s=latency,
+            error=None, model=self.model, context_event_count=len(ctx.events))
+        self._log(question, answer, ctx)
+        return answer
+
+    def propose(self, question: str) -> Answer:
+        """Same retrieval/provider/citation pipeline as `ask()`, with ONE
+        addition (Task 17, spec §8.1): the provider may also name a
+        `ProposedAction` for the operator to confirm. Kept as its own
+        method rather than a branch inside `ask()` so a caller that only
+        ever wants read-only Q&A -- and must never see an action surface
+        at all -- keeps calling `ask()`, entirely unaffected by this one.
+
+        This method NEVER executes the action it returns. It only
+        ever *names* one on `Answer.action`; turning a CONFIRMED action
+        into a real effect is `execute_confirmed_action()`'s job, called
+        from the UI only after the operator presses `↵` on the card."""
+        events = list(getattr(self.state, "events", []) or [])
+        ctx = build_context(
+            events, focus_host=self.focus_host, focus_agent=self.focus_agent,
+            window_s=self.window_s)
+        prompt = _build_prompt(question, ctx, system_prompt=_PROPOSE_SYSTEM_PROMPT)
+
+        t0 = _wall_clock()
+        capture = None
+        if getattr(self.provider, "event_log", "missing") is None:
+            capture = _CostCapture()
+            self.provider.event_log = capture
+        try:
+            raw = self.provider.complete(
+                prompt, model=self.model, max_turns=1, timeout=60, tools_on=False)
+        except Exception as exc:  # provider down/out-of-credit/timeout/etc.
+            latency = _wall_clock() - t0
+            answer = Answer(
+                text="", cited_event_ids=[], action=None, cost=None, latency_s=latency,
+                error=f"provedor indisponível: {exc}", model=self.model,
+                context_event_count=len(ctx.events))
+            self._log(question, answer, ctx)
+            return answer
+        finally:
+            if capture is not None:
+                self.provider.event_log = None
+        latency = _wall_clock() - t0
+
+        cost = getattr(self.provider, "last_cost_usd", None)
+        if cost is None and capture is not None:
+            cost = capture.last_cost()
+
+        parsed = _parse_provider_propose_answer(raw)
+        valid_ids = {eid for eid in (ev.get("id") for ev in ctx.events) if eid}
+        if parsed is None:
+            answer = Answer(
+                text="", cited_event_ids=[], action=None, cost=cost, latency_s=latency,
+                error="resposta do provedor não pôde ser interpretada como JSON",
+                model=self.model, context_event_count=len(ctx.events))
+            self._log(question, answer, ctx)
+            return answer
+
+        text, cited_raw, action_raw = parsed
+        cited = [c for c in cited_raw if c in valid_ids]
+        action, rejected_kind = _resolve_action(action_raw)
+
+        if rejected_kind is not None:
+            # Dropped, in code, with a plain Portuguese explanation --
+            # never passed through, regardless of how confidently the
+            # model proposed it, and regardless of whether the narrative
+            # text alongside it would have passed the citation gate below.
+            explanation = (
+                f'proposta de ação "{rejected_kind}" está fora do v1 '
+                "(somente pause, resume e directive são suportados) — "
+                "descartada."
+            )
+            answer = Answer(
+                text=explanation, cited_event_ids=[], action=None, cost=cost,
+                latency_s=latency, error=None, model=self.model,
+                context_event_count=len(ctx.events))
+            self._log(question, answer, ctx)
+            return answer
+
+        # Anti-goal A2, same as `ask()`: an answer with no real, in-context
+        # citation never reaches the caller as text. A validly-proposed
+        # action is still attached on the card even when the narrative
+        # text is discarded -- the action's OWN fields (kind/target/args)
+        # are the model's structured output, not a citable claim, so the
+        # citation gate governs the prose, not whether a card is shown.
+        if not text or not cited:
+            answer = Answer(
+                text="", cited_event_ids=[], action=action, cost=cost, latency_s=latency,
+                error="sem evidência citável nos eventos consultados — resposta descartada",
+                model=self.model, context_event_count=len(ctx.events))
+            self._log(question, answer, ctx)
+            return answer
+
+        answer = Answer(
+            text=text, cited_event_ids=cited, action=action, cost=cost, latency_s=latency,
             error=None, model=self.model, context_event_count=len(ctx.events))
         self._log(question, answer, ctx)
         return answer
@@ -417,3 +630,126 @@ def resolve_chat_provider():
     # tool-less-by-construction fallback.
     from amaterasu.agent.provider import ClaudeCodeProvider
     return ClaudeCodeProvider(), config.MODEL_HAIKU_FALLBACK
+
+
+# -- confirmed-action execution (Task 17) ------------------------------------
+#
+# Everything above this line only ever NAMES a `ProposedAction`. The two
+# functions below are the one seam that turns a CONFIRMED action into a
+# real effect -- called from `app.py` only after the operator presses `↵`
+# on the `ConfirmModal` card, never from `ChatSession` itself.
+
+def _load_scope_gate(apex_dir: Path) -> ScopeGate:
+    """The scope gate a `directive` action is checked against: THIS run's
+    own recorded scope (`state.json`'s `scope.in`/`scope.out` -- the exact
+    `in`/`out` pattern lists `orchestrator.py` itself builds `ScopeGate`
+    from at hunt time, see `orchestrator.py:950`). Absent or malformed
+    state degrades to an EMPTY `in_patterns` list, which is fail-closed --
+    every host is refused -- the same posture `scope_gate.py` documents
+    repo-wide: no scope file means no host is allowed, never "allow
+    everything". A caller that already has a `ScopeGate` (e.g. a test, or
+    a future caller that built one once per run) passes it in directly via
+    `execute_confirmed_action(..., scope_gate=...)` instead of paying this
+    file read on every confirmation."""
+    apex_dir = Path(apex_dir)
+    try:
+        state = json.loads((apex_dir / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    scope = state.get("scope") if isinstance(state, dict) else None
+    scope = scope if isinstance(scope, dict) else {}
+    in_patterns = scope.get("in") or []
+    out_patterns = scope.get("out") or []
+    return ScopeGate(list(in_patterns), list(out_patterns))
+
+
+def _log_action(log_path: Path | str | None, action: ProposedAction, *,
+                 status: str, reason: str | None = None) -> None:
+    """Appends one line to `log_path` (the SAME `cockpit.jsonl` usage
+    ledger `ChatSession._log()` writes to -- never the run's own
+    `events.jsonl`) for every action this module executes, refuses, OR
+    rejects. `detail.origin == "chat"` is the explicit authorship this
+    task's brief asks for -- every record this function writes carries
+    it, success or refusal alike, so an operator reading the ledger can
+    always tell a chat-originated action apart from anything the
+    orchestrator itself logs. Swallows a write failure exactly like
+    `ChatSession._log()` does -- a bookkeeping miss must not block (or
+    appear to block) the action it is merely recording."""
+    if log_path is None:
+        return
+    log_path = Path(log_path)
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "type": "chat_action",
+                "detail": {
+                    "origin": "chat",
+                    "kind": action.kind,
+                    "target": action.target,
+                    "args": action.args,
+                    "status": status,
+                    "reason": reason,
+                },
+            }, default=str) + "\n")
+    except OSError:
+        pass
+
+
+def execute_confirmed_action(
+    action: ProposedAction, apex_dir: Path | str, *,
+    scope_gate: ScopeGate | None = None,
+    log_path: Path | str | None = None,
+    run_ended: bool = False,
+) -> dict:
+    """Runs a CONFIRMED `ProposedAction` through the EXISTING control
+    paths only (`controls.pause`/`resume`/`send_direction` -> `copilot_
+    control.set_holder`/`directives.append_directive`) -- no new control
+    channel, per this task's brief. Every call is logged with explicit
+    authorship via `_log_action()`, whatever the outcome.
+
+    Three deterministic refusals, none of them an LLM judgment call:
+      - `action.kind` outside `ALLOWED_ACTION_KINDS` -- defense in depth;
+        `_resolve_action()` is supposed to have already dropped this
+        before it ever reaches `Answer.action`, but this function never
+        trusts a caller to have done that.
+      - `run_ended` -- a confirmation that arrives after the run is over
+        must not be silently executed as though it still had an effect;
+        a "paused" run that has already finished is a false claim this
+        function refuses to make real.
+      - a `directive` naming an out-of-scope host -- THE scope gate stays
+        sovereign here: `scope_gate.allows()` decides, in code, never the
+        model's (or the confirm card's) own say-so. `pause`/`resume` carry
+        no routing decision at all (they always act on `apex_dir`, the
+        one run this whole session is attached to) so they have nothing
+        for the scope gate to check.
+
+    Returns `{"status": "executed"}` on success, or `{"status": <
+    "rejected"|"refused">, "reason": <str>}` on any of the above --
+    `app.py` reads `status`/`reason` straight into the status/error
+    banner; it never has to re-derive why nothing happened."""
+    apex_dir = Path(apex_dir)
+    if action.kind not in ALLOWED_ACTION_KINDS:
+        _log_action(log_path, action, status="rejected", reason="fora do v1")
+        return {"status": "rejected", "reason": "ação fora do v1"}
+    if run_ended:
+        _log_action(log_path, action, status="refused", reason="run já terminou")
+        return {"status": "refused", "reason": "a execução já terminou"}
+
+    if action.kind == "pause":
+        controls.pause(apex_dir)
+    elif action.kind == "resume":
+        controls.resume(apex_dir)
+    elif action.kind == "directive":
+        host = action.target
+        gate = scope_gate if scope_gate is not None else _load_scope_gate(apex_dir)
+        if not host or not gate.allows(host):
+            _log_action(log_path, action, status="refused", reason="host fora de escopo")
+            return {"status": "refused", "reason": "host fora de escopo"}
+        controls.send_direction(
+            apex_dir, seed_host=host,
+            vuln_class=action.args.get("vuln_class"), hint=action.args.get("hint"))
+
+    _log_action(log_path, action, status="executed")
+    return {"status": "executed"}

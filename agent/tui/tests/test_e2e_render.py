@@ -1016,4 +1016,75 @@ def test_e2e_a_real_question_reaches_a_rendered_answer(tmp_path):
         assert logged["cited_event_ids"] == [real_id]
         assert events_path.read_text(encoding="utf-8") == original_events
 
+
+def test_e2e_chat_proposed_action_requires_confirmation_then_executes(tmp_path):
+    """Task 17 wiring proof: a chat answer naming a `ProposedAction`
+    reaches a CONFIRM CARD and is NOT executed on its own; only pressing
+    `enter` on that card reaches the REAL control path
+    (`controls.pause` -> `copilot_control.set_holder`) -- not a spy, the
+    actual file write the orchestrator itself reads at its next phase
+    boundary."""
+    import json as _json
+
+    from amaterasu.agent import copilot_control
+    from amaterasu.agent.provider import FakeProvider
+    from amaterasu.agent.tui.widgets.confirm import ConfirmModal
+
+    apex_dir = tmp_path / "e2e-action"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    events_path = apex_dir / "events.jsonl"
+    events_path.write_text(_json.dumps(
+        {"type": "session_start", "id": "s1", "ts": "2026-01-01T00:00:00Z",
+         "phase": "recon", "detail": {}}) + "\n", encoding="utf-8")
+
+    canned = _json.dumps({
+        "text": "vou pausar a execução agora.",
+        "cited_event_ids": ["s1"],
+        "action": {"kind": "pause", "target": "e2e-action",
+                   "summary_pt": "pausar para revisar o lead"},
+    })
+    provider = FakeProvider(responses=[canned])
+
+    async def go():
+        app = CockpitApp("e2e-action", targets_dir=tmp_path, provider=provider)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            await pilot.press(*"pausa a execucao")
+            await pilot.press("enter")
+            # Same posture as `test_e2e_a_real_question_reaches_a_rendered_
+            # answer` above: the provider call runs in a real worker
+            # thread, so this gives it real wall-clock time to land rather
+            # than relying on a single `pause()`.
+            for _ in range(20):
+                await pilot.pause()
+                if "hidden" not in app.query_one("#confirm-modal").classes:
+                    break
+            else:
+                raise AssertionError("confirm card never opened")
+
+            # Named on the card, NOT yet executed -- the real control file
+            # must not exist until the operator confirms.
+            modal = app.query_one("#confirm-modal-widget", ConfirmModal)
+            assert "e2e-action" in modal.render_text()
+            assert not (apex_dir / "copilot-control.json").exists()
+
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert "hidden" in app.query_one("#confirm-modal").classes
+            assert copilot_control.read_control(apex_dir)["holder"] == "operator"
+
+        # The chat panel's own ledger carries the action with explicit
+        # authorship -- same `cockpit.jsonl`, never `events.jsonl`.
+        cockpit_log = apex_dir / "cockpit.jsonl"
+        actions = [_json.loads(l) for l in cockpit_log.read_text(encoding="utf-8").splitlines()
+                   if '"chat_action"' in l]
+        assert actions and actions[-1]["detail"]["origin"] == "chat"
+        assert actions[-1]["detail"]["status"] == "executed"
+
     _run(go())

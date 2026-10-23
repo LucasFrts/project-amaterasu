@@ -45,6 +45,8 @@ from amaterasu.agent.tui.chat import (
     DEFAULT_MODEL as _CHAT_DEFAULT_MODEL,
     ChatSession,
     ChatState,
+    ProposedAction,
+    execute_confirmed_action,
     resolve_chat_provider,
 )
 from amaterasu.agent.tui.datasource import EventSource
@@ -59,6 +61,7 @@ from amaterasu.agent.tui.views.leads import LeadsView
 from amaterasu.agent.tui.views.reasoning import ReasoningView, lane_width_for_terminal, render_chain_text
 from amaterasu.agent.tui.views.reasoning import RING_CAPACITY as REASONING_VIEW_RING_CAPACITY
 from amaterasu.agent.tui.widgets.chrome import Chrome, _fmt_phase_strip
+from amaterasu.agent.tui.widgets.confirm import ConfirmModal
 from amaterasu.agent.tui.widgets.credentials import CredentialsModal
 from amaterasu.agent.tui.widgets.roster import Roster
 from amaterasu.agent.tui.widgets.statusbar import StatusBar
@@ -160,6 +163,15 @@ class CockpitApp(App):
         Binding("i", "open_chat", "Perguntar", show=False),
         # Next lead's decision chain (wraps); only live while a chain is open.
         Binding("n", "next_chain_lead", "Próx. lead", show=False),
+        # Confirms a chat-proposed action (Task 17). priority=True so it
+        # reaches the app even while an Input (e.g. the chat input itself)
+        # holds focus -- but `check_action` below only lets it through
+        # while a card is actually pending, so every OTHER Input's own
+        # enter-to-submit behavior (chat question, direct form,
+        # credentials fields) is completely unaffected: with no pending
+        # action, `check_action` returns False and the key falls through
+        # to the focused widget exactly as if this binding didn't exist.
+        Binding("enter", "confirm_pending_action", "Confirmar", show=False, priority=True),
         Binding("p", "pause_run", "Pausar"),
         Binding("r", "resume_run", "Retomar"),
         Binding("d", "toggle_direct_form", "Direto"),
@@ -212,6 +224,23 @@ class CockpitApp(App):
         # lead_key of the decision chain shown in the Detail pane, or None
         # when it shows anything else. Drives `n` and the hint swap.
         self._chain_lead: str | None = None
+        # Task 17: the chat-proposed action currently on the confirm card,
+        # or `None` -- the one bit of state `action_confirm_pending_action`
+        # and `check_action` both read.
+        self._pending_action: ProposedAction | None = None
+        # "pausa pendente": `pause_wait` is only CHECKED at phase
+        # boundaries (a hunt wave can run for minutes), so a confirmed
+        # pause does not take effect the instant `controls.pause()`
+        # returns. `_pause_pending` is set the moment a pause is sent and
+        # cleared only once a real `"paused"` event lands (emitted by
+        # `copilot_control.pause_wait`'s own `emit_fn` the instant the
+        # orchestrator actually blocks) -- never on a timer, never
+        # optimistically. `_pause_wait_phase` names the boundary it's
+        # waiting for, so the status bar never just says "paused" (a
+        # claim the data does not yet support) nor sits silent (which
+        # would read as "nothing happened").
+        self._pause_pending: bool = False
+        self._pause_wait_phase: str | None = None
         self.source = EventSource(self.events_path)
         self.events: deque[dict] = deque(maxlen=RING_CAPACITY)
         self._thinking_lines: deque[str] = deque(maxlen=THINKING_CAP)
@@ -283,6 +312,13 @@ class CockpitApp(App):
         # overlay, including the direct form.
         with Vertical(id="cred-modal", classes="hidden"):
             yield CredentialsModal(id="credentials-modal")
+        # The TOPMOST transient layer of all (Task 17) -- a chat-proposed
+        # action card, opened the instant a proposal with a valid v1
+        # action arrives. See `action_close_direct_form`'s layering
+        # comment for the full order and why it sits above even the
+        # credentials modal.
+        with Vertical(id="confirm-modal", classes="hidden"):
+            yield ConfirmModal(id="confirm-modal-widget")
         # No `yield Footer()` — see the comment above `Chrome` in this method.
 
     def on_mount(self) -> None:
@@ -350,6 +386,15 @@ class CockpitApp(App):
         if ring_events:
             self._last_thinking_text = compose_thinking(
                 ring_events, phase=self.state.phase or None)
+            # "pausa pendente" clears only on a REAL `"paused"` event --
+            # `copilot_control.pause_wait`'s own `emit_fn`, fired the
+            # instant a phase boundary actually blocks -- never on a
+            # timer and never just because SOME event arrived. See
+            # `_set_pause_pending`'s docstring for why this must not be
+            # optimistic.
+            if self._pause_pending and any(ev.get("type") == "paused" for ev in ring_events):
+                self._pause_pending = False
+                self._pause_wait_phase = None
 
         self._refresh_chrome()
         self._refresh_roster()
@@ -501,7 +546,16 @@ class CockpitApp(App):
         except NoMatches:
             return
         left = f"● {self.state.phase or 'idle'}"
-        if self._stalled_count:
+        if self._pause_pending:
+            # Highest priority, over stall count and the thinking line:
+            # a pause has been SENT but not yet taken effect (`pause_wait`
+            # only checks at phase boundaries, and a hunt wave can run for
+            # minutes) -- the bar must say so explicitly, naming the
+            # boundary it is waiting for, rather than staying silent
+            # (which reads as "nothing happened") or claiming "pausado"
+            # (a state the data does not yet support).
+            center = f"pausa pendente — aguardando fim de {self._pause_wait_phase or self.state.phase or '?'}"
+        elif self._stalled_count:
             unidade = "travado" if self._stalled_count == 1 else "travados"
             center = f"{self._stalled_count} {unidade}"
         elif self.state.event_count == 0:
@@ -762,11 +816,18 @@ class CockpitApp(App):
 
     def action_pause_run(self) -> None:
         controls.pause(self.apex_dir)
+        self._set_pause_pending(True)
         self._set_error("")
 
     def action_resume_run(self) -> None:
         controls.resume(self.apex_dir)
+        self._set_pause_pending(False)
         self._set_error("")
+
+    def _set_pause_pending(self, pending: bool) -> None:
+        self._pause_pending = pending
+        self._pause_wait_phase = (self.state.phase or None) if pending else None
+        self._render_statusbar()
 
     def action_toggle_history(self) -> None:
         self.source.reset_full()
@@ -846,15 +907,22 @@ class CockpitApp(App):
         self._set_direct_form(show)
 
     def action_close_direct_form(self) -> None:
-        # Layering, topmost first: the credentials modal (Task 14) sits
-        # ABOVE the direct form -- it is a direct response to a critical
-        # human_needed alarm, opened on top of whatever else was on
-        # screen, so it must be the FIRST thing one `esc` dismisses, same
-        # as the direct form already is relative to every layer beneath
-        # it. Full order, topmost first: credentials modal, direct form,
-        # the Reasoning view's chat mode (Task 16 -- `i`), roster overlay
-        # (narrow breakpoint), decision chain / Findings popup (peers --
-        # `ContentSwitcher` shows exactly one at a time), Activity filter.
+        # Layering, topmost first: the chat-action confirm card (Task 17)
+        # sits ABOVE even the credentials modal -- it is the most
+        # recently surfaced, single-purpose overlay (a direct response to
+        # the operator's OWN most recent chat question), so it is the
+        # FIRST thing one `esc` dismisses. `esc` here means DECLINE: the
+        # pending action is dropped, never executed -- same "back out of
+        # the transient layer" meaning as every layer below, just with a
+        # sharper consequence (a dropped proposal vs. a merely-closed
+        # form). Full order, topmost first: confirm card, credentials
+        # modal, direct form, the Reasoning view's chat mode (Task 16 --
+        # `i`), roster overlay (narrow breakpoint), decision chain /
+        # Findings popup (peers -- `ContentSwitcher` shows exactly one at
+        # a time), Activity filter.
+        if "hidden" not in self.query_one("#confirm-modal").classes:
+            self._close_confirm()
+            return
         if "hidden" not in self.query_one("#cred-modal").classes:
             self._set_credentials_modal(False)
             return
@@ -952,7 +1020,11 @@ class CockpitApp(App):
             self._chat_provider = provider
             self._chat_model = model
         session = ChatSession(provider, state, model=model, log_path=self.cockpit_log_path)
-        answer = session.ask(question)
+        # `propose()`, not `ask()` (Task 17) -- the live chat panel now
+        # also surfaces a `ProposedAction` card when the provider names
+        # one; `ask()` stays unchanged and unaffected for any OTHER
+        # caller that wants read-only Q&A with no action surface at all.
+        answer = session.propose(question)
         self.call_from_thread(self._apply_chat_answer, idx, answer)
 
     def _apply_chat_answer(self, idx: int, answer) -> None:
@@ -965,22 +1037,83 @@ class CockpitApp(App):
         except NoMatches:
             return
         view.set_chat_answer(idx, answer)
+        if answer.action is not None:
+            self._open_confirm(answer.action)
+
+    def _open_confirm(self, action: ProposedAction) -> None:
+        # Topmost transient layer -- see `action_close_direct_form`'s
+        # layering comment for the full order. Opening it must not leave
+        # any OTHER transient layer up at the same time, same invariant
+        # every other overlay in this module already enforces.
+        for overlay_id in ("#direct-form", "#roster-overlay", "#cred-modal"):
+            try:
+                self.query_one(overlay_id).add_class("hidden")
+            except NoMatches:
+                pass
+        self._pending_action = action
+        self.query_one("#confirm-modal-widget", ConfirmModal).open_for(action)
+        self.query_one("#confirm-modal").remove_class("hidden")
+        # Defocus whatever had focus (typically the chat input the
+        # operator just typed into) so a stray keypress goes nowhere
+        # silently while the card is up.
+        self.screen.set_focus(None)
+
+    def _close_confirm(self, *, refocus: bool = True) -> None:
+        self._pending_action = None
+        self.query_one("#confirm-modal-widget", ConfirmModal).close()
+        self.query_one("#confirm-modal").add_class("hidden")
+        if not refocus:
+            return
+        if self._on_reasoning_view():
+            self.query_one("#reasoning-view", ReasoningView).focus_chat_input()
+        else:
+            self.screen.set_focus(None)
+
+    def action_confirm_pending_action(self) -> None:
+        modal = self.query_one("#confirm-modal-widget", ConfirmModal)
+        action = modal.confirm()
+        if action is None:
+            return
+        result = execute_confirmed_action(
+            action, self.apex_dir, log_path=self.cockpit_log_path,
+            run_ended=self._run_ended())
+        self._close_confirm()
+        status = result.get("status")
+        if status == "executed":
+            if action.kind == "pause":
+                self._set_pause_pending(True)
+            elif action.kind == "resume":
+                self._set_pause_pending(False)
+            self._set_error("")
+        else:
+            self._set_error(f"ação não executada ({status}): {result.get('reason', '')}")
 
     def _on_reasoning_view(self) -> bool:
         return self.query_one("#views", ContentSwitcher).current == "reasoning-view"
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
+        if action == "confirm_pending_action":
+            # `enter` only means "confirm the pending card" while one is
+            # actually open -- with no card up, this returns False and
+            # the key falls straight through to whatever widget has
+            # focus (an Input's own normal enter-to-submit behavior).
+            return (self._pending_action is not None
+                    and "hidden" not in self.query_one("#confirm-modal").classes)
         if action == "focus_filter":
             # `/` only means "filter" on the Activity view, and never while
-            # the direct form is open (its fields own the keyboard).
+            # the direct form or the confirm card is open (its fields/card
+            # own the keyboard).
             form_open = "hidden" not in self.query_one("#direct-form").classes
+            confirm_open = "hidden" not in self.query_one("#confirm-modal").classes
             on_activity = self.query_one("#views", ContentSwitcher).current == "activity-view"
-            return on_activity and not form_open
+            return on_activity and not form_open and not confirm_open
         if action == "toggle_roster_overlay":
             # Only at the narrow breakpoint, and never while the direct form
-            # is open (tab must keep moving between its fields).
+            # or the confirm card is open (tab must keep moving between the
+            # direct form's fields / must not fight the pending card).
             form_open = "hidden" not in self.query_one("#direct-form").classes
-            return self._bp == "narrow" and not form_open
+            confirm_open = "hidden" not in self.query_one("#confirm-modal").classes
+            return self._bp == "narrow" and not form_open and not confirm_open
         if action == "cycle_reasoning_mode":
             # `t` only means "cycle mode" while Reasoning is the visible
             # view -- elsewhere it is not bound to anything at all.
