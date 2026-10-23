@@ -80,6 +80,10 @@ _BANNER_TYPES = ("human_needed", "finding")
 # widgets/statusbar.py), so a verbose hint string would permanently starve
 # the center zone's budget on any realistic terminal width.
 _STATUS_HINTS = "1-5 vista  p pausa  r retoma  d dirige  h hist  q sai"
+# Context-swapped hint set for the narrow breakpoint (40-60 cols), the only
+# width where the roster is hidden and `tab` opens it as an overlay. Kept
+# shorter than _STATUS_HINTS since the bar is at its narrowest here.
+_STATUS_HINTS_NARROW = "tab roster  1-5 vista  q sai"
 
 
 def _alert_message_for(new_events: list[dict]) -> str | None:
@@ -111,6 +115,9 @@ class CockpitApp(App):
         Binding("r", "resume_run", "Resume"),
         Binding("d", "toggle_direct_form", "Direct"),
         Binding("h", "toggle_history", "Full history"),
+        # priority=True: Screen's own `tab` (focus_next) would otherwise win.
+        # check_action() disables it everywhere except the narrow breakpoint.
+        Binding("tab", "toggle_roster_overlay", "Roster", show=False, priority=True),
         Binding("escape", "close_direct_form", "Close form", show=False),
         Binding("q", "quit", "Quit"),
     ]
@@ -135,6 +142,7 @@ class CockpitApp(App):
         self._stalled_count = 0
 
         self._width = 80
+        self._bp = "compact"
         self._resize_timer = None
         self._pending_width = self._width
 
@@ -271,6 +279,10 @@ class CockpitApp(App):
             return
         roster.update(self.state)
         self._stalled_count = roster.stalled_count
+        try:
+            self.query_one("#roster-overlay-body", Static).update(roster.markup_text)
+        except NoMatches:
+            pass
 
     def _render_statusbar(self) -> None:
         try:
@@ -285,7 +297,8 @@ class CockpitApp(App):
             center = "aguardando eventos"
         else:
             center = self._last_thinking_text
-        bar.update(left=left, center=center, right=_STATUS_HINTS)
+        hints = _STATUS_HINTS_NARROW if self._bp == "narrow" else _STATUS_HINTS
+        bar.update(left=left, center=center, right=hints)
 
     # -- incremental content views ----------------------------------------------
 
@@ -398,9 +411,18 @@ class CockpitApp(App):
     def _apply_breakpoint(self, width: int) -> None:
         self._width = width
         bp = theme.breakpoint_for(width)
+        self._bp = bp
         screen = self.screen
         for cls in ("tiny", "narrow", "compact", "full", "wide"):
             screen.set_class(cls == bp, cls)
+        if bp != "narrow":
+            # Leaving the narrow band (e.g. resizing up past 60 columns) must
+            # not strand an open overlay on top of the now-inline roster, and
+            # returning to narrow later should start closed.
+            try:
+                self.query_one("#roster-overlay").add_class("hidden")
+            except NoMatches:
+                pass
         try:
             self.query_one("#message-only", Static).display = (bp == "tiny")
         except NoMatches:
@@ -473,7 +495,27 @@ class CockpitApp(App):
         self._set_direct_form("hidden" in self.query_one("#direct-form").classes)
 
     def action_close_direct_form(self) -> None:
-        self._set_direct_form(False)
+        # Layering, topmost first: the direct form (it holds focus and input)
+        # closes before the roster overlay does, so one `esc` never dismisses
+        # two things at once. With the form already closed, `esc` closes an
+        # open overlay -- the same "back out of the transient layer" meaning.
+        if "hidden" not in self.query_one("#direct-form").classes:
+            self._set_direct_form(False)
+            return
+        overlay = self.query_one("#roster-overlay")
+        if self._bp == "narrow" and "hidden" not in overlay.classes:
+            overlay.add_class("hidden")
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        if action == "toggle_roster_overlay":
+            # Only at the narrow breakpoint, and never while the direct form
+            # is open (tab must keep moving between its fields).
+            form_open = "hidden" not in self.query_one("#direct-form").classes
+            return self._bp == "narrow" and not form_open
+        return True
+
+    def action_toggle_roster_overlay(self) -> None:
+        self.query_one("#roster-overlay").toggle_class("hidden")
 
     @on(Input.Submitted, "#direct-hint")
     def _submit_direct_form(self, event: Input.Submitted) -> None:

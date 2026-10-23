@@ -50,6 +50,7 @@ class Roster(Widget):
     ) -> None:
         super().__init__(name=name, id=id, classes=classes)
         self._lines: list[str] = []
+        self.markup_text = ""
         self.stalled_count = 0
 
     def compose(self) -> ComposeResult:
@@ -96,9 +97,10 @@ class Roster(Widget):
         _section("AGENTS", state.agents)
 
         self._lines = plain_lines
+        self.markup_text = "\n".join(markup_lines)
         self.stalled_count = stalled
         try:
-            self.query_one("#roster-body", Static).update("\n".join(markup_lines))
+            self.query_one("#roster-body", Static).update(self.markup_text)
         except NoMatches:
             pass
 

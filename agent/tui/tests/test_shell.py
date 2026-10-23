@@ -268,3 +268,69 @@ def test_activity_view_appends_without_losing_existing_items(tmp_path):
             assert len(view.children) == 2
 
     _run(go())
+
+
+# --- narrow breakpoint: tab-toggled roster overlay --------------------------
+
+def _seed_stalled(tmp_path):
+    _seed(tmp_path / "demo", [
+        {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"},
+        {"type": "agent_dispatch", "ts": "2026-10-23T00:00:00Z", "host": "www.example.com",
+         "phase": "hunt", "detail": {"agent_id": "hunt:www:1"}},
+    ])
+
+
+def test_roster_reachable_via_tab_at_narrow_width(tmp_path):
+    _seed_stalled(tmp_path)
+
+    async def go():
+        from textual.widgets import Static
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test(size=(50, 24)) as pilot:
+            await pilot.pause(0.2)
+            overlay = app.query_one("#roster-overlay")
+            assert app.screen.has_class("narrow")
+            assert overlay.has_class("hidden")
+            # The hint is advertised here...
+            assert "tab roster" in app.query_one(StatusBar).render_text()
+
+            await pilot.press("tab")
+            await pilot.pause()
+            assert not overlay.has_class("hidden")
+            assert "hunt:www:1" in str(app.query_one("#roster-overlay-body", Static).render())
+
+            await pilot.press("tab")
+            await pilot.pause()
+            assert overlay.has_class("hidden")
+
+            # esc closes an open overlay (direct form is closed).
+            await pilot.press("tab")
+            await pilot.press("escape")
+            await pilot.pause()
+            assert overlay.has_class("hidden")
+
+    _run(go())
+
+
+def test_resize_up_from_narrow_leaves_clean_layout(tmp_path):
+    _seed_stalled(tmp_path)
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test(size=(50, 24)) as pilot:
+            await pilot.pause(0.2)
+            await pilot.press("tab")
+            overlay = app.query_one("#roster-overlay")
+            assert not overlay.has_class("hidden")
+
+            await pilot.resize_terminal(120, 24)
+            await pilot.pause(0.3)
+            assert app.screen.has_class("full") and not app.screen.has_class("narrow")
+            assert overlay.has_class("hidden")  # no stray overlay over the roster
+            assert "tab roster" not in app.query_one(StatusBar).render_text()
+            # tab is not hijacked where the roster is already inline.
+            await pilot.press("tab")
+            await pilot.pause()
+            assert overlay.has_class("hidden")
+
+    _run(go())
