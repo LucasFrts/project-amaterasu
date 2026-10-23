@@ -101,8 +101,13 @@ def badge(style_name: str, glyph: str, text: str, env: Mapping[str, str] | None 
     have to remember. `env` defaults to the real process environment
     (`os.environ`) when omitted; tests pass a bare dict to pin a scenario.
     """
+    if style_name not in STYLES:
+        raise KeyError(
+            f"badge(): unknown style_name {style_name!r} — not in theme.STYLES. "
+            "A silent fallback here would render exactly like a deliberate "
+            "NO_COLOR result, which is the one thing this module must never do."
+        )
     plain = f"{glyph} {text}"
     if not colors_enabled(env if env is not None else os.environ):
         return Text(plain, style="")
-    style = STYLES.get(style_name, "")
-    return Text(plain, style=style)
+    return Text(plain, style=STYLES[style_name])

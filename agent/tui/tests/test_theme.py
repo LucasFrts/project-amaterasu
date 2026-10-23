@@ -6,6 +6,8 @@ which is display-agnostic and needs no running app to construct or inspect).
 """
 from __future__ import annotations
 
+import pytest
+
 from amaterasu.agent.tui.theme import (
     STYLES,
     badge,
@@ -77,3 +79,18 @@ def test_breakpoint_for_rejects_values_outside_the_defined_ranges_sanely():
     # Boundary edges and a very small/very large width stay well-typed.
     assert breakpoint_for(0) == "tiny"
     assert breakpoint_for(1000) == "wide"
+
+
+def test_badge_rejects_unknown_style_name_instead_of_falling_back_silently():
+    # A typo'd style name must crash, not render like a deliberate NO_COLOR
+    # result (glyph + text, no color) — that shape would be indistinguishable
+    # from the real thing and defeat badge() as an enforcement point.
+    with pytest.raises(KeyError):
+        badge("agent_stalle", "■", "hunt·xss", env={})
+
+
+def test_badge_rejects_unknown_style_name_even_under_no_color():
+    # The typo check must fire before the color-disabled short-circuit, so
+    # a typo isn't masked just because NO_COLOR happens to be set too.
+    with pytest.raises(KeyError):
+        badge("agent_stalle", "■", "hunt·xss", env={"NO_COLOR": "1"})
