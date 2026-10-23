@@ -54,10 +54,12 @@ from typing import Callable
 
 from rich.markup import escape as _escape_markup
 from rich.text import Text
+from textual import on
 from textual.app import ComposeResult
 from textual.css.query import NoMatches
 from textual.widget import Widget
-from textual.widgets import Input, Static
+from textual.widgets import Input, OptionList, Static
+from textual.widgets.option_list import Option
 
 from amaterasu.agent.tui import theme
 
@@ -296,7 +298,7 @@ def _row_for(ev: dict) -> ActivityRow:
 class ActivityView(Widget):
     """The feed. `update(state)` rebuilds the loaded rows from `state`'s
     (possibly absent) raw `events`; `set_filter(text)` narrows what
-    `visible_rows()`/`render_lines()` show without touching the loaded set.
+    `visible_rows()`/`line_texts()` show without touching the loaded set.
     """
 
     def __init__(
@@ -309,11 +311,70 @@ class ActivityView(Widget):
         super().__init__(name=name, id=id, classes=classes)
         self._rows: list[ActivityRow] = []
         self._filter_text: str = ""
+        # The rows currently mounted in the OptionList, in order, and the
+        # filter text their markup was built with. `_sync_list()` diffs the
+        # next `visible_rows()` against these to append/evict incrementally.
+        self._shown: list[ActivityRow] = []
+        self._shown_filter: str = ""
 
     def compose(self) -> ComposeResult:
         yield Input(placeholder="/ filtra", id="activity-filter")
-        yield Static(id="activity-body")
+        yield OptionList(id="activity-list")
         yield Static(id="activity-footer")
+
+    def on_mount(self) -> None:
+        # Rows fed before the children were composed were not mounted yet.
+        self._sync_list()
+
+    # -- keyboard surface (driven by app.py's bindings) -----------------------
+
+    def focus_list(self) -> None:
+        try:
+            self.query_one("#activity-list", OptionList).focus()
+        except NoMatches:
+            pass
+
+    def focus_filter(self) -> None:
+        try:
+            self.query_one("#activity-filter", Input).focus()
+        except NoMatches:
+            pass
+
+    def leave_filter(self) -> bool:
+        """One `esc`'s worth of backing out of the filter; True if it
+        consumed the key. Two distinct layers, dismissed one per call:
+        (1) the input has focus -> hand focus back to the list, filter text
+        stays applied (so the operator can select among the matches);
+        (2) the list has focus but a filter is still applied -> clear it."""
+        try:
+            box = self.query_one("#activity-filter", Input)
+        except NoMatches:
+            return False
+        if box.has_focus:
+            self.focus_list()
+            return True
+        if self._filter_text:
+            self.set_filter("")  # also empties the input box
+            return True
+        return False
+
+    @on(Input.Changed, "#activity-filter")
+    def _filter_changed(self, event: Input.Changed) -> None:
+        event.stop()
+        self.set_filter(event.value)
+
+    # -- selection ------------------------------------------------------------
+
+    def row_at(self, index: int | None) -> ActivityRow | None:
+        if index is None or not 0 <= index < len(self._shown):
+            return None
+        return self._shown[index]
+
+    def selected_row(self) -> ActivityRow | None:
+        try:
+            return self.row_at(self.query_one("#activity-list", OptionList).highlighted)
+        except NoMatches:
+            return None
 
     # -- pure data path (the test seam; no Textual mount required) ---------
 
@@ -332,12 +393,26 @@ class ActivityView(Widget):
         docstring on why this is an explicit parameter, not a defensive
         `getattr` on some state object."""
         recent = events[-RING_CAPACITY:]
-        self._rows = [_row_for(ev) for ev in recent if isinstance(ev, dict)]
-        self._render()
+        # Reuse the row already built for the same event dict (the app's ring
+        # hands back the same objects tick after tick): row identity is what
+        # `_sync_list()` diffs on, and it avoids rebuilding ~500 rows a tick.
+        prev = {id(r.raw): r for r in self._rows}
+        rows: list[ActivityRow] = []
+        for ev in recent:
+            if isinstance(ev, dict):
+                rows.append(prev.get(id(ev)) or _row_for(ev))
+        self._rows = rows
+        self._refresh_view()
 
     def set_filter(self, text: str) -> None:
         self._filter_text = text or ""
-        self._render()
+        try:
+            box = self.query_one("#activity-filter", Input)
+            if box.value != self._filter_text:
+                box.value = self._filter_text
+        except NoMatches:
+            pass
+        self._refresh_view()
 
     # -- filter / paging -----------------------------------------------------
 
@@ -391,7 +466,7 @@ class ActivityView(Widget):
                 line.stylize("reverse", idx, idx + len(self._filter_text))
         return line
 
-    def render_lines(self) -> list[Text]:
+    def line_texts(self) -> list[Text]:
         """`Text` objects for the currently visible rows -- the test seam
         for the color/highlight-span assertions (mirrors
         `Roster.render_text()`'s "no running app required" shape, but keeps
@@ -400,7 +475,7 @@ class ActivityView(Widget):
         return [self._line_for(r) for r in self.visible_rows()]
 
     def render_text(self) -> str:
-        return "\n".join(t.plain for t in self.render_lines())
+        return "\n".join(t.plain for t in self.line_texts())
 
     def _markup_for(self, row: ActivityRow) -> str:
         """Textual markup for one row, for the real mounted `Static`.
@@ -429,22 +504,104 @@ class ActivityView(Widget):
                 spans.append((idx, idx + len(self._filter_text), "reverse"))
         return _markup_from_spans(plain, spans)
 
-    def _render(self) -> None:
-        rows = self.visible_rows()
+    def _prompt_for(self, row: ActivityRow) -> Option:
+        return Option(self._markup_for(row))
+
+    def _refresh_view(self) -> None:
+        self._sync_list()
         try:
-            body = self.query_one("#activity-body", Static)
-        except NoMatches:
-            body = None
-        if body is not None:
-            if rows:
-                body.update("\n".join(self._markup_for(r) for r in rows))
-            else:
-                body.update("(sem eventos)")
-        try:
+            box = self.query_one("#activity-filter", Input)
             footer = self.query_one("#activity-footer", Static)
         except NoMatches:
-            footer = None
-        if footer is not None:
-            hidden = self.hidden_count()
-            extra = f"  … +{hidden} linha(s)" if hidden else ""
-            footer.update(f"{self.filter_badge()}{extra}")
+            return
+        dead = self.filter_style() == "input_empty"
+        box.set_class(dead, "input-empty")
+        # `[m/l]` must be escaped: unescaped, Textual's markup parser reads
+        # it as a tag and the badge silently vanishes from the screen.
+        label = self.filter_badge()
+        if dead:
+            b = theme.badge("input_empty", "\u2205", label)  # glyph: never color alone
+            text = f"[{b.style}]{_escape_markup(b.plain)}[/]" if b.style else _escape_markup(b.plain)
+        else:
+            text = _escape_markup(label)
+        hidden = self.hidden_count()
+        if hidden:
+            text += f"  \u2026 +{hidden} linha(s)"
+        if not self._rows:
+            text += "  (sem eventos)"
+        footer.update(text)
+
+    # -- incremental list sync ---------------------------------------------------
+
+    def _sync_list(self) -> None:
+        """Make the mounted `OptionList` show `visible_rows()` -- by
+        APPENDING new rows at the end and EVICTING old ones from the front,
+        never `clear_options()` + rebuild on a refresh. That is what lets
+        the highlighted row and the scroll position survive a tick.
+
+        The one case that does rebuild is a filter change (every row's
+        markup changes: the match highlight moves) or a window that no
+        longer overlaps what is mounted (e.g. history reset). Even then the
+        highlighted row is re-selected by identity if it is still shown."""
+        target = self.visible_rows()
+        try:
+            ol = self.query_one("#activity-list", OptionList)
+        except NoMatches:
+            self._shown, self._shown_filter = [], self._filter_text
+            return
+        shown = self._shown
+        hl = ol.highlighted
+        selected = shown[hl] if hl is not None and hl < len(shown) else None
+
+        if self._filter_text != self._shown_filter:
+            return self._rebuild(ol, target, selected)
+        if not shown:
+            evict, new = 0, target
+        elif not target:
+            return self._rebuild(ol, target, selected)
+        else:
+            first = next((i for i, r in enumerate(shown) if r is target[0]), None)
+            common = shown[first:] if first is not None else []
+            if (first is None or len(common) > len(target)
+                    or any(a is not b for a, b in zip(common, target))):
+                return self._rebuild(ol, target, selected)
+            evict, new = first, target[len(common):]
+        if not evict and not new:
+            return
+
+        at_end = ol.scroll_y >= ol.max_scroll_y
+        scroll_y = ol.scroll_y
+        for _ in range(evict):
+            ol.remove_option_at_index(0)
+        if new:
+            ol.add_options([self._prompt_for(r) for r in new])
+        self._shown = list(target)
+        if selected is not None and evict:
+            # remove_option_at_index() leaves `highlighted` numerically
+            # unchanged, so it would now point `evict` rows too late.
+            moved = hl - evict
+            ol.highlighted = moved if moved >= 0 else None
+        self._restore_scroll(ol, at_end, max(0, scroll_y - evict))
+
+    def _rebuild(self, ol: OptionList, target: list[ActivityRow],
+                 selected: ActivityRow | None) -> None:
+        ol.clear_options()
+        ol.add_options([self._prompt_for(r) for r in target])
+        self._shown, self._shown_filter = list(target), self._filter_text
+        if selected is not None:
+            keep = next((i for i, r in enumerate(target) if r is selected), None)
+            if keep is not None:
+                ol.highlighted = keep
+        self._restore_scroll(ol, True, 0)
+
+    def _restore_scroll(self, ol: OptionList, follow_tail: bool, y: int) -> None:
+        """Runs after the layout pass that knows the new content height.
+        Following the tail when the operator was already at the bottom keeps
+        the newest event in view; otherwise hold the same content in place
+        (`y` already accounts for rows evicted above the viewport)."""
+        def apply() -> None:
+            if follow_tail:
+                ol.scroll_end(animate=False)
+            else:
+                ol.scroll_to(y=y, animate=False)
+        self.call_after_refresh(apply)

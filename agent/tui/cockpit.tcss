@@ -212,3 +212,32 @@ Screen.compact #context-panel,
 Screen.full #context-panel {
     display: none;
 }
+
+/* Activity view (Task 8). One event = one line: nowrap + ellipsis keeps a
+ * row a single OptionList line, which is what lets the view keep the scroll
+ * offset exact when it evicts rows from the top. */
+ActivityView {
+    height: 1fr;
+}
+
+#activity-filter {
+    height: 1;
+    border: none;
+    padding: 0 1;
+}
+
+/* theme.STYLES["input_empty"] -> $text-muted: a filter that matches nothing
+ * looks dead instead of like an empty run. */
+#activity-filter.input-empty {
+    color: $text-muted;
+}
+
+#activity-list {
+    height: 1fr;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#activity-footer {
+    height: 1;
+}

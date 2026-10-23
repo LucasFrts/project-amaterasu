@@ -162,7 +162,7 @@ def test_filter_highlights_matched_substring_in_row_text():
     v = ActivityView()
     v.update(state_with(["tool_run"]))
     v.set_filter("tool_run")
-    line = v.render_lines()[0]
+    line = v.line_texts()[0]
     spans = [s for s in line.spans if s.style]
     assert len(spans) >= 2  # the badge span + the highlight span
 
@@ -172,7 +172,7 @@ def test_color_is_confined_to_the_badge_span():
     character must carry no style when there is no active filter match."""
     v = ActivityView()
     v.update(state_with(["policy_deny"]))
-    line = v.render_lines()[0]
+    line = v.line_texts()[0]
     styled_spans = [s for s in line.spans if s.style]
     assert len(styled_spans) == 1
     start, end = styled_spans[0].start, styled_spans[0].end

@@ -35,6 +35,7 @@ from textual.widgets import (
     Label,
     ListItem,
     ListView,
+    OptionList,
     Static,
 )
 
@@ -84,6 +85,12 @@ _BANNER_TYPES = ("human_needed", "finding")
 # widgets/statusbar.py), so a verbose hint string would permanently starve
 # the center zone's budget on any realistic terminal width.
 _STATUS_HINTS = "1-5 vista  p pausa  r retoma  d dirige  h hist  q sai"
+# Not folded into _STATUS_HINTS: the right zone never truncates (see
+# widgets/statusbar.py), so a longer hint string permanently starves the
+# center zone's budget on every width, not just narrow ones -- it already
+# broke test_stalled_agent_visible_without_navigating's 80-column default
+# the first time this was tried. `/` to filter is Activity-view-local and
+# discoverable from the filter placeholder itself ("/ filtra").
 # Context-swapped hint set for the narrow breakpoint (40-60 cols), the only
 # width where the roster is hidden and `tab` opens it as an overlay. Kept
 # shorter than _STATUS_HINTS since the bar is at its narrowest here.
@@ -115,6 +122,7 @@ class CockpitApp(App):
         Binding("3", "show_view('findings-view')", "Findings"),
         Binding("4", "show_view('hosts-view')", "Hosts"),
         Binding("5", "show_view('cost-view')", "Cost"),
+        Binding("slash", "focus_filter", "Filtrar"),
         Binding("p", "pause_run", "Pause"),
         Binding("r", "resume_run", "Resume"),
         Binding("d", "toggle_direct_form", "Direct"),
@@ -133,9 +141,6 @@ class CockpitApp(App):
         self.events_path = self.apex_dir / "events.jsonl"
         self.source = EventSource(self.events_path)
         self.events: deque[dict] = deque(maxlen=RING_CAPACITY)
-        # Parallel list of result_ref strings for each row currently shown
-        # in the Activity ListView, indexed the same way.
-        self._activity_refs: list[str | None] = []
         self._thinking_lines: deque[str] = deque(maxlen=THINKING_CAP)
         self._findings_count = 0
 
@@ -190,7 +195,7 @@ class CockpitApp(App):
         self._poll()
         self.set_interval(POLL_INTERVAL, self._poll)
         # Keys 1-5/p/r/d/h/q must reach the app bindings, never a form field.
-        self.query_one("#activity-view", ActivityView).focus()
+        self.query_one("#activity-view", ActivityView).focus_list()
 
     # -- initial state / aggregator wiring -----------------------------------
 
@@ -393,9 +398,9 @@ class CockpitApp(App):
         left 249 rows mounted instead of capping at 200). Slicing
         `view.children` once up front captures `excess` *distinct* widget
         objects, so each is removed exactly once regardless of how fast
-        Textual processes the removals. `parallel_list`, if given (e.g.
-        `_activity_refs`), is trimmed from the front by the same count so
-        it stays index-aligned with the surviving rows."""
+        Textual processes the removals. `parallel_list`, if given, is
+        trimmed from the front by the same count so it stays index-aligned
+        with the surviving rows."""
         if excess <= 0:
             return
         for widget in list(view.children[:excess]):
@@ -498,7 +503,6 @@ class CockpitApp(App):
         self.source.reset_full()
         self.events.clear()
         self._thinking_lines.clear()
-        self._activity_refs.clear()
         self.query_one("#activity-view", ActivityView).update([])
         self.query_one("#findings-view", ListView).clear()
         self._findings_count = 0
@@ -516,7 +520,7 @@ class CockpitApp(App):
         if show:
             self.query_one("#direct-host", Input).focus()
         else:
-            self.query_one("#activity-view", ActivityView).focus()
+            self.query_one("#activity-view", ActivityView).focus_list()
 
     def action_toggle_direct_form(self) -> None:
         show = "hidden" in self.query_one("#direct-form").classes
@@ -542,8 +546,24 @@ class CockpitApp(App):
         overlay = self.query_one("#roster-overlay")
         if self._bp == "narrow" and "hidden" not in overlay.classes:
             overlay.add_class("hidden")
+            return
+        # Lowest layer: the Activity filter. It is a mode of the view, not a
+        # transient overlay, so it backs out LAST -- and in two steps of its
+        # own (leave the input, then clear the applied filter), still one
+        # layer per `esc`.
+        if self.query_one("#views", ContentSwitcher).current == "activity-view":
+            self.query_one("#activity-view", ActivityView).leave_filter()
+
+    def action_focus_filter(self) -> None:
+        self.query_one("#activity-view", ActivityView).focus_filter()
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
+        if action == "focus_filter":
+            # `/` only means "filter" on the Activity view, and never while
+            # the direct form is open (its fields own the keyboard).
+            form_open = "hidden" not in self.query_one("#direct-form").classes
+            on_activity = self.query_one("#views", ContentSwitcher).current == "activity-view"
+            return on_activity and not form_open
         if action == "toggle_roster_overlay":
             # Only at the narrow breakpoint, and never while the direct form
             # is open (tab must keep moving between its fields).
@@ -573,19 +593,17 @@ class CockpitApp(App):
             self.query_one(field_id, Input).value = ""
         self._set_direct_form(False)
 
-    def _open_evidence(self, idx: int | None) -> None:
-        # `#activity-view` is an `ActivityView` (Task 8), not a `ListView`,
-        # so there is no live UI path left that drives `idx` from a row
-        # selection -- the old `ListView.Selected` binding this method was
-        # built for is gone along with the ListView it selected from.
-        # `_activity_refs` and this method stay as the underlying mechanism
-        # (still covered directly by
-        # test_evidence_path_outside_apex_dir_is_refused) for a future task
-        # to re-wire against ActivityView's own rows; re-wiring it is out
-        # of Task 8's scope.
-        if idx is None or idx >= len(self._activity_refs):
+    @on(OptionList.OptionSelected, "#activity-list")
+    def _activity_selected(self, event: OptionList.OptionSelected) -> None:
+        """`enter` on an Activity row: open the evidence file that row's
+        event references. The ref is read off the selected row's own event,
+        so there is no parallel list to drift out of step with the rows."""
+        row = self.query_one("#activity-view", ActivityView).row_at(event.option_index)
+        if row is None:
             return
-        ref = self._activity_refs[idx]
+        self._open_evidence((row.raw.get("detail") or {}).get("result_ref"))
+
+    def _open_evidence(self, ref: str | None) -> None:
         if not ref:
             self._set_error("no evidence file for this row")
             return
