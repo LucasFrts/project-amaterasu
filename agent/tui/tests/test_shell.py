@@ -434,7 +434,7 @@ def test_hosts_view_reflects_stall_with_no_new_events(tmp_path):
             app.state.hosts["www.example.com"].last_event_ts = _time.time()
             app.action_show_view("hosts-view")
             table = app.query_one("#hosts-view", DataTable)
-            assert table.get_row_at(0)[2] == "active"
+            assert table.get_row_at(0)[2] == "ativo"
 
             # Push the host's last event far enough into the past to cross
             # hunt's stall threshold, with NO new events -- the Hosts view
@@ -443,7 +443,7 @@ def test_hosts_view_reflects_stall_with_no_new_events(tmp_path):
             import time as _time
             app.state.hosts["www.example.com"].last_event_ts = _time.time() - 500
             app._apply_poll_result([], [])
-            assert table.get_row_at(0)[2] == "stalled"
+            assert table.get_row_at(0)[2] == "travado"
 
     _run(go())
 

@@ -43,7 +43,7 @@ from amaterasu.agent.notify import format_alert
 from amaterasu.agent.tui import controls, theme
 from amaterasu.agent.tui.aggregate import Aggregator, RunState, load_snapshot
 from amaterasu.agent.tui.datasource import EventSource
-from amaterasu.agent.tui.liveness import RUN_ENDED_SILENCE_S, compute_status
+from amaterasu.agent.tui.liveness import RUN_ENDED_SILENCE_S, STATUS_LABELS, compute_status
 from amaterasu.agent.tui.thinking import compose_thinking
 from amaterasu.agent.tui.views.activity import ActivityView
 from amaterasu.agent.tui.views.activity import RING_CAPACITY as ACTIVITY_VIEW_RING_CAPACITY
@@ -224,7 +224,7 @@ class CockpitApp(App):
         # No `yield Footer()` — see the comment above `Chrome` in this method.
 
     def on_mount(self) -> None:
-        self.query_one("#hosts-view", DataTable).add_columns("host", "phase", "health")
+        self.query_one("#hosts-view", DataTable).add_columns("host", "fase", "saúde")
         self._load_initial_state()
         self._apply_breakpoint(self.size.width)
         self._poll()
@@ -517,8 +517,14 @@ class CockpitApp(App):
         run_ended = self._run_ended()
         for host_id in sorted(self.state.hosts):
             ent = self.state.hosts[host_id]
-            status, _ = compute_status(ent, now, run_ended=run_ended)
-            table.add_row(host_id, ent.phase, status)
+            status, ctx = compute_status(ent, now, run_ended=run_ended)
+            # Portuguese word, never the raw English status token. An
+            # entity that is inactive because the RUN ended (its context
+            # says "encerrado ...") reads "encerrado", not the generic
+            # "inativo" an entity that finished on its own gets.
+            label = ("encerrado" if status == "inactive" and ctx.startswith("encerrado")
+                     else STATUS_LABELS[status])
+            table.add_row(host_id, ent.phase, label)
 
     def _refresh_cost(self) -> None:
         cost = self.state.cost

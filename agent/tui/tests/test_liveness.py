@@ -248,15 +248,33 @@ def test_run_ended_zero_evidence_of_life_reads_inactive():
     assert ctx == "encerrado"
 
 
-def test_run_ended_does_not_override_a_verdict_or_a_live_entity():
-    # run_ended only changes what "would have been stalled" is called --
-    # it must never turn an entity WITH a verdict (already "inactive",
-    # unrelated reason) or a genuinely active one into something else.
-    s, _ = compute_status(state(phase="hunt", last_event_ts=now - 5), now, run_ended=True)
-    assert s == "active"
-    s, _ = compute_status(
+def test_run_ended_overrides_every_optimistic_branch():
+    # The gap a recorded `session_end` opens: it marks the run ended with
+    # NO silence requirement, so the optimistic branches (thinking, MCP
+    # retry, active, starting) are reachable with a fresh timestamp. A
+    # run that ended cannot have an agent mid-inference.
+    recent = now - 5
+    for kw in (
+        dict(open_llm_call=True),                       # was "thinking"
+        dict(open_mcp_retry=True),                      # was "active"
+        dict(),                                         # was "active"
+    ):
+        s, ctx = compute_status(state(phase="hunt", last_event_ts=recent, **kw), now, run_ended=True)
+        assert s == "inactive", kw
+        assert "encerrado" in ctx, kw
+    s, ctx = compute_status(state(last_event_ts=None, spawned_ts=now - 5), now, run_ended=True)
+    assert (s, "encerrado" in ctx) == ("inactive", True)  # was "starting"
+
+
+def test_run_ended_false_leaves_the_optimistic_branches_alone():
+    assert compute_status(state(last_event_ts=now - 5, open_llm_call=True), now)[0] == "thinking"
+    assert compute_status(state(last_event_ts=now - 5), now)[0] == "active"
+
+
+def test_run_ended_keeps_a_verdict_as_plain_inactive():
+    s, ctx = compute_status(
         state(phase="hunt", last_event_ts=now - 900, has_verdict=True), now, run_ended=True)
-    assert s == "inactive"
+    assert (s, ctx) == ("inactive", "")
 
 
 # --- format_duration: bounded minutes -> hours -> days -> phrase ---------

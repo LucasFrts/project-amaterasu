@@ -298,6 +298,79 @@ def test_e2e_recorded_session_end_is_known_and_beats_recent_activity(tmp_path):
     _run(go())
 
 
+def test_e2e_known_end_overrides_a_fresh_open_llm_call(tmp_path):
+    """The gap the first known-end test missed: a recorded `session_end`
+    needs no silence, so an entity with a RECENT timestamp AND an open LLM
+    call used to keep rendering `thinking` (glyph, "pensando", running
+    spinner) under a banner saying the run was over. Forces exactly that
+    state, then checks every surface that renders liveness."""
+    import json
+    import time as _time
+    dest = _seed_from_fixture(tmp_path, apex="e2e-known-think")
+    with dest.open("a") as f:
+        f.write(json.dumps({"type": "session_end", "ts": "2026-01-01T01:04:00Z",
+                            "detail": {"reason": "complete"}}) + "\n")
+
+    async def go():
+        from textual.widgets import DataTable, LoadingIndicator
+        from amaterasu.agent.tui.liveness import GLYPHS
+        app = CockpitApp("e2e-known-think", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            for store in (app.state.hosts, app.state.agents):
+                for ent in store.values():
+                    ent.last_event_ts = _time.time()
+                    ent.open_llm_call = True
+            assert app._run_end_evidence() == "known"
+            app._apply_poll_result([], [])
+            app.action_show_view("hosts-view")
+            await pilot.pause()
+
+            roster_text = app.query_one(Roster).render_text()
+            assert GLYPHS["thinking"] not in roster_text
+            assert "pensando" not in roster_text
+            assert not app.query_one("#spinner", LoadingIndicator).display, (
+                "spinner running on an ended run")
+            table = app.query_one("#hosts-view", DataTable)
+            cells = [table.get_row_at(i)[2] for i in range(table.row_count)]
+            # A host that finished on its own (verdict) is legitimately
+            # "inativo"; what must never appear is any live/alarm label.
+            assert cells and "encerrado" in cells, cells
+            assert not ({"ativo", "pensando", "iniciando", "travado"} & set(cells)), cells
+
+    _run(go())
+
+
+def test_e2e_hosts_table_speaks_portuguese(tmp_path):
+    """No raw English liveness token ("stalled"/"inactive"/...) in the
+    Hosts table, in a live run or an ended one."""
+    import time as _time
+    _seed_from_fixture(tmp_path, apex="e2e-hosts-pt")
+
+    async def go():
+        from textual.widgets import DataTable
+        from amaterasu.agent.tui.liveness import STATUS_LABELS
+        app = CockpitApp("e2e-hosts-pt", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            app.action_show_view("hosts-view")
+            table = app.query_one("#hosts-view", DataTable)
+            english = {"active", "thinking", "starting", "stalled", "inactive"}
+            seen = set()
+            for live in (False, True):
+                if live:
+                    app.state.hosts["alpha.example.com"].last_event_ts = _time.time() - 500
+                app._refresh_hosts()
+                for i in range(table.row_count):
+                    seen.add(table.get_row_at(i)[2])
+            assert not (seen & english), seen
+            assert seen <= set(STATUS_LABELS.values()) | {"encerrado"}, seen
+            headers = [str(c.label) for c in table.columns.values()]
+            assert not ({"phase", "health"} & set(headers)), headers
+
+    _run(go())
+
+
 def test_e2e_long_hostname_truncates_not_wraps(tmp_path):
     """2026-10-23 follow-up #3: a host id too long for the roster column
     must be truncated with "…", never wrapped onto a second physical

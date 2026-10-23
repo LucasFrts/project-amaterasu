@@ -126,6 +126,19 @@ GLYPHS: dict[Status, str] = {
 }
 
 
+# Portuguese operator-facing names for each status, for views that show the
+# status as a word (the Hosts table). One place, so a view can't invent its
+# own or fall back to the raw English token. "travado" matches the status
+# bar's "N travados"; "pensando" matches the roster's context string.
+STATUS_LABELS: dict[Status, str] = {
+    "active": "ativo",
+    "thinking": "pensando",
+    "starting": "iniciando",
+    "stalled": "travado",
+    "inactive": "inativo",
+}
+
+
 @dataclass
 class EntityState:
     """Everything `compute_status` needs about one host or agent.
@@ -187,17 +200,25 @@ def compute_status(
 ) -> tuple[Status, str]:
     """Return `(status, context)` for one entity at wall-clock time `now`.
 
-    `run_ended` is computed ONCE for the whole run (off `RunState.
-    last_event_ts`, the run's single most recent event across every host
-    and agent — see `RUN_ENDED_SILENCE_S`), never from another entity's own
-    status, so passing it in here cannot create a dependency cycle between
-    entities. It changes nothing about which branch below fires — every
-    entity's own elapsed silence is bounded below by the run's global
-    silence (no entity can have a MORE recent event than the whole run
-    does), so if the run is old enough to count as ended, every entity was
-    already going to land on `stalled` (or the starting-past-ceiling
-    sub-case) on its own. `run_ended` only changes what that terminal
-    outcome is CALLED: `inactive`/"encerrado", never `stalled`/"parado".
+    `run_ended` is an OVERRIDE, evaluated before every other branch: a run
+    that has ended cannot have an agent mid-inference, mid-retry, still
+    starting, or active -- whatever it was doing, it is not still running.
+    Every non-verdict entity reads `inactive`/"encerrado", never
+    `stalled`/"parado" and never an optimistic `thinking`/`active`/
+    `starting`. (Earlier this was a relabel applied AFTER those branches,
+    justified by "the required silence already exceeds both ceilings".
+    That holds only for the INFERRED end (>= `RUN_ENDED_SILENCE_S` of
+    silence, which exceeds `LLM_CALL_CEILING_S` and `MCP_RETRY_CEILING_S`,
+    so those branches were unreachable anyway). It does NOT hold for a
+    KNOWN end -- a recorded `session_end` marks the run ended immediately,
+    with no silence at all, so an entity with a fresh timestamp and an
+    open LLM call still rendered `thinking` under a banner saying the run
+    was over.) An entity with a verdict stays plain `inactive` with no
+    context: it finished on its own, before the end.
+
+    `run_ended` is computed ONCE for the whole run (`app.py::
+    _run_end_evidence`), never from another entity's own status, so
+    passing it in cannot create a dependency cycle between entities.
 
     This is the fix for a real, screen-visible lie: a finished run (no
     `session_end` is required or assumed — the stripchat.com repro this
@@ -210,6 +231,9 @@ def compute_status(
     the entity is silent because the run ended, not because it got stuck.
 
     Precedence (pinned by tests, do not reorder):
+      0. `run_ended`  — override: `inactive` ("encerrado ..."), or plain
+                        `inactive` if a verdict is present. Nothing below
+                        is consulted.
       1. `starting`  — spawned, no own event yet, itself still within
                         `STARTING_CEILING_S` of `spawned_ts` (defense in
                         depth). Past the ceiling, reads `stalled` (or, if
@@ -229,15 +253,18 @@ def compute_status(
                         verdict; `inactive` (not `stalled`) if `run_ended`.
       6. `active`     — none of the above; recently/normally active.
     """
+    if run_ended:
+        if entity.has_verdict and entity.last_event_ts is not None:
+            return "inactive", ""
+        anchor = entity.last_event_ts if entity.last_event_ts is not None else entity.spawned_ts
+        if anchor is None:
+            return "inactive", "encerrado"
+        return "inactive", _format_ended(max(0.0, now - anchor))
+
     if entity.last_event_ts is None:
         if entity.spawned_ts is None:
             # Neither an event nor a spawn time: zero evidence of life, so no
-            # optimistic label. Pessimistic and honest beats a confident lie
-            # -- UNLESS the run itself is over, in which case "stalled" is
-            # just as dishonest as "active" would be: there is no run left
-            # to be stuck in.
-            if run_ended:
-                return "inactive", "encerrado"
+            # optimistic label. Pessimistic and honest beats a confident lie.
             return "stalled", "sem sinal"
         elapsed = now - entity.spawned_ts
         if elapsed <= STARTING_CEILING_S:
@@ -245,8 +272,6 @@ def compute_status(
         # Past the ceiling with zero events ever: silence is total, from
         # spawn. No per-phase threshold hop (those measure silence since a
         # last event this entity never had).
-        if run_ended:
-            return "inactive", _format_ended(elapsed)
         return "stalled", _format_stalled(elapsed)
     else:
         elapsed = now - entity.last_event_ts
@@ -262,8 +287,6 @@ def compute_status(
 
     threshold = PHASE_THRESHOLDS[entity.phase]
     if elapsed > threshold:
-        if run_ended:
-            return "inactive", _format_ended(elapsed)
         return "stalled", _format_stalled(elapsed)
 
     return "active", ""
