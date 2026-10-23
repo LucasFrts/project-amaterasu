@@ -145,6 +145,7 @@ class RunState:
     strategist: object = None
     # --- cross-phase mutable state ---
     mock: bool = False                     # run()'s mock flag; triage re-derives it
+    unattended: bool = False               # CI/eval: never block on the operator pause-gate
     policy_gate: object = None             # fail-open default bound pre-triage
     cve_analyst_hosts_ran: int = 0
     max_hunts: int | None = 0              # input budget in; computed budget after hunt setup
@@ -1479,6 +1480,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         auth_hunt_compact: bool = AUTH_HUNT_COMPACT,
         sandbox: bool = False,
         mock: bool = False,
+        unattended: bool = False,
         notifier=None,
         session_refresh_probe_fn=None,
         session_refresh_refresh_fn=None,
@@ -1605,7 +1607,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         reachability_send_fn=reachability_send_fn, verify_fn=verify_fn,
         gate=gate, elog=elog, run_ctx=run_ctx, memory_writer=memory_writer,
         mem_drain=mem_drain, heavy=model if model else MODEL_HEAVY,
-        strategist=strategist, mock=mock, max_hunts=max_hunts,
+        strategist=strategist, mock=mock, unattended=unattended, max_hunts=max_hunts,
     )
     # Fail-open ROE gate default, bound BEFORE the triage block so the hunt-loop
     # param-discovery/scanner-drive gates (which run even when `triage` is not in
@@ -2290,6 +2292,36 @@ def _phase_triage(rs: RunState) -> None:
                   f"{[(s['vuln_class'], s['confidence']) for s in suspected]}")
 
 
+def _auth_hunt_recover(rs: RunState, ctx_names: list, transport: str, send_fn) -> list:
+    """auth_hunt found zero live AuthContexts. Rather than silently reporting
+    auth_untested, raise a critical human_needed (same shape session_refresh
+    uses at session_start) and — unless --mock/--unattended — hold the
+    pause-gate so the run visibly waits for an operator to (re)log in, giving
+    live-contexts exactly one more check once they resume. --unattended (eval/
+    CI, no operator to resolve the pause) still gets the human_needed event on
+    record, it just never blocks."""
+    if rs.mock:
+        return []
+    rs.elog.emit("human_needed", phase="auth_hunt",
+                 detail={"reason": "no_live_auth_session" if ctx_names
+                                   else "no_auth_session_registered",
+                         "registered": len(ctx_names), "severity": "critical",
+                         "action": "run: browser.py up <apex> --login, resolve "
+                                   "CAPTCHA/2FA, then capture"})
+    if rs.unattended:
+        return []   # alert is on record; no operator to resolve it, so never block
+    # Only now hold the gate -- writing the control file before this point would
+    # leak into every later phase boundary's pause_wait() check (strix_exploit's
+    # own gate), since nothing would ever flip it back to "agent".
+    copilot_control.set_holder(rs.apex.dir, "operator")
+    copilot_control.pause_wait(rs.apex.dir, sleep_fn=time.sleep,
+                               emit_fn=lambda t: rs.elog.emit(t, phase="auth_hunt"))
+    if not ctx_names:
+        return []
+    return (_auth_live_contexts(rs.apex.dir, ctx_names, send_fn=send_fn)
+            if transport == "browser" else _auth_live_contexts(rs.apex.dir, ctx_names))
+
+
 def _phase_auth_hunt(rs: RunState) -> None:
     """auth_hunt (SP3 §4.8): authenticated, multi-account testing over the authed
     surface. Precondition-gated (no live AuthContext -> logged no-op + auth_untested
@@ -2308,6 +2340,8 @@ def _phase_auth_hunt(rs: RunState) -> None:
         else:
             send_fn = replay_mod.build_send_fn()
             live_ctxs = _auth_live_contexts(rs.apex.dir, ctx_names) if ctx_names else []
+        if not live_ctxs:
+            live_ctxs = _auth_hunt_recover(rs, ctx_names, transport, send_fn)
         if not live_ctxs:
             print("orchestrator: auth_hunt — no live AuthContext (register + assisted-"
                   "capture users via the dashboard); phase is a no-op.")
@@ -3884,6 +3918,11 @@ def _build_parser() -> argparse.ArgumentParser:
                         "per-hunt context blow-up (docs/bounded-hunt-context.md Part B). "
                         "Default off.")
     p.add_argument("--mock", action="store_true")
+    p.add_argument("--unattended", action="store_true",
+                   help="no operator present (CI/eval harness): auth_hunt never "
+                        "holds the pause-gate waiting on a human to (re)log in — it "
+                        "still emits human_needed + sets auth_untested, but doesn't "
+                        "block.")
     p.add_argument("--source-dir", default=None,
                    help="local path to the target's source tree (grey-box). Read "
                         "deterministically for gated routes / dangerous sinks / "
@@ -4271,6 +4310,7 @@ def main(argv: list[str] | None = None) -> int:
                    auth_hunt_compact=(getattr(args, "auth_hunt_compact", "off") == "on"),
                    sandbox=bool(getattr(args, "sandbox", False)),
                    mock=bool(getattr(args, "mock", False)),
+                   unattended=bool(getattr(args, "unattended", False)),
                    dead_tools=dead_tools,
                    senior_provider=senior_provider, senior_model=args.senior_model,
                    verify_fn=verify_fn)

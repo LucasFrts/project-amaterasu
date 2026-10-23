@@ -485,7 +485,8 @@ def test_main_real_path_wires_event_log_into_provider(tmp_path, monkeypatch):
 
     apex = orchestrator.run("t.com", in_scope=["t.com"], base=tmp_path,
                             provider=captured.get("provider") or _StubProvider(),
-                            runner_fn=runner_fn, query_fn=lambda t: [])
+                            runner_fn=runner_fn, query_fn=lambda t: [],
+                            unattended=True)
     assert apex.dir.exists()
 
 

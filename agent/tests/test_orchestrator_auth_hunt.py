@@ -1,3 +1,5 @@
+import json
+
 from amaterasu.agent import orchestrator as O
 from amaterasu.agent import auth_hunt as AH
 from amaterasu.agent.provider import FakeProvider
@@ -18,12 +20,33 @@ def test_auth_hunt_noop_without_live_contexts(tmp_path, monkeypatch, capsys):
     base, host = _bootstrap_apex(tmp_path)
     monkeypatch.setattr(AH.session_mod, "list_sessions", lambda apex_dir: [])
     prov = FakeProvider()
+    # unattended=True: no operator present to resolve the pause-gate (same
+    # contract the eval harness uses) -- the no-session case must still be
+    # inert rather than block forever.
     O.run(host, in_scope=[host], base=base, provider=prov,
           runner_fn=lambda *a, **k: {"exit_code": 0, "raw": ""},
-          query_fn=lambda *a, **k: [], phases=["auth_hunt"])
+          query_fn=lambda *a, **k: [], phases=["auth_hunt"], unattended=True)
     # inert: no authed agent dispatched
     assert not any("# ROLE: auth_hunt" in c for c in prov.calls)
     assert "auth_hunt" in capsys.readouterr().out
+
+
+def test_auth_hunt_raises_human_needed_without_live_contexts(tmp_path, monkeypatch):
+    """Regression: a run with no live AuthContext must hand the ball to the
+    operator (critical human_needed + pause-gate), not just silently flag
+    auth_untested. --unattended still gets the alert, it just doesn't block."""
+    base, host = _bootstrap_apex(tmp_path)
+    monkeypatch.setattr(AH.session_mod, "list_sessions", lambda apex_dir: [])
+    prov = FakeProvider()
+    apex = O.run(host, in_scope=[host], base=base, provider=prov,
+                 runner_fn=lambda *a, **k: {"exit_code": 0, "raw": ""},
+                 query_fn=lambda *a, **k: [], phases=["auth_hunt"], unattended=True)
+    events = [json.loads(l) for l in
+              (apex.dir / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    hn = [e for e in events if e["type"] == "human_needed"]
+    assert hn, "no human_needed event raised for the no-session auth_hunt case"
+    assert hn[0]["detail"]["severity"] == "critical"
+    assert apex.state.get("auth_untested") is True
 
 
 def test_auth_hunt_seeds_authed_surface_and_dispatches(tmp_path, monkeypatch):
@@ -75,9 +98,11 @@ def test_auth_hunt_browser_transport_wires_send_fn(tmp_path, monkeypatch):
     monkeypatch.setattr(O, "_auth_live_contexts", fake_auth_live_contexts)
 
     prov = FakeProvider()
+    # unattended=True: this test only asserts wiring (which fn gets which args),
+    # not the no-live-contexts pause-gate behavior -- avoid blocking on it.
     O.run(host, in_scope=[host], base=base, provider=prov,
           runner_fn=lambda *a, **k: {"exit_code": 0, "raw": ""},
-          query_fn=lambda *a, **k: [], phases=["auth_hunt"])
+          query_fn=lambda *a, **k: [], phases=["auth_hunt"], unattended=True)
     # auth_transport defaults to "browser" (not passed above)
 
     assert len(build_calls) == 1, "build_auth_send_fn was not called on the browser branch"

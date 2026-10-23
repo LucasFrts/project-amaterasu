@@ -74,5 +74,10 @@ def test_strix_exploit_wires_pause_gate_with_its_phase_label(tmp_path, monkeypat
 
 
 def test_no_control_file_means_no_pause_events(tmp_path):
-    apex = _run(tmp_path, ["recon", "auth_hunt", "strix_exploit", "report"])
+    # unattended=True: auth_hunt with no session now holds the operator
+    # pause-gate by default (see test_orchestrator_auth_hunt.py); this test is
+    # about the *generic* "nothing ever wrote a control file" no-op path, not
+    # that specific gate, so it opts out of blocking on it.
+    apex = _run(tmp_path, ["recon", "auth_hunt", "strix_exploit", "report"],
+                unattended=True)
     assert not any(e["type"] in ("paused", "resumed") for e in _events(apex.dir))

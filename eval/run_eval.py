@@ -255,6 +255,7 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
                 "--phases", ",".join(config.PHASES),
                 "--auth-transport", "raw",
                 "--burp", "off",
+                "--unattended",   # no operator present -- auth_hunt must never block
                 "--target-base", "http://localhost:3000",
                 "--out-dir", str(workdir)]
         if provider:
