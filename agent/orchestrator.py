@@ -447,6 +447,15 @@ def _validate_body(cand: dict, impact: dict | None = None,
     return base + block if block else base
 
 
+def _safe_agent_id(elog, role: str, host: str | None) -> str | None:
+    """elog.next_agent_id(role, host), tolerating a minimal elog test double that
+    doesn't implement it. Telemetry identity is purely additive — a unit test's
+    hand-rolled stub elog must keep working unchanged, so a missing method
+    degrades to no identity rather than raising."""
+    fn = getattr(elog, "next_agent_id", None)
+    return fn(role, host) if fn is not None else None
+
+
 def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                         think, elog, sd, strategist, identities, replay_send_fn,
                         battery_evidence: dict | None = None) -> bool:
@@ -454,6 +463,10 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
     evidence into the 7-Q gate, and promote on a confirmed + in-scope result. Returns
     True when the candidate was promoted. The 7-Q gate still owns the final decision;
     impact_check is deterministic evidence only, and None → pure-LLM validate."""
+    # Telemetry identity (additive): one agent_id per validate call, tagging every
+    # event this function emits (parent stays the caller's existing chain — the
+    # hunt reasoning event id, or None for a residual-drain call).
+    _agent_id = _safe_agent_id(elog, "validate", sub["host"])
     # Dedup BEFORE spending the validate LLM. The gate used to run only inside
     # sd.confirm(), i.e. after a full validate call, an impact check and (for impact
     # classes) a forced senior consult had already been paid for — one run re-proved
@@ -461,6 +474,7 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
     _confirmed = list((getattr(sd, "state", {}) or {}).get("confirmed") or [])
     if is_duplicate_finding(cand, _confirmed):
         elog.emit("finding_deduped", host=sub["host"], phase="validate", parent=parent,
+                  agent_id=_agent_id,
                   detail={"vuln_class": canonical_finding_class(cand.get("vuln_class", "")),
                           "confirmed": False, "reason": "duplicate_of_confirmed",
                           "endpoint": finding_endpoint(cand)})
@@ -497,6 +511,7 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                 _match["_primitive_fanout_overflow"] = _match.get("_primitive_fanout_overflow", 0) + 1
                 sd.save()
                 elog.emit("finding_deduped", host=sub["host"], phase="validate", parent=parent,
+                          agent_id=_agent_id,
                           detail={"vuln_class": canonical_finding_class(cand.get("vuln_class", "")),
                                   "confirmed": False, "reason": "primitive_fanout_capped",
                                   "endpoint": finding_endpoint(cand),
@@ -510,6 +525,7 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                     "_primitive_of": _match.get("poc"), "_primitive_fanout": True}
             added = sd.confirm(echo)
             elog.emit("primitive_fanout", host=sub["host"], phase="validate", parent=parent,
+                      agent_id=_agent_id,
                       detail={"vuln_class": echo["vuln_class"], "confirmed": added,
                               "primitive_signature": list(_sig),
                               "endpoint": finding_endpoint(cand),
@@ -525,6 +541,7 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
     _skip = impact_validation.skip_reason(cand, identities=identities,
                                           send_fn=replay_send_fn)
     elog.subsystem("impact_validation", host=sub["host"], phase="validate",
+                   agent_id=_agent_id,
                    vuln_class=str(cand.get("vuln_class") or "")[:80],
                    ran=_skip is None, skipped=_skip or "")
     if _skip is None:
@@ -533,6 +550,7 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
             scope_gate=gate, send_fn=replay_send_fn)
         if impact is not None:
             elog.emit("impact_check", host=sub["host"], phase="validate", parent=parent,
+                      agent_id=_agent_id,
                       detail={"vuln_class": cand.get("vuln_class"),
                               "verdict": (impact.get("top") or {}).get("vuln_class"),
                               "confidence": (impact.get("top") or {}).get("confidence"),
@@ -545,12 +563,14 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
     # across two measured runs before it got this same telemetry.
     _xss_skip = xss_probe.skip_reason(cand, send_fn=replay_send_fn)
     elog.subsystem("xss_probe", host=sub["host"], phase="validate",
+                   agent_id=_agent_id,
                    vuln_class=str(cand.get("vuln_class") or "")[:80],
                    ran=_xss_skip is None, skipped=_xss_skip or "")
     if _xss_skip is None:
         xss_evidence = xss_probe.xss_check(cand, scope_gate=gate, send_fn=replay_send_fn)
         if xss_evidence is not None:
             elog.emit("xss_probe_check", host=sub["host"], phase="validate", parent=parent,
+                      agent_id=_agent_id,
                       detail={"reflected": xss_evidence.get("reflected"),
                               "escaped": xss_evidence.get("escaped"),
                               "probe_url": xss_evidence.get("probe_url")})
@@ -561,6 +581,7 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
     # ground truth for a concurrency race.
     _race_skip = race_validation.skip_reason(cand, send_fn=replay_send_fn)
     elog.subsystem("race_validation", host=sub["host"], phase="validate",
+                   agent_id=_agent_id,
                    vuln_class=str(cand.get("vuln_class") or "")[:80],
                    ran=_race_skip is None, skipped=_race_skip or "")
     if _race_skip is None:
@@ -569,6 +590,7 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
         if race_evidence is not None:
             _v = race_evidence.get("verdict") or {}
             elog.emit("race_check", host=sub["host"], phase="validate", parent=parent,
+                      agent_id=_agent_id,
                       detail={"vuln_class": cand.get("vuln_class"),
                               "confidence": _v.get("confidence"),
                               "successes": _v.get("successes"),
@@ -582,6 +604,7 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                      thinking=think("validate"), max_turns=VALIDATE_MAX_TURNS)
     vdata = vres["data"] if isinstance(vres["data"], dict) else {}
     vdecision = elog.emit("decision", host=sub["host"], phase="validate", parent=parent,
+                          agent_id=_agent_id,
                           detail={"action": "validate",
                                   "confirmed": vdata.get("confirmed", False)})
     touched_out = scope_audit(str(cand.get("poc", "")) + " " + str(vdata.get("poc", "")), gate)
@@ -594,6 +617,7 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                             "evidence": ""})
         elog.emit("finding" if added else "finding_deduped",
                   host=sub["host"], phase="validate", parent=vdecision,
+                  agent_id=_agent_id,
                   detail={"vuln_class": cand.get("vuln_class"), "confirmed": added,
                           "severity": vdata.get("severity", "unknown"),
                           "reason": "" if added else "duplicate_of_confirmed"})
@@ -659,6 +683,13 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
     cached = ledger.cache_get(req)
     cache_hit = cached is not None
     advice = cached
+    # Telemetry identity (additive): one agent_id per senior engagement, tagging
+    # every event it causes; the dispatch marker is this engagement's own parent.
+    _agent_id = _safe_agent_id(elog, "senior", sub["host"])
+    _dispatch_id = elog.emit("agent_dispatch", host=sub["host"], phase="senior",
+                             detail={"reason": req.get("reason"),
+                                     "vuln_class": item.get("vuln_class"),
+                                     "agent_id": _agent_id})
     if advice is None:
         set_phase("senior")
         fp = sd.state.get("fingerprint", {})
@@ -677,6 +708,7 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
         ledger.record(key)
         ledger.cache_put(req, advice)
     elog.emit("decision", host=sub["host"], phase="senior",
+              agent_id=_agent_id, parent=_dispatch_id,
               detail={"action": "consult_opus", "reason": req.get("reason"),
                       "vuln_class": item.get("vuln_class")})
     set_phase("hunt")
@@ -687,6 +719,7 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
                      thinking=think("hunt", case=item.get("case"), seed=item.get("seed")))
     cont = hres["data"] if isinstance(hres["data"], list) else []
     elog.emit("consult", host=sub["host"], phase="senior",
+              agent_id=_agent_id, parent=_dispatch_id,
               detail={
                   "reason": req.get("reason"),
                   "advice_summary": (str(advice.get("assessment") or advice.get("next_step")
@@ -2416,6 +2449,13 @@ def _phase_auth_hunt(rs: RunState) -> None:
                     if rs.auth_hunt_compact:
                         _dispatch_kw["max_turns"] = auth_hunt_turns(
                             item.get("vuln_class"), compact=True)
+                    # Telemetry identity (additive): one agent_id per authed dispatch,
+                    # with a dispatch marker as its causal parent.
+                    _agent_id = _safe_agent_id(rs.elog, "auth_hunt", sub["host"])
+                    _dispatch_id = rs.elog.emit(
+                        "agent_dispatch", host=sub["host"], phase="auth_hunt",
+                        detail={"vuln_class": item.get("vuln_class"),
+                                "agent_id": _agent_id})
                     hres = run_agent(
                         "auth_hunt",
                         _auth_hunt_body(item, live_ctxs,
@@ -2426,7 +2466,8 @@ def _phase_auth_hunt(rs: RunState) -> None:
                         vuln_class=item.get("vuln_class"), tools_on=True,
                         **_dispatch_kw)
                     sd.mark_tested(_authed_key(item))
-                    _record_auth_candidates(sd, sub["host"], item, hres, rs.gate, rs.elog)
+                    _record_auth_candidates(sd, sub["host"], item, hres, rs.gate, rs.elog,
+                                            agent_id=_agent_id, parent=_dispatch_id)
                     rs.mem_drain.drain()   # write-back: authed probes/candidates -> RunMemory
                 sd.save()
             rs.elog.emit("auth_hunt_done", phase="auth_hunt",
@@ -2664,7 +2705,8 @@ class _LeadProcessor:
                                  current_host=self.sub["host"])
 
     def process(self, hres, item, key, lk, cands_before, probes_before,
-                fresh_intel, no_progress, lead):
+                fresh_intel, no_progress, lead, *,
+                agent_id: str | None = None, dispatch_id: str | None = None):
         rs = self.rs
         apex = rs.apex
         elog = rs.elog
@@ -2707,6 +2749,7 @@ class _LeadProcessor:
             _killed_reasoning = _verdict_reasoning(verdict, hres,
                                                    why_stopped="killed_by_agent")
             elog.emit("hunt_verdict", host=sub["host"], phase="hunt",
+                      agent_id=agent_id, parent=dispatch_id,
                       detail={"outcome": "killed",
                               "reason": str(verdict.get("kill_reason") or "agent_killed"),
                               "cut_reason": "killed_by_agent", "turns_used": hres.get("turns_used"),
@@ -2741,6 +2784,7 @@ class _LeadProcessor:
             pc = _proof_check if vc in PROOF_REQUIRED else None
             g = evidence_mod.gate(cand, gate.allows, proof_check=pc)
             elog.emit("evidence", host=sub["host"], phase="hunt",
+                      agent_id=agent_id, parent=dispatch_id,
                       detail={"verdict": g["verdict"], "source": g["evidence_source"],
                               "reason": g["reason"], "vuln_class": cand.get("vuln_class"),
                               "lead_key": lk})
@@ -2752,6 +2796,7 @@ class _LeadProcessor:
             if g["verdict"] == "hypothesis":
                 sd.add_hypothesis(cand, g)
                 elog.emit("hypothesis", host=sub["host"], phase="hunt",
+                          agent_id=agent_id, parent=dispatch_id,
                           detail={"vuln_class": cand.get("vuln_class"),
                                   "reason": g["reason"], "lead_key": lk})
                 continue
@@ -2759,6 +2804,7 @@ class _LeadProcessor:
             sd.add_candidate(cand)
             rid = elog.emit(
                 "reasoning", host=sub["host"], phase="hunt",
+                agent_id=agent_id, parent=dispatch_id,
                 detail={
                     "summary": cand.get("rationale") or cand.get("proof_note")
                                or (hres.get("raw") or "")[:200],
@@ -2766,6 +2812,7 @@ class _LeadProcessor:
                     "next_action": cand.get("vuln_class"),
                 })
             elog.emit("finding", host=sub["host"], phase="hunt", parent=rid,
+                      agent_id=agent_id,
                       detail={"vuln_class": cand.get("vuln_class"), "confirmed": False})
             if "validate" not in phases:
                 continue
@@ -2775,6 +2822,7 @@ class _LeadProcessor:
                 from amaterasu.agent.verify import verify_candidates
                 verify_candidates([cand], verify_fn=verify_fn)
                 elog.emit("verify", host=sub["host"], phase="validate",
+                          agent_id=agent_id, parent=rid,
                           detail={"vuln_class": cand.get("vuln_class"),
                                   "real": (cand.get("verify") or {}).get("real")})
             rs.set_phase("validate")
@@ -3558,8 +3606,17 @@ def _phase_hunt(rs: RunState) -> None:
                         from amaterasu.agent import swarm_bus as _sb2
                         _sb2.emit(apex.dir, "no_specialist",
                                   {"host": sub["host"], "vuln_class": _route.vuln_class})
+                # Telemetry identity (additive, no pipeline-logic change): one agent_id
+                # per dispatched hunt lead + a dispatch marker event that parents every
+                # event this lead's hunt agent emits in process() below (unless a finer
+                # causal parent already exists there, e.g. finding -> reasoning).
+                _agent_id = _safe_agent_id(elog, "hunt", sub["host"])
+                _dispatch_id = elog.emit("agent_dispatch", host=sub["host"], phase="hunt",
+                                         detail={"vuln_class": item.get("vuln_class"),
+                                                 "lead_key": key, "agent_id": _agent_id})
                 prepared.append({
                     "lead": lead, "item": item, "key": key,
+                    "agent_id": _agent_id, "dispatch_id": _dispatch_id,
                     "fresh_intel": fresh_intel, "resumed": resumed, "host_mem": host_mem,
                     "on_lap": _on_lap, "cands_before": cands_before,
                     "confirmed": list(sd.state.get("confirmed") or []),
@@ -3604,7 +3661,8 @@ def _phase_hunt(rs: RunState) -> None:
                 rs.hunts += 1
                 no_progress, _outcome, _reached = proc.process(
                     hres, p["item"], p["key"], p["key"], p["cands_before"],
-                    p["probes_before"], p["fresh_intel"], no_progress, p["lead"])
+                    p["probes_before"], p["fresh_intel"], no_progress, p["lead"],
+                    agent_id=p.get("agent_id"), dispatch_id=p.get("dispatch_id"))
                 unreachable = _next_unreachable(
                     unreachable, surface_reached=_reached,
                     source_grounded=_lead_is_exempt(p.get("item") or {}))
@@ -4586,7 +4644,8 @@ def _authed_key(item) -> str:
                      item.get("vuln_class", ""), "authed"])
 
 
-def _record_auth_candidates(sd, host, item, hres, gate, elog):
+def _record_auth_candidates(sd, host, item, hres, gate, elog, *,
+                            agent_id: str | None = None, parent: str | None = None):
     """Gate the authed agent's JSON candidates through the evidence gate and persist
     survivors — same discipline as the unauth hunt loop (evidence.gate -> add_candidate)."""
     data = hres.get("data")
@@ -4598,7 +4657,7 @@ def _record_auth_candidates(sd, host, item, hres, gate, elog):
         vc = cand["vuln_class"]
         pc = _proof_check if vc in PROOF_REQUIRED else None
         g = evidence_mod.gate(cand, gate.allows, proof_check=pc)
-        elog.emit("evidence", host=host, phase="auth_hunt",
+        elog.emit("evidence", host=host, phase="auth_hunt", agent_id=agent_id, parent=parent,
                   detail={"verdict": g["verdict"], "source": g["evidence_source"],
                           "reason": g["reason"], "vuln_class": cand.get("vuln_class"),
                           "auth_level": "authed"})

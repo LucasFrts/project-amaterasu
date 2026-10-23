@@ -34,6 +34,7 @@ class EventLog:
         self._seq = 0
         self._last_llm_call_id: str | None = None
         self._scrub_ctx: dict | None = None
+        self._agent_seq: dict[tuple[str, str], int] = {}
         if self.path.exists():
             self._seq = sum(
                 1 for l in self.path.read_text(encoding="utf-8").splitlines() if l.strip()
@@ -47,11 +48,16 @@ class EventLog:
 
     def emit(self, type: str, *, host: str | None = None,
               phase: str | None = None, detail: dict | None = None,
-              parent: str | None = None) -> str:
+              parent: str | None = None, agent_id: str | None = None) -> str:
         with self._lock:
             eid = f"e{self._seq}"
             rec = {"id": eid, "parent": parent, "ts": _now(), "host": host,
                    "phase": phase, "type": type, "detail": detail or {}}
+            if agent_id is not None:
+                # New (additive) field: omitted entirely when absent so existing
+                # logs/readers that don't know about it are unaffected — unlike
+                # `parent`, which has always been written (even as null).
+                rec["agent_id"] = agent_id
             line = json.dumps(rec) + "\n"
             if self._scrub_ctx:
                 line = _scrub_session(line, self._scrub_ctx)
@@ -74,7 +80,8 @@ class EventLog:
             return eid
 
     def subsystem(self, name: str, *, host: str | None = None,
-                  phase: str | None = None, **counters) -> None:
+                  phase: str | None = None, agent_id: str | None = None,
+                  **counters) -> None:
         """Record that a pipeline subsystem ran, with the counters that prove it
         did work (`error=` marks a failure).
 
@@ -86,7 +93,16 @@ class EventLog:
         detail: dict = {"name": name}
         for k, v in counters.items():
             detail[k] = v if isinstance(v, (str, int, float, bool, type(None))) else repr(v)
-        self.emit("subsystem", host=host, phase=phase, detail=detail)
+        self.emit("subsystem", host=host, phase=phase, detail=detail, agent_id=agent_id)
+
+    def next_agent_id(self, role: str, host: str | None = None) -> str:
+        """Stable id for one dispatched agent's whole lifetime: "{role}:{host}:{seq}".
+        `seq` disambiguates two agents of the same role on the same host within one
+        run (e.g. two sequential hunt leads on the same host). Call once per
+        dispatched agent and reuse the same id on every event it emits."""
+        key = (role, host or "")
+        self._agent_seq[key] = self._agent_seq.get(key, 0) + 1
+        return f"{role}:{host or ''}:{self._agent_seq[key]}"
 
     def note_position(self, *, phase: str | None = None, host=_UNSET) -> None:
         """Track current phase/host so heartbeats and provider events (llm_call/

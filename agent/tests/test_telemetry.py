@@ -324,3 +324,82 @@ def test_emit_notifier_exception_does_not_break_emit(tmp_path):
     log = EventLog(tmp_path, notifier=_Boom())
     eid = log.emit("finding", detail={"vuln_class": "sqli"})
     assert eid
+
+
+def test_emit_records_agent_id_and_parent(tmp_path):
+    log = EventLog(tmp_path)
+    root = log.emit("phase_start", phase="hunt")
+    child = log.emit("tool_run", agent_id="hunt:api.example.com:1", parent=root)
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    rec = json.loads(lines[-1])
+    assert child == rec["id"]
+    assert rec["agent_id"] == "hunt:api.example.com:1"
+    assert rec["parent"] == root
+
+
+def test_emit_omits_agent_id_when_absent(tmp_path):
+    # back-compat: old readers must not see a null agent_id key appear.
+    log = EventLog(tmp_path)
+    log.emit("recon_done")
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    rec = json.loads(lines[-1])
+    assert "agent_id" not in rec
+
+
+def test_next_agent_id_formats_role_host_seq(tmp_path):
+    log = EventLog(tmp_path)
+    assert log.next_agent_id("hunt", "api.example.com") == "hunt:api.example.com:1"
+    assert log.next_agent_id("hunt", "api.example.com") == "hunt:api.example.com:2"
+    # a different host starts its own sequence
+    assert log.next_agent_id("hunt", "other.example.com") == "hunt:other.example.com:1"
+
+
+def test_subsystem_passes_through_agent_id(tmp_path):
+    log = EventLog(tmp_path)
+    log.subsystem("impact_validation", host="api.t.com", phase="validate",
+                  agent_id="validate:api.t.com:1", ran=True)
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    rec = json.loads(lines[-1])
+    assert rec["agent_id"] == "validate:api.t.com:1"
+
+
+def test_mock_run_emits_connected_agent_tree(monkeypatch, tmp_path):
+    """A --mock-equivalent (FakeProvider) run over a seeded lead must give every
+    dispatched hunt agent a stable agent_id and a real causal parent — the two
+    fields the TUI roster/causal-tree views depend on (CLAUDE.md spec §5.1)."""
+    from amaterasu.agent.orchestrator import run as _run
+    from amaterasu.agent.provider import FakeProvider
+    from amaterasu.agent import replay as replay_mod
+
+    # None of this test's hosts exist on the real network — default every
+    # reachability probe (host-root + per-lead) to reachable, same fixture
+    # test_orchestrator.py uses for its own hunt-loop tests.
+    monkeypatch.setattr(
+        replay_mod, "build_send_fn",
+        lambda *a, **k: (lambda m, u, h, b: {"status": 200, "headers": {}, "body": ""}))
+
+    class _Res:
+        def __init__(self, out): self.stdout = out
+
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+
+    provider = FakeProvider([
+        '```json\n[{"vuln_class":"lfi","signal":"seeded","confidence":0.9,"evidence":""}]\n```',
+        '```json\n[{"vuln_class":"lfi","url":"https://api.t.com/x","poc":"curl x",'
+        '"proof_note":"file contents leaked",'
+        '"request":"GET /x HTTP/1.1\\nHost: api.t.com\\n\\n","response":"HTTP/1.1 200 OK"}]\n```',
+        '```json\n{"confirmed":true,"severity":"high","poc":"curl https://api.t.com/x"}\n```',
+        '```json\n{}\n```',
+    ])
+    seed = [{"url": "https://api.t.com/x", "param": "q", "vuln_class": "lfi", "impact_tier": 0}]
+    from amaterasu.agent import orchestrator as _orch
+    monkeypatch.setattr(_orch, "HUNT_WAVE_WIDTH", 1)
+    apex = _run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+                provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+                seed_surface=seed, max_hunts=4)
+
+    events = parse_events(apex.dir / "events.jsonl")
+    hunts = [e for e in events if e.get("agent_id", "").startswith("hunt:")]
+    assert hunts, "hunt agents must carry agent_id"
+    assert all(e.get("parent") for e in hunts), "every hunt event needs a parent edge"
