@@ -912,15 +912,20 @@ class CockpitApp(App):
         view = self.query_one("#reasoning-view", ReasoningView)
         idx = view.add_chat_question(question)
         focus_host, focus_agent = view.chat_focus()
-        self._run_chat_ask(question, idx, focus_host, focus_agent)
+        # Captured HERE, on the UI thread, not inside the worker below --
+        # `query_one`/widget state is not safe to touch off the UI thread
+        # (the same reason `_poll` only does file I/O in its own thread
+        # and hands everything else to `call_from_thread`).
+        events = view.cached_events()
+        self._run_chat_ask(question, idx, events, focus_host, focus_agent)
 
     @work(thread=True)
-    def _run_chat_ask(self, question: str, idx: int, focus_host, focus_agent) -> None:
+    def _run_chat_ask(self, question: str, idx: int, events: list[dict],
+                      focus_host, focus_agent) -> None:
         """Off the UI thread (same posture as `_poll`) -- a provider call
         can take real wall-clock seconds, and this must never freeze the
         rest of the cockpit while it waits."""
-        state = ChatState(events=list(self.query_one("#reasoning-view", ReasoningView).cached_events()),
-                          focus_host=focus_host, focus_agent=focus_agent)
+        state = ChatState(events=events, focus_host=focus_host, focus_agent=focus_agent)
         provider = self._chat_provider
         if provider is None:
             provider = default_provider()
