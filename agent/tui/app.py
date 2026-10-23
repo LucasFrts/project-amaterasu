@@ -964,12 +964,23 @@ class CockpitApp(App):
         self._render_statusbar()
 
     def action_toggle_history(self) -> None:
+        # I9: the chat panel's own cost/answer counters are accumulated
+        # ONLY by `_apply_chat_answer` (there is no `events.jsonl` event
+        # for a chat answer, so no re-fold of the file can ever recover
+        # them) -- carry them across the fresh Aggregator, or `h` would
+        # silently reset "N respostas" back to zero mid-session.
+        prior_chat_cost_usd = (self.aggregator.state.cost.chat_cost_usd
+                                if self.aggregator is not None else None)
+        prior_chat_answers = (self.aggregator.state.cost.chat_answers
+                               if self.aggregator is not None else 0)
         self.source.reset_full()
         self.events.clear()
         self._thinking_lines.clear()
         self.query_one("#activity-view", ActivityView).update([])
         self.aggregator = Aggregator()
         self.aggregator.cold_fold(self.events_path)
+        self.aggregator.state.cost.chat_cost_usd = prior_chat_cost_usd
+        self.aggregator.state.cost.chat_answers = prior_chat_answers
         self.state = self.aggregator.state
         self._refresh_findings()
         self._refresh_leads()
@@ -1239,9 +1250,18 @@ class CockpitApp(App):
         # while the first card was still up and overwrite it unlogged.
         if answer.action is None:
             self._set_chat_input_enabled(True)
-        if answer.cost is not None and self.aggregator is not None:
-            prior = self.aggregator.state.cost.chat_cost_usd or 0.0
-            self.aggregator.state.cost.chat_cost_usd = prior + answer.cost
+        if self.aggregator is not None:
+            # I9: the answer counter increments REGARDLESS of whether
+            # this answer carried a cost -- under the default provider
+            # the cheap tier is local ollama, whose llm_cost_usd(...)
+            # returns None, so gating this whole block on
+            # `answer.cost is not None` (as it used to be) made a real
+            # session of answered questions read exactly like "no chat
+            # ever happened".
+            self.aggregator.state.cost.chat_answers += 1
+            if answer.cost is not None:
+                prior = self.aggregator.state.cost.chat_cost_usd or 0.0
+                self.aggregator.state.cost.chat_cost_usd = prior + answer.cost
             self._refresh_cost()
         try:
             view = self.query_one("#reasoning-view", ReasoningView)

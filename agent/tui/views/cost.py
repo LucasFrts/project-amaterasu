@@ -163,13 +163,22 @@ class CostView(Widget):
         emit("Geral")
         line(f"chamadas LLM (total real, não capped): {cost.llm_calls}")
         line(f"leads sem veredito: {cost.leads_without_verdict}")
-        if cost.chat_cost_usd is None:
-            # NAMED GAP, not a zero: nothing measures the chat's spend yet.
+        # I9: three distinct states, not two -- "no question asked yet"
+        # and "N questions answered but the provider never reports a
+        # cost" used to read identically ("não medido"). Under the
+        # DEFAULT provider the cheap tier is local ollama, whose
+        # llm_cost_usd(...) returns None for every real answer, so the
+        # second case is not a corner case -- it is the common one.
+        if cost.chat_answers == 0:
             line("custo do chat (cockpit, separado do custo da execução): "
-                 "não medido — nenhum evento de custo do chat é registrado ainda")
+                 "nenhuma pergunta feita ainda")
+        elif cost.chat_cost_usd is None:
+            line(f"custo do chat (cockpit, separado do custo da execução): "
+                 f"{cost.chat_answers} resposta(s), custo não reportado "
+                 f"pelo provedor local")
         else:
             line(f"custo do chat (cockpit, separado do custo da execução): "
-                 f"{_money(cost.chat_cost_usd)}")
+                 f"{_money(cost.chat_cost_usd)} ({cost.chat_answers} resposta(s))")
         blank()
 
         # -- custo por fase ---------------------------------------------------

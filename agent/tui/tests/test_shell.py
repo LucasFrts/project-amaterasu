@@ -537,6 +537,40 @@ def test_switching_view_action_directly_recovers_focus_even_from_the_filter(tmp_
     _run(go())
 
 
+# --- I9: chat answer counter survives an unreported cost and `h` ----------
+
+def test_chat_answer_counter_survives_unreported_cost_and_full_history_reset(tmp_path):
+    """I9: an answer with no reported cost (the common case under the
+    default provider's local-ollama cheap tier) must still count as an
+    answer, distinct from "no question asked yet" -- and `h` (full
+    history, which builds a fresh Aggregator from scratch) must not
+    silently reset that counter back to zero."""
+    from amaterasu.agent.tui.chat import Answer
+
+    _seed(tmp_path / "demo", [
+        {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"},
+    ])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            assert app.aggregator.state.cost.chat_answers == 0
+            assert app.aggregator.state.cost.chat_cost_usd is None
+
+            app._apply_chat_answer(0, Answer(text="ok", cost=None))
+            await pilot.pause()
+            assert app.aggregator.state.cost.chat_answers == 1
+            assert app.aggregator.state.cost.chat_cost_usd is None
+
+            await pilot.press("h")
+            await pilot.pause()
+            assert app.aggregator.state.cost.chat_answers == 1, \
+                "h must not reset the chat answer counter"
+
+    _run(go())
+
+
 # --- I4: help overlay -------------------------------------------------------
 
 def test_help_overlay_opens_and_lists_only_currently_enabled_keys(tmp_path):

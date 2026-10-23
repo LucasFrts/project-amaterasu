@@ -36,17 +36,18 @@ invented shape:
   - `llm_calls`: `int`, the real running total (`_h_llm_call`) -- NOT
     `len(top_calls)`.
 
-Chat cost: `CostState.chat_cost_usd` is a field this task adds. No
-`aggregate.py` handler folds anything into it yet -- grepping `agent/*.py`
-for a cockpit-side "ask the model about this run" event turns up only a
-RESERVED mode slot (`views/reasoning.py`'s "chat" mode is the decision-chain
-zoom, an unrelated reuse of the word -- see its own module docstring; no
-actual LLM-chat feature or event type exists anywhere yet). So this is a
-NAMED GAP exactly like `views/health.py::_build_egress`: the field exists,
-defaults to `0.0`, and is never computed from run cost by summing
-`cost_by_phase`/`cost_by_host` -- it is its own number, on its own line,
-so that whenever a future chat feature starts emitting real spend, it has a
-place to land that cannot be confused with the pipeline's own spend.
+Chat cost: `CostState.chat_cost_usd`/`chat_answers` are accumulated by
+`app.py::_apply_chat_answer` (Tasks 16/17's real chat feature), never by
+an `events.jsonl`-driven `_HANDLERS` entry -- there is no event type for
+a chat answer, so no re-fold of the log can ever recover them (`h`
+carries them across its fresh Aggregator by hand; see
+`action_toggle_history`). `chat_answers` (I9) exists specifically to
+distinguish "no question asked yet" from "N answered, provider reported
+no cost" -- under the DEFAULT provider the cheap tier is local ollama,
+whose `llm_cost_usd(...)` returns `None` for every real answer, so the
+second case is the common one, not a corner case. Kept structurally
+separate from `cost_by_phase`/`cost_by_host` so it can never be confused
+with the pipeline's own spend.
 """
 from __future__ import annotations
 
@@ -60,8 +61,8 @@ def state_with(**cost_kwargs) -> RunState:
     return RunState(cost=CostState(**cost_kwargs))
 
 
-def state_with_chat_cost(amount: float) -> RunState:
-    return RunState(cost=CostState(chat_cost_usd=amount))
+def state_with_chat_cost(amount: float, *, chat_answers: int = 1) -> RunState:
+    return RunState(cost=CostState(chat_cost_usd=amount, chat_answers=chat_answers))
 
 
 # -- step 1: the brief's four tests, against the real API --------------------
@@ -180,14 +181,32 @@ def test_a_capped_list_says_it_is_capped():
     assert "mais" in t
 
 
-def test_unmeasured_chat_cost_is_a_named_gap_not_a_zero():
-    """`None` (the default) must NOT render as a dollar figure: `$0.0000`
-    would read as a measured zero, but nothing measures chat spend yet."""
+def test_no_chat_question_asked_yet_is_distinct_from_unreported_cost():
+    """I9: zero chat answers must read as "nenhuma pergunta feita ainda",
+    never as a dollar figure or as the (distinct) "answered but the
+    provider didn't report a cost" case below."""
     v = CostView()
     v.update(empty_state)
     chat = [ln for ln in v.render_text().splitlines() if "chat" in ln.lower()]
     assert len(chat) == 1
-    assert "não medido" in chat[0]
+    assert "nenhuma pergunta feita ainda" in chat[0]
+    assert "$" not in chat[0]
+
+
+def test_answered_but_unreported_chat_cost_names_the_local_provider_gap():
+    """I9: the old wording ('nenhum evento de custo do chat é registrado
+    ainda') was written when nothing fed chat_cost_usd at all -- it is
+    now wrong in the common case: under the DEFAULT provider the cheap
+    tier is local ollama, whose llm_cost_usd(...) returns None for every
+    real answer. N answers with no cost must say so, distinctly from
+    zero answers."""
+    v = CostView()
+    v.update(RunState(cost=CostState(chat_cost_usd=None, chat_answers=3)))
+    chat = [ln for ln in v.render_text().splitlines() if "chat" in ln.lower()]
+    assert len(chat) == 1
+    assert "3" in chat[0]
+    assert "provedor local" in chat[0]
+    assert "nenhuma pergunta feita ainda" not in chat[0]
     assert "$" not in chat[0]
 
 

@@ -111,15 +111,21 @@ class CostState:
     # length-10 slice) — this is the true total, fixing app.py:238's bug
     # where `len(top_calls)` was displayed labelled "llm calls".
     llm_calls: int = 0
-    # The cockpit's OWN model usage (a future "ask about this run" chat
-    # feature — no such feature exists yet; see `views/cost.py`'s module
-    # docstring). No `_HANDLERS` entry folds anything into this field today
-    # — it is a named gap, not a derived or estimated figure, kept
-    # structurally separate from `cost_by_phase`/`cost_by_host` so a later
-    # chat-cost event can never be accidentally merged into the pipeline's
-    # own spend. `None` means NOT MEASURED (a formatted 0.0 would read as
-    # a real measurement of zero spend); only a float is ever a measurement.
+    # The cockpit's OWN model usage -- the chat panel (Tasks 16/17),
+    # accumulated by `app.py::_apply_chat_answer`, never by a `_HANDLERS`
+    # entry here (there is no `events.jsonl` event for it) — kept
+    # structurally separate from `cost_by_phase`/`cost_by_host` so it can
+    # never be accidentally merged into the pipeline's own spend. `None`
+    # means NOT MEASURED (a formatted 0.0 would read as a real
+    # measurement of zero spend); only a float is ever a measurement.
     chat_cost_usd: float | None = None
+    # I9: counted independently of chat_cost_usd so the Cost view can tell
+    # "nenhuma pergunta feita ainda" (0 answers) apart from "N respostas,
+    # custo não reportado pelo provedor local" (>0 answers, still no
+    # cost) -- under the DEFAULT provider the cheap tier is local ollama,
+    # whose llm_cost_usd(...) returns None, so a real session of answered
+    # questions used to read exactly like no chat ever happened.
+    chat_answers: int = 0
 
 
 @dataclass
