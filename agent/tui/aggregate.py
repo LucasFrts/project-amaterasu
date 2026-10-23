@@ -126,6 +126,12 @@ class HealthState:
     # Latest `subsystem(name="arsenal_health")` detail, or None if the run
     # never emitted one. "Latest wins" matches `cost_report.health_section`.
     arsenal_health: dict | None = None
+    # `mcp_retry` (transient MCP call retried) and `mcp_pool_drain` (a
+    # session-pool respawn failed, the pool permanently shrank) from
+    # `agent/deepseek/mcp_bridge.py` -- append-only, newest last. Added for
+    # the Health view's `mcp` section (Task 14); no prior consumer read
+    # either event type anywhere in the cockpit before this.
+    mcp_events: list = field(default_factory=list)
 
 
 @dataclass
@@ -428,6 +434,11 @@ class Aggregator:
     def _h_lead_unreachable(self, ev, ts, host_ent, agent_ent) -> None:
         self.health.lead_unreachable.append({**(ev.get("detail") or {}), "host": ev.get("host")})
 
+    def _h_mcp_event(self, ev, ts, host_ent, agent_ent) -> None:
+        self.health.mcp_events.append(
+            {**(ev.get("detail") or {}), "type": ev.get("type"), "host": ev.get("host")}
+        )
+
     def _h_session_start(self, ev, ts, host_ent, agent_ent) -> None:
         self.state.session_ended = False
         self.state.session_end_reason = None
@@ -460,6 +471,8 @@ class Aggregator:
         "policy_deny": _h_policy_deny,
         "human_needed": _h_human_needed,
         "lead_unreachable": _h_lead_unreachable,
+        "mcp_retry": _h_mcp_event,
+        "mcp_pool_drain": _h_mcp_event,
     }
 
     # -- the fold -------------------------------------------------------------

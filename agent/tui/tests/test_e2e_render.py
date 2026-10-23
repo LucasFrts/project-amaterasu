@@ -35,7 +35,7 @@ import shutil
 from pathlib import Path
 
 import pytest
-from textual.widgets import ContentSwitcher, Footer, Header, OptionList, Static
+from textual.widgets import ContentSwitcher, Footer, Header, Input, OptionList, Static
 
 from amaterasu.agent import config
 from amaterasu.agent.tui.app import CockpitApp
@@ -578,5 +578,182 @@ def test_e2e_leads_view_shows_the_fixtures_real_verdict(tmp_path):
 
             option_list = app.query_one("#leads-list", OptionList)
             assert option_list.option_count == 1
+
+    _run(go())
+
+
+def _append_events(dest: Path, events: list[dict]) -> None:
+    import json as _json
+    with dest.open("a", encoding="utf-8") as f:
+        for ev in events:
+            f.write(_json.dumps(ev) + "\n")
+
+
+def _now_ts() -> str:
+    """A `ts` the aggregator reads as "right now" -- unlike the fixture's
+    own fixed 2026-01-01 timestamps (deliberately always stale, per this
+    module's own docstring), a test exercising a LIVE-run behavior (the
+    credentials modal's `c` binding must respect `run_ended`, which is
+    computed off real wall-clock elapsed time) needs at least one
+    host-carrying event with a timestamp `_run_end_evidence`'s silence
+    heuristic reads as current."""
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_e2e_c_does_nothing_without_an_actionable_alarm(tmp_path):
+    """`c` must not be a live binding at all on the plain fixture -- no
+    `human_needed` event in it, so `check_action` must refuse it (a
+    mutation check forcing this gate to always return `True` caught this
+    assertion exactly: the modal opened on a run with nothing to
+    respond to)."""
+    _seed_from_fixture(tmp_path, apex="e2e-no-cred-alarm")
+
+    async def go():
+        app = CockpitApp("e2e-no-cred-alarm", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("c")
+            await pilot.pause()
+            assert "hidden" in app.query_one("#cred-modal").classes
+
+    _run(go())
+
+
+def test_e2e_health_view_renders_real_events_in_every_section(tmp_path):
+    """Task 14 wiring proof: real `policy_deny`/`tool_degraded`/
+    `loop_detected`/`human_needed` events, folded through the real app's
+    poll/fold path (not `HealthView.sections()` exercised in isolation --
+    see `test_view_health.py` for that half), reach the rendered sections
+    in their fixed order, and the critical `human_needed` makes `c` a
+    live binding (`check_action`)."""
+    dest = _seed_from_fixture(tmp_path, apex="e2e-health")
+    now = _now_ts()
+    _append_events(dest, [
+        {"type": "policy_deny", "ts": now, "host": "alpha.example.com",
+         "phase": "hunt", "detail": {"tool": "sqlmap", "category": "aggressive"}},
+        {"type": "tool_degraded", "ts": now, "host": "alpha.example.com",
+         "phase": "hunt", "detail": {"tool": "nuclei", "reason": "empty_output",
+                                      "disabled_for_run": True}},
+        # A recent, host-carrying `ts` on at least one of these appended
+        # events is what keeps `_run_ended()` reading this as a LIVE run
+        # (the fixture's OWN events are all fixed 2026-01-01, deliberately
+        # always stale -- see the module docstring) -- otherwise the
+        # critical `human_needed` below would correctly, per spec, never
+        # become actionable ("respect run_ended: nothing may read as a
+        # live alarm on a finished run" -- confirmed hitting this exact
+        # branch while first writing this test, with a plain KeyError-free
+        # but `action_key is None` failure).
+        {"type": "loop_detected", "ts": now, "host": "alpha.example.com",
+         "phase": "hunt", "detail": {"reason": "consecutive_no_progress", "consecutive": 5,
+                                      "phase": "hunt", "host": "alpha.example.com"}},
+        # No `host` key -- neither real `human_needed` emit site
+        # (`session_refresh.py:77`, `orchestrator.py:2362`) sets one; see
+        # `aggregate.py`'s `_touch`, which would otherwise overwrite this
+        # host's liveness `phase` with the non-canonical "session_refresh"
+        # token and make `compute_status` raise `KeyError` on
+        # `PHASE_THRESHOLDS` (by design -- that module's own docstring:
+        # "a phase added ... with no matching entry here must fail
+        # LOUDLY"). Matching the real shape exactly is what keeps this
+        # fixture honest, not a workaround.
+        {"type": "human_needed", "ts": now,
+         "phase": "session_refresh",
+         "detail": {"reason": "token_dead", "severity": "critical",
+                     "action": "run: browser.py up <apex> --login, resolve CAPTCHA/2FA"}},
+    ])
+
+    async def go():
+        from amaterasu.agent.tui.views.health import HealthView
+        app = CockpitApp("e2e-health", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("8")
+            await pilot.pause()
+            assert app.query_one("#views", ContentSwitcher).current == "health-view"
+
+            view = app.query_one("#health-view", HealthView)
+            sections = {s.name: s for s in view.sections(app.state, run_ended=False)}
+            assert "sqlmap" in sections["portoes"].text and "aggressive" in sections["portoes"].text
+            assert "desabilitada" in sections["ferramentas"].text
+            assert "consecutive_no_progress" in sections["loops"].text
+            assert "token_dead" in sections["humano"].text
+            assert sections["humano"].action_key == "c"
+
+            # The actual MOUNTED widget text, not just the pure data path --
+            # proof the real poll/fold wiring, not just sections(), feeds
+            # the screen (the defect four prior tasks shipped on this
+            # branch: a view nothing fed, caught only in review).
+            body = str(app.query_one("#health-portoes", Static).render())
+            assert "sqlmap" in body
+
+            assert app.check_action("open_credentials_modal", ()) is True
+
+            await pilot.press("c")
+            await pilot.pause()
+            assert "hidden" not in app.query_one("#cred-modal").classes
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert "hidden" in app.query_one("#cred-modal").classes
+            # One `esc` only ever closes ONE layer.
+            assert app.is_running
+
+    _run(go())
+
+
+def test_e2e_credentials_modal_submit_writes_through_dashboard_contract_not_telemetry(tmp_path):
+    """The modal's `submit()` must persist through the exact same
+    `credentials.normalize -> validate -> save` path
+    `dashboard/backend/main.py`'s `PUT /credentials` uses -- and the typed
+    values must never land in `events.jsonl` or in any rendered row."""
+    dest = _seed_from_fixture(tmp_path, apex="e2e-cred-submit")
+    now = _now_ts()
+    _append_events(dest, [
+        # Keeps this a LIVE run in `_run_ended()`'s silence heuristic --
+        # see the matching comment in
+        # `test_e2e_health_view_renders_real_events_in_every_section`.
+        {"type": "tool_run", "ts": now, "host": "alpha.example.com",
+         "phase": "hunt", "detail": {"tool": "httpx", "duration_ms": 10}},
+        # No `host` key -- see the matching comment in that same test.
+        {"type": "human_needed", "ts": now,
+         "phase": "session_refresh",
+         "detail": {"reason": "token_dead", "severity": "critical",
+                     "action": "relogin"}},
+    ])
+    events_size_before = dest.stat().st_size
+
+    async def go():
+        from amaterasu.agent import credentials as credentials_mod
+        app = CockpitApp("e2e-cred-submit", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("c")
+            await pilot.pause()
+            app.query_one("#cred-A-username", Input).value = "zzz_secret_userA"
+            app.query_one("#cred-A-password", Input).value = "zzz_secret_pwA"
+            app.query_one("#cred-B-username", Input).value = "zzz_secret_userB"
+            app.query_one("#cred-B-password", Input).value = "zzz_secret_pwB"
+            app.query_one("#cred-B-password", Input).focus()
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert "hidden" in app.query_one("#cred-modal").classes, "closes on success"
+            store = credentials_mod.load(app.apex_dir)
+            assert store["users"][0]["username"] == "zzz_secret_userA"
+            assert store["users"][1]["username"] == "zzz_secret_userB"
+
+            # Not telemetry: the event log gained NOTHING from this submit.
+            assert dest.stat().st_size == events_size_before
+
+            # Not in any rendered row: walk every Health section's text.
+            await pilot.press("8")
+            await pilot.pause()
+            from amaterasu.agent.tui.views.health import HealthView
+            view = app.query_one("#health-view", HealthView)
+            for s in view.sections(app.state, run_ended=False):
+                assert "zzz_secret" not in s.text
 
     _run(go())

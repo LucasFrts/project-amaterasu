@@ -47,10 +47,12 @@ from amaterasu.agent.tui.thinking import compose_thinking
 from amaterasu.agent.tui.views.activity import ActivityView
 from amaterasu.agent.tui.views.activity import RING_CAPACITY as ACTIVITY_VIEW_RING_CAPACITY
 from amaterasu.agent.tui.views.findings import FindingsView
+from amaterasu.agent.tui.views.health import HealthView
 from amaterasu.agent.tui.views.leads import LeadsView
 from amaterasu.agent.tui.views.reasoning import ReasoningView, lane_width_for_terminal, render_chain_text
 from amaterasu.agent.tui.views.reasoning import RING_CAPACITY as REASONING_VIEW_RING_CAPACITY
 from amaterasu.agent.tui.widgets.chrome import Chrome, _fmt_phase_strip
+from amaterasu.agent.tui.widgets.credentials import CredentialsModal
 from amaterasu.agent.tui.widgets.roster import Roster
 from amaterasu.agent.tui.widgets.statusbar import StatusBar
 
@@ -144,6 +146,7 @@ class CockpitApp(App):
         Binding("5", "show_view('cost-view')", "Custo"),
         Binding("6", "show_view('reasoning-view')", "Raciocínio"),
         Binding("7", "show_view('leads-view')", "Leads"),
+        Binding("8", "show_view('health-view')", "Saúde"),
         Binding("slash", "focus_filter", "Filtrar"),
         Binding("t", "cycle_reasoning_mode", "Modo", show=False),
         Binding("f", "toggle_reasoning_agent_filter", "Filtro agente", show=False),
@@ -153,6 +156,11 @@ class CockpitApp(App):
         Binding("r", "resume_run", "Retomar"),
         Binding("d", "toggle_direct_form", "Direto"),
         Binding("h", "toggle_history", "Histórico completo"),
+        # Only live (see `check_action`) while the Health view's own
+        # `humano` section has a critical, still-actionable `human_needed`
+        # on record and the run has not ended -- the one capability the
+        # deleted web dashboard had that this cockpit lacked (spec §6.7).
+        Binding("c", "open_credentials_modal", "Credenciais", show=False),
         # Swimlane pan. The brief's own vocabulary is "h"/"l", but "h" is
         # already the global "Full history" binding above -- a single
         # `BindingsMap` collapses same-key entries by last-wins per key, it
@@ -219,6 +227,7 @@ class CockpitApp(App):
                     yield VerticalScroll(Static(id="cost-body"), id="cost-view")
                     yield ReasoningView(id="reasoning-view")
                     yield LeadsView(id="leads-view")
+                    yield HealthView(id="health-view")
                     # The decision chain owns its OWN surface. It used to
                     # borrow #thinking-body, which `_append_thinking`
                     # rewrites on every reasoning event: on a live run the
@@ -242,6 +251,12 @@ class CockpitApp(App):
             yield Input(placeholder="seed_host (obrigatório)", id="direct-host", disabled=True)
             yield Input(placeholder="vuln_class (opcional)", id="direct-vuln", disabled=True)
             yield Input(placeholder="hint (opcional)", id="direct-hint", disabled=True)
+        # The topmost transient layer (see `action_close_direct_form`'s
+        # layering comment) -- a direct response to a critical
+        # `human_needed` alarm, so it takes priority over every other
+        # overlay, including the direct form.
+        with Vertical(id="cred-modal", classes="hidden"):
+            yield CredentialsModal(id="credentials-modal")
         # No `yield Footer()` — see the comment above `Chrome` in this method.
 
     def on_mount(self) -> None:
@@ -327,7 +342,7 @@ class CockpitApp(App):
             # there is still no reason to pay it while another view is on
             # screen.
             self._refresh_activity()
-        elif current in ("hosts-view", "reasoning-view", "leads-view"):
+        elif current in ("hosts-view", "reasoning-view", "leads-view", "health-view"):
             # Unconditional, unlike the ring-event-gated views above. General
             # rule (got wrong twice now): ANY view that renders LIVENESS
             # refreshes on elapsed wall-clock time, never only on event
@@ -350,6 +365,12 @@ class CockpitApp(App):
                 self._refresh_hosts()
             elif current == "leads-view":
                 self._refresh_leads()
+            elif current == "health-view":
+                # Same reasoning as Leads above: Health's own `travados`
+                # section is a `compute_status` read too (Task 14), so it
+                # must refresh on elapsed wall-clock time, not only when a
+                # new event lands.
+                self._refresh_health()
             else:
                 self._refresh_reasoning()
         elif current == "chain-view":
@@ -523,6 +544,16 @@ class CockpitApp(App):
             return
         view.update(self.state, run_ended=self._run_ended())
 
+    def _refresh_health(self) -> None:
+        """Feed `HealthView` the current `self.state` plus the same
+        single `run_ended` answer every liveness-rendering view reads
+        (see `_refresh_leads` above, same convention)."""
+        try:
+            view = self.query_one("#health-view", HealthView)
+        except NoMatches:
+            return
+        view.update(self.state, run_ended=self._run_ended())
+
     def _refresh_hosts(self) -> None:
         table = self.query_one("#hosts-view", DataTable)
         table.clear()
@@ -654,6 +685,8 @@ class CockpitApp(App):
             self._refresh_findings()
         elif view_id == "leads-view":
             self._refresh_leads()
+        elif view_id == "health-view":
+            self._refresh_health()
         self._focus_view(view_id)
 
     def _focus_view(self, view_id: str) -> None:
@@ -730,6 +763,47 @@ class CockpitApp(App):
         else:
             self.query_one("#activity-view", ActivityView).focus_list()
 
+    def _set_credentials_modal(self, show: bool) -> None:
+        self.query_one("#cred-modal").set_class(not show, "hidden")
+        modal = self.query_one("#credentials-modal", CredentialsModal)
+        if show:
+            modal.open_for(self.apex_dir)
+            modal.focus_first()
+        else:
+            self.screen.set_focus(None)
+
+    def action_open_credentials_modal(self) -> None:
+        # Topmost transient layer (see `action_close_direct_form`'s
+        # layering comment) -- opening it must not leave any OTHER
+        # transient layer up at the same time, same invariant
+        # `action_toggle_direct_form` already enforces for the direct
+        # form vs. the roster overlay.
+        for overlay_id in ("#direct-form", "#roster-overlay"):
+            try:
+                self.query_one(overlay_id).add_class("hidden")
+            except NoMatches:
+                pass
+        self._set_credentials_modal(True)
+
+    @on(Input.Submitted, "#cred-A-username")
+    @on(Input.Submitted, "#cred-A-password")
+    @on(Input.Submitted, "#cred-A-note")
+    @on(Input.Submitted, "#cred-B-username")
+    @on(Input.Submitted, "#cred-B-password")
+    @on(Input.Submitted, "#cred-B-note")
+    def _submit_credentials_modal(self, event: Input.Submitted) -> None:
+        # `creds` is collected straight off the mounted Input widgets and
+        # handed to `submit()` -- never logged, never stashed on `self`,
+        # never echoed anywhere but the modal's own fields and its own
+        # static-message error line (see widgets/credentials.py's module
+        # docstring: not telemetry).
+        modal = self.query_one("#credentials-modal", CredentialsModal)
+        problems = modal.submit_form()
+        if problems:
+            return
+        self._set_credentials_modal(False)
+        self._set_error("")
+
     def action_toggle_direct_form(self) -> None:
         show = "hidden" in self.query_one("#direct-form").classes
         if show:
@@ -744,6 +818,18 @@ class CockpitApp(App):
         self._set_direct_form(show)
 
     def action_close_direct_form(self) -> None:
+        # Layering, topmost first: the credentials modal (Task 14) sits
+        # ABOVE the direct form -- it is a direct response to a critical
+        # human_needed alarm, opened on top of whatever else was on
+        # screen, so it must be the FIRST thing one `esc` dismisses, same
+        # as the direct form already is relative to every layer beneath
+        # it. Full order, topmost first: credentials modal, direct form,
+        # roster overlay (narrow breakpoint), decision chain / Findings
+        # popup (peers -- `ContentSwitcher` shows exactly one at a time),
+        # Activity filter.
+        if "hidden" not in self.query_one("#cred-modal").classes:
+            self._set_credentials_modal(False)
+            return
         # Layering, topmost first: the direct form (it holds focus and input)
         # closes before the roster overlay does, so one `esc` never dismisses
         # two things at once. With the form already closed, `esc` closes an
@@ -811,6 +897,14 @@ class CockpitApp(App):
             return self._on_reasoning_view()
         if action == "next_chain_lead":
             return self._chain_open()
+        if action == "open_credentials_modal":
+            # `c` only means "respond to the alarm" while there IS a
+            # live, actionable critical human_needed on record (see
+            # `views/health.py::HealthView.has_actionable_human_needed`)
+            # -- elsewhere it is not bound to anything, exactly like every
+            # other conditional binding in this list.
+            view = self.query_one("#health-view", HealthView)
+            return view.has_actionable_human_needed(self.state, run_ended=self._run_ended())
         if action == "pan_reasoning_lanes":
             # Pan only makes sense in the Reasoning view's "lanes" mode.
             if not self._on_reasoning_view():

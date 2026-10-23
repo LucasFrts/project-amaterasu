@@ -101,6 +101,14 @@ def _sample_events() -> list[dict]:
             detail={"critical": True, "reason": "token_dead", "action": "relogin"}),
         _ev("lead_unreachable", host="api.example.com",
             ts="2026-10-23T10:00:26Z", detail={"lead_key": "lead-3"}),
+        # Task 14: neither event type had a handler before this task (see
+        # `aggregate.py`'s `HealthState.mcp_events` docstring) — both route
+        # through the same `_h_mcp_event`.
+        _ev("mcp_retry", ts="2026-10-23T10:00:26Z",
+            detail={"server": "arsenal", "tool": "sqlmap", "attempt": 2,
+                    "reason": "TimeoutError"}),
+        _ev("mcp_pool_drain", ts="2026-10-23T10:00:27Z",
+            detail={"server": "rag", "remaining": 1, "reason": "spawn failed"}),
         # Unmodelled type on purpose — Review Focus / hard requirement #5.
         _ev("some_future_event_type", host="api.example.com",
             ts="2026-10-23T10:00:27Z", detail={"whatever": True}),
@@ -315,6 +323,9 @@ def test_health_state_matches_hand_fold_of_sample_stream(tmp_path):
     assert health.lead_unreachable[0]["lead_key"] == "lead-3"
     assert health.arsenal_health == {"name": "arsenal_health", "probed": 5, "degraded": 1}
     assert len(health.loop_incidents) == 1
+    assert [e["type"] for e in health.mcp_events] == ["mcp_retry", "mcp_pool_drain"]
+    assert health.mcp_events[0]["server"] == "arsenal"
+    assert health.mcp_events[1]["remaining"] == 1
 
 
 def test_findings_and_leads_are_populated():
