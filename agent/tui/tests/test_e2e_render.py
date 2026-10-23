@@ -35,7 +35,7 @@ import shutil
 from pathlib import Path
 
 import pytest
-from textual.widgets import Footer, Header, OptionList, Static
+from textual.widgets import ContentSwitcher, Footer, Header, OptionList, Static
 
 from amaterasu.agent import config
 from amaterasu.agent.tui.app import CockpitApp
@@ -417,6 +417,47 @@ def test_e2e_long_hostname_truncates_not_wraps(tmp_path):
             logical_lines = len(roster.render_text().split("\n"))
             assert body.size.height <= logical_lines, (
                 "roster wrapped onto extra physical lines", body.size.height, logical_lines)
+
+    _run(go())
+
+
+def test_e2e_enter_on_tree_row_opens_the_leads_decision_chain(tmp_path):
+    """Task 11, spec §6.2 (c): `enter` on a tree row now opens that agent's
+    LEAD's decision chain, not just the raw event -- proven end-to-end
+    against the real composed app (the test class whose absence let a
+    blank screen pass 2709 unit tests, per the integration-fix report).
+
+    `hunt:beta:1` in the fixture owns the one `hunt_verdict` that carries a
+    `lead_key` ("beta.example.com:idor:orders") -- selecting its tree row
+    and pressing enter must land on a rendered chain naming that lead and
+    its veredicto, not a raw JSON dump."""
+    _seed_from_fixture(tmp_path, apex="e2e-chain")
+
+    async def go():
+        from amaterasu.agent.tui.views.reasoning import ReasoningView
+        app = CockpitApp("e2e-chain", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            view = app.query_one("#reasoning-view", ReasoningView)
+            assert view.mode == "tree"
+            rows = view.visible_rows()
+            idx = next(i for i, (nid, _m) in enumerate(rows) if nid == "hunt:beta:1")
+            option_list = app.query_one("#reasoning-list", OptionList)
+            option_list.highlighted = idx
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert app.query_one("#views", ContentSwitcher).current == "thinking-view"
+            body = str(app.query_one("#thinking-body", Static).render())
+            assert "beta.example.com:idor:orders" in body
+            assert "veredicto" in body
+            # the chain renders prose, not a raw JSON dump of the event --
+            # this is the behavior swap this task makes.
+            assert '"type"' not in body
 
     _run(go())
 

@@ -63,6 +63,7 @@ from amaterasu.agent.tui.liveness import GLYPHS, EntityState, compute_status
 from amaterasu.agent.tui.narrate import (
     NarrationContext,
     Paragraph,
+    narrate,
     narrate_all,
     narrate_ended,
     narrate_recovery,
@@ -461,6 +462,320 @@ def _build_lanes(
     return result, excluded
 
 
+# -- decision chain (zoom) ---------------------------------------------------
+#
+# Spec §6.2 (c), Task 11. `chain_for()` answers "why did THIS lead live or
+# die", not "what is the swarm doing" (tree/lanes/narrative). Six ordered
+# stages: sinal -> teoria -> aposta -> acao -> evidencia -> veredicto.
+#
+# Correlation key: a lead has no single canonical identifier across every
+# event type that touches it -- `hunt_verdict.detail.lead_key` is the most
+# reliable one (emitted at `orchestrator.py` for every closed lead), so an
+# "anchor" scan collects every event carrying that exact `lead_key` first,
+# and reads `host`/`agent_id`/`vuln_class` off whichever anchor has them.
+# From there, `agent_id` is the correlator for the per-agent stages
+# (payload_forge/impact_check/consult carry `agent_id`, not `lead_key`), and
+# `(host, vuln_class)` is the correlator for the host-wide strategist calls
+# (director/reflection reason per HOST, not per lead) and the pre-hunt
+# battery (battery_oracle runs before any agent is dispatched, so it has
+# neither `agent_id` nor `lead_key` -- only `host` + the probed `vuln_class`).
+#
+# Verified against the real emit sites (not the design doc's shorthand list)
+# before writing this:
+#   - `agent/orchestrator.py` emits NO "fingerprint" or "authz_leads" event
+#     type at all -- `agent/fingerprint.py` has no `elog` import, and the
+#     authz candidates `battery/authz_leads.py` detects are routed straight
+#     into `impact_validation.impact_check()` without their own telemetry.
+#     So the brief's literal "sinal <- fingerprint + authz_leads" has NO
+#     backing event in a real `events.jsonl` to source from. The closest
+#     real proxy is a WEAK-tier `battery_oracle` for this (host, vuln_class)
+#     -- `_battery_signals_to_surface()` is the actual code that promotes a
+#     weak battery signal into a warm hunt lead, which is the real-world
+#     mechanism "there is a signal here worth hunting" describes. A lead
+#     that started cold (no battery signal at all behind it -- most leads,
+#     in practice) honestly shows "sinal" MISSING, which is the correct
+#     answer given what the pipeline actually emits, not a gap in this view.
+#   - `evidencia` additionally draws on the per-lead `evidence` event (the
+#     7-Q gate's own verdict on a candidate) -- it is not in the brief's
+#     list, but it is the ONE evidence-shaped event that carries `lead_key`
+#     directly (`orchestrator.py` emits it with `detail={"lead_key": lk, ...}`
+#     at every gate call), so leaving it out would throw away the most
+#     reliable evidence signal available for exactly the reason this view
+#     exists.
+#   - `teoria`/`aposta` both read off `reflection` (`detail.focus`,
+#     `detail.impact_bet`) -- the SAME event answers both questions ("what
+#     do I now believe" vs "what am I betting on"), read through two
+#     different fields, not two different events.
+
+STAGE_ORDER: tuple[str, ...] = (
+    "sinal", "teoria", "aposta", "acao", "evidencia", "veredicto",
+)
+
+# Per-stage PT-BR label for the rendered chain (`acao`/`evidencia` carry no
+# diacritics in the Python identifier -- ASCII stage names are the public
+# API per the brief -- but the operator-facing word does).
+STAGE_LABELS: dict[str, str] = {
+    "sinal": "sinal", "teoria": "teoria", "aposta": "aposta",
+    "acao": "ação", "evidencia": "evidência", "veredicto": "veredicto",
+}
+
+# Never render more than this many matched events per stage -- say so on
+# screen (`ChainStage.hidden`) rather than an unbounded dump of every
+# battery_oracle probe this host ever ran for this class.
+STAGE_LINE_LIMIT = 4
+
+
+@dataclass
+class ChainStage:
+    name: str
+    present: bool
+    lines: list[str] = field(default_factory=list)
+    source_event_ids: list[str] = field(default_factory=list)
+    hidden: int = 0
+
+
+@dataclass
+class Chain:
+    lead_key: str
+    host: str | None
+    vuln_class: str | None
+    stages: list[ChainStage]
+    run_ended: bool = False
+
+    def stage(self, name: str) -> ChainStage | None:
+        return next((s for s in self.stages if s.name == name), None)
+
+    def missing_stages(self) -> list[str]:
+        """Stage names with NO real event behind them -- never a stage this
+        module invented text for. The brief's binding rule: an incomplete
+        chain must say so, not pretend."""
+        return [s.name for s in self.stages if not s.present]
+
+
+def _dedup_events(evs: list[dict]) -> list[dict]:
+    seen: set[object] = set()
+    out: list[dict] = []
+    for ev in evs:
+        key = ev.get("id") or id(ev)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(ev)
+    return out
+
+
+def _render_stage(name: str, evs: list[dict], ctx: NarrationContext) -> ChainStage:
+    """Renders matched events through `narrate.py`'s own registry -- the
+    chain speaks in the SAME first-person voice as narrative mode, never a
+    second, parallel prose layer (the brief: "reuse rather than writing a
+    parallel prose layer"). Capped at `STAGE_LINE_LIMIT`, the overflow
+    always stated via `ChainStage.hidden`, never silently dropped."""
+    ordered = sorted(_dedup_events(evs), key=lambda e: _parse_ts(e.get("ts")) or 0.0)
+    lines: list[str] = []
+    ids: list[str] = []
+    for ev in ordered[:STAGE_LINE_LIMIT]:
+        p = narrate(ev, ctx)
+        if p is not None:
+            lines.append(p.text)
+        eid = ev.get("id")
+        if eid:
+            ids.append(eid)
+    hidden = max(0, len(ordered) - STAGE_LINE_LIMIT)
+    return ChainStage(name=name, present=bool(lines), lines=lines,
+                      source_event_ids=ids, hidden=hidden)
+
+
+def chain_for(events: list[dict], lead_key: str, *, run_ended: bool = False) -> Chain:
+    """The decision chain for one lead: `sinal -> teoria -> aposta -> acao ->
+    evidencia -> veredicto`, each stage sourced from real events only (see
+    the module-level note above for exactly which event types, verified
+    against the emit sites). An unresolvable `lead_key` (never seen in
+    `events`) degrades to a chain with every stage missing -- never a
+    crash, never a fabricated stage."""
+    real = [ev for ev in events if isinstance(ev, dict)]
+
+    def _ts(ev: dict) -> float:
+        return _parse_ts(ev.get("ts")) or 0.0
+
+    anchors = sorted(
+        (ev for ev in real if (ev.get("detail") or {}).get("lead_key") == lead_key),
+        key=_ts,
+    )
+    host = next((ev.get("host") for ev in anchors if ev.get("host")), None)
+    agent_id = next((ev.get("agent_id") for ev in anchors if ev.get("agent_id")), None)
+    vuln_class = next(
+        ((ev.get("detail") or {}).get("vuln_class") for ev in anchors
+         if (ev.get("detail") or {}).get("vuln_class")),
+        None,
+    )
+
+    dispatch_ev = None
+    if agent_id:
+        dispatch_ev = next(
+            (ev for ev in real if ev.get("type") == "agent_dispatch"
+             and (ev.get("detail") or {}).get("agent_id") == agent_id),
+            None,
+        )
+        if dispatch_ev is not None and host is None:
+            host = dispatch_ev.get("host")
+
+    ctx = NarrationContext()
+
+    # sinal -- see module note: the real proxy for "fingerprint + authz_leads"
+    # is the deterministic battery's WEAK-tier signal for this class.
+    sinal_evs = []
+    if host and vuln_class:
+        sinal_evs = [
+            ev for ev in real if ev.get("type") == "battery_oracle"
+            and ev.get("host") == host
+            and (ev.get("detail") or {}).get("vuln_class") == vuln_class
+            and (ev.get("detail") or {}).get("tier") == "weak"
+        ]
+
+    # teoria / aposta -- the strategist reasons per HOST, not per lead_key;
+    # `director`'s reprioritize/drop and `reflection`'s focus both name a
+    # vuln_class, the finest grain available to match this lead against.
+    teoria_evs: list[dict] = []
+    reflection_matches: list[dict] = []
+    if host and vuln_class:
+        for ev in real:
+            if ev.get("host") != host:
+                continue
+            d = ev.get("detail") or {}
+            if ev.get("type") == "director":
+                named = set(d.get("reprioritize") or []) | set(d.get("drop") or [])
+                if vuln_class in named:
+                    teoria_evs.append(ev)
+            elif ev.get("type") == "reflection":
+                if vuln_class in str(d.get("focus") or ""):
+                    teoria_evs.append(ev)
+                    reflection_matches.append(ev)
+    aposta_evs = [ev for ev in reflection_matches if (ev.get("detail") or {}).get("impact_bet")]
+
+    # acao -- the dispatch that spawned this lead's hunt agent, plus any
+    # payload_forge that same agent ran (payload_forge carries agent_id,
+    # never lead_key).
+    acao_evs = [ev for ev in anchors if ev.get("type") == "agent_dispatch"]
+    if dispatch_ev is not None:
+        acao_evs.append(dispatch_ev)
+    if agent_id:
+        acao_evs += [
+            ev for ev in real if ev.get("type") == "payload_forge"
+            and ev.get("agent_id") == agent_id
+        ]
+
+    # evidencia -- battery's STRONG-tier proof, impact_validation's authz
+    # replay (`impact_check`, agent-scoped), and the 7-Q gate's own
+    # per-lead `evidence` verdict (the one of the three that actually
+    # carries `lead_key`).
+    evidencia_evs: list[dict] = []
+    if host and vuln_class:
+        evidencia_evs += [
+            ev for ev in real if ev.get("type") == "battery_oracle"
+            and ev.get("host") == host
+            and (ev.get("detail") or {}).get("vuln_class") == vuln_class
+            and (ev.get("detail") or {}).get("tier") == "strong"
+        ]
+    if agent_id:
+        evidencia_evs += [
+            ev for ev in real if ev.get("type") == "impact_check"
+            and ev.get("agent_id") == agent_id
+        ]
+    evidencia_evs += [
+        ev for ev in anchors if ev.get("type") == "evidence"
+    ]
+
+    # veredicto -- the lead's own hunt_verdict, plus any senior consult the
+    # same hunt agent made on the way there.
+    veredicto_evs = [ev for ev in anchors if ev.get("type") == "hunt_verdict"]
+    if agent_id:
+        veredicto_evs += [
+            ev for ev in real if ev.get("type") == "consult"
+            and ev.get("agent_id") == agent_id
+        ]
+
+    stages = [
+        _render_stage("sinal", sinal_evs, ctx),
+        _render_stage("teoria", teoria_evs, ctx),
+        _render_stage("aposta", aposta_evs, ctx),
+        _render_stage("acao", acao_evs, ctx),
+        _render_stage("evidencia", evidencia_evs, ctx),
+        _render_stage("veredicto", veredicto_evs, ctx),
+    ]
+    return Chain(lead_key=lead_key, host=host, vuln_class=vuln_class,
+                stages=stages, run_ended=run_ended)
+
+
+def all_lead_keys(events: list[dict]) -> list[str]:
+    """Every `lead_key` seen in `events`, first-seen order, deduped --
+    the universe `next_lead`/a future `prev_lead` cycle over."""
+    order: list[str] = []
+    seen: set[str] = set()
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        lk = (ev.get("detail") or {}).get("lead_key")
+        if lk and lk not in seen:
+            seen.add(lk)
+            order.append(lk)
+    return order
+
+
+def next_lead(events: list[dict], current: str) -> str | None:
+    """The lead after `current` in `all_lead_keys()` order, wrapping back to
+    the first lead after the last -- `None` only when there are no leads at
+    all in `events`. `current` not found (e.g. stale selection) lands on the
+    first lead rather than raising, the same "degrade honestly, never
+    crash" rule the rest of this module follows."""
+    keys = all_lead_keys(events)
+    if not keys:
+        return None
+    if current not in keys:
+        return keys[0]
+    idx = keys.index(current)
+    return keys[(idx + 1) % len(keys)]
+
+
+def render_chain_text(chain: Chain) -> str:
+    """Operator-facing PT-BR text for one `Chain` -- every stage, in order,
+    EVERY missing one named as missing rather than skipped (so the absence
+    reads as a stated fact, not a rendering gap), and a trailing summary
+    line when any are missing. `chain.run_ended` steers only the one
+    phrasing that could otherwise misread as a live claim: an ended run's
+    missing veredicto is history ("terminou sem veredicto"), never "ainda"
+    (still/yet), which would claim the lead is still open."""
+    head = f"cadeia de decisão — lead {chain.lead_key}"
+    if chain.vuln_class:
+        head += f" ({chain.vuln_class})"
+    out = [head, ""]
+    for stg in chain.stages:
+        label = STAGE_LABELS[stg.name]
+        if not stg.present:
+            if stg.name == "veredicto" and chain.run_ended:
+                out.append(
+                    f"[{label}] — a execução terminou sem um veredicto "
+                    "registrado para este lead.")
+            else:
+                out.append(
+                    f"[{label}] — nenhum evento real sustenta este estágio "
+                    "ainda; nada foi inventado aqui.")
+            out.append("")
+            continue
+        out.append(f"[{label}]")
+        for text in stg.lines:
+            out.append(f"  • {text}")
+        if stg.hidden:
+            out.append(f"  … +{stg.hidden} evento(s) a mais neste estágio")
+        out.append("")
+    missing = chain.missing_stages()
+    if missing:
+        pt = ", ".join(STAGE_LABELS[m] for m in missing)
+        out.append(
+            f"Estágios ausentes: {pt} — a cadeia está incompleta, isso é "
+            "dito, não escondido.")
+    return "\n".join(out).rstrip() + "\n"
+
+
 # -- the widget ---------------------------------------------------------------
 
 class ReasoningView(Widget):
@@ -706,6 +1021,31 @@ class ReasoningView(Widget):
         if ev is not None:
             return ev
         return self._last_agent_event.get(node_id)
+
+    def lead_key_for_node(self, node_id: str) -> str | None:
+        """The `lead_key` behind a tree/lane row (`node_id` is an agent_id
+        there) -- the first `detail.lead_key` found among that agent's own
+        cached events. `None` when nothing ties this node to a lead (a
+        narrative row's id is an event id, not an agent id, and some
+        agents never get far enough to own a `lead_key`-bearing event)."""
+        for ev in self._events:
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("agent_id") == node_id:
+                lk = (ev.get("detail") or {}).get("lead_key")
+                if lk:
+                    return lk
+        return None
+
+    def chain_for_node(self, node_id: str) -> Chain | None:
+        """The decision chain for the lead behind `node_id`, or `None` if
+        this node isn't tied to any lead -- the caller (`app.py`) falls
+        back to the raw-event view in that case, never a blank/crashed
+        chain screen."""
+        lk = self.lead_key_for_node(node_id)
+        if lk is None:
+            return None
+        return chain_for(self._events, lk, run_ended=self._last_run_ended)
 
     def _cache_events(self, events: list[dict]) -> None:
         self._events = list(events)

@@ -22,6 +22,7 @@ import time
 from collections import deque
 from pathlib import Path
 
+from rich.markup import escape as _escape_markup
 from textual import on, work
 from textual.app import App, ComposeResult, ScreenStackError
 from textual.binding import Binding
@@ -47,7 +48,7 @@ from amaterasu.agent.tui.liveness import RUN_ENDED_SILENCE_S, STATUS_LABELS, com
 from amaterasu.agent.tui.thinking import compose_thinking
 from amaterasu.agent.tui.views.activity import ActivityView
 from amaterasu.agent.tui.views.activity import RING_CAPACITY as ACTIVITY_VIEW_RING_CAPACITY
-from amaterasu.agent.tui.views.reasoning import ReasoningView, lane_width_for_terminal
+from amaterasu.agent.tui.views.reasoning import ReasoningView, lane_width_for_terminal, render_chain_text
 from amaterasu.agent.tui.views.reasoning import RING_CAPACITY as REASONING_VIEW_RING_CAPACITY
 from amaterasu.agent.tui.widgets.chrome import Chrome, _fmt_phase_strip
 from amaterasu.agent.tui.widgets.roster import Roster
@@ -821,14 +822,30 @@ class CockpitApp(App):
 
     @on(OptionList.OptionSelected, "#reasoning-list")
     def _reasoning_selected(self, event: OptionList.OptionSelected) -> None:
-        """`enter` on a tree node / lane row: open the raw event behind it
-        (spec §6.2: "`↵` on any node or lane opens the raw event
-        behind it"). Looked up by the row's own node id -- no parallel
-        list to drift out of step with the rows."""
+        """`enter` on a tree/lane row: open that agent's LEAD's decision
+        chain (spec §6.2 (c), Task 11) -- sinal/teoria/aposta/ação/
+        evidência/veredicto, in one reading, instead of one raw event at a
+        time. Falls back to the raw event behind the row (the pre-Task-11
+        behavior) when the row isn't tied to any lead at all (narrative
+        mode's rows are event ids, not agent ids, and a tree/lane agent
+        that never got far enough to own a `lead_key` has no chain to
+        open) -- never a blank or crashed screen either way."""
         view = self.query_one("#reasoning-view", ReasoningView)
         node_id = view.node_id_at(event.option_index)
         if node_id is None:
             return
+        if view.mode in ("tree", "lanes"):
+            chain = view.chain_for_node(node_id)
+            if chain is not None:
+                # `render_chain_text` writes "[sinal]"-style stage labels as
+                # PLAIN text -- without escaping, Textual's own markup
+                # parser reads "[veredicto]" as a (invalid) style tag and
+                # silently eats it, the same class of bug the phase-strip
+                # markup fix (2026-10-23) already caught once in this repo.
+                self.query_one("#thinking-body", Static).update(
+                    _escape_markup(render_chain_text(chain)))
+                self.action_show_view("thinking-view")
+                return
         ev = view.raw_event_for(node_id)
         if ev is None:
             self._set_error("no raw event for this node")
