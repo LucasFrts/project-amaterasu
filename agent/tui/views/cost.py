@@ -88,12 +88,14 @@ _BADGE: dict[str, tuple[str, str]] = {
 }
 
 
-def _money(v: float) -> str:
-    return f"${v:.4f}" if v else "$0.0000"
+def _money(v: float | None) -> str:
+    # `None` is "not computed", which must never read as a measured zero:
+    # only an actual number is formatted as money (0.0 included).
+    return "não medido" if v is None else f"${v:.4f}"
 
 
-def _dur(ms: int) -> str:
-    return f"{(ms or 0) / 1000:.1f}s"
+def _dur(ms: int | float | None) -> str:
+    return "—" if ms is None else f"{ms / 1000:.1f}s"
 
 
 def _trim(lines: list[str], badges: list[str | None]) -> tuple[list[str], list[str | None]]:
@@ -128,7 +130,10 @@ class CostView(Widget):
 
     # -- build ---------------------------------------------------------------
 
-    def update(self, state, *, run_ended: bool = False) -> None:
+    def update(self, state) -> None:
+        # No `run_ended` parameter on purpose: every quantity here is a
+        # running total that reads the same live or final, so there is
+        # no live-versus-final distinction for this view to draw.
         cost = state.cost
         plain: list[str] = []
         # Parallel to `plain`: "header" for a bold section title, "" for a
@@ -167,7 +172,7 @@ class CostView(Widget):
         if not cost.cost_by_phase:
             line("Nenhuma chamada LLM registrada com fase conhecida nesta execução.")
         for phase, b in sorted(cost.cost_by_phase.items()):
-            line(f"{phase}: {_money(b.get('cost_usd', 0.0))} "
+            line(f"{phase}: {_money(b.get('cost_usd'))} "
                  f"({b.get('calls', 0)} chamadas, "
                  f"{b.get('input_tokens', 0)}in/{b.get('output_tokens', 0)}out tokens)")
         blank()
@@ -177,7 +182,7 @@ class CostView(Widget):
         if not cost.cost_by_host:
             line("Nenhuma chamada LLM registrada com host conhecido nesta execução.")
         for host, b in sorted(cost.cost_by_host.items()):
-            line(f"{host}: {_money(b.get('cost_usd', 0.0))} "
+            line(f"{host}: {_money(b.get('cost_usd'))} "
                  f"({b.get('calls', 0)} chamadas, "
                  f"{b.get('input_tokens', 0)}in/{b.get('output_tokens', 0)}out tokens)")
         blank()
@@ -188,7 +193,7 @@ class CostView(Widget):
             line("Nenhuma execução de ferramenta registrada nesta execução.")
         for tool, f in sorted(cost.tool_frequency.items()):
             line(f"{tool}: {f.get('count', 0)} execuções, "
-                 f"{_dur(f.get('duration_ms', 0))} total")
+                 f"{_dur(f.get('duration_ms'))} total")
         blank()
 
         # -- battery ------------------------------------------------------------
@@ -218,7 +223,7 @@ class CostView(Widget):
         # -- flows ------------------------------------------------------------------
         emit("Flows (business-logic replay)")
         f = cost.flows
-        line(f"gravados: {f.get('recorded', 0)} | custo: {_money(f.get('cost_usd', 0.0))} | "
+        line(f"gravados: {f.get('recorded', 0)} | custo: {_money(f.get('cost_usd'))} | "
              f"travados/indisponíveis: {f.get('stalled', 0)}")
         blank()
 

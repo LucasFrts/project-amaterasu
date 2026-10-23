@@ -572,9 +572,8 @@ class CockpitApp(App):
             table.add_row(host_id, ent.phase, label)
 
     def _refresh_cost(self) -> None:
-        """Feed `CostView` the current `self.state` -- same `run_ended`
-        convention every other liveness-adjacent view in this shell uses
-        (see `_refresh_leads`/`_refresh_health` above). Replaces the old
+        """Feed `CostView` the current `self.state`. No `run_ended`: its
+        quantities are running totals, identical live or final. Replaces the old
         inline pane that labelled `len(cost.top_calls)` "llm calls" (a
         capped top-10 slice, not the real count) and discarded 9 other
         already-computed `CostState` fields -- see `views/cost.py`."""
@@ -582,7 +581,7 @@ class CockpitApp(App):
             view = self.query_one("#cost-view", CostView)
         except NoMatches:
             return
-        view.update(self.state, run_ended=self._run_ended())
+        view.update(self.state)
 
     def _refresh_reasoning(self) -> None:
         """Feed `ReasoningView` the most recent `REASONING_VIEW_RING_CAPACITY`

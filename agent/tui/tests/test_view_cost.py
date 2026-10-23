@@ -198,3 +198,27 @@ def test_measured_zero_chat_cost_is_still_a_number():
     v.update(state_with_chat_cost(0.0))
     chat = [ln for ln in v.render_text().splitlines() if "chat" in ln.lower()]
     assert "$0.0000" in chat[0] and "não medido" not in chat[0]
+
+
+def test_missing_cost_is_not_rendered_as_zero():
+    """A bucket/flow with no recorded cost_usd must read as unmeasured, not
+    as an authoritative $0.0000; an explicit 0.0 stays a number."""
+    v = CostView()
+    v.update(state_with(
+        cost_by_phase={"hunt": {"cost_usd": None, "calls": 1}, "recon": {"cost_usd": 0.0, "calls": 1}},
+        flows={"recorded": 1, "stalled": 0},
+    ))
+    lines = v.render_text().splitlines()
+    hunt = next(l for l in lines if l.startswith("hunt:"))
+    recon = next(l for l in lines if l.startswith("recon:"))
+    flows = next(l for l in lines if l.startswith("gravados:"))
+    assert "não medido" in hunt and "$" not in hunt
+    assert "$0.0000" in recon
+    assert "não medido" in flows and "$" not in flows
+
+
+def test_missing_tool_duration_is_not_rendered_as_zero_seconds():
+    v = CostView()
+    v.update(state_with(tool_frequency={"httpx": {"count": 3}}))
+    line = next(l for l in v.render_text().splitlines() if l.startswith("httpx:"))
+    assert "0.0s" not in line and "—" in line
