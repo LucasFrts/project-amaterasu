@@ -913,8 +913,8 @@ def test_n_advances_to_the_next_leads_chain_in_a_mounted_app(tmp_path):
             await pilot.press("enter")
             await pilot.pause()
 
-            assert app.query_one("#views", ContentSwitcher).current == "thinking-view"
-            body = app.query_one("#thinking-body", Static).render().plain
+            assert app.query_one("#views", ContentSwitcher).current == "chain-view"
+            body = app.query_one("#chain-body", Static).render().plain
             assert "lead-a" in body
             assert app._chain_lead == "lead-a"
 
@@ -924,7 +924,7 @@ def test_n_advances_to_the_next_leads_chain_in_a_mounted_app(tmp_path):
 
             await pilot.press("n")
             await pilot.pause()
-            body = app.query_one("#thinking-body", Static).render().plain
+            body = app.query_one("#chain-body", Static).render().plain
             assert "lead-b" in body
             assert "lead-a" not in body
             assert app._chain_lead == "lead-b"
@@ -932,7 +932,7 @@ def test_n_advances_to_the_next_leads_chain_in_a_mounted_app(tmp_path):
             # wraps back to the first lead, not stuck or an error.
             await pilot.press("n")
             await pilot.pause()
-            body = app.query_one("#thinking-body", Static).render().plain
+            body = app.query_one("#chain-body", Static).render().plain
             assert "lead-a" in body
             assert app._chain_lead == "lead-a"
 
@@ -981,4 +981,80 @@ def test_n_does_nothing_outside_an_open_chain(tmp_path):
             # it live.
             assert app.query_one("#views", ContentSwitcher).current == "activity-view"
             assert app._chain_lead is None
+    _run(go())
+
+
+def test_live_poll_does_not_wipe_an_open_chain(tmp_path):
+    """Review round 3: a chain used to render into the shared
+    `#thinking-body` Static, which `_append_thinking` overwrites
+    unconditionally whenever a `reasoning` event arrives. On a LIVE run
+    (the only run state where the poll keeps delivering events), opening
+    a chain and then letting one more `reasoning` event land used to
+    replace the chain text with the thinking feed while `_chain_lead`
+    (and the `n` hint) stayed set -- the hint promising an action for
+    content no longer on screen.
+
+    Drives the REAL poll path (`app._poll()` -> the threaded worker ->
+    `call_from_thread(_apply_poll_result, ...)`), not a direct
+    `_apply_poll_result` call, and uses real-clock timestamps so this is
+    genuinely a live run -- an ended-run fixture cannot exercise this at
+    all, which is exactly why round 2's tests missed it."""
+    import time as _time
+    now = _time.time()
+    apex_dir = tmp_path / "demo"
+    _seed(apex_dir, [
+        {"type": "agent_dispatch", "id": "d1", "ts": _iso(now), "host": "a.example.com",
+         "phase": "hunt", "agent_id": "hunt:a:1",
+         "detail": {"vuln_class": "idor", "lead_key": "lead-a", "agent_id": "hunt:a:1"}},
+        {"type": "hunt_verdict", "id": "hv1", "ts": _iso(now + 1), "host": "a.example.com",
+         "phase": "hunt", "agent_id": "hunt:a:1",
+         "detail": {"lead_key": "lead-a", "outcome": "confirmed", "vuln_class": "idor"}},
+    ])
+
+    async def go():
+        from textual.widgets import ContentSwitcher, Static
+        from amaterasu.agent.tui.widgets.statusbar import StatusBar
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            view = app.query_one("#reasoning-view", ReasoningView)
+            idx = next(i for i, (nid, _m) in enumerate(view.visible_rows())
+                      if nid == "hunt:a:1")
+            app.query_one("#reasoning-list", OptionList).highlighted = idx
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert app.query_one("#views", ContentSwitcher).current == "chain-view"
+            body = app.query_one("#chain-body", Static).render().plain
+            assert "lead-a" in body
+            assert "próx lead" in app.query_one(StatusBar).render_text()
+
+            # a real reasoning event lands through the REAL poll path.
+            with (apex_dir / "events.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "type": "reasoning", "ts": _iso(now + 2),
+                    "host": "a.example.com", "phase": "hunt",
+                    "detail": {"summary": "still thinking about lead-a"},
+                }) + "\n")
+            worker = app._poll()
+            await worker.wait()
+            await pilot.pause()
+
+            # the chain must survive the tick -- still on screen, still
+            # the right pane, still the right hint.
+            assert app.query_one("#views", ContentSwitcher).current == "chain-view"
+            body = app.query_one("#chain-body", Static).render().plain
+            assert "lead-a" in body
+            assert app._chain_lead == "lead-a"
+            assert "próx lead" in app.query_one(StatusBar).render_text()
+
+            # the OLD Detail pane got the reasoning line -- proves the
+            # poll really delivered the event and `_append_thinking` ran,
+            # not that the test passed because nothing happened at all.
+            thinking_body = app.query_one("#thinking-body", Static).render().plain
+            assert "still thinking about lead-a" in thinking_body
+
     _run(go())

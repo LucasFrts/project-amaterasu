@@ -213,6 +213,12 @@ class CockpitApp(App):
                     yield DataTable(id="hosts-view")
                     yield VerticalScroll(Static(id="cost-body"), id="cost-view")
                     yield ReasoningView(id="reasoning-view")
+                    # The decision chain owns its OWN surface. It used to
+                    # borrow #thinking-body, which `_append_thinking`
+                    # rewrites on every reasoning event: on a live run the
+                    # chain vanished while `_chain_lead` (and the `n` hint)
+                    # stayed set.
+                    yield VerticalScroll(Static(id="chain-body"), id="chain-view")
             with Vertical(id="context-panel"):
                 yield Static("", id="context-panel-body")
         yield StatusBar(id="statusbar", width=self._width)
@@ -336,6 +342,13 @@ class CockpitApp(App):
                 self._refresh_hosts()
             else:
                 self._refresh_reasoning()
+        elif current == "chain-view":
+            # The open chain is built from Reasoning's cached events, which
+            # only refresh while Reasoning is visible -- keep the cache and
+            # the rendered chain current while the chain is up, so a live
+            # lead's chain fills in as its events arrive.
+            self._refresh_reasoning()
+            self._rerender_chain()
         elif current == "cost-view" and agg_events:
             self._refresh_cost()
 
@@ -474,7 +487,7 @@ class CockpitApp(App):
             return
         self.query_one("#thinking-body", Static).update(
             "\n".join(self._thinking_lines) if self._thinking_lines
-            else "(no reasoning events yet)")
+            else "(nenhum evento de raciocínio registrado)")
 
     def _append_findings(self, new_events: list[dict]) -> None:
         view = self.query_one("#findings-view", ListView)
@@ -866,16 +879,23 @@ class CockpitApp(App):
         # "[veredicto]" as an (invalid) style tag and silently eats it, the
         # same class of bug the phase-strip markup fix (2026-10-23) caught.
         self._chain_lead = chain.lead_key
-        self.query_one("#thinking-body", Static).update(
+        self.query_one("#chain-body", Static).update(
             _escape_markup(render_chain_text(chain)))
-        self.action_show_view("thinking-view")
+        self.action_show_view("chain-view")
         self._render_statusbar()
+
+    def _rerender_chain(self) -> None:
+        if self._chain_lead is None:
+            return
+        view = self.query_one("#reasoning-view", ReasoningView)
+        self.query_one("#chain-body", Static).update(
+            _escape_markup(render_chain_text(view.chain_for_lead(self._chain_lead))))
 
     def _chain_open(self) -> bool:
         if self._chain_lead is None:
             return False
         try:
-            return self.query_one("#views", ContentSwitcher).current == "thinking-view"
+            return self.query_one("#views", ContentSwitcher).current == "chain-view"
         except NoMatches:
             return False
 

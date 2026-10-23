@@ -451,8 +451,8 @@ def test_e2e_enter_on_tree_row_opens_the_leads_decision_chain(tmp_path):
             await pilot.press("enter")
             await pilot.pause()
 
-            assert app.query_one("#views", ContentSwitcher).current == "thinking-view"
-            body = str(app.query_one("#thinking-body", Static).render())
+            assert app.query_one("#views", ContentSwitcher).current == "chain-view"
+            body = str(app.query_one("#chain-body", Static).render())
             assert "beta.example.com:idor:orders" in body
             assert "veredicto" in body
             # the chain renders prose, not a raw JSON dump of the event --

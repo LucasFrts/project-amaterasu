@@ -97,17 +97,23 @@ today (see `aggregate.py`'s own docstring on `save_snapshot`).
     explicit "not implemented yet" placeholder, never a crash.
     `[`/`]` pan the swimlane window back/forward. `enter` on a tree/lane
     row opens that agent's **lead's decision chain** (Task 11,
-    `chain_for()`) in the Thinking pane — six ordered stages (`sinal →
-    teoria → aposta → ação → evidência → veredicto`), each sourced from
-    real events only; a stage with nothing real behind it is named as
-    missing, never invented (and `sinal` has no real telemetry to source
-    from at all today — see the module note above `chain_for` in
-    `views/reasoning.py` for why and the follow-up it names). While a
+    `chain_for()`) in its own pane (`#chain-view`/`#chain-body` — NOT the
+    Thinking pane; a chain used to render into `#thinking-body`, which
+    the poll loop's `_append_thinking` overwrites on every `reasoning`
+    event, so a live run would silently wipe an open chain out from under
+    the operator while the `n` hint stayed up) — six ordered stages
+    (`sinal → teoria → aposta → ação → evidência → veredicto`), each
+    sourced from real events only; a stage with nothing real behind it is
+    named as missing, never invented (and `sinal` has no real telemetry
+    to source from at all today — see the module note above `chain_for`
+    in `views/reasoning.py` for why and the follow-up it names). While a
     chain is open, `n` opens the next lead's chain, wrapping back to the
-    first after the last; the status bar's hint zone only advertises `n`
-    while a chain is actually open. A row not tied to any lead (a
-    narrative-mode row, or an agent that never got far enough to own a
-    `lead_key`) falls back to opening its raw event instead.
+    first after the last; every poll tick re-renders the open chain in
+    place (so a live lead's chain fills in as its events arrive) and the
+    status bar's hint zone only advertises `n` while a chain is actually
+    on screen. A row not tied to any lead (a narrative-mode row, or an
+    agent that never got far enough to own a `lead_key`) falls back to
+    opening its raw event in the Thinking pane instead.
 
 ## Keybindings
 

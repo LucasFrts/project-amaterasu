@@ -163,3 +163,35 @@ def test_evidence_path_outside_apex_dir_is_refused(tmp_path):
             assert app.query_one("#views", ContentSwitcher).current == "activity-view"
 
     _run(go())
+
+
+def test_empty_thinking_feed_is_portuguese_and_tense_neutral(tmp_path):
+    """`_append_thinking`'s empty-feed placeholder used to be the English
+    "(no reasoning events yet)" -- "yet" is the same future-implying word
+    the missing-stage text was fixed to drop, in a pane that may be
+    looking at a run that ended months ago. Forces the empty branch via
+    a zero-capacity ring (a `reasoning` event arrives, but nothing
+    survives into `_thinking_lines`) rather than guessing at a fixture
+    that happens to leave it empty."""
+    from collections import deque
+    apex = tmp_path / "demo"
+    apex.mkdir(parents=True)
+    (apex / "events.jsonl").write_text(
+        json.dumps({"type": "session_start", "ts": "2026-10-20T00:00:00Z",
+                    "phase": "recon"}) + "\n",
+        encoding="utf-8",
+    )
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._thinking_lines = deque(maxlen=0)
+            app._append_thinking([{"type": "reasoning", "ts": "2026-10-20T00:00:01Z",
+                                   "host": "h.example.com", "detail": {"summary": "s"}}])
+            body = str(app.query_one("#thinking-body", Static).render())
+            assert body == "(nenhum evento de raciocínio registrado)"
+            assert "yet" not in body
+            assert body.isascii() is False
+
+    _run(go())
