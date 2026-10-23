@@ -129,6 +129,7 @@ class CockpitApp(App):
         Binding("6", "show_view('reasoning-view')", "Reasoning"),
         Binding("slash", "focus_filter", "Filtrar"),
         Binding("t", "cycle_reasoning_mode", "Modo", show=False),
+        Binding("f", "toggle_reasoning_agent_filter", "Filtro agente", show=False),
         Binding("p", "pause_run", "Pause"),
         Binding("r", "resume_run", "Resume"),
         Binding("d", "toggle_direct_form", "Direct"),
@@ -655,6 +656,9 @@ class CockpitApp(App):
     def action_pan_reasoning_lanes(self, delta_s: float) -> None:
         self.query_one("#reasoning-view", ReasoningView).pan(delta_s)
 
+    def action_toggle_reasoning_agent_filter(self) -> None:
+        self.query_one("#reasoning-view", ReasoningView).toggle_narrative_agent_filter()
+
     def _on_reasoning_view(self) -> bool:
         return self.query_one("#views", ContentSwitcher).current == "reasoning-view"
 
@@ -679,6 +683,12 @@ class CockpitApp(App):
             if not self._on_reasoning_view():
                 return False
             return self.query_one("#reasoning-view", ReasoningView).mode == "lanes"
+        if action == "toggle_reasoning_agent_filter":
+            # `f` only means "filter by agent" in the Reasoning view's
+            # "narrative" mode -- elsewhere it is not bound to anything.
+            if not self._on_reasoning_view():
+                return False
+            return self.query_one("#reasoning-view", ReasoningView).mode == "narrative"
         return True
 
     def action_toggle_roster_overlay(self) -> None:

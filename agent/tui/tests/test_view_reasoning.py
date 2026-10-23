@@ -39,6 +39,7 @@ import json
 from datetime import datetime, timezone
 
 import pytest
+from textual.widgets import OptionList
 
 from amaterasu.agent.tui.app import CockpitApp
 from amaterasu.agent.tui.liveness import GLYPHS
@@ -394,12 +395,23 @@ def test_never_materializes_more_than_page_limit():
     assert v.hidden_count() > 0
 
 
-def test_narrative_mode_renders_placeholder_not_crash():
+def test_narrative_mode_renders_real_paragraphs_not_a_placeholder():
+    """Task 10: narrative mode now renders `narrate.py` paragraphs, not the
+    "ainda não implementado" placeholder it rendered before this task --
+    only "chat" (Task 11) still falls to that placeholder."""
     v = ReasoningView()
     v.mode = "narrative"
     v.update(state_with_parent_edges(), now=_ANCHOR + 100)
     assert v.visible_rows()
-    assert "narrative" in v.visible_rows()[0][1]
+    assert "ainda não implementado" not in v.visible_rows()[0][1]
+
+
+def test_chat_mode_still_renders_placeholder_not_crash():
+    v = ReasoningView()
+    v.mode = "chat"
+    v.update(state_with_parent_edges(), now=_ANCHOR + 100)
+    assert v.visible_rows()
+    assert "chat" in v.visible_rows()[0][1]
 
 
 def test_pan_moves_the_lane_window_back_and_reports_offset_on_screen():
@@ -531,3 +543,98 @@ def test_reasoning_lane_width_follows_terminal_width(tmp_path, monkeypatch):
             assert captured["width"] == lane_width_for_terminal(app._width)
             assert captured["width"] != 40 or app._width - 23 == 40
     _run(go())
+
+
+# -- narrative mode production wiring (Task 10) ------------------------------
+
+def test_real_events_reach_rendered_narrative_paragraphs(tmp_path):
+    """The Task 10 wiring test the brief asks for explicitly: a real
+    `hunt_start` event off `events.jsonl`, through the live app (`6` then
+    `t` `t` to reach "narrative"), must show up as a rendered first-person
+    paragraph -- not the tree/lanes rows, not the old placeholder. Would
+    fail if narrative mode were left on the placeholder path, or if `app.py`
+    never reached this view with real events the way CLAUDE.md's wiring
+    checklist warns about."""
+    apex_dir = tmp_path / "demo"
+    _seed(apex_dir, [
+        {"type": "hunt_start", "id": "e1", "ts": "2026-10-23T00:00:01Z",
+         "host": "h.example.com", "phase": "hunt", "agent_id": "hunt:h:1",
+         "detail": {"lead": "/v1/users/{id}", "vuln_class": "idor"}},
+    ])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            view = app.query_one("#reasoning-view", ReasoningView)
+            await pilot.press("t")  # tree -> lanes
+            await pilot.press("t")  # lanes -> narrative
+            await pilot.pause()
+            assert view.mode == "narrative"
+            rows = view.visible_rows()
+            assert rows
+            assert any("Peguei o lead" in markup for _nid, markup in rows)
+    _run(go())
+
+
+def test_f_filters_narrative_to_the_selected_agent_and_clears_on_second_press(tmp_path):
+    """`f` on a selected row narrows the feed to that row's agent; a second
+    `f` clears it back to everyone. Exercised through a mounted app (not
+    the pure `update()` call alone) because the filter target is read off
+    the real `OptionList.highlighted` selection via `selected_node_id()`."""
+    apex_dir = tmp_path / "demo"
+    _seed(apex_dir, [
+        {"type": "hunt_start", "id": "e1", "ts": "2026-10-23T00:00:01Z",
+         "host": "a.example.com", "phase": "hunt", "agent_id": "hunt:a:1",
+         "detail": {"lead": "/a"}},
+        {"type": "hunt_start", "id": "e2", "ts": "2026-10-23T00:00:02Z",
+         "host": "b.example.com", "phase": "hunt", "agent_id": "hunt:b:2",
+         "detail": {"lead": "/b"}},
+    ])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("6")
+            await pilot.press("t")
+            await pilot.press("t")
+            await pilot.pause()
+            view = app.query_one("#reasoning-view", ReasoningView)
+            assert view.mode == "narrative"
+            assert {nid for nid, _ in view.visible_rows()} == {"e1", "e2"}
+
+            ol = view.query_one("#reasoning-list", OptionList)
+            ol.highlighted = 0
+            selected_agent = view.raw_event_for(view.node_id_at(0))["agent_id"]
+
+            await pilot.press("f")
+            await pilot.pause()
+            assert view._narrative_filter == selected_agent
+            remaining = {view.raw_event_for(nid)["agent_id"] for nid, _ in view.visible_rows()}
+            assert remaining == {selected_agent}
+
+            await pilot.press("f")
+            await pilot.pause()
+            assert view._narrative_filter == ""
+            assert {nid for nid, _ in view.visible_rows()} == {"e1", "e2"}
+    _run(go())
+
+
+def test_narrative_footer_says_when_rows_are_hidden():
+    v = ReasoningView()
+    v.mode = "narrative"
+    n = PAGE_LIMIT + 5
+    events = [
+        {"type": "hunt_start", "id": f"e{i}", "ts": _iso(_ANCHOR + i), "agent_id": f"hunt:a:{i}",
+         "detail": {"lead": f"/{i}"}}
+        for i in range(n)
+    ]
+    # `now` just after the last event -- every agent reads as recently
+    # active (well under the 240s "hunt" stall threshold), so no synthetic
+    # `narrate_stall()` paragraphs get added on top of the real ones; this
+    # test is about PAGE_LIMIT truncation, not liveness.
+    v.update(events, now=_ANCHOR + n + 1)
+    assert v.hidden_count() == 5

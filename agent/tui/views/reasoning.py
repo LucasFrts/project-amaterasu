@@ -60,6 +60,7 @@ from textual.widgets.option_list import Option
 from amaterasu.agent import graph as agent_graph
 from amaterasu.agent.tui import theme
 from amaterasu.agent.tui.liveness import GLYPHS, EntityState, compute_status
+from amaterasu.agent.tui.narrate import NarrationContext, Paragraph, narrate_all, narrate_stall
 
 Mode = Literal["tree", "lanes", "narrative", "chat"]
 
@@ -445,10 +446,23 @@ def _build_lanes(
 # -- the widget ---------------------------------------------------------------
 
 class ReasoningView(Widget):
-    """Causal tree (`mode == "tree"`) and swimlanes (`mode == "lanes"`) over
-    the same agent graph. `"narrative"`/`"chat"` are reserved slots in the
-    mode cycle for Tasks 10/11 -- selecting either here renders an honest
-    "not implemented yet" placeholder, never a crash or a blank screen.
+    """Causal tree (`mode == "tree"`), swimlanes (`mode == "lanes"`) and
+    first-person Portuguese narration (`mode == "narrative"`, Task 10) over
+    the same agent graph. `"chat"` is still a reserved slot in the mode
+    cycle for Task 11 -- selecting it here renders an honest "not
+    implemented yet" placeholder, never a crash or a blank screen.
+
+    Narrative mode (`narrate.py`, zero LLM calls): every cached event
+    becomes one `Paragraph` via `narrate_all()`, plus one synthetic
+    `narrate_stall()` paragraph per agent the liveness model currently
+    reads as `stalled` -- the operator sees the agent's own last line AND
+    the cockpit's inference about its silence, not just one or the other.
+    `f` filters the feed down to one agent (the one behind the selected
+    row), toggled off by pressing it again. The feed auto-follows the tail
+    (`▾ ao vivo`, shown in the footer) and pauses the instant the operator
+    scrolls away from the bottom -- it only resumes once they scroll back
+    down themselves, never forced from code while they are deliberately
+    looking at something older.
     """
 
     def __init__(
@@ -468,6 +482,12 @@ class ReasoningView(Widget):
         self._pan_s: float = 0.0  # swimlane pan offset, seconds back from "now"
         self._hidden: int = 0
         self._lane_excluded: int = 0
+        self._lane_width: int = DEFAULT_LANE_WIDTH
+        # Narrative mode (Task 10): `_narrative_filter` is an agent_id (or
+        # "" for no filter); `_narrative_follow` is whether the feed is
+        # currently auto-scrolling to the tail (see `_refresh_narrative_view`).
+        self._narrative_filter: str = ""
+        self._narrative_follow: bool = True
 
     def compose(self) -> ComposeResult:
         yield OptionList(id="reasoning-list")
@@ -487,7 +507,17 @@ class ReasoningView(Widget):
     def cycle_mode(self) -> Mode:
         idx = _MODE_CYCLE.index(self.mode)
         self.mode = _MODE_CYCLE[(idx + 1) % len(_MODE_CYCLE)]
-        self._refresh_view()
+        if self._events:
+            # Rebuild `_rows` for the NEW mode from the already-cached
+            # events right away, rather than leaving the previous mode's
+            # rows mounted until the next external `update()` tick -- on a
+            # live run that tick is only ~300ms away, but pressing `t` and
+            # seeing the wrong mode's rows for even one render is exactly
+            # the kind of "looks wired but isn't" gap this cockpit exists
+            # to avoid.
+            self.update(self._events, width=self._lane_width)
+        else:
+            self._refresh_view()
         return self.mode
 
     def pan(self, delta_s: float) -> None:
@@ -498,6 +528,21 @@ class ReasoningView(Widget):
         future)."""
         self._pan_s = max(0.0, self._pan_s + delta_s)
         self._refresh_view()
+
+    def toggle_narrative_agent_filter(self) -> None:
+        """`f`: narrow the narrative feed down to one agent -- the agent
+        behind the currently selected row -- or clear the filter if one is
+        already applied. Re-derives `_rows` from the already-cached events
+        immediately (no need to wait for the next `update()` tick), using
+        the same `width`/`now` the last `update()` call used."""
+        if self._narrative_filter:
+            self._narrative_filter = ""
+        else:
+            node_id = self.selected_node_id()
+            ev = self.raw_event_for(node_id) if node_id else None
+            agent = (ev or {}).get("agent_id") if ev else None
+            self._narrative_filter = agent or node_id or ""
+        self.update(self._events, width=self._lane_width)
 
     # -- pure data path (the test seam) --------------------------------------
 
@@ -580,6 +625,17 @@ class ReasoningView(Widget):
             lane_map = self.lanes(events, width=width, now=now - self._pan_s)
             self._rows = [(aid, _lane_markup(aid, lane)) for aid, lane in sorted(lane_map.items())]
             self._hidden = max(0, len(self._rows) - PAGE_LIMIT)
+        elif self.mode == "narrative":
+            self._cache_events(events)
+            recent = events[-RING_CAPACITY:]
+            paragraphs = _narrative_paragraphs(recent, now)
+            if self._narrative_filter:
+                paragraphs = [p for p in paragraphs if p.agent_id == self._narrative_filter]
+            self._rows = [
+                (p.source_event_id or p.agent_id or "_stall", _narrative_markup(p))
+                for p in paragraphs
+            ]
+            self._hidden = max(0, len(self._rows) - PAGE_LIMIT)
         else:
             self._cache_events(events)
             self._rows = [("_placeholder", _escape_markup(
@@ -596,6 +652,9 @@ class ReasoningView(Widget):
         return getattr(self, "_hidden", 0)
 
     def _refresh_view(self) -> None:
+        if self.mode == "narrative":
+            self._refresh_narrative_view()
+            return
         target = self.visible_rows()
         try:
             ol = self.query_one("#reasoning-list", OptionList)
@@ -620,6 +679,46 @@ class ReasoningView(Widget):
         if not self._rows:
             label += "  (sem dados)"
         footer.update(_escape_markup(label) if hidden or not self._rows else label)
+
+    def _refresh_narrative_view(self) -> None:
+        """Narrative mode's own refresh path -- the "never `clear()` +
+        rebuild, scroll/selection survive refreshes" rule, but with an
+        auto-follow twist the tree/lanes modes don't need: scroll to the
+        tail on every new paragraph UNLESS the operator has scrolled away
+        from the bottom on purpose, in which case following pauses until
+        they scroll back down themselves (never forced back from code --
+        that would fight a deliberate scroll-up to read something older).
+        Hidden/filtered/paused state is always said on screen, never silent
+        (the brief's "if anything is hidden, say so" rule)."""
+        target = self.visible_rows()
+        try:
+            ol = self.query_one("#reasoning-list", OptionList)
+            footer = self.query_one("#reasoning-footer", Static)
+        except NoMatches:
+            self._shown = list(target)
+            return
+        at_bottom = ol.scroll_y >= ol.max_scroll_y
+        if self._shown and not at_bottom:
+            self._narrative_follow = False
+        elif at_bottom:
+            self._narrative_follow = True
+        if target != self._shown:
+            ol.clear_options()
+            if target:
+                ol.add_options([Option(markup) for _, markup in target])
+            self._shown = list(target)
+            if self._narrative_follow:
+                self.call_after_refresh(lambda: ol.scroll_end(animate=False))
+        label = "modo: narrative"
+        if self._narrative_filter:
+            label += f"  filtro: {self._narrative_filter}"
+        label += "  ▾ ao vivo" if self._narrative_follow else "  ⏸ pausado (role até o fim pra retomar)"
+        hidden = self.hidden_count()
+        if hidden:
+            label += f"  … +{hidden} parágrafo(s)"
+        if not self._rows:
+            label += "  (sem eventos)"
+        footer.update(_escape_markup(label))
 
     def node_id_at(self, index: int | None) -> str | None:
         """The node/agent id backing the mounted row at `index` (as handed
@@ -663,3 +762,75 @@ def _text_markup(line: Text) -> str:
 
 def _lane_markup(agent_id: str, lane: str) -> str:
     return f"{_escape_markup(agent_id):<22} {_escape_markup(lane)}"
+
+
+# -- narrative --------------------------------------------------------------
+
+# tone -> (theme.STYLES token, glyph, short PT-BR label). Every tone
+# `narrate.py` can produce maps to a real token here -- a tone that drifted
+# out of sync would raise inside `theme.badge()`, never render unstyled.
+_TONE_BADGE: dict[str, tuple[str, str, str]] = {
+    "neutral": ("phase_done", "•", "neutral"),
+    "weak": ("evidence_weak", "⚠", "fraco"),
+    "stalled": ("agent_stalled", "■", "travado"),
+    "finding": ("finding_confirmed", "✓", "achado"),
+}
+
+
+def _fmt_narrative_ts(raw: object) -> str:
+    """`"HH:MM:SS"` out of an ISO-ish `ts`, or a dash for a synthetic
+    paragraph with no backing timestamp (`narrate_stall`'s `ts=None`) --
+    mirrors `views/activity.py`'s own `_fmt_time`, kept local here rather
+    than imported so this module has no dependency on that one's private
+    helpers."""
+    if not isinstance(raw, str) or len(raw) < 19:
+        return "--:--:--"
+    return raw[11:19]
+
+
+def _narrative_paragraphs(events: list[dict], now: float) -> list["Paragraph"]:
+    """Every cached event narrated, in order, PLUS one synthetic
+    `narrate_stall()` paragraph per agent the liveness model currently
+    reads as `stalled` -- appended last (it is a statement about "now",
+    not about when the agent's last real event happened). Zero LLM calls:
+    `narrate_all`/`narrate_stall` are pure templating (see `narrate.py`)."""
+    ctx = NarrationContext()
+    paragraphs = narrate_all([ev for ev in events if isinstance(ev, dict)], ctx)
+    last_event_by_agent: dict[str, dict] = {}
+    for ev in events:
+        if isinstance(ev, dict) and ev.get("agent_id"):
+            last_event_by_agent[ev["agent_id"]] = ev
+    for agent_id, last_ev in last_event_by_agent.items():
+        last_ts = _parse_ts(last_ev.get("ts"))
+        if last_ts is None:
+            continue
+        entity = EntityState(
+            kind="agent", id=agent_id, phase=last_ev.get("phase") or "hunt",
+            last_event_ts=last_ts, last_event_type=last_ev.get("type"),
+        )
+        status, _context = compute_status(entity, now)
+        if status == "stalled":
+            paragraphs.append(narrate_stall(
+                agent_id=agent_id, silent_for=now - last_ts,
+                last_type=last_ev.get("type") or "?",
+                source_event_id=last_ev.get("id"),
+            ))
+    return paragraphs
+
+
+def _narrative_markup(p: "Paragraph") -> str:
+    """Textual markup for one narration paragraph: time · agent · tone
+    badge (color confined to the badge, always glyph + text, per
+    `theme.py`'s hard rule) · the plain prose, uncolored."""
+    style, glyph, label = _TONE_BADGE.get(p.tone, _TONE_BADGE["neutral"])
+    badge = theme.badge(style, glyph, label)
+    prefix = f"{_fmt_narrative_ts(p.ts)} {(p.agent_id or '-'):<22} "
+    plain = f"{prefix}{badge.plain}  {p.text}"
+    if not badge.style:
+        return _escape_markup(plain)
+    start, end = len(prefix), len(prefix) + len(badge.plain)
+    return (
+        _escape_markup(plain[:start])
+        + f"[{badge.style}]{_escape_markup(plain[start:end])}[/]"
+        + _escape_markup(plain[end:])
+    )
