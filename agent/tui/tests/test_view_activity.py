@@ -36,7 +36,8 @@ import json
 import pytest
 
 from amaterasu.agent.tui.app import CockpitApp
-from amaterasu.agent.tui.views.activity import PAGE_LIMIT, ActivityView
+from amaterasu.agent.tui import theme
+from amaterasu.agent.tui.views.activity import _DESCRIBERS, PAGE_LIMIT, ActivityView
 
 _TIMEOUT = 15
 
@@ -246,3 +247,42 @@ def test_events_reaching_the_app_appear_in_the_activity_view_rows(tmp_path):
             assert "policy_deny" in types_seen
 
     _run(go())
+
+
+# -- every describer's style token is validated, not just the fixtures' six --
+#
+# `theme.badge()` RAISES on an unknown style name (deliberately: a typo must
+# fail loudly in a test). In production that same raise would escape
+# `_refresh_view()` inside the poll tick the first time the offending event
+# type occurred -- and several types (loop_detected, human_needed,
+# tool_degraded, llm_call_aborted) only fire when the run is in trouble. So
+# every describer has to be run through the real badge path here. The
+# parameter list is `_DESCRIBERS` itself, not a hand-kept list of keys: a
+# describer added later is covered automatically.
+
+_GENERIC_TYPE = "type_with_no_dedicated_describer"
+_ALL_TYPES = sorted(_DESCRIBERS) + [_GENERIC_TYPE]
+_PAYLOADS = {
+    "empty detail": {},
+    "hostile detail": {"cost_usd": None, "tier": None, "outcome": None,
+                       "reason": "[bold]x[/] \\[y]", "new": None, "share": None},
+}
+
+
+@pytest.mark.parametrize("payload", list(_PAYLOADS), ids=list(_PAYLOADS))
+@pytest.mark.parametrize("etype", _ALL_TYPES)
+def test_every_describer_renders_through_the_real_badge_path(etype, payload):
+    v = ActivityView()
+    [row] = v.rows_for([_ev(etype, detail=dict(_PAYLOADS[payload]) or None)])
+    assert row.badge_style in theme.STYLES  # the token itself, named in the failure
+    assert row.badge_glyph  # never color without a glyph
+    v.update([_ev(etype, detail=dict(_PAYLOADS[payload]) or None)])
+    assert v.line_texts()[0].plain  # theme.badge() ran (raises on a bad token)
+    assert v._markup_for(v.visible_rows()[0])  # and the markup path the screen uses
+
+
+def test_the_parametrization_really_covers_every_describer():
+    """Guards the guard: the list above must be derived from `_DESCRIBERS`
+    (not a copy that can go stale), and must include the generic fallback."""
+    assert set(_ALL_TYPES) == set(_DESCRIBERS) | {_GENERIC_TYPE}
+    assert _GENERIC_TYPE not in _DESCRIBERS

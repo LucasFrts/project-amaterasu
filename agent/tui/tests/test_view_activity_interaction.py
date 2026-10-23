@@ -22,7 +22,7 @@ from textual.app import App
 from textual.widgets import ContentSwitcher, Input, OptionList, Static
 
 from amaterasu.agent.tui.app import CockpitApp
-from amaterasu.agent.tui.views.activity import PAGE_LIMIT, ActivityView
+from amaterasu.agent.tui.views.activity import _DESCRIBERS, PAGE_LIMIT, ActivityView
 
 _TIMEOUT = 20
 _TCSS = str(Path(__file__).resolve().parent.parent / "cockpit.tcss")
@@ -207,6 +207,23 @@ def test_footer_shows_the_literal_matched_over_loaded_badge():
             await _settle(pilot)
             footer = str(view.query_one("#activity-footer", Static).render())
             assert "[11/100]" in footer
+
+    _run(go())
+
+
+def test_one_of_every_event_type_mounts_without_taking_the_view_down():
+    """The mounted path (`_refresh_view` -> `_sync_list` -> OptionList): one
+    row per describer plus an unmodelled type, all in a single update(). A
+    bad style token raises out of `theme.badge()` right here, in the tick."""
+    async def go():
+        types = sorted(_DESCRIBERS) + ["type_with_no_dedicated_describer"]
+        evs = [{"type": t, "ts": "2026-10-23T10:00:00Z", "host": "h.example.com",
+                "detail": {}} for t in types]
+        async with _Host().run_test(size=(100, 40)) as pilot:
+            view = pilot.app.query_one(ActivityView)
+            view.update(evs)
+            await _settle(pilot)
+            assert view.query_one("#activity-list", OptionList).option_count == len(types)
 
     _run(go())
 
