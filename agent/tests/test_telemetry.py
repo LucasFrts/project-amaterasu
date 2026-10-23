@@ -305,11 +305,18 @@ def test_emit_human_needed_non_critical_does_not_notify(tmp_path):
     assert rec.calls == []
 
 
-def test_emit_finding_notifies(tmp_path):
+def test_emit_confirmed_finding_notifies(tmp_path):
     rec = _RecordingNotifier()
     log = EventLog(tmp_path, notifier=rec)
-    log.emit("finding", detail={"vuln_class": "sqli"})
+    log.emit("finding", detail={"vuln_class": "sqli", "confirmed": True})
     assert len(rec.calls) == 1
+
+
+def test_emit_unconfirmed_candidate_does_not_notify(tmp_path):
+    rec = _RecordingNotifier()
+    log = EventLog(tmp_path, notifier=rec)
+    log.emit("finding", detail={"vuln_class": "sqli", "confirmed": False})
+    assert rec.calls == []
 
 
 def test_emit_default_notifier_is_none_and_never_shells_out(tmp_path):

@@ -19,7 +19,7 @@ from textual.widget import Widget
 from textual.widgets import LoadingIndicator, Static
 
 from amaterasu.agent import config
-from amaterasu.agent.notify import format_alert
+from amaterasu.agent.notify import format_alert, should_desktop_notify
 from amaterasu.agent.tui import theme
 from amaterasu.agent.tui.aggregate import RunState
 from amaterasu.agent.tui.liveness import format_duration
@@ -170,24 +170,18 @@ class Chrome(Widget):
         two are the status bar's stall count / Health view's `travados`
         section, and the credentials modal; see app.py).
 
-        Matches `agent.notify`'s desktop policy by INTENT, not by calling
-        `should_desktop_notify` directly: that function's own docstring
-        commits to "confirmed finding events" reaching the desktop, but
-        `aggregate.py`'s `_h_finding` folds BOTH the real validate-phase
-        confirmed finding AND an unconfirmed hunt-phase candidate
-        (`detail={"confirmed": False}`, `orchestrator.py`'s hunt loop)
-        under the identical `"finding"` event type -- calling
-        `should_desktop_notify("finding", ...)` here would (as written
-        today) return True for either one, which is exactly what this
-        task's correctness bar forbids: an unconfirmed candidate must not
-        alert. So this reads `detail["confirmed"]` directly, the one bit
-        `should_desktop_notify` does not itself check, rather than
-        reproducing a second, looser copy of its gate.
+        Shares `agent.notify`'s policy by calling it:
+        `should_desktop_notify("finding", detail)` is True only for a
+        CONFIRMED finding (`aggregate.py`'s `_h_finding` folds both the
+        validate-phase confirmation and an unconfirmed hunt-phase
+        candidate under the same event type), so the cockpit banner and
+        the desktop channel cannot disagree about what is worth
+        interrupting for.
 
         `RunState.findings` is append-only, so a plain count of the
         confirmed ones is enough to detect a genuinely new one without
         tracking individual finding identities."""
-        confirmed = [f for f in state.findings if f.get("confirmed")]
+        confirmed = [f for f in state.findings if should_desktop_notify("finding", f)]
         self._confirmed_finding_count = len(confirmed)
         if self._confirmed_finding_count > self._acked_through:
             latest = confirmed[-1]
