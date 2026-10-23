@@ -102,8 +102,10 @@ class EventLog:
         run (e.g. two sequential hunt leads on the same host). Call once per
         dispatched agent and reuse the same id on every event it emits."""
         key = (role, host or "")
-        self._agent_seq[key] = self._agent_seq.get(key, 0) + 1
-        return f"{role}:{host or ''}:{self._agent_seq[key]}"
+        with self._lock:
+            self._agent_seq[key] = self._agent_seq.get(key, 0) + 1
+            seq = self._agent_seq[key]
+        return f"{role}:{host or ''}:{seq}"
 
     def note_position(self, *, phase: str | None = None, host=_UNSET) -> None:
         """Track current phase/host so heartbeats and provider events (llm_call/

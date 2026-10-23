@@ -361,6 +361,44 @@ def test_next_agent_id_formats_role_host_seq(tmp_path):
     assert log.next_agent_id("hunt", "other.example.com") == "hunt:other.example.com:1"
 
 
+def test_next_agent_id_is_thread_safe_no_duplicate_under_concurrency(tmp_path):
+    # M1: a non-atomic get-then-set on _agent_seq would let two threads
+    # both read the same counter value before either writes it back, and
+    # both return the same id, silently merging two distinct agents in
+    # the roster. A plain dict rarely straddles a GIL switch between its
+    # `.get()` and `[key] =` in practice, so this widens the race window
+    # deliberately: a dict subclass that sleeps inside `__setitem__` (the
+    # write half of the get-then-set this bug was in) guarantees two
+    # threads that already read the same old value both get to write
+    # their (identical) new value if the surrounding code has no lock of
+    # its own -- `next_agent_id` must supply that lock itself.
+    import threading
+    import time
+
+    class SlowSetDict(dict):
+        def __setitem__(self, *a, **kw):
+            time.sleep(0.01)
+            super().__setitem__(*a, **kw)
+
+    log = EventLog(tmp_path)
+    log._agent_seq = SlowSetDict(log._agent_seq)
+    ids: list[str] = []
+    ids_lock = threading.Lock()
+
+    def worker():
+        agent_id = log.next_agent_id("hunt", "api.example.com")
+        with ids_lock:
+            ids.append(agent_id)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(ids) == len(set(ids)) == 8
+
+
 def test_subsystem_passes_through_agent_id(tmp_path):
     log = EventLog(tmp_path)
     log.subsystem("impact_validation", host="api.t.com", phase="validate",
