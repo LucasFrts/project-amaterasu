@@ -332,34 +332,32 @@ class CockpitApp(App):
 
     # -- chrome / roster / status bar ------------------------------------------
 
-    def _run_ended(self) -> bool:
-        """The run itself — not any one entity — is over: the single most
-        recent timestamp any host or agent currently carries (its own
-        `last_event_ts`, or `spawned_ts` for one with no event of its own
-        yet) is older than `RUN_ENDED_SILENCE_S` (the longest per-phase
-        stall threshold any phase tolerates).
+    def _run_end_evidence(self) -> str | None:
+        """How we know the run is over: `"known"` (a `session_end` event is
+        on record and no `session_start` has followed it), `"inferred"`
+        (no end marker, but every host/agent timestamp is older than
+        `RUN_ENDED_SILENCE_S` -- a run that died without saying goodbye),
+        or `None` (still live, or too early to say). Known beats inferred:
+        an explicit end marker is checked first and needs no silence at
+        all, and the banner says which one it is so the operator can tell
+        what the cockpit knows from what it guesses.
 
-        Deliberately reads the LIVE entity state (`self.state.hosts`/
+        A terminal phase (`report`) is deliberately NOT treated as end
+        evidence: a run hung inside `report` is a real stall the operator
+        must see as one, and reading it as "ended" would hide exactly that.
+        `session_end` is the only unambiguous marker the orchestrator
+        writes (`orchestrator.py`: `elog.emit("session_end", ...)`).
+
+        The inferred branch reads the LIVE entity state (`self.state.hosts`/
         `agents`), never `RunState.last_event_ts` (the fold's own
-        file-level bookkeeping, used for Chrome's duration field) — an
+        file-level bookkeeping, used for Chrome's duration field) -- an
         entity's timestamps are the one place a caller can legitimately
-        update liveness without a full re-fold (tests do this; so, in
-        principle, could a future live-patch path), and `RunState.
-        last_event_ts` would otherwise go stale the moment that happens,
-        silently reintroducing the exact contradiction this method exists
-        to remove. Taking the max across every entity's own last-known
-        timestamp means it is never possible for the roster to know about
-        a more recent moment than this method does.
-
-        Also never calls `compute_status` itself — only raw timestamps —
-        so it cannot form a dependency cycle with `compute_status`'s own
-        `run_ended` parameter (see that function's docstring). This is
-        the one, single source of truth both the Chrome banner and every
-        `compute_status` call below read from, which is what keeps them
-        from ever contradicting each other again (the bug this method was
-        added to fix: the banner said "encerrada" while the roster showed
-        "■ ... parado" and the status bar said "2 travados" for the same
-        run, eleven lines apart)."""
+        update liveness without a full re-fold (tests do this), and the
+        folded field would go stale the moment that happens. It also never
+        calls `compute_status`, so it cannot form a dependency cycle with
+        `compute_status`'s `run_ended` parameter."""
+        if self.state.session_ended:
+            return "known"
         now = time.time()
         newest: float | None = None
         for store in (self.state.hosts, self.state.agents):
@@ -368,8 +366,17 @@ class CockpitApp(App):
                     if t is not None and (newest is None or t > newest):
                         newest = t
         if newest is None:
-            return False
-        return (now - newest) > RUN_ENDED_SILENCE_S
+            return None
+        return "inferred" if (now - newest) > RUN_ENDED_SILENCE_S else None
+
+    def _run_ended(self) -> bool:
+        """The ONE answer to "has this run ended", read by every view that
+        renders liveness (Chrome banner, Roster, Hosts table, Reasoning's
+        tree/lanes/narration) so no two views can ever disagree about it --
+        an operator who sees a finished run in the roster and `■ travado`
+        after pressing `6` cannot tell which screen is lying, and stops
+        trusting both."""
+        return self._run_end_evidence() is not None
 
     def _is_running(self) -> bool:
         now = time.time()
@@ -386,7 +393,7 @@ class CockpitApp(App):
         try:
             self.query_one(Chrome).update(
                 self.state, running=running, thinking=self._last_thinking_text,
-                apex=self.apex, stale=self._run_ended())
+                apex=self.apex, end_evidence=self._run_end_evidence())
         except NoMatches:
             pass
 
@@ -538,7 +545,10 @@ class CockpitApp(App):
             return
         recent = list(itertools.islice(reversed(self.events), REASONING_VIEW_RING_CAPACITY))
         recent.reverse()
-        view.update(recent, width=lane_width_for_terminal(self._width))
+        evidence = self._run_end_evidence()
+        view.update(
+            recent, width=lane_width_for_terminal(self._width),
+            run_ended=evidence is not None, run_end_known=evidence == "known")
 
     # -- responsive breakpoints -------------------------------------------------
 

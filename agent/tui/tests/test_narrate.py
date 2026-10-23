@@ -200,3 +200,25 @@ def test_narrate_rejects_non_dict_defensively():
 def test_every_registered_renderer_produces_a_valid_tone(etype, event):
     p = narrate(event, ctx)
     assert p.tone in ("neutral", "weak", "stalled", "finding")
+
+
+# -- bounded durations + the ended-run paragraph (2026-10-23 follow-up) ------
+
+def test_stall_duration_is_bounded_not_a_raw_minute_count():
+    from amaterasu.agent.tui.narrate import narrate_stall
+    p = narrate_stall("hunt:a:1", 147_320 * 60, "tool_run")
+    assert "147320" not in p.text
+    assert "muito tempo" in p.text
+    assert "5 minutos" in narrate_stall("a", 300, "tool_run").text
+    assert "2 horas" in narrate_stall("a", 2 * 3600, "tool_run").text
+
+
+def test_narrate_ended_is_past_tense_neutral_and_not_a_stall():
+    from amaterasu.agent.tui.narrate import narrate_ended
+    for known in (True, False):
+        p = narrate_ended("hunt:a:1", 9000, "tool_run", known=known)
+        assert p.tone == "neutral"
+        for bad in ("travou", "travad", "não fala nada", "parado"):
+            assert bad not in p.text
+    assert "registrado" in narrate_ended("a", 9000, "tool_run", known=True).text
+    assert "inferência" in narrate_ended("a", 9000, "tool_run", known=False).text

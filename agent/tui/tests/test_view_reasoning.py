@@ -535,9 +535,9 @@ def test_reasoning_lane_width_follows_terminal_width(tmp_path, monkeypatch):
             view = app.query_one("#reasoning-view", ReasoningView)
             captured = {}
             original = ReasoningView.update
-            def spy(self, events, *, width=40, now=None):
+            def spy(self, events, *, width=40, now=None, **kw):
                 captured["width"] = width
-                return original(self, events, width=width, now=now)
+                return original(self, events, width=width, now=now, **kw)
             monkeypatch.setattr(ReasoningView, "update", spy)
             app._refresh_reasoning()
             assert captured["width"] == lane_width_for_terminal(app._width)
@@ -780,3 +780,92 @@ def test_f_filters_on_a_selected_stall_row(tmp_path):
             }
             assert remaining_agents_cleared == {"hunt:a:1", "hunt:b:2"}
     _run(go())
+
+
+# -- run_ended: an ended run must not read as stalled in ANY mode ------------
+# (2026-10-23 follow-up: the roster said "ended" while this view still said
+# "■ travado" for the same agents -- the cockpit disagreeing with itself.)
+
+_STALL_LANGUAGE = ("■", "travou", "travad", "parado", "não fala nada")
+
+
+def _quiet_agent_events():
+    return [
+        {"type": "tool_run", "id": "e1", "ts": _iso(_ANCHOR), "agent_id": "hunt:www:3",
+         "phase": "hunt", "detail": {"tool": "sqlmap"}},
+    ]
+
+
+def test_tree_badge_ended_run_is_inactive_not_stalled():
+    badge = _status_badge("hunt:www:3", _quiet_agent_events(), _ANCHOR + 5000, run_ended=True)
+    assert GLYPHS["stalled"] not in badge.plain
+    assert GLYPHS["inactive"] in badge.plain
+    assert "parado" not in badge.plain
+
+
+def test_tree_badge_live_run_still_reads_stalled():
+    # Control: same silence, run_ended False -> the real alarm must remain.
+    badge = _status_badge("hunt:www:3", _quiet_agent_events(), _ANCHOR + 5000)
+    assert GLYPHS["stalled"] in badge.plain
+
+
+def test_lanes_ended_run_has_no_stall_marker():
+    lane = ReasoningView().lanes(
+        _quiet_agent_events(), now=_ANCHOR + 1000, run_ended=True)["hunt:www:3"]
+    assert LANE_STALLED not in lane
+    assert LANE_CONTINUING not in lane
+
+
+def test_narrative_ended_run_emits_no_stall_language_but_says_it_ended():
+    v = ReasoningView()
+    v.mode = "narrative"
+    v.update(_quiet_agent_events(), now=_ANCHOR + 5000, run_ended=True, run_end_known=False)
+    text = "\n".join(m for _nid, m in v.visible_rows())
+    for bad in _STALL_LANGUAGE:
+        assert bad not in text, f"stall language on an ended run: {bad!r}"
+    assert "execução" in text and "inferência" in text  # inferred, and says so
+
+
+def test_narrative_known_end_says_recorded_not_inferred():
+    v = ReasoningView()
+    v.mode = "narrative"
+    v.update(_quiet_agent_events(), now=_ANCHOR + 5000, run_ended=True, run_end_known=True)
+    text = "\n".join(m for _nid, m in v.visible_rows())
+    assert "registrado" in text
+    assert "inferência" not in text
+
+
+def test_narrative_open_stall_episode_closes_silently_when_run_ends():
+    # Stalled while live, then the run ends: no recovery paragraph (the
+    # agent did not speak again) and no stall paragraph (nothing is
+    # currently wrong) -- only the past-tense ended note.
+    v = ReasoningView()
+    v.mode = "narrative"
+    ev = _quiet_agent_events()
+    v.update(ev, now=_ANCHOR + 300)
+    assert any("não fala nada" in m for _n, m in v.visible_rows())
+    v.update(ev, now=_ANCHOR + 400, run_ended=True)
+    text = "\n".join(m for _nid, m in v.visible_rows())
+    assert "voltou a falar" not in text
+    assert "não fala nada" not in text
+
+
+def test_mode_toggle_keeps_the_run_ended_answer():
+    # `t` re-runs update() from cached events with the REAL wall clock; it
+    # must not silently revert to "live" and resurrect the stall glyphs.
+    # Events are placed ~7 minutes before the real now (inside the lane
+    # window, past hunt's 240s stall threshold) so the control below is a real
+    # stall, not a vacuous pass on a future-dated anchor.
+    import time as _t
+    ev = [{"type": "tool_run", "id": "e1", "ts": _iso(_t.time() - 400),
+           "agent_id": "hunt:www:3", "phase": "hunt", "detail": {"tool": "sqlmap"}}]
+
+    live = ReasoningView()
+    live.update(ev)
+    live.cycle_mode()  # tree -> lanes
+    assert any(LANE_STALLED in m for _n, m in live.visible_rows()), "control is vacuous"
+
+    ended = ReasoningView()
+    ended.update(ev, run_ended=True)
+    ended.cycle_mode()
+    assert all(LANE_STALLED not in m for _n, m in ended.visible_rows())

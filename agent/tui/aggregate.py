@@ -145,6 +145,13 @@ class RunState:
     # one event with a parseable `ts` has been folded.
     first_event_ts: float | None = None
     last_event_ts: float | None = None
+    # KNOWN end-of-run evidence: the orchestrator emits `session_end` when
+    # a run finishes cleanly. True from that event until a later
+    # `session_start` (a resumed run) clears it. Absence proves nothing --
+    # a run that crashed or was killed never says goodbye -- which is why
+    # `app.py::_run_end_evidence` falls back to the silence heuristic.
+    session_ended: bool = False
+    session_end_reason: str | None = None
 
     @staticmethod
     def empty() -> "RunState":
@@ -396,7 +403,17 @@ class Aggregator:
     def _h_lead_unreachable(self, ev, ts, host_ent, agent_ent) -> None:
         self.health.lead_unreachable.append({**(ev.get("detail") or {}), "host": ev.get("host")})
 
+    def _h_session_start(self, ev, ts, host_ent, agent_ent) -> None:
+        self.state.session_ended = False
+        self.state.session_end_reason = None
+
+    def _h_session_end(self, ev, ts, host_ent, agent_ent) -> None:
+        self.state.session_ended = True
+        self.state.session_end_reason = (ev.get("detail") or {}).get("reason")
+
     _HANDLERS = {
+        "session_start": _h_session_start,
+        "session_end": _h_session_end,
         "agent_dispatch": _h_agent_dispatch,
         _CALL_START_TYPE: _h_llm_call_start,
         _CALL_TYPE: _h_llm_call,

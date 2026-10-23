@@ -64,6 +64,7 @@ from amaterasu.agent.tui.narrate import (
     NarrationContext,
     Paragraph,
     narrate_all,
+    narrate_ended,
     narrate_recovery,
     narrate_stall,
 )
@@ -306,19 +307,23 @@ def _agent_entity_state(agent_id: str, events: list[dict]) -> EntityState:
     )
 
 
-def _status_badge(agent_id: str, events: list[dict], now: float) -> Text:
+def _status_badge(
+    agent_id: str, events: list[dict], now: float, *, run_ended: bool = False,
+) -> Text:
     """Liveness badge for one agent's tree row -- reuses `liveness.GLYPHS`
     and `compute_status` (never redefined here), routed through
     `theme.badge()` so color stays confined to this one span."""
     entity = _agent_entity_state(agent_id, events)
-    status, context = compute_status(entity, now)
+    status, context = compute_status(entity, now, run_ended=run_ended)
     glyph = GLYPHS[status]
     style = f"agent_{status}"
     text = agent_id if not context else f"{agent_id} ({context})"
     return theme.badge(style, glyph, text)
 
 
-def _tree_lines(tree: AgentTree, events: list[dict], now: float) -> list[tuple[str, Text]]:
+def _tree_lines(
+    tree: AgentTree, events: list[dict], now: float, *, run_ended: bool = False,
+) -> list[tuple[str, Text]]:
     """`(agent_id, rendered line)` pairs, depth-first, indented by depth.
     Returns every node -- callers apply PAGE_LIMIT and report what's
     clipped, this function never truncates.
@@ -338,7 +343,7 @@ def _tree_lines(tree: AgentTree, events: list[dict], now: float) -> list[tuple[s
         if node.agent_id in visited:
             return
         visited.add(node.agent_id)
-        badge = _status_badge(node.agent_id, events, now)
+        badge = _status_badge(node.agent_id, events, now, run_ended=run_ended)
         line = Text("  " * depth)
         line.append_text(badge)
         out.append((node.agent_id, line))
@@ -378,6 +383,7 @@ def _glyph_for(ev: dict) -> str | None:
 
 def _build_lanes(
     events: list[dict], *, window_s: float, width: int, now: float | None = None,
+    run_ended: bool = False,
 ) -> tuple[dict[str, str], int]:
     """Returns `(lanes, excluded_count)`. `excluded_count` is how many
     events with a parseable `ts` fell OUTSIDE `[start_ts, now_ts]` and were
@@ -435,7 +441,7 @@ def _build_lanes(
             kind="agent", id=agent_id, phase=phase or "hunt",
             last_event_ts=last_ts, last_event_type=None, spawned_ts=first_ts,
         )
-        status, _ = compute_status(entity, now_ts)
+        status, _ = compute_status(entity, now_ts, run_ended=run_ended)
         if status == "stalled":
             if last_ts is not None and in_window(last_ts):
                 stall_idx = col_for(last_ts)
@@ -518,6 +524,8 @@ class ReasoningView(Widget):
         # `False`/absent entry lets a transition back out of "stalled" be
         # told as a distinct recovery paragraph. See `_build_narrative_paragraphs`.
         self._agent_stall_tracking: dict[str, dict] = {}
+        self._last_run_ended = False
+        self._last_run_end_known = False
 
     def compose(self) -> ComposeResult:
         yield OptionList(id="reasoning-list")
@@ -545,7 +553,10 @@ class ReasoningView(Widget):
             # seeing the wrong mode's rows for even one render is exactly
             # the kind of "looks wired but isn't" gap this cockpit exists
             # to avoid.
-            self.update(self._events, width=self._lane_width)
+            self.update(
+                self._events, width=self._lane_width,
+                run_ended=self._last_run_ended,
+                run_end_known=self._last_run_end_known)
         else:
             self._refresh_view()
         return self.mode
@@ -572,9 +583,14 @@ class ReasoningView(Widget):
             ev = self.raw_event_for(node_id) if node_id else None
             agent = (ev or {}).get("agent_id") if ev else None
             self._narrative_filter = agent or node_id or ""
-        self.update(self._events, width=self._lane_width)
+        self.update(
+            self._events, width=self._lane_width, run_ended=self._last_run_ended,
+            run_end_known=self._last_run_end_known)
 
-    def _build_narrative_paragraphs(self, events: list[dict], now: float) -> list[Paragraph]:
+    def _build_narrative_paragraphs(
+        self, events: list[dict], now: float, *, run_ended: bool = False,
+        run_end_known: bool = False,
+    ) -> list[Paragraph]:
         """Every cached event narrated, in order, PLUS the stall-episode
         logic documented on the class docstring: one `narrate_stall()`
         paragraph per agent currently stalled, reusing the SAME episode
@@ -595,8 +611,26 @@ class ReasoningView(Widget):
             entity = _agent_entity_state(agent_id, real)
             if entity.last_event_ts is None:
                 continue  # no own event yet -- _status_badge's "starting" path, not narrated here
-            status, _context = compute_status(entity, now)
+            status, _context = compute_status(entity, now, run_ended=run_ended)
             state = self._agent_stall_tracking.get(agent_id)
+            if run_ended and status == "inactive" and not entity.has_verdict:
+                # The run is over: this agent is silent because there is
+                # nothing left to run, not because it is stuck. A stall
+                # paragraph would claim a present-tense problem that does
+                # not exist, and a recovery paragraph would claim it
+                # spoke again, which it did not -- so neither is emitted;
+                # the only honest thing to say is a past-tense "ended"
+                # note. Any open episode is closed silently (no recovery).
+                last_ev = _last_event_for_agent(real, agent_id)
+                paragraphs.append(narrate_ended(
+                    agent_id=agent_id, silent_for=now - entity.last_event_ts,
+                    last_type=(last_ev.get("type") if last_ev else None) or "?",
+                    known=run_end_known,
+                    source_event_id=last_ev.get("id") if last_ev else None,
+                    ts=last_ev.get("ts") if last_ev else None,
+                ))
+                self._agent_stall_tracking[agent_id] = {"stalled": False}
+                continue
             if status == "stalled":
                 if state is None or not state.get("stalled"):
                     # First tick of a NEW episode -- pin the baseline so
@@ -641,6 +675,7 @@ class ReasoningView(Widget):
     def lanes(
         self, events: list[dict], window_s: float = DEFAULT_WINDOW_S, *,
         width: int = DEFAULT_LANE_WIDTH, now: float | None = None,
+        run_ended: bool = False,
     ) -> dict[str, str]:
         """`{agent_id: lane_string}` over the trailing `window_s` seconds
         ending at `now` (defaults to the latest event timestamp seen).
@@ -649,7 +684,8 @@ class ReasoningView(Widget):
         on-screen "say so" counterpart to `col_for()` never clamping a
         stale event into column 0."""
         self._cache_events(events)
-        result, excluded = _build_lanes(events, window_s=window_s, width=width, now=now)
+        result, excluded = _build_lanes(
+            events, window_s=window_s, width=width, now=now, run_ended=run_ended)
         self._lane_excluded = excluded
         return result
 
@@ -689,7 +725,8 @@ class ReasoningView(Widget):
 
     def update(
         self, events: list[dict], *, width: int = DEFAULT_LANE_WIDTH,
-        now: float | None = None,
+        now: float | None = None, run_ended: bool = False,
+        run_end_known: bool = False,
     ) -> None:
         """Rebuild the view from `events` (required -- see module docstring
         on `views/activity.py`'s rejected defensive-`getattr` design, the
@@ -701,20 +738,27 @@ class ReasoningView(Widget):
         test can simulate two ticks seconds apart in real wall-clock time
         without actually sleeping."""
         self._lane_width = width
+        # Remembered so a mode/filter toggle that re-runs `update()` from
+        # the cached events keeps the same "has the run ended" answer the
+        # last tick used, instead of silently reverting to "live".
+        self._last_run_ended = run_ended
+        self._last_run_end_known = run_end_known
         now = now if now is not None else _wall_clock()
         if self.mode == "tree":
             t = self.tree(events)
-            lines = _tree_lines(t, events, now)
+            lines = _tree_lines(t, events, now, run_ended=run_ended)
             self._rows = [(aid, _text_markup(line)) for aid, line in lines]
             self._hidden = max(0, len(self._rows) - PAGE_LIMIT)
         elif self.mode == "lanes":
-            lane_map = self.lanes(events, width=width, now=now - self._pan_s)
+            lane_map = self.lanes(
+                events, width=width, now=now - self._pan_s, run_ended=run_ended)
             self._rows = [(aid, _lane_markup(aid, lane)) for aid, lane in sorted(lane_map.items())]
             self._hidden = max(0, len(self._rows) - PAGE_LIMIT)
         elif self.mode == "narrative":
             self._cache_events(events)
             recent = events[-RING_CAPACITY:]
-            paragraphs = self._build_narrative_paragraphs(recent, now)
+            paragraphs = self._build_narrative_paragraphs(
+                recent, now, run_ended=run_ended, run_end_known=run_end_known)
             if self._narrative_filter:
                 paragraphs = [p for p in paragraphs if p.agent_id == self._narrative_filter]
             self._rows = [

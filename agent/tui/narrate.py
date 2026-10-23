@@ -381,8 +381,20 @@ def _describe_action(last_type: str) -> str:
 
 
 def _minutes(seconds: float) -> str:
+    """Bounded Portuguese duration: minutes, then hours, then days, then a
+    phrase -- same scale (and same reason) as `liveness.format_duration`.
+    The name is historical; an unbounded "147320 minutos" in a stall
+    paragraph was the same bug as the roster's "parado 147320m"."""
     m = int(round(seconds / 60))
-    return f"{m} minuto" if m == 1 else f"{m} minutos"
+    if m < 60:
+        return f"{m} minuto" if m == 1 else f"{m} minutos"
+    h = round(m / 60)
+    if h < 48:
+        return f"{h} hora" if h == 1 else f"{h} horas"
+    d = round(h / 24)
+    if d < 60:
+        return f"{d} dia" if d == 1 else f"{d} dias"
+    return "muito tempo"
 
 
 def narrate_stall(
@@ -405,6 +417,35 @@ def narrate_stall(
     )
     return Paragraph(
         ts=ts, agent_id=agent_id, text=text, tone="stalled",
+        source_event_id=source_event_id,
+    )
+
+
+def narrate_ended(
+    agent_id: str, silent_for: float, last_type: str, *, known: bool,
+    source_event_id: str | None = None, ts: str | None = None,
+) -> Paragraph:
+    """The ended-run counterpart of `narrate_stall`. A stall paragraph
+    claims an agent is stuck RIGHT NOW; on an ended run that claim is
+    false, so this is the only thing narration may say about an agent
+    that went quiet because the run is over: past tense, neutral tone,
+    explicitly "not a stall". `known` says WHICH kind of ended it is --
+    a recorded end-of-session marker (certain) or silence alone
+    (inferred) -- because the operator must be able to tell what the
+    cockpit knows from what it infers."""
+    how = (
+        "A execução foi encerrada (o fim de sessão está registrado)."
+        if known else
+        "A execução parece ter terminado (sem eventos há muito tempo e sem "
+        "marcador de fim — isso é inferência, não registro)."
+    )
+    text = (
+        f"{how} Esse agente ficou em silêncio desde {_minutes(silent_for)} "
+        f"atrás, depois de {_describe_action(last_type)}. Isso é histórico, "
+        "não um problema em curso."
+    )
+    return Paragraph(
+        ts=ts, agent_id=agent_id, text=text, tone="neutral",
         source_event_id=source_event_id,
     )
 

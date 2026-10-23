@@ -96,6 +96,12 @@ MCP_RETRY_CEILING_S = 120
 # without a re-fold) -- INDEPENDENT of any single entity's own computed
 # status, so threading it into `compute_status` cannot create a
 # circularity where an entity's label depends on other entities' labels.
+#
+# This timeout is the FALLBACK, for a run that died without saying goodbye.
+# A run that ended cleanly leaves a `session_end` event, and
+# `app.py::_run_end_evidence` prefers that ("known") over this silence
+# heuristic ("inferred") -- known-ended beats inferred-ended, and the
+# banner and the narration both say which one it is.
 RUN_ENDED_SILENCE_S = 2 * LLM_CALL_CEILING_S
 
 # Defense in depth on `starting`. An agent that was dispatched and has

@@ -158,6 +158,9 @@ def test_e2e_render_shows_roster_activity_phases_and_portuguese_chrome(tmp_path)
             stale_text = str(chrome.query_one("#stale-banner", Static).render())
             assert "h" in stale_text  # the action key is named somewhere in the line
             assert "histórico" in stale_text.lower()
+            # No session_end in this fixture, so this is INFERRED-ended,
+            # and the banner must say so rather than claim certainty.
+            assert "sem marcador de fim" in stale_text
 
             # --- 2026-10-23 follow-up #1: the banner and the roster/status
             # bar must not contradict each other. The fixture's every
@@ -187,6 +190,110 @@ def test_e2e_render_shows_roster_activity_phases_and_portuguese_chrome(tmp_path)
             import re as _re
             for run in _re.findall(r"\d+", meta_text.split("duração: ")[1].split("•")[0]):
                 assert int(run) < 1000, f"unbounded-looking number in meta line: {run!r}"
+
+    _run(go())
+
+
+_REASONING_STALL_LANGUAGE = ("■", "travou", "travad", "parado", "não fala nada")
+
+
+async def _reasoning_text_in_every_mode(app, pilot) -> dict[str, str]:
+    """Switch to the Reasoning view with `6` and read the rows it actually
+    shows in each of its three real modes (`t` cycles tree -> lanes ->
+    narrative). Fails loudly if a mode renders nothing, so "no stall
+    language" can never pass vacuously on an empty view."""
+    from amaterasu.agent.tui.views.reasoning import ReasoningView
+    await pilot.press("6")
+    await pilot.pause()
+    view = app.query_one("#reasoning-view", ReasoningView)
+    out = {}
+    for _ in range(3):
+        app._refresh_reasoning()
+        await pilot.pause()
+        rows = view.visible_rows()
+        assert rows, f"Reasoning view rendered no rows in mode {view.mode!r}"
+        out[view.mode] = "\n".join(m for _nid, m in rows)
+        await pilot.press("t")
+        await pilot.pause()
+    assert set(out) == {"tree", "lanes", "narrative"}, set(out)
+    return out
+
+
+def test_e2e_ended_run_reads_ended_in_every_view_not_just_the_roster(tmp_path):
+    """The cockpit must not disagree with itself across views: the roster
+    says the run is over, so pressing `6` must not show `■`/stall language
+    for the same agents, in ANY Reasoning mode."""
+    _seed_from_fixture(tmp_path, apex="e2e-views")
+
+    async def go():
+        app = CockpitApp("e2e-views", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            assert app._run_end_evidence() == "inferred"
+            texts = await _reasoning_text_in_every_mode(app, pilot)
+            for mode, text in texts.items():
+                for bad in _REASONING_STALL_LANGUAGE:
+                    assert bad not in text, f"{bad!r} in Reasoning/{mode} of an ended run"
+            # ...and narration says what it is: past tense, inferred.
+            assert "inferência" in texts["narrative"]
+
+    _run(go())
+
+
+def test_e2e_live_run_still_shows_stalls_in_reasoning(tmp_path):
+    """Control for the test above: with the run NOT ended, the same view
+    must still raise the alarm -- otherwise the ended-run assertions could
+    be passing only because the view never shows stalls at all."""
+    import time as _time
+    _seed_from_fixture(tmp_path, apex="e2e-views-live")
+
+    async def go():
+        app = CockpitApp("e2e-views-live", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            app.state.hosts["alpha.example.com"].last_event_ts = _time.time()
+            assert app._run_end_evidence() is None
+            # Reasoning derives liveness from the events' own timestamps
+            # (fixed in 2026-01), so with run_ended False they read stalled.
+            from amaterasu.agent.tui.views.reasoning import ReasoningView
+            await pilot.press("6")
+            await pilot.pause()
+            view = app.query_one("#reasoning-view", ReasoningView)
+            app._refresh_reasoning()
+            await pilot.pause()
+            assert any("■" in m for _nid, m in view.visible_rows())
+
+    _run(go())
+
+
+def test_e2e_recorded_session_end_is_known_and_beats_recent_activity(tmp_path):
+    """Known-ended beats inferred-ended: a `session_end` marker means
+    ended even when some timestamp is recent (no silence needed), and the
+    banner says the end is RECORDED, not guessed."""
+    import json
+    import time as _time
+    dest = _seed_from_fixture(tmp_path, apex="e2e-known")
+    with dest.open("a") as f:
+        f.write(json.dumps({"type": "session_end", "ts": "2026-01-01T01:04:00Z",
+                            "detail": {"reason": "complete", "unhunted": 0}}) + "\n")
+
+    async def go():
+        app = CockpitApp("e2e-known", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            app.state.hosts["alpha.example.com"].last_event_ts = _time.time()
+            assert app._run_end_evidence() == "known"
+            app._refresh_chrome()
+            app._refresh_roster()
+            await pilot.pause()
+            banner = str(app.query_one(Chrome).query_one("#stale-banner", Static).render())
+            assert "fim de sessão registrado" in banner
+            assert "sem marcador de fim" not in banner
+            assert app.query_one(Roster).stalled_count == 0
+            texts = await _reasoning_text_in_every_mode(app, pilot)
+            assert "registrado" in texts["narrative"]
+            assert "inferência" not in texts["narrative"]
 
     _run(go())
 

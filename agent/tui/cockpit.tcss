@@ -67,6 +67,10 @@ Screen {
 }
 
 #stale-banner {
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
     height: 1;
     color: $warning;
     text-style: bold;

@@ -445,3 +445,16 @@ def test_idle_apply_does_not_resort_history(monkeypatch):
     a.apply([_ev("llm_call", host="h", phase="hunt", detail={"cost_usd": 9.0})])
     assert sorts["n"] == 1
     assert a.state.cost.top_calls[0]["detail"]["cost_usd"] == 9.0
+
+
+def test_session_end_is_known_end_evidence_until_a_later_session_start():
+    from amaterasu.agent.tui.aggregate import Aggregator
+    agg = Aggregator()
+    agg.apply([{"type": "session_start", "ts": "2026-01-01T00:00:00Z"}])
+    assert agg.state.session_ended is False
+    agg.apply([{"type": "session_end", "ts": "2026-01-01T00:10:00Z",
+                "detail": {"reason": "done"}}])
+    assert agg.state.session_ended is True
+    assert agg.state.session_end_reason == "done"
+    agg.apply([{"type": "session_start", "ts": "2026-01-01T01:00:00Z"}])  # resumed
+    assert agg.state.session_ended is False

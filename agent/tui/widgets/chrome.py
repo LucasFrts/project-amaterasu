@@ -110,7 +110,7 @@ class Chrome(Widget):
         running: bool,
         thinking: str,
         apex: str | None = None,
-        stale: bool = False,
+        end_evidence: str | None = None,
     ) -> None:
         """Redraw from a `RunState` snapshot plus the derived values the
         caller already computed (`running` drives the spinner, `thinking`
@@ -125,9 +125,10 @@ class Chrome(Widget):
         already (folded off the events themselves), so there is nothing
         left for the caller to compute or pass in.
 
-        `stale=True` (the caller passes `run_ended`, computed off the
-        FULL cold-folded state's `last_event_ts`, never the live-tail ring
-        alone) surfaces a standing, Portuguese banner naming the `h`
+        `end_evidence` (`"known"`/`"inferred"`/`None` from
+        `app.py::_run_end_evidence`; any non-None value means the run is
+        over; derived from the FULL cold-folded state, never the live-tail
+        ring alone) surfaces a standing, Portuguese banner naming the `h`
         ("Histórico completo") action. The live-tail event source
         deliberately starts at the last `session_start` (correct for
         tailing a run that is still writing), but for a finished or
@@ -165,11 +166,15 @@ class Chrome(Widget):
             self.query_one("#spinner", LoadingIndicator).display = running
             self.query_one("#thinking-banner", Static).update(_escape_markup(thinking))
             stale_banner = self.query_one("#stale-banner", Static)
-            if stale:
+            if end_evidence:
+                what = (
+                    "execução encerrada (fim de sessão registrado)"
+                    if end_evidence == "known" else
+                    "execução aparentemente encerrada (sem marcador de fim)")
                 stale_banner.update(
-                    "execução encerrada — mostrando apenas desde o "
-                    "último início de sessão; pressione h para ver o histórico completo")
-            stale_banner.set_class(not stale, "hidden")
+                    f"{what} — só desde o último início de sessão; "
+                    "h = histórico completo")
+            stale_banner.set_class(not end_evidence, "hidden")
         except NoMatches:
             # Not mounted yet (e.g. a unit test constructing Chrome(width=N)
             # without compose()) — render_phase_strip() stays usable.
