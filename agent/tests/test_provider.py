@@ -3,6 +3,8 @@ import subprocess
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from amaterasu.agent import provider as prov
 from amaterasu.agent.provider import ClaudeCodeProvider, FakeProvider
 from amaterasu.agent.telemetry import EventLog
@@ -85,9 +87,14 @@ def test_claude_provider_timeout_returns_empty(monkeypatch):
 
 
 def test_claude_provider_missing_binary_closes_llm_call_start(monkeypatch, tmp_path):
-    """I2: a missing/unexecutable `claude` binary raises OSError
+    """A missing/unexecutable `claude` binary raises OSError
     (FileNotFoundError), not TimeoutExpired -- the old except clause only
-    caught the timeout case, leaving llm_call_start open forever."""
+    caught the timeout case, leaving llm_call_start open forever.
+
+    The call_id is closed AND the error RE-RAISED (same shape as the sibling
+    deepseek `except Exception`): swallowing it into ("", None) would make a
+    misconfigured legacy run look like a model that answered with nothing, in
+    every phase."""
     def boom(*a, **k):
         raise FileNotFoundError("claude: command not found")
     monkeypatch.setattr(prov.subprocess, "run", boom)
@@ -95,8 +102,8 @@ def test_claude_provider_missing_binary_closes_llm_call_start(monkeypatch, tmp_p
     log = EventLog(tmp_path)
     p = ClaudeCodeProvider()
     p.event_log = log
-    out = p.complete("x", model="m", max_turns=1, timeout=1, tools_on=False)
-    assert out == ""
+    with pytest.raises(FileNotFoundError):
+        p.complete("x", model="m", max_turns=1, timeout=1, tools_on=False)
 
     lines = (tmp_path / "events.jsonl").read_text().splitlines()
     recs = [json.loads(l) for l in lines]

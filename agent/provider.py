@@ -153,7 +153,7 @@ class ClaudeCodeProvider:
                             host=getattr(self.event_log, "_current_host", None),
                             phase=getattr(self.event_log, "_current_phase", None),
                             agent_id=getattr(self.event_log, "_current_agent_id", None),
-                                parent=getattr(self.event_log, "_current_parent_id", None),
+                            parent=getattr(self.event_log, "_current_parent_id", None),
                             detail={"model": model,
                                     "call_id": call_id,
                                     "input_tokens": usage.get("input_tokens"),
@@ -196,15 +196,22 @@ class ClaudeCodeProvider:
                                  tier="claude_code")
             return "", None
         except OSError as exc:
-            # I2: a missing/unexecutable `claude` binary raises OSError
+            # A missing/unexecutable `claude` binary raises OSError
             # (FileNotFoundError is a subclass), not TimeoutExpired -- the
             # old except clause only caught the timeout case, so this
             # path left the call_id open and the entity read "◉ pensando"
             # until liveness's 1800s defense-in-depth ceiling.
+            #
+            # Close the call_id, then RE-RAISE (same shape as the sibling
+            # deepseek `except Exception` above): swallowing it into
+            # ("", None) would turn a misconfigured legacy run into empty
+            # completions in every phase, indistinguishable from a model
+            # that answered with nothing. Only the call_id leak was the bug;
+            # the error itself must still reach the caller.
             emit_llm_call_aborted(self.event_log, call_id,
                                  reason=f"{type(exc).__name__}: {exc}",
                                  tier="claude_code")
-            return "", None
+            raise
 
         try:
             obj = json.loads(p.stdout)
