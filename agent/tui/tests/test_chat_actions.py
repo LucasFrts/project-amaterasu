@@ -153,6 +153,18 @@ def ProviderProposingDirectiveWithFabricatedCitation():
     })
 
 
+def ProviderProposingPauseWithEmptyTextButRealCitation():
+    """Grounded (a real, in-context citation) but the provider sent no
+    prose at all. The drop criterion is missing EVIDENCE, not missing
+    prose, so the action must survive here even though the narrative
+    text does not."""
+    return _FixedProvider({
+        "text": "",
+        "cited_event_ids": ["e1"],
+        "action": {"kind": "pause", "target": "example.com"},
+    })
+
+
 def ProviderProposingDirectiveWithNoHost():
     """A `directive` naming no concrete target -- just as unsafe to pass
     through as an unsupported verb."""
@@ -286,6 +298,22 @@ def test_action_with_fabricated_citation_produces_no_card_at_all(spy_controls):
     a = ChatSession(
         ProviderProposingDirectiveWithFabricatedCitation(), _state()).propose("dirige")
     assert a.action is None
+    assert a.error is not None
+    assert spy_controls.calls == []
+
+
+def test_grounded_action_with_empty_text_survives(spy_controls):
+    """Minor fix (coordinator re-review): `not text or not cited` used to
+    share one branch, so a GROUNDED proposal (real citations) with merely
+    empty prose also lost its action -- over-narrow, since the stated
+    drop criterion is missing evidence, and evidence was present. The
+    action must survive; only the (empty) narrative text is reported as
+    unusable."""
+    a = ChatSession(
+        ProviderProposingPauseWithEmptyTextButRealCitation(), _state()).propose("pausa")
+    assert a.action is not None
+    assert a.action.kind == "pause"
+    assert a.text == ""
     assert a.error is not None
     assert spy_controls.calls == []
 

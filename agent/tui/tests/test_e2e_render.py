@@ -1101,6 +1101,8 @@ def test_e2e_confirm_card_declines_when_credentials_modal_opens_over_it(tmp_path
     underneath the modal -- otherwise it could silently resurface and
     get confirmed well after the operator last read the target it
     named."""
+    import json as _json
+
     from amaterasu.agent.tui.chat import ProposedAction
 
     apex_dir = tmp_path / "e2e-exclusion-1"
@@ -1137,6 +1139,14 @@ def test_e2e_confirm_card_declines_when_credentials_modal_opens_over_it(tmp_path
             # the already-declined confirm card is not re-surfaced by it.
             assert "hidden" in app.query_one("#cred-modal").classes
             assert "hidden" in app.query_one("#confirm-modal").classes
+
+        # The decline itself is recorded -- "every action originating
+        # here is recorded" covers a drop as much as an execution.
+        cockpit_log = apex_dir / "cockpit.jsonl"
+        logged = _json.loads(cockpit_log.read_text(encoding="utf-8").splitlines()[-1])
+        assert logged["detail"]["origin"] == "chat"
+        assert logged["detail"]["status"] == "declined"
+        assert logged["detail"]["kind"] == "pause"
 
     _run(go())
 
@@ -1184,11 +1194,97 @@ def test_e2e_confirm_card_closes_credentials_modal_when_it_opens_over_it(tmp_pat
     _run(go())
 
 
+def test_e2e_esc_decline_of_confirm_card_is_logged_with_authorship(tmp_path):
+    """The plain, no-competing-overlay decline path: `esc` on an open
+    confirm card drops it without executing -- and that drop is recorded
+    with the same `origin: "chat"` authorship an execution gets, never
+    silently."""
+    import json as _json
+
+    from amaterasu.agent.tui.chat import ProposedAction
+
+    apex_dir = tmp_path / "e2e-esc-decline"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    (apex_dir / "events.jsonl").write_text("", encoding="utf-8")
+
+    async def go():
+        app = CockpitApp("e2e-esc-decline", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+
+            action = ProposedAction(kind="directive", target="api.example.com",
+                                     args={"vuln_class": "idor"})
+            app._open_confirm(action)
+            await pilot.pause()
+            assert "hidden" not in app.query_one("#confirm-modal").classes
+
+            await pilot.press("escape")
+            await pilot.pause()
+
+            assert "hidden" in app.query_one("#confirm-modal").classes
+            assert app._pending_action is None
+
+        cockpit_log = apex_dir / "cockpit.jsonl"
+        logged = _json.loads(cockpit_log.read_text(encoding="utf-8").splitlines()[-1])
+        assert logged["detail"]["origin"] == "chat"
+        assert logged["detail"]["status"] == "declined"
+        assert logged["detail"]["reason"] == "recusada pelo operador (esc)"
+        assert logged["detail"]["kind"] == "directive"
+        assert logged["detail"]["target"] == "api.example.com"
+
+    _run(go())
+
+
+def test_e2e_superseded_proposal_backstop_is_logged_if_ever_reached(tmp_path):
+    """Defense in depth: the UI lock (`_chat_inflight`/`_pending_action`
+    guard in `_submit_chat_question`) should make a live proposal ever
+    reaching `_open_confirm` while another is already pending
+    unreachable through the real keyboard path -- but `_open_confirm`
+    itself still does not TRUST that, and logs a superseded proposal as
+    "superseded" (never silently) if some other caller (a future one,
+    or this direct call bypassing the UI lock) ever replaces a pending
+    one without going through `_close_confirm` first."""
+    import json as _json
+
+    from amaterasu.agent.tui.chat import ProposedAction
+
+    apex_dir = tmp_path / "e2e-superseded-backstop"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    (apex_dir / "events.jsonl").write_text("", encoding="utf-8")
+
+    async def go():
+        app = CockpitApp("e2e-superseded-backstop", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+
+            first = ProposedAction(kind="pause", target="e2e-superseded-backstop")
+            app._open_confirm(first)
+            await pilot.pause()
+
+            second = ProposedAction(kind="resume", target="e2e-superseded-backstop")
+            app._open_confirm(second)
+            await pilot.pause()
+
+            assert app._pending_action is second
+
+        cockpit_log = apex_dir / "cockpit.jsonl"
+        records = [_json.loads(l) for l in cockpit_log.read_text(encoding="utf-8").splitlines()
+                   if '"chat_action"' in l]
+        superseded = [r for r in records if r["detail"]["status"] == "superseded"]
+        assert len(superseded) == 1
+        assert superseded[0]["detail"]["origin"] == "chat"
+        assert superseded[0]["detail"]["kind"] == "pause"
+
+    _run(go())
+
+
 def test_e2e_second_chat_question_while_one_inflight_is_ignored_not_raced(tmp_path):
     """Task 17 fix (Important #2, coordinator review): a second question
     submitted before the first's answer lands must never race it for
     `_pending_action` -- that race is the one drop path in this task
-    that would leave no `_log_action` record at all. `_chat_inflight`
+    that would leave no `log_action` record at all. `_chat_inflight`
     serializes requests (one in flight at a time) and the chat input is
     disabled for the duration, so the second submission here is simply
     not accepted: no second question row, no silently discarded
@@ -1276,5 +1372,275 @@ def test_e2e_second_chat_question_while_one_inflight_is_ignored_not_raced(tmp_pa
             assert input_widget.disabled is False
             assert len(view._chat_messages) == 1
             assert view._chat_messages[0]["question"] == "primeira pergunta"
+
+    _run(go())
+
+
+def test_e2e_ungrounded_proposal_opens_no_card_at_all(tmp_path):
+    """Closes the test gap the coordinator's second re-review named: the
+    citation-gate-for-actions fix was only proven at `ChatSession.
+    propose()` level (`answer.action is None`), where `spy_controls.
+    calls == []` is trivially true since `propose()` never calls
+    `controls` at all. The property the brief actually asked for -- NO
+    CARD, full stop -- is asserted here against the mounted app: a
+    provider names a well-formed `pause` action but cites nothing real,
+    and the confirm modal must never leave `hidden`."""
+    import json as _json
+
+    from amaterasu.agent.provider import FakeProvider
+
+    apex_dir = tmp_path / "e2e-ungrounded"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    (apex_dir / "events.jsonl").write_text(_json.dumps(
+        {"type": "session_start", "id": "s1", "ts": "2026-01-01T00:00:00Z",
+         "phase": "recon", "detail": {}}) + "\n", encoding="utf-8")
+    canned = _json.dumps({
+        "text": "vou pausar a execução agora.",
+        # No real citation at all -- the exact shape the fix closes.
+        "cited_event_ids": [],
+        "action": {"kind": "pause", "target": "e2e-ungrounded"},
+    })
+    provider = FakeProvider(responses=[canned])
+
+    async def go():
+        app = CockpitApp("e2e-ungrounded", targets_dir=tmp_path, provider=provider)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            await pilot.press(*"pausa a execucao")
+            await pilot.press("enter")
+            for _ in range(20):
+                await pilot.pause()
+                await asyncio.sleep(0.02)
+                if not app._chat_inflight:
+                    break
+            else:
+                raise AssertionError("answer never landed")
+
+            # No card, full stop -- never hidden-then-shown, never shown
+            # at all.
+            assert "hidden" in app.query_one("#confirm-modal").classes
+            assert app._pending_action is None
+            # The real control path was never reached either (the whole
+            # point of dropping the action): no confirm, no execution,
+            # no `copilot-control.json`.
+            assert not (apex_dir / "copilot-control.json").exists()
+            # The input is usable again -- no card means nothing is
+            # holding it locked.
+            assert app.query_one("#reasoning-chat-input", Input).disabled is False
+
+    _run(go())
+
+
+def test_e2e_provider_exception_leaves_chat_input_usable(tmp_path):
+    """New Important (coordinator re-review): `_chat_inflight` was only
+    cleared in `_apply_chat_answer`, reached via `call_from_thread` --
+    with no `try/finally` around `session.propose()`/provider resolution
+    in the worker, an exception there left the flag `True` forever and
+    the chat input disabled for the rest of the session, with no error
+    and no way back short of restarting the cockpit. A provider that
+    raises (this repo's own 402-fail-loud posture makes this a designed-
+    for case, not a hypothetical) must instead leave the input USABLE
+    and say what happened."""
+    import json as _json
+
+    from amaterasu.agent.tui.views.reasoning import ReasoningView
+
+    apex_dir = tmp_path / "e2e-provider-raises"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    (apex_dir / "events.jsonl").write_text(_json.dumps(
+        {"type": "session_start", "id": "s1", "ts": "2026-01-01T00:00:00Z",
+         "phase": "recon", "detail": {}}) + "\n", encoding="utf-8")
+
+    class _RaisingProvider:
+        event_log = None
+
+        def complete(self, prompt, **kwargs):
+            raise RuntimeError("402 Payment Required (simulated)")
+
+    provider = _RaisingProvider()
+
+    async def go():
+        app = CockpitApp("e2e-provider-raises", targets_dir=tmp_path, provider=provider)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            await pilot.press(*"isso vai falhar")
+            await pilot.press("enter")
+            for _ in range(20):
+                await pilot.pause()
+                await asyncio.sleep(0.02)
+                if not app._chat_inflight:
+                    break
+            else:
+                raise AssertionError(
+                    "_chat_inflight stayed True -- the input would be "
+                    "disabled for the rest of the session")
+
+            input_widget = app.query_one("#reasoning-chat-input", Input)
+            assert input_widget.disabled is False
+            assert "hidden" in app.query_one("#confirm-modal").classes
+            # Says what happened -- not a silently dead panel.
+            view = app.query_one("#reasoning-view", ReasoningView)
+            text = "\n".join(m for _nid, m in view.visible_rows())
+            assert "402 Payment Required" in text or "falha" in text.lower()
+
+            # And the panel is genuinely usable again, not just unlocked
+            # in name: a second question can actually be asked. (`i`
+            # refocuses the input -- disabling/re-enabling it blurred it,
+            # the same one keypress an operator would use to get back to
+            # typing; this is not re-testing the lock itself.)
+            await pilot.press("i")
+            await pilot.pause()
+            await pilot.press(*"outra pergunta")
+            await pilot.press("enter")
+            for _ in range(20):
+                await pilot.pause()
+                if len(view._chat_messages) >= 2:
+                    break
+            assert len(view._chat_messages) == 2
+
+    _run(go())
+
+
+def test_e2e_provider_resolution_exception_leaves_chat_input_usable(tmp_path, monkeypatch):
+    """Same Important, the OTHER injection point the coordinator named:
+    `ChatSession.propose()` already catches a `provider.complete()`
+    raise internally (see the sibling test above) -- but `resolve_chat_
+    provider()` runs BEFORE `propose()` is even called, outside that
+    internal catch, when no provider was injected (the real, non-test
+    path: `provider=None`). A raise there (a malformed `DEFAULT_PROVIDER`
+    config, a broken client construction -- the shape a real 402-at-
+    construction-time failure would take) is exactly the gap the missing
+    `try`/`except` in `_run_chat_ask` left open; this pins THAT specific
+    path, not the one already covered by `propose()`'s own try."""
+    import json as _json
+
+    from amaterasu.agent.tui import app as app_mod
+    from amaterasu.agent.tui.views.reasoning import ReasoningView
+
+    def _raise_resolution(*a, **kw):
+        raise RuntimeError("402 Payment Required (simulated, at resolution)")
+
+    monkeypatch.setattr(app_mod, "resolve_chat_provider", _raise_resolution)
+
+    apex_dir = tmp_path / "e2e-resolve-raises"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    (apex_dir / "events.jsonl").write_text(_json.dumps(
+        {"type": "session_start", "id": "s1", "ts": "2026-01-01T00:00:00Z",
+         "phase": "recon", "detail": {}}) + "\n", encoding="utf-8")
+
+    async def go():
+        # No `provider=` -- forces the real `resolve_chat_provider()` call
+        # inside the worker, the exact call site this test replaces.
+        app = CockpitApp("e2e-resolve-raises", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            await pilot.press(*"isso tambem vai falhar")
+            await pilot.press("enter")
+            for _ in range(20):
+                await pilot.pause()
+                await asyncio.sleep(0.02)
+                if not app._chat_inflight:
+                    break
+            else:
+                raise AssertionError(
+                    "_chat_inflight stayed True after a resolution-time "
+                    "exception -- the input would be disabled for the "
+                    "rest of the session")
+
+            input_widget = app.query_one("#reasoning-chat-input", Input)
+            assert input_widget.disabled is False
+            assert "hidden" in app.query_one("#confirm-modal").classes
+            view = app.query_one("#reasoning-view", ReasoningView)
+            text = "\n".join(m for _nid, m in view.visible_rows())
+            assert "402 Payment Required" in text or "falha" in text.lower()
+
+    _run(go())
+
+
+def test_e2e_second_question_while_card_still_open_is_ignored_not_raced(tmp_path):
+    """Residual on Important #2 (coordinator re-review): the original fix
+    only serialized the REQUEST, not the PROPOSAL -- once the first
+    answer landed the input re-enabled before the card was resolved, so
+    a second question while the card was still up could overwrite
+    `_pending_action` unlogged, the same gap reopened one step later.
+    Chosen fix (stated deliberately, per the coordinator's lean): lock
+    the input until the pending card is resolved, not merely until the
+    request completes -- two cards competing for the same `enter` is
+    exactly the confusion the mutual-exclusion work has been eliminating
+    all task."""
+    import json as _json
+
+    from amaterasu.agent.provider import FakeProvider
+    from amaterasu.agent.tui.views.reasoning import ReasoningView
+
+    apex_dir = tmp_path / "e2e-card-lock"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    (apex_dir / "events.jsonl").write_text(_json.dumps(
+        {"type": "session_start", "id": "s1", "ts": "2026-01-01T00:00:00Z",
+         "phase": "recon", "detail": {}}) + "\n", encoding="utf-8")
+    canned = _json.dumps({
+        "text": "vou pausar a execução agora.",
+        "cited_event_ids": ["s1"],
+        "action": {"kind": "pause", "target": "e2e-card-lock"},
+    })
+    provider = FakeProvider(responses=[canned])
+
+    async def go():
+        app = CockpitApp("e2e-card-lock", targets_dir=tmp_path, provider=provider)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            await pilot.press("i")
+            await pilot.pause()
+            view = app.query_one("#reasoning-view", ReasoningView)
+            input_widget = app.query_one("#reasoning-chat-input", Input)
+
+            await pilot.press(*"pausa a execucao")
+            await pilot.press("enter")
+            for _ in range(20):
+                await pilot.pause()
+                if "hidden" not in app.query_one("#confirm-modal").classes:
+                    break
+            else:
+                raise AssertionError("confirm card never opened")
+
+            # The request itself is long done (the provider already
+            # answered) -- `_chat_inflight` is False -- but the card is
+            # still up, and the input must STILL be locked.
+            assert app._chat_inflight is False
+            assert app._pending_action is not None
+            assert input_widget.disabled is True
+
+            class _FakeSubmitted:
+                value = "segunda pergunta"
+
+            app._submit_chat_question(_FakeSubmitted())
+            await pilot.pause()
+
+            # Ignored, not raced: the pending action is still the FIRST
+            # proposal, untouched, and no second question row exists.
+            assert len(view._chat_messages) == 1
+            assert app._pending_action.target == "e2e-card-lock"
+
+            await pilot.press("enter")
+            await pilot.pause()
+            assert input_widget.disabled is False
 
     _run(go())

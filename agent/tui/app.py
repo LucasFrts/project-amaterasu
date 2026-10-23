@@ -43,10 +43,12 @@ from amaterasu.agent.tui import controls, theme
 from amaterasu.agent.tui.aggregate import Aggregator, RunState, load_snapshot
 from amaterasu.agent.tui.chat import (
     DEFAULT_MODEL as _CHAT_DEFAULT_MODEL,
+    Answer,
     ChatSession,
     ChatState,
     ProposedAction,
     execute_confirmed_action,
+    log_action,
     resolve_chat_provider,
 )
 from amaterasu.agent.tui.datasource import EventSource
@@ -885,7 +887,8 @@ class CockpitApp(App):
         # would let it silently resurface and get confirmed well after
         # the operator last read the target it named.
         if "hidden" not in self.query_one("#confirm-modal").classes:
-            self._close_confirm(refocus=False)
+            self._close_confirm(
+                refocus=False, decline_reason="substituída por alerta crítico")
         for overlay_id in ("#direct-form", "#roster-overlay"):
             try:
                 self.query_one(overlay_id).add_class("hidden")
@@ -940,7 +943,7 @@ class CockpitApp(App):
         # Findings popup (peers -- `ContentSwitcher` shows exactly one at
         # a time), Activity filter.
         if "hidden" not in self.query_one("#confirm-modal").classes:
-            self._close_confirm()
+            self._close_confirm(decline_reason="recusada pelo operador (esc)")
             return
         if "hidden" not in self.query_one("#cred-modal").classes:
             self._set_credentials_modal(False)
@@ -1011,18 +1014,20 @@ class CockpitApp(App):
         input_widget.value = ""
         if not question:
             return
-        if self._chat_inflight:
-            # Serialized, not raced (Task 17 fix): a second question
-            # while one is still outstanding would let ITS answer's
-            # `_open_confirm` silently overwrite `_pending_action` out
-            # from under the first proposal, with no `_log_action`
-            # record of the discard -- the one drop path in this task
-            # that would otherwise leave no trace, undercutting "every
-            # action originating here is recorded" exactly where a
-            # proposal never got a decision either way. One request in
-            # flight at a time; the input stays disabled (see below)
-            # until the current one resolves, so this branch is a
-            # defensive backstop, not the primary guard.
+        if self._chat_inflight or self._pending_action is not None:
+            # Serialized, not raced (Task 17 fix, widened on re-review):
+            # locked for the WHOLE life of a proposal -- the provider
+            # call AND the card still awaiting a decision -- not just the
+            # request itself. The narrower lock (request-only) left a
+            # window open: once an answer landed and the input
+            # re-enabled, a second question while the first card was
+            # still up could overwrite `_pending_action` unlogged, the
+            # exact gap this task closed in `_open_confirm`/`_close_
+            # confirm`, just reopened one step later. One proposal in
+            # flight (request OR card) at a time; the input stays
+            # disabled (see below / `_set_chat_input_enabled`) for the
+            # duration, so this branch is a defensive backstop, not the
+            # primary guard.
             return
         self._chat_inflight = True
         input_widget.disabled = True
@@ -1042,23 +1047,33 @@ class CockpitApp(App):
         """Off the UI thread (same posture as `_poll`) -- a provider call
         can take real wall-clock seconds, and this must never freeze the
         rest of the cockpit while it waits."""
-        state = ChatState(events=events, focus_host=focus_host, focus_agent=focus_agent)
-        provider = self._chat_provider
-        model = self._chat_model
-        if provider is None:
-            # Resolved together, from THIS repo's own configuration --
-            # see `chat.resolve_chat_provider()`'s own docstring for why
-            # the pairing matters (a mismatched model id either breaks
-            # the real provider or silently mislabels the header).
-            provider, model = resolve_chat_provider()
-            self._chat_provider = provider
-            self._chat_model = model
-        session = ChatSession(provider, state, model=model, log_path=self.cockpit_log_path)
-        # `propose()`, not `ask()` (Task 17) -- the live chat panel now
-        # also surfaces a `ProposedAction` card when the provider names
-        # one; `ask()` stays unchanged and unaffected for any OTHER
-        # caller that wants read-only Q&A with no action surface at all.
-        answer = session.propose(question)
+        # EVERY exit path reaches `_apply_chat_answer`, which is the only
+        # place `_chat_inflight` is released: a raise out of provider
+        # resolution (this repo deliberately makes its 402 path fail
+        # loudly) or out of `propose()` must become a visible error row
+        # and a usable input, never a flag stuck True with the chat
+        # input disabled for the rest of the session.
+        try:
+            state = ChatState(events=events, focus_host=focus_host, focus_agent=focus_agent)
+            provider = self._chat_provider
+            model = self._chat_model
+            if provider is None:
+                # Resolved together, from THIS repo's own configuration --
+                # see `chat.resolve_chat_provider()`'s own docstring for why
+                # the pairing matters (a mismatched model id either breaks
+                # the real provider or silently mislabels the header).
+                provider, model = resolve_chat_provider()
+                self._chat_provider = provider
+                self._chat_model = model
+            session = ChatSession(provider, state, model=model, log_path=self.cockpit_log_path)
+            # `propose()`, not `ask()` (Task 17) -- the live chat panel now
+            # also surfaces a `ProposedAction` card when the provider names
+            # one; `ask()` stays unchanged and unaffected for any OTHER
+            # caller that wants read-only Q&A with no action surface at all.
+            answer = session.propose(question)
+        except Exception as exc:
+            answer = Answer(
+                text="", error=f"falha ao consultar o painel de chat: {exc}")
         self.call_from_thread(self._apply_chat_answer, idx, answer)
 
     def _apply_chat_answer(self, idx: int, answer) -> None:
@@ -1067,10 +1082,12 @@ class CockpitApp(App):
         # must still release the serialization lock, or no later
         # question could ever be submitted again.
         self._chat_inflight = False
-        try:
-            self.query_one("#reasoning-chat-input", Input).disabled = False
-        except NoMatches:
-            pass
+        # With a card about to open, the input STAYS locked until the
+        # operator resolves it (`_close_confirm` re-enables it) -- the
+        # request lock alone left a window to ask a second question
+        # while the first card was still up and overwrite it unlogged.
+        if answer.action is None:
+            self._set_chat_input_enabled(True)
         if answer.cost is not None and self.aggregator is not None:
             prior = self.aggregator.state.cost.chat_cost_usd or 0.0
             self.aggregator.state.cost.chat_cost_usd = prior + answer.cost
@@ -1099,6 +1116,11 @@ class CockpitApp(App):
                 self.query_one(overlay_id).add_class("hidden")
             except NoMatches:
                 pass
+        if self._pending_action is not None:
+            # Backstop: the input lock should make this unreachable, but
+            # a proposal replaced by another must never vanish unrecorded.
+            log_action(self.cockpit_log_path, self._pending_action,
+                       status="superseded", reason="substituída por nova proposta")
         self._pending_action = action
         self.query_one("#confirm-modal-widget", ConfirmModal).open_for(action)
         self.query_one("#confirm-modal").remove_class("hidden")
@@ -1107,10 +1129,27 @@ class CockpitApp(App):
         # silently while the card is up.
         self.screen.set_focus(None)
 
-    def _close_confirm(self, *, refocus: bool = True) -> None:
+    def _set_chat_input_enabled(self, enabled: bool) -> None:
+        try:
+            self.query_one("#reasoning-chat-input", Input).disabled = not enabled
+        except NoMatches:
+            pass
+
+    def _close_confirm(self, *, refocus: bool = True,
+                       decline_reason: str | None = None) -> None:
+        # A card closed WITHOUT executing is a drop, and every action that
+        # originated in chat is recorded -- including the ones the
+        # operator (or a critical alarm) turned down. The executed path
+        # is logged by `execute_confirmed_action` itself, so it passes no
+        # `decline_reason`.
+        if decline_reason is not None and self._pending_action is not None:
+            log_action(self.cockpit_log_path, self._pending_action,
+                       status="declined", reason=decline_reason)
         self._pending_action = None
         self.query_one("#confirm-modal-widget", ConfirmModal).close()
         self.query_one("#confirm-modal").add_class("hidden")
+        if not self._chat_inflight:
+            self._set_chat_input_enabled(True)
         if not refocus:
             return
         if self._on_reasoning_view():

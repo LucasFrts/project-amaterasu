@@ -535,10 +535,24 @@ class ChatSession:
         # wearing the same clothes as a conclusion, and the narrative it
         # came from was already judged unfit to display -- the action
         # must not get a door the text itself was refused.
-        if not text or not cited:
+        if not cited:
             answer = Answer(
                 text="", cited_event_ids=[], action=None, cost=cost, latency_s=latency,
                 error="sem evidência citável nos eventos consultados — resposta descartada",
+                model=self.model, context_event_count=len(ctx.events))
+            self._log(question, answer, ctx)
+            return answer
+        if not text:
+            # Grounded (real, in-context citations) but the provider sent
+            # no prose. The criterion for dropping an action is missing
+            # EVIDENCE, and evidence is present here -- so the action
+            # survives; only the (empty) text is reported as unusable,
+            # with an error that says what is actually wrong rather than
+            # the "no evidence" message above.
+            answer = Answer(
+                text="", cited_event_ids=cited, action=action, cost=cost,
+                latency_s=latency,
+                error="resposta do provedor veio sem texto — texto descartado",
                 model=self.model, context_event_count=len(ctx.events))
             self._log(question, answer, ctx)
             return answer
@@ -670,7 +684,7 @@ def _load_scope_gate(apex_dir: Path) -> ScopeGate:
     return ScopeGate(list(in_patterns), list(out_patterns))
 
 
-def _log_action(log_path: Path | str | None, action: ProposedAction, *,
+def log_action(log_path: Path | str | None, action: ProposedAction, *,
                  status: str, reason: str | None = None) -> None:
     """Appends one line to `log_path` (the SAME `cockpit.jsonl` usage
     ledger `ChatSession._log()` writes to -- never the run's own
@@ -714,7 +728,7 @@ def execute_confirmed_action(
     paths only (`controls.pause`/`resume`/`send_direction` -> `copilot_
     control.set_holder`/`directives.append_directive`) -- no new control
     channel, per this task's brief. Every call is logged with explicit
-    authorship via `_log_action()`, whatever the outcome.
+    authorship via `log_action()`, whatever the outcome.
 
     Three deterministic refusals, none of them an LLM judgment call:
       - `action.kind` outside `ALLOWED_ACTION_KINDS` -- defense in depth;
@@ -738,10 +752,10 @@ def execute_confirmed_action(
     banner; it never has to re-derive why nothing happened."""
     apex_dir = Path(apex_dir)
     if action.kind not in ALLOWED_ACTION_KINDS:
-        _log_action(log_path, action, status="rejected", reason="fora do v1")
+        log_action(log_path, action, status="rejected", reason="fora do v1")
         return {"status": "rejected", "reason": "ação fora do v1"}
     if run_ended:
-        _log_action(log_path, action, status="refused", reason="run já terminou")
+        log_action(log_path, action, status="refused", reason="run já terminou")
         return {"status": "refused", "reason": "a execução já terminou"}
 
     if action.kind == "pause":
@@ -752,11 +766,11 @@ def execute_confirmed_action(
         host = action.target
         gate = scope_gate if scope_gate is not None else _load_scope_gate(apex_dir)
         if not host or not gate.allows(host):
-            _log_action(log_path, action, status="refused", reason="host fora de escopo")
+            log_action(log_path, action, status="refused", reason="host fora de escopo")
             return {"status": "refused", "reason": "host fora de escopo"}
         controls.send_direction(
             apex_dir, seed_host=host,
             vuln_class=action.args.get("vuln_class"), hint=action.args.get("hint"))
 
-    _log_action(log_path, action, status="executed")
+    log_action(log_path, action, status="executed")
     return {"status": "executed"}
