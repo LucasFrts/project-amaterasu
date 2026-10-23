@@ -535,3 +535,67 @@ def test_switching_view_action_directly_recovers_focus_even_from_the_filter(tmp_
             await pilot.pause()
             assert isinstance(app.focused, DataTable)
     _run(go())
+
+
+# --- I4: help overlay -------------------------------------------------------
+
+def test_help_overlay_opens_and_lists_only_currently_enabled_keys(tmp_path):
+    """`?` must open a list of bindings that actually works right now --
+    never advertise a key that would then do nothing. `n` ("próx. lead")
+    is only enabled while a decision chain is open, so with none open it
+    must be absent; `q` ("Sair") is always enabled, so it must be
+    present."""
+    _seed(tmp_path / "demo", [
+        {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"},
+    ])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            assert "hidden" in app.query_one("#help-overlay").classes
+            await pilot.press("question_mark")
+            await pilot.pause()
+            assert "hidden" not in app.query_one("#help-overlay").classes
+            text = app.query_one("#help-overlay-body").content
+            assert "q" in text and "Sair" in text
+            assert "n  Próx. lead" not in text
+
+    _run(go())
+
+
+def test_help_overlay_is_the_topmost_esc_layer(tmp_path):
+    """esc closes the help overlay WITHOUT touching any other layer's
+    state -- opening/closing it must never interfere with, e.g., a
+    pending confirm action."""
+    from amaterasu.agent.tui.chat import ProposedAction
+
+    _seed(tmp_path / "demo", [
+        {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"},
+    ])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            action = ProposedAction(kind="pause", target="demo", summary_pt="ok")
+            app._open_confirm(action)
+            await pilot.pause()
+            assert "hidden" not in app.query_one("#confirm-modal").classes
+
+            await pilot.press("question_mark")
+            await pilot.pause()
+            assert "hidden" not in app.query_one("#help-overlay").classes
+            # The confirm card must stay exactly as it was underneath.
+            assert "hidden" not in app.query_one("#confirm-modal").classes
+            assert app._pending_action is action
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert "hidden" in app.query_one("#help-overlay").classes
+            # esc closed ONLY the help overlay -- the confirm card is
+            # still pending, untouched.
+            assert "hidden" not in app.query_one("#confirm-modal").classes
+            assert app._pending_action is action
+
+    _run(go())

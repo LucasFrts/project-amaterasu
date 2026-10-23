@@ -202,6 +202,14 @@ class CockpitApp(App):
         # priority=True: Screen's own `tab` (focus_next) would otherwise win.
         # check_action() disables it everywhere except the narrow breakpoint.
         Binding("tab", "toggle_roster_overlay", "Painel", show=False, priority=True),
+        # I4: the spec's own status-bar mock ends in "? ajuda", but no key
+        # ever surfaced one -- 11 bindings in this list are show=False,
+        # and the status bar only ever carries a handful. Not priority:
+        # same convention every other plain single-letter binding here
+        # already follows, so "?" still types normally into a focused
+        # Input (chat question, direct form, credentials field) instead
+        # of popping the overlay out from under the operator.
+        Binding("question_mark", "toggle_help", "Ajuda", show=False),
         Binding("escape", "close_direct_form", "Fechar formulário", show=False),
         Binding("q", "quit", "Sair"),
     ]
@@ -374,6 +382,13 @@ class CockpitApp(App):
         # credentials modal.
         with Vertical(id="confirm-modal", classes="hidden"):
             yield ConfirmModal(id="confirm-modal-widget")
+        # The help overlay (I4) -- purely informational, no side effect on
+        # anything else on screen, so it is checked FIRST in
+        # `action_close_direct_form`'s layering (topmost, even above the
+        # confirm card): opening/closing it can never interfere with a
+        # pending action or any other transient layer's own state.
+        with Vertical(id="help-overlay", classes="hidden"):
+            yield VerticalScroll(Static(id="help-overlay-body", markup=False))
         # No `yield Footer()` — see the comment above `Chrome` in this method.
 
     def on_mount(self) -> None:
@@ -999,7 +1014,7 @@ class CockpitApp(App):
         if "hidden" not in self.query_one("#confirm-modal").classes:
             self._close_confirm(
                 refocus=False, decline_reason="substituída por alerta crítico")
-        for overlay_id in ("#direct-form", "#roster-overlay"):
+        for overlay_id in ("#help-overlay", "#direct-form", "#roster-overlay"):
             try:
                 self.query_one(overlay_id).add_class("hidden")
             except NoMatches:
@@ -1038,8 +1053,31 @@ class CockpitApp(App):
                 pass
         self._set_direct_form(show)
 
+    def action_toggle_help(self) -> None:
+        """`?`: a live list of every binding that actually works RIGHT
+        NOW (`Screen.active_bindings`, already `check_action`-filtered —
+        a Reasoning-only key does not show up while, say, Findings is
+        open), so this can never advertise a key that would then do
+        nothing. Purely read-only; opening/closing it never touches any
+        other overlay's state, which is why it is the topmost `esc`
+        layer (see `action_close_direct_form` below)."""
+        overlay = self.query_one("#help-overlay")
+        opening = "hidden" in overlay.classes
+        if opening:
+            lines = [
+                f"{key}  {ab.binding.description or ab.binding.action}"
+                for key, ab in sorted(self.screen.active_bindings.items())
+                if ab.enabled
+            ]
+            text = "\n".join(lines) if lines else "(nenhuma tecla ativa agora)"
+            self.query_one("#help-overlay-body", Static).update(text)
+        overlay.set_class(not opening, "hidden")
+
     def action_close_direct_form(self) -> None:
-        # Layering, topmost first: the chat-action confirm card (Task 17)
+        # Layering, topmost first: the help overlay (I4) is purely
+        # informational and never interferes with any other layer's own
+        # state, so it is dismissed before even the confirm card. Next:
+        # the chat-action confirm card (Task 17)
         # sits ABOVE even the credentials modal -- it is the most
         # recently surfaced, single-purpose overlay (a direct response to
         # the operator's OWN most recent chat question), so it is the
@@ -1047,11 +1085,14 @@ class CockpitApp(App):
         # pending action is dropped, never executed -- same "back out of
         # the transient layer" meaning as every layer below, just with a
         # sharper consequence (a dropped proposal vs. a merely-closed
-        # form). Full order, topmost first: confirm card, credentials
-        # modal, direct form, the Reasoning view's chat mode (Task 16 --
-        # `i`), roster overlay (narrow breakpoint), decision chain /
-        # Findings popup (peers -- `ContentSwitcher` shows exactly one at
-        # a time), Activity filter.
+        # form). Full order, topmost first: help overlay, confirm card,
+        # credentials modal, direct form, the Reasoning view's chat mode
+        # (Task 16 -- `i`), roster overlay (narrow breakpoint), decision
+        # chain / Findings popup (peers -- `ContentSwitcher` shows exactly
+        # one at a time), Activity filter.
+        if "hidden" not in self.query_one("#help-overlay").classes:
+            self.query_one("#help-overlay").add_class("hidden")
+            return
         if "hidden" not in self.query_one("#confirm-modal").classes:
             self._close_confirm(decline_reason="recusada pelo operador (esc)")
             return
@@ -1221,7 +1262,7 @@ class CockpitApp(App):
         # symmetric guard against a confirm card left open underneath it.
         if "hidden" not in self.query_one("#cred-modal").classes:
             self._set_credentials_modal(False)
-        for overlay_id in ("#direct-form", "#roster-overlay"):
+        for overlay_id in ("#help-overlay", "#direct-form", "#roster-overlay"):
             try:
                 self.query_one(overlay_id).add_class("hidden")
             except NoMatches:

@@ -163,6 +163,30 @@ Screen {
     background: $warning 20%;
 }
 
+/* The help overlay (I4) -- same centered-popup shape as #confirm-modal
+ * above, sitting ABOVE it (see app.py::action_close_direct_form's
+ * layering comment): purely informational, never any risk tint. */
+#help-overlay {
+    layer: overlay;
+    align: center middle;
+    width: 100%;
+    height: 100%;
+}
+
+#help-overlay.hidden {
+    display: none;
+}
+
+#help-overlay > VerticalScroll {
+    width: auto;
+    max-width: 80%;
+    height: auto;
+    max-height: 80%;
+    border: round $accent;
+    padding: 1 2;
+    background: $surface;
+}
+
 /* Grouping rules — "─"/"╌" separators instead of boxes. */
 .rule {
     height: 1;

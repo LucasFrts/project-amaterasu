@@ -72,10 +72,10 @@ today (see `aggregate.py`'s own docstring on `save_snapshot`).
   re-folds the whole file once (an explicit, rare, operator-triggered
   reset) and long runs otherwise stay cheap per tick regardless of log size.
 - **Views (number keys select; Activity is the default):**
-  - `1` **Activity** — the `tool_run` feed (host, tool, target, exit code).
-    `enter` on a row opens the evidence file the event recorded
-    (`detail.result_ref`, resolved under the apex dir) in the Thinking
-    pane.
+  - `1` **Activity** — every event in the run (not just `tool_run`), one
+    row per event: host, agent, event type, target, result. `enter` on a
+    row opens the evidence file the event recorded (`detail.result_ref`,
+    resolved under the apex dir) in the Thinking pane.
   - `2` **Thinking** — the `reasoning` timeline (also doubles as the
     evidence viewer above).
   - `3` **Findings** (`views/findings.py`, Task 12) — one row per
@@ -90,11 +90,15 @@ today (see `aggregate.py`'s own docstring on `save_snapshot`).
     `esc` closes the popup first (one layer per press), then quits —
     Findings has no further layer beneath the popup, unlike Activity's
     filter.
-  - `4` **Hosts** — one row per host (from the apex `state.json`'s
-    `subdomains`, or discovered from the event stream if that's absent),
-    via `telemetry.host_phase` / `telemetry.host_health`.
-  - `5` **Cost** — a summary from `cost_report.analyze_run` (top LLM
-    calls, leads without a verdict, reclaimed budget, tool frequency).
+  - `4` **Hosts** — one row per host known to the incrementally-folded
+    `RunState` (`aggregate.Aggregator`, discovered from the event
+    stream), with phase and a Portuguese liveness label from
+    `liveness.compute_status` (never the raw English status token).
+  - `5` **Cost** — the same per-event cost logic `cost_report.analyze_run`
+    computes (top LLM calls, leads without a verdict, reclaimed budget,
+    tool frequency), hand-folded incrementally into `RunState` instead —
+    the poll loop never calls `analyze_run` itself (that was 16.9ms of
+    every 300ms tick on a real run; see "Shell" above).
   - `6` **Reasoning** (`views/reasoning.py`, Tasks 9-11) — the same agent
     graph shown several ways, `t` cycles between them: a causal **tree**
     (`agent_id` nested under whatever dispatched it, derived by projecting
@@ -104,10 +108,15 @@ today (see `aggregate.py`'s own docstring on `save_snapshot`).
     continuous `■═…` span for a stalled agent that keeps growing with
     zero new events — liveness here, like Hosts, is time-derived, so this
     view refreshes every tick regardless of whether new events arrived),
-    and first-person PT-BR **narrative** (`narrate.py`, zero LLM calls;
-    `f` filters it to one agent). `chat` is still a reserved mode slot for
-    a later task (a real LLM chat over the run); selecting it shows an
-    explicit "not implemented yet" placeholder, never a crash.
+    first-person PT-BR **narrative** (`narrate.py`, zero LLM calls; `f`
+    filters it to one agent), and **chat** — read-only Q&A over the run
+    (`i` jumps straight into it), answered by a real LLM call
+    (`chat.ChatSession`, the same provider/model tier the run itself
+    uses unless a test injects a fake one) grounded in the cached events,
+    with a cost ledger of its own (see Cost above) and, when the model
+    names one, a confirm-gated `pause`/`resume`/`directive` action card
+    (`enter` confirms, `esc` cancels) that only ever reaches the run's
+    real control files after the operator presses `enter` on that card.
     `[`/`]` pan the swimlane window back/forward. `enter` on a tree/lane
     row opens that agent's **lead's decision chain** (Task 11,
     `chain_for()`) in its own pane (`#chain-view`/`#chain-body` — NOT the
@@ -127,21 +136,48 @@ today (see `aggregate.py`'s own docstring on `save_snapshot`).
     on screen. A row not tied to any lead (a narrative-mode row, or an
     agent that never got far enough to own a `lead_key`) falls back to
     opening its raw event in the Thinking pane instead.
+  - `7` **Leads** (`views/leads.py`) — one row per dispatched lead
+    (host · vuln class · agent · turns used so far / `max_turns`, when
+    the dispatch recorded one — otherwise a named gap, never a silent
+    blank) and its current verdict state.
+  - `8` **Health** (`views/health.py`) — deterministic health sections
+    folded from the event stream: stalled hosts/agents (`travados`,
+    `compute_status`-driven, so it refreshes every tick on elapsed
+    wall-clock time, not only on a new event), degraded tools and
+    unreachable leads (`ferramentas`), loop incidents, egress, MCP
+    retries/pool drains, and pending `human_needed` items.
+
+Every view's own key — `1` through `8` — is listed in the Keybindings
+table below alongside the rest; this list only covers what each one
+*shows*, not how to get to it.
 
 ## Keybindings
 
+The authoritative list is `app.py`'s `BINDINGS`; this mirrors it. A key
+marked "hidden" has no entry in the status-bar hint (`show=False` in
+`BINDINGS`) but still works — press `?` for a live list of every binding
+that is actually reachable right now (`check_action`-filtered, so a
+Reasoning-only key does not show up while, say, Findings is open).
+
 | Key | Action |
 |---|---|
-| `1`-`6` | switch view (Activity / Thinking / Findings / Hosts / Cost / Reasoning) |
-| `enter` | (Activity view) open the highlighted row's evidence file; (Reasoning view, tree/lanes) open the highlighted agent's lead's decision chain, falling back to its raw event if it has no lead |
+| `1`-`8` | switch view: Activity / Thinking (Detalhe) / Findings (Achados) / Hosts / Cost / Reasoning (Raciocínio) / Leads / Health (Saúde) |
+| `?` | help overlay — every binding that works right now |
+| `enter` | (Activity view) open the highlighted row's evidence file; (Reasoning view, tree/lanes) open the highlighted agent's lead's decision chain, falling back to its raw event if it has no lead; (a chat-proposed action card open) confirm it |
 | `n` | (Reasoning view, only while a decision chain is open) open the next lead's chain, wrapping back to the first after the last |
-| `t` | (Reasoning view only) cycle mode: tree → lanes → narrative → chat → tree |
-| `f` | (Reasoning view, narrative mode only) filter the feed to the selected row's agent; press again to clear |
-| `[` / `]` | (Reasoning view, lanes mode only) pan the swimlane window back / forward. The brief's own vocabulary is `h`/`l`; `h` is already "toggle full-history" below, and Textual can't dispatch two different actions off one key within the same bindings map, so this uses `[`/`]` instead — see `app.py`'s `BINDINGS` comment. |
+| `t` | (Reasoning view only, hidden) cycle mode: tree → lanes → narrative → chat → tree |
+| `i` | (Reasoning view, hidden) jump straight into chat mode and focus the question input |
+| `f` | (Reasoning view, narrative mode only, hidden) filter the feed to the selected row's agent; press again to clear |
+| `[` / `]` | (Reasoning view, lanes mode only, hidden) pan the swimlane window back / forward. The brief's own vocabulary is `h`/`l`; `h` is already "toggle full-history" below, and Textual can't dispatch two different actions off one key within the same bindings map, so this uses `[`/`]` instead — see `app.py`'s `BINDINGS` comment. |
+| `/` | focus the Activity view's own filter input |
+| `a` | (hidden) acknowledge the persistent confirmed-finding banner; a no-op when no alert is up |
 | `p` | pause the run (`controls.pause`) |
 | `r` | resume the run (`controls.resume`) |
 | `d` | open/close the direct form (`seed_host` required, `vuln_class` + `hint` optional) — submits on `enter` in the hint field via `controls.send_direction`; an empty `seed_host` raises `ValueError`, which the cockpit catches and shows in the error banner instead of crashing |
 | `h` | toggle full-history (`EventSource.reset_full` + re-poll from byte 0) |
+| `c` | (hidden) open the credentials modal — only live while Health's own `humano` section has a critical, still-actionable `human_needed` on record and the run has not ended |
+| `tab` | (hidden) toggle the roster overlay — only live at the narrow breakpoint (40-60 cols), the one width where the always-visible roster is itself hidden |
+| `esc` | close whatever transient layer is topmost (confirm card → credentials modal → direct form → roster overlay → chain/filter), then quit if nothing was open |
 | `q` | quit |
 
 ## Pause ("pausa pendente")
