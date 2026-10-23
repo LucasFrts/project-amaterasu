@@ -77,10 +77,11 @@ MCP_RETRY_CEILING_S = 120
 # mid-phase one once proved it was alive. So this ceiling gets no benefit
 # of the doubt the other two got: it is set at the shortest real phase
 # threshold in `PHASE_THRESHOLDS` (`fingerprint` = 60s) rather than anything
-# looser. Past it, `compute_status` falls through to the normal
-# verdict/threshold logic (using `spawned_ts` in place of a never-seen
-# `last_event_ts`), which reads `stalled` for the common case — the honest
-# answer for a dispatched agent that never spoke.
+# looser. Past it, a no-event entity reads `stalled` DIRECTLY, in every
+# phase: the per-phase thresholds measure silence since the last event, and
+# an entity with no events has no such clock — its silence is total, from
+# spawn. Routing it through e.g. `hunt`'s 240s threshold would invent
+# minutes of imaginary liveness for an agent that has never once spoken.
 STARTING_CEILING_S = 60
 
 GLYPHS: dict[Status, str] = {
@@ -100,6 +101,11 @@ class EntityState:
     module never reads events itself. `id` is the stable `agent_id`
     (`"{role}:{host}:{seq}"`) for an agent entity, or the host string for a
     host entity.
+
+    Precondition: a caller constructing a no-event entity (`last_event_ts is
+    None`) is expected to supply `spawned_ts`. `compute_status` stays total
+    and honest if it does not — an entity with neither carries zero evidence
+    of life and reads `stalled`, never an optimistic label.
     """
 
     kind: Literal["host", "agent"]
@@ -124,11 +130,9 @@ def compute_status(entity: EntityState, now: float) -> tuple[Status, str]:
     Precedence (pinned by tests, do not reorder):
       1. `starting`  — spawned, no own event yet, itself still within
                         `STARTING_CEILING_S` of `spawned_ts` (defense in
-                        depth). Past the ceiling, falls through to the
-                        normal logic using `spawned_ts` as the silence
-                        clock. `spawned_ts is None` (no timestamp at all to
-                        judge by) degrades to `starting` rather than
-                        inventing an elapsed duration.
+                        depth). Past the ceiling, reads `stalled`
+                        directly (no phase-threshold hop). `spawned_ts is
+                        None` too (zero evidence of life) reads `stalled`.
       2. `thinking`   — an open LLM call, itself still within
                         `LLM_CALL_CEILING_S` (defense in depth).
       3. busy-but-quiet — an open MCP retry, itself still within
@@ -142,19 +146,16 @@ def compute_status(entity: EntityState, now: float) -> tuple[Status, str]:
     """
     if entity.last_event_ts is None:
         if entity.spawned_ts is None:
-            # No timestamp at all to judge staleness by. This should not
-            # happen in practice — every dispatched entity gets a
-            # spawned_ts — but inventing an elapsed duration to judge a
-            # stall by would be its own lie, so this is the one case that
-            # keeps the unconditional "starting" the plan originally gave
-            # every no-event entity.
-            return "starting", ""
+            # Neither an event nor a spawn time: zero evidence of life, so no
+            # optimistic label. Pessimistic and honest beats a confident lie.
+            return "stalled", "sem sinal"
         elapsed = now - entity.spawned_ts
         if elapsed <= STARTING_CEILING_S:
             return "starting", ""
-        # Past the ceiling with zero events ever emitted: fall through to
-        # the normal verdict/threshold logic below, using time-since-spawn
-        # as the silence clock.
+        # Past the ceiling with zero events ever: silence is total, from
+        # spawn. No per-phase threshold hop (those measure silence since a
+        # last event this entity never had).
+        return "stalled", _format_minutes(elapsed)
     else:
         elapsed = now - entity.last_event_ts
 

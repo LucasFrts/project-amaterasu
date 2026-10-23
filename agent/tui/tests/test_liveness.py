@@ -111,13 +111,16 @@ def test_spawned_with_no_own_event_is_starting():
     assert compute_status(state(last_event_ts=None, spawned_ts=now - 5), now)[0] == "starting"
 
 
-def test_starting_past_ceiling_with_no_event_falls_through_to_stalled():
+def test_starting_well_past_ceiling_is_stalled():
     # Defense in depth, same shape as the llm_call/mcp_retry ceilings: a
     # dispatched entity that has produced NOT ONE event past
     # STARTING_CEILING_S is a stronger stall signal than one that merely
     # went quiet mid-phase, so it reads "stalled" rather than "starting"
-    # forever. "hunt"'s own threshold (240s) is larger than the starting
-    # ceiling (60s), so elapsed must clear both.
+    # forever. Picks an elapsed value well clear of both STARTING_CEILING_S
+    # and hunt's own threshold so it cannot be mistaken for exercising the
+    # (now removed) threshold hop — see
+    # test_no_event_hunt_entity_past_starting_ceiling_is_stalled_not_active
+    # for the test that actually pins "no hop".
     stale_spawn = now - (max(STARTING_CEILING_S, PHASE_THRESHOLDS["hunt"]) + 1)
     s, _ = compute_status(
         state(phase="hunt", last_event_ts=None, spawned_ts=stale_spawn, has_verdict=False), now
@@ -125,13 +128,24 @@ def test_starting_past_ceiling_with_no_event_falls_through_to_stalled():
     assert s == "stalled"
 
 
-def test_starting_with_no_spawned_ts_degrades_to_starting():
-    # No timestamp at all to judge staleness by (shouldn't happen in
-    # practice — every dispatched entity gets a spawned_ts). Inventing an
-    # elapsed duration to call it "stalled" would be its own lie, so this
-    # one case keeps the unconditional "starting" the plan originally gave
-    # every no-event entity.
-    assert compute_status(state(last_event_ts=None, spawned_ts=None), now)[0] == "starting"
+def test_no_event_hunt_entity_past_starting_ceiling_is_stalled_not_active():
+    # The phase threshold measures silence since a last event; a no-event
+    # entity has no such clock. At 100s past spawn (> STARTING_CEILING_S,
+    # < hunt's 240s threshold) it must already read stalled.
+    assert STARTING_CEILING_S < 100 < PHASE_THRESHOLDS["hunt"]
+    s, ctx = compute_status(state(phase="hunt", last_event_ts=None, spawned_ts=now - 100), now)
+    assert s == "stalled"
+    assert ctx != ""
+
+
+def test_no_event_entity_at_ceiling_boundary_is_still_starting():
+    assert compute_status(state(last_event_ts=None, spawned_ts=now - STARTING_CEILING_S), now)[0] == "starting"
+
+
+def test_no_event_and_no_spawned_ts_is_stalled_not_starting():
+    # Zero evidence of life: no optimistic label.
+    s, _ = compute_status(state(last_event_ts=None, spawned_ts=None), now)
+    assert s == "stalled"
 
 
 def test_thresholds_are_per_phase_not_global():
