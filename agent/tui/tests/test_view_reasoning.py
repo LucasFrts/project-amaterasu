@@ -869,3 +869,116 @@ def test_mode_toggle_keeps_the_run_ended_answer():
     ended.update(ev, run_ended=True)
     ended.cycle_mode()
     assert all(LANE_STALLED not in m for _n, m in ended.visible_rows())
+
+
+# -- decision chain `n` keybinding (Task 11, review round 2) -----------------
+
+def test_n_advances_to_the_next_leads_chain_in_a_mounted_app(tmp_path):
+    """Review round 2 (promoted from Minor): `next_lead`/`all_lead_keys`
+    were implemented and tested at the pure-function level, but no key
+    reached them -- a tested capability nobody could invoke, the same
+    wiring gap CLAUDE.md documents for the `battery` phase. This exercises
+    the REAL binding through a mounted app: open lead-a's chain via
+    `enter` on its tree row, press `n`, and land on lead-b's chain; press
+    `n` again and wrap back to lead-a."""
+    apex_dir = tmp_path / "demo"
+    _seed(apex_dir, [
+        {"type": "agent_dispatch", "id": "d1", "ts": "2026-10-23T00:00:01Z",
+         "host": "a.example.com", "phase": "hunt", "agent_id": "hunt:a:1",
+         "detail": {"vuln_class": "idor", "lead_key": "lead-a", "agent_id": "hunt:a:1"}},
+        {"type": "hunt_verdict", "id": "hv1", "ts": "2026-10-23T00:00:02Z",
+         "host": "a.example.com", "phase": "hunt", "agent_id": "hunt:a:1",
+         "detail": {"lead_key": "lead-a", "outcome": "confirmed", "vuln_class": "idor"}},
+        {"type": "agent_dispatch", "id": "d2", "ts": "2026-10-23T00:00:03Z",
+         "host": "b.example.com", "phase": "hunt", "agent_id": "hunt:b:2",
+         "detail": {"vuln_class": "ssrf", "lead_key": "lead-b", "agent_id": "hunt:b:2"}},
+        {"type": "hunt_verdict", "id": "hv2", "ts": "2026-10-23T00:00:04Z",
+         "host": "b.example.com", "phase": "hunt", "agent_id": "hunt:b:2",
+         "detail": {"lead_key": "lead-b", "outcome": "killed", "vuln_class": "ssrf"}},
+    ])
+
+    async def go():
+        from textual.widgets import ContentSwitcher, Static
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            view = app.query_one("#reasoning-view", ReasoningView)
+            assert view.mode == "tree"
+            idx = next(i for i, (nid, _m) in enumerate(view.visible_rows())
+                      if nid == "hunt:a:1")
+            app.query_one("#reasoning-list", OptionList).highlighted = idx
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert app.query_one("#views", ContentSwitcher).current == "thinking-view"
+            body = app.query_one("#thinking-body", Static).render().plain
+            assert "lead-a" in body
+            assert app._chain_lead == "lead-a"
+
+            # the hint is advertised only once a chain is actually open.
+            from amaterasu.agent.tui.widgets.statusbar import StatusBar
+            assert "próx lead" in app.query_one(StatusBar).render_text()
+
+            await pilot.press("n")
+            await pilot.pause()
+            body = app.query_one("#thinking-body", Static).render().plain
+            assert "lead-b" in body
+            assert "lead-a" not in body
+            assert app._chain_lead == "lead-b"
+
+            # wraps back to the first lead, not stuck or an error.
+            await pilot.press("n")
+            await pilot.pause()
+            body = app.query_one("#thinking-body", Static).render().plain
+            assert "lead-a" in body
+            assert app._chain_lead == "lead-a"
+
+    _run(go())
+
+
+def test_n_does_nothing_outside_an_open_chain(tmp_path):
+    """`n` must be a no-op (never an error, never a spurious view switch)
+    on the Activity view, and the status bar must NOT advertise it there
+    -- the hint swap is conditioned on a chain actually being open."""
+    # A real lead exists in the log -- the guard under test is "no chain
+    # is OPEN", not "no lead exists" (a weaker guard that would still let
+    # `n` jump straight into a chain from the Activity view, which this
+    # fixture would catch if the check_action gate were ever dropped).
+    apex_dir = tmp_path / "demo"
+    _seed(apex_dir, [
+        {"type": "agent_dispatch", "id": "d1", "ts": "2026-10-23T00:00:01Z",
+         "host": "a.example.com", "phase": "hunt", "agent_id": "hunt:a:1",
+         "detail": {"vuln_class": "idor", "lead_key": "lead-a", "agent_id": "hunt:a:1"}},
+        {"type": "hunt_verdict", "id": "hv1", "ts": "2026-10-23T00:00:02Z",
+         "host": "a.example.com", "phase": "hunt", "agent_id": "hunt:a:1",
+         "detail": {"lead_key": "lead-a", "outcome": "confirmed", "vuln_class": "idor"}},
+    ])
+
+    async def go():
+        from textual.widgets import ContentSwitcher
+        from amaterasu.agent.tui.widgets.statusbar import StatusBar
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            # visit Reasoning once so its view actually caches the real
+            # lead (`_events`) -- without this, `n`'s own data-level guard
+            # (`next_lead` over an empty cache) would mask whether the
+            # check_action GATE itself is doing anything, which is the
+            # thing this test exists to pin.
+            await pilot.press("6")
+            await pilot.pause()
+            await pilot.press("1")
+            await pilot.pause()
+            assert app.query_one("#views", ContentSwitcher).current == "activity-view"
+            assert "próx lead" not in app.query_one(StatusBar).render_text()
+            await pilot.press("n")
+            await pilot.pause()
+            # `n` must not open a chain (or switch views) just because a
+            # lead exists somewhere in the log -- only an OPEN chain makes
+            # it live.
+            assert app.query_one("#views", ContentSwitcher).current == "activity-view"
+            assert app._chain_lead is None
+    _run(go())

@@ -558,8 +558,11 @@ _MISSING_STAGE_TEXT: dict[str, str] = {
         "pulou a etapa)."
     ),
 }
+# Tense-neutral on purpose: a stage that was never recorded reads the same
+# on a live run and a finished one, and "ainda" (yet) is a claim about the
+# future -- on an ended run it would say the stage might still arrive.
 _DEFAULT_MISSING_STAGE_TEXT = (
-    "nenhum evento real sustenta este estágio ainda; nada foi inventado aqui."
+    "nenhum evento registrado sustenta este estágio; nada foi inventado aqui."
 )
 
 
@@ -1071,6 +1074,16 @@ class ReasoningView(Widget):
                 if lk:
                     return lk
         return None
+
+    def chain_for_lead(self, lead_key: str) -> Chain:
+        """The chain for an explicit `lead_key` over the cached events,
+        with the same `run_ended` the last `update()` used."""
+        return chain_for(self._events, lead_key, run_ended=self._last_run_ended)
+
+    def next_lead_key(self, current: str | None) -> str | None:
+        """The lead after `current` (wrapping) among the cached events'
+        leads; `None` when there are no leads at all."""
+        return next_lead(self._events, current or "")
 
     def chain_for_node(self, node_id: str) -> Chain | None:
         """The decision chain for the lead behind `node_id`, or `None` if

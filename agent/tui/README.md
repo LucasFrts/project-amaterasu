@@ -82,27 +82,42 @@ today (see `aggregate.py`'s own docstring on `save_snapshot`).
     via `telemetry.host_phase` / `telemetry.host_health`.
   - `5` **Cost** — a summary from `cost_report.analyze_run` (top LLM
     calls, leads without a verdict, reclaimed budget, tool frequency).
-  - `6` **Reasoning** (`views/reasoning.py`, Task 9) — the same agent
-    graph shown two ways, `t` cycles between them: a causal **tree**
+  - `6` **Reasoning** (`views/reasoning.py`, Tasks 9-11) — the same agent
+    graph shown several ways, `t` cycles between them: a causal **tree**
     (`agent_id` nested under whatever dispatched it, derived by projecting
     `agent/graph.py`'s own `ev["parent"]` causal edges onto agent
-    granularity) and time-right **swimlanes** (one marker-string row per
+    granularity), time-right **swimlanes** (one marker-string row per
     agent over a trailing window, `▶`/`▪`/`⚠`/`◆` for activity, a
     continuous `■═…` span for a stalled agent that keeps growing with
     zero new events — liveness here, like Hosts, is time-derived, so this
-    view refreshes every tick regardless of whether new events arrived).
-    `[`/`]` pan the swimlane window back/forward; `enter` on any node/lane
-    opens the raw event behind it in the Thinking pane. `narrative`/`chat`
-    are reserved mode slots for later tasks; selecting one shows an
+    view refreshes every tick regardless of whether new events arrived),
+    and first-person PT-BR **narrative** (`narrate.py`, zero LLM calls;
+    `f` filters it to one agent). `chat` is still a reserved mode slot for
+    a later task (a real LLM chat over the run); selecting it shows an
     explicit "not implemented yet" placeholder, never a crash.
+    `[`/`]` pan the swimlane window back/forward. `enter` on a tree/lane
+    row opens that agent's **lead's decision chain** (Task 11,
+    `chain_for()`) in the Thinking pane — six ordered stages (`sinal →
+    teoria → aposta → ação → evidência → veredicto`), each sourced from
+    real events only; a stage with nothing real behind it is named as
+    missing, never invented (and `sinal` has no real telemetry to source
+    from at all today — see the module note above `chain_for` in
+    `views/reasoning.py` for why and the follow-up it names). While a
+    chain is open, `n` opens the next lead's chain, wrapping back to the
+    first after the last; the status bar's hint zone only advertises `n`
+    while a chain is actually open. A row not tied to any lead (a
+    narrative-mode row, or an agent that never got far enough to own a
+    `lead_key`) falls back to opening its raw event instead.
 
 ## Keybindings
 
 | Key | Action |
 |---|---|
 | `1`-`6` | switch view (Activity / Thinking / Findings / Hosts / Cost / Reasoning) |
-| `enter` | (Activity view) open the highlighted row's evidence file; (Reasoning view) open the highlighted node/lane's raw event |
+| `enter` | (Activity view) open the highlighted row's evidence file; (Reasoning view, tree/lanes) open the highlighted agent's lead's decision chain, falling back to its raw event if it has no lead |
+| `n` | (Reasoning view, only while a decision chain is open) open the next lead's chain, wrapping back to the first after the last |
 | `t` | (Reasoning view only) cycle mode: tree → lanes → narrative → chat → tree |
+| `f` | (Reasoning view, narrative mode only) filter the feed to the selected row's agent; press again to clear |
 | `[` / `]` | (Reasoning view, lanes mode only) pan the swimlane window back / forward. The brief's own vocabulary is `h`/`l`; `h` is already "toggle full-history" below, and Textual can't dispatch two different actions off one key within the same bindings map, so this uses `[`/`]` instead — see `app.py`'s `BINDINGS` comment. |
 | `p` | pause the run (`controls.pause`) |
 | `r` | resume the run (`controls.resume`) |

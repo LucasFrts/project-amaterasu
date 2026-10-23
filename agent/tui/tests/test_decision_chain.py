@@ -266,7 +266,7 @@ def test_stage_overflow_is_capped_and_reported_not_silently_dropped():
 def test_render_states_missing_stages_explicitly():
     text = render_chain_text(chain_for(mid_hunt_events(), _LEAD))
     assert "veredicto" in text
-    assert "nenhum evento real" in text or "a execução terminou" in text
+    assert "nenhum evento registrado" in text or "a execução terminou" in text
     assert "Estágios ausentes" in text
 
 
@@ -278,7 +278,7 @@ def test_render_names_the_sinal_gap_as_a_telemetry_gap_not_a_blank():
     text = render_chain_text(chain_for(full_chain_events(), _LEAD))
     sinal_line = next(l for l in text.splitlines() if l.startswith("[sinal]"))
     assert "o run não registrou sinal" in sinal_line
-    assert "nenhum evento real sustenta este estágio ainda" not in sinal_line
+    assert "nenhum evento registrado sustenta este estágio" not in sinal_line
 
 
 def test_render_on_ended_run_never_implies_the_lead_is_still_open():
@@ -296,4 +296,21 @@ def test_render_on_live_run_says_not_yet_rather_than_ended():
     text = render_chain_text(c)
     verdict_line = next(l for l in text.splitlines() if l.startswith("[veredicto]"))
     assert "terminou" not in verdict_line
-    assert "nenhum evento real" in verdict_line
+    assert "nenhum evento registrado" in verdict_line
+
+
+def test_no_missing_stage_makes_a_live_claim_on_an_ended_run():
+    """Review round 2: only `veredicto` used to branch on `run_ended`, so
+    teoria/aposta/acao/evidencia said "ainda" (yet) on a finished run --
+    the in-progress phrasing, one adverb wide. Checks EVERY missing
+    stage's line, not just veredicto's."""
+    c = chain_for(mid_hunt_events(), _LEAD, run_ended=True)
+    assert {"sinal", "teoria", "aposta", "evidencia", "veredicto"} <= set(c.missing_stages())
+    lines = render_chain_text(c).splitlines()
+    checked = 0
+    for stage in c.missing_stages():
+        from amaterasu.agent.tui.views.reasoning import STAGE_LABELS
+        line = next(l for l in lines if l.startswith(f"[{STAGE_LABELS[stage]}]"))
+        assert "ainda" not in line, line
+        checked += 1
+    assert checked >= 5

@@ -98,6 +98,9 @@ _STATUS_HINTS = "1-5 vista  p pausa  r retoma  d dirige  h hist  q sai"
 # width where the roster is hidden and `tab` opens it as an overlay. Kept
 # shorter than _STATUS_HINTS since the bar is at its narrowest here.
 _STATUS_HINTS_NARROW = "tab roster  1-5 vista  q sai"
+# Swapped in while a decision chain is open in the Detail pane (`n` only
+# means anything there), so the key is advertised exactly when it works.
+_STATUS_HINTS_CHAIN = "n próx lead  1-5 vista  q sai"
 
 
 def _alert_message_for(new_events: list[dict]) -> str | None:
@@ -138,6 +141,8 @@ class CockpitApp(App):
         Binding("slash", "focus_filter", "Filtrar"),
         Binding("t", "cycle_reasoning_mode", "Modo", show=False),
         Binding("f", "toggle_reasoning_agent_filter", "Filtro agente", show=False),
+        # Next lead's decision chain (wraps); only live while a chain is open.
+        Binding("n", "next_chain_lead", "Próx. lead", show=False),
         Binding("p", "pause_run", "Pausar"),
         Binding("r", "resume_run", "Retomar"),
         Binding("d", "toggle_direct_form", "Direto"),
@@ -164,6 +169,9 @@ class CockpitApp(App):
         self.apex = apex
         self.apex_dir = Path(targets_dir) / apex if targets_dir else config.TARGETS_DIR / apex
         self.events_path = self.apex_dir / "events.jsonl"
+        # lead_key of the decision chain shown in the Detail pane, or None
+        # when it shows anything else. Drives `n` and the hint swap.
+        self._chain_lead: str | None = None
         self.source = EventSource(self.events_path)
         self.events: deque[dict] = deque(maxlen=RING_CAPACITY)
         self._thinking_lines: deque[str] = deque(maxlen=THINKING_CAP)
@@ -429,6 +437,8 @@ class CockpitApp(App):
         else:
             center = self._last_thinking_text
         hints = _STATUS_HINTS_NARROW if self._bp == "narrow" else _STATUS_HINTS
+        if self._chain_open():
+            hints = _STATUS_HINTS_CHAIN
         bar.update(left=left, center=center, right=hints)
 
     # -- incremental content views ----------------------------------------------
@@ -775,6 +785,8 @@ class CockpitApp(App):
             # `t` only means "cycle mode" while Reasoning is the visible
             # view -- elsewhere it is not bound to anything at all.
             return self._on_reasoning_view()
+        if action == "next_chain_lead":
+            return self._chain_open()
         if action == "pan_reasoning_lanes":
             # Pan only makes sense in the Reasoning view's "lanes" mode.
             if not self._on_reasoning_view():
@@ -837,21 +849,41 @@ class CockpitApp(App):
         if view.mode in ("tree", "lanes"):
             chain = view.chain_for_node(node_id)
             if chain is not None:
-                # `render_chain_text` writes "[sinal]"-style stage labels as
-                # PLAIN text -- without escaping, Textual's own markup
-                # parser reads "[veredicto]" as a (invalid) style tag and
-                # silently eats it, the same class of bug the phase-strip
-                # markup fix (2026-10-23) already caught once in this repo.
-                self.query_one("#thinking-body", Static).update(
-                    _escape_markup(render_chain_text(chain)))
-                self.action_show_view("thinking-view")
+                self._show_chain(chain)
                 return
         ev = view.raw_event_for(node_id)
         if ev is None:
             self._set_error("no raw event for this node")
             return
+        self._chain_lead = None
         self.query_one("#thinking-body", Static).update(json.dumps(ev, indent=2, default=str))
         self.action_show_view("thinking-view")
+        self._render_statusbar()
+
+    def _show_chain(self, chain) -> None:
+        # `render_chain_text` writes "[sinal]"-style stage labels as PLAIN
+        # text -- without escaping, Textual's markup parser reads
+        # "[veredicto]" as an (invalid) style tag and silently eats it, the
+        # same class of bug the phase-strip markup fix (2026-10-23) caught.
+        self._chain_lead = chain.lead_key
+        self.query_one("#thinking-body", Static).update(
+            _escape_markup(render_chain_text(chain)))
+        self.action_show_view("thinking-view")
+        self._render_statusbar()
+
+    def _chain_open(self) -> bool:
+        if self._chain_lead is None:
+            return False
+        try:
+            return self.query_one("#views", ContentSwitcher).current == "thinking-view"
+        except NoMatches:
+            return False
+
+    def action_next_chain_lead(self) -> None:
+        view = self.query_one("#reasoning-view", ReasoningView)
+        nxt = view.next_lead_key(self._chain_lead)
+        if nxt is not None:
+            self._show_chain(view.chain_for_lead(nxt))
 
     def _open_evidence(self, ref: str | None) -> None:
         if not ref:
@@ -867,8 +899,10 @@ class CockpitApp(App):
         except OSError as exc:
             self._set_error(f"could not open evidence: {exc}")
             return
+        self._chain_lead = None
         self.query_one("#thinking-body", Static).update(text)
         self.action_show_view("thinking-view")
+        self._render_statusbar()
 
     def _set_alert(self, message: str) -> None:
         banner = self.query_one("#alert-banner", Static)
