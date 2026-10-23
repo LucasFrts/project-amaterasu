@@ -35,6 +35,7 @@ from typing import Iterable
 from amaterasu.agent import config
 from amaterasu.agent.tui.datasource import EventSource
 from amaterasu.agent.tui.liveness import EntityState
+from amaterasu.agent.vuln_catalog import normalize_vuln_class
 
 # File name for the incremental-fold cache. Hidden (leading dot) — this is a
 # performance cache the cockpit may delete at any time, not run data.
@@ -267,12 +268,19 @@ class Aggregator:
         # already reads -- see that module's `_row_for`. Insert-only: a
         # lead already present (its own later-arriving `hunt_verdict`, or a
         # replayed/duplicate dispatch) is never clobbered back to "open".
+        # `vuln_class` is normalized here (`normalize_vuln_class`) because
+        # BOTH real `hunt_verdict` emit sites store the normalized form
+        # (`orchestrator.py:2792`, `:2991`) while the dispatch emit site
+        # stores it raw (`:3650`) -- without this, the class column would
+        # visibly change the instant a lead closes, reading as a different
+        # fact than it is (review fix round 2, Important #2).
         lead_key = detail.get("lead_key")
         if lead_key and lead_key not in self._leads_by_key:
             self._dirty = True
             self._leads_by_key[lead_key] = {
                 "lead_key": lead_key, "host": ev.get("host"),
-                "vuln_class": detail.get("vuln_class"), "outcome": None,
+                "vuln_class": normalize_vuln_class(detail.get("vuln_class") or ""),
+                "outcome": None,
             }
 
     def _open_call_targets(self, host_ent, agent_ent) -> list[EntityState]:

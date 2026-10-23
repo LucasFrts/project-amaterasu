@@ -32,6 +32,17 @@ def _sample_events() -> list[dict]:
         _ev("session_start", ts="2026-10-23T10:00:00Z"),
         _ev("agent_dispatch", host="api.example.com", phase="senior",
             ts="2026-10-23T10:00:01Z", detail={"agent_id": "senior:api.example.com:1"}),
+        # A real per-lead dispatch (carries lead_key + a raw, unnormalized
+        # alias vuln_class) -- seeds an open lead entry. Its own hunt_verdict
+        # lands much later in this stream (see below), on the OTHER side of
+        # the cold_fold/apply split index every parity test in this file
+        # uses (events[:10] / events[10:]) -- this is what puts the new
+        # dispatch-seeds-a-lead fold path under the same parity pressure
+        # every other handler already gets (review fix round 2, Important #1).
+        _ev("agent_dispatch", host="split.example.com", phase="hunt",
+            ts="2026-10-23T10:00:01Z",
+            detail={"vuln_class": "broken-access-control", "lead_key": "lead-split",
+                    "agent_id": "hunt:split.example.com:1"}),
         _ev("llm_call_start", host="api.example.com", phase="hunt",
             ts="2026-10-23T10:00:02Z", detail={"call_id": "c1"}),
         _ev("llm_call", host="api.example.com", phase="hunt",
@@ -58,6 +69,14 @@ def _sample_events() -> list[dict]:
                     "cut_reason": "budget", "turns_used": 7}),
         _ev("pivot", host="api.example.com", phase="hunt",
             ts="2026-10-23T10:00:13Z", detail={"lead_key": "lead-2"}),
+        _ev("hunt_verdict", host="split.example.com", phase="hunt",
+            ts="2026-10-23T10:00:13Z", agent_id="hunt:split.example.com:1",
+            detail={"lead_key": "lead-split", "outcome": "killed",
+                    "cut_reason": "agent_killed", "turns_used": 2,
+                    # Real `hunt_verdict` emit sites always normalize this
+                    # (`orchestrator.py:2792`/`:2991`) -- matching that
+                    # shape here, not the dispatch's raw alias.
+                    "vuln_class": "auth-bypass"}),
         _ev("loop_detected", host="api.example.com", phase="hunt",
             ts="2026-10-23T10:00:14Z", detail={"kind": "hunt_analyst_osc"}),
         _ev("phase_change", ts="2026-10-23T10:00:15Z", detail={"new": "validate"}),
@@ -363,6 +382,23 @@ def test_agent_dispatch_without_a_lead_key_never_seeds_a_lead():
     assert a.state.leads == []
 
 
+def test_lead_dispatch_entry_normalizes_vuln_class_at_seed_time():
+    """The dispatch emit site stores `vuln_class` raw (`orchestrator.py`'s
+    wave-prepare loop, line ~3650), while BOTH real `hunt_verdict` emit
+    sites store `normalize_vuln_class(...)` (lines ~2792, ~2991). Without
+    normalizing at seed time too, the class column would visibly change
+    the instant a lead closes -- review fix round 2, Important #2."""
+    a = Aggregator()
+    a.apply([
+        _ev("agent_dispatch", host="live.example.com", phase="hunt",
+            ts="2026-10-23T10:00:00Z",
+            detail={"vuln_class": "broken-access-control", "lead_key": "lead-alias",
+                    "agent_id": "hunt:live.example.com:1"}),
+    ])
+    leads_by_key = {l["lead_key"]: l for l in a.state.leads}
+    assert leads_by_key["lead-alias"]["vuln_class"] == "auth-bypass"
+
+
 def test_run_phase_tracks_last_seen_phase():
     a = Aggregator()
     a.apply(_sample_events())
@@ -395,8 +431,20 @@ def test_snapshot_resume_then_apply_equals_single_pass_fold(tmp_path):
     _write(whole, events)
     expected = Aggregator().cold_fold(whole)
     assert resumed.state == expected
-    # the specific fields the accumulators back
-    assert [l["lead_key"] for l in resumed.state.leads] == ["lead-1"]
+    # the specific fields the accumulators back. "lead-split" is seeded by
+    # its dispatch (first half, cold_fold) and closed by its verdict
+    # (second half, apply) -- straddling the exact split point this test
+    # exists to pressure-test, so its presence here (correctly updated in
+    # place, not duplicated) IS part of what this test now proves.
+    assert [l["lead_key"] for l in resumed.state.leads] == ["lead-split", "lead-1"]
+    split_lead = resumed.state.leads[0]
+    assert split_lead["outcome"] == "killed"  # the verdict landed, not left "open"
+    # The verdict's own (already-normalized) vuln_class replaced the seed's
+    # raw alias wholesale -- this proves the UPDATE-not-duplicate half of
+    # the fold, not seed-time normalization itself (that is
+    # test_lead_dispatch_entry_normalizes_vuln_class_at_seed_time, which
+    # uses a dispatch with no verdict so nothing can overwrite it).
+    assert split_lead["vuln_class"] == "auth-bypass"
     assert resumed.state.cost.leads_without_verdict == 1
     assert len(resumed.state.cost.top_calls) == 1
 

@@ -85,6 +85,24 @@ truncation stated in the footer) -- no popup detail for this view (the
 brief's columns -- lead, class, host, turns, verdict, cut reason -- are
 already the whole row; there is no deeper per-lead content to drill into
 that the Reasoning view's decision chain does not already own).
+
+FIX ROUND 2 -- making the above gap live-reachable created a new bug, not
+a hypothetical one: `_sync_list`'s diff (copied from `FindingsView`) is
+purely identity-based, which is safe there because a finding dict never
+changes once logged. The in-progress branch above breaks that assumption
+-- its label can flip (`run_ended`), and the FIRST version of this fix
+built a brand-new `LeadRow` every single `_load()` call whenever that
+could happen, regardless of whether anything actually changed. That made
+every poll look like "nothing in common with before" to the diff, which
+forced a full `clear_options()` + rebuild + scroll-to-end on EVERY tick
+while any open lead was on screen -- exactly while an operator is most
+likely to be scrolled away from the bottom watching it. `_load` now keeps
+the SAME cached `LeadRow` object and mutates it in place only when
+`_classify`'s output genuinely differs (see `_load`'s own comment); a
+widened `_sync_list`/`_apply_content_updates` catches the on-screen text
+up via `OptionList.replace_option_prompt_at_index` (never remove/re-add)
+when that happens, so neither scroll offset nor highlight is ever
+perturbed by a label-only change.
 """
 from __future__ import annotations
 
@@ -167,6 +185,41 @@ def _turns_text(used: int | None) -> str:
     return f"{used} ({_LIMIT_GAP})"
 
 
+def _classify(d: dict, *, run_ended: bool) -> tuple[str, str, str]:
+    """Outcome label, badge style, badge glyph for one `state.leads` entry
+    -- pure classification, no `LeadRow` allocation. Shared by `_row_for`
+    (building a brand-new row) and `LeadsView._load`'s in-progress/
+    unfinished re-evaluation, which needs the classification WITHOUT
+    forcing a new row object -- see that method's own docstring on why
+    identity must track content, not recomputation (fix round 2: a fresh
+    `LeadRow` every poll for an open lead, even when nothing about it
+    actually changed, was defeating `_sync_list`'s identity-based diff and
+    yanking the scroll/highlight to the bottom on every tick)."""
+    cut_reason = d.get("cut_reason") or d.get("reason")
+    outcome_raw = d.get("outcome")
+
+    if outcome_raw is None:
+        if run_ended:
+            return _OUTCOME_UNFINISHED, "lead_unfinished", "■"
+        return _OUTCOME_IN_PROGRESS, "lead_in_progress", "▶"
+    if outcome_raw == "confirmed":
+        return _OUTCOME_CONFIRMED, "lead_confirmed", "✓"
+    if outcome_raw == "killed":
+        return _OUTCOME_NEGATIVE_KILLED, "lead_negative", "○"
+    if outcome_raw == "capped" and cut_reason == "no_candidate":
+        return _OUTCOME_NEGATIVE_NO_CANDIDATE, "lead_negative", "○"
+    if outcome_raw == "capped":
+        return _OUTCOME_BUDGET_CUT, "lead_budget_cut", "■"
+    if outcome_raw == "continue":
+        return _OUTCOME_CONTINUE, "lead_budget_cut", "■"
+    # An outcome token this view does not yet know -- name it rather than
+    # silently folding it into an existing (and therefore wrong) category.
+    # Styled as a budget cut (the safer, less final-sounding default)
+    # since "unknown" is closer to "not settled" than to either a
+    # confirmed or a real-negative conclusion.
+    return f"{_OUTCOME_UNKNOWN_PREFIX}{outcome_raw}", "lead_budget_cut", "?"
+
+
 def _row_for(d: dict, *, run_ended: bool) -> LeadRow:
     """Build one `LeadRow` from a `state.leads` entry.
 
@@ -179,30 +232,7 @@ def _row_for(d: dict, *, run_ended: bool) -> LeadRow:
     host = str(d.get("host") or "-")
     turns_used = d.get("turns_used")
     cut_reason = d.get("cut_reason") or d.get("reason")
-    outcome_raw = d.get("outcome")
-
-    if outcome_raw is None:
-        if run_ended:
-            style, glyph, label = "lead_unfinished", "■", _OUTCOME_UNFINISHED
-        else:
-            style, glyph, label = "lead_in_progress", "▶", _OUTCOME_IN_PROGRESS
-    elif outcome_raw == "confirmed":
-        style, glyph, label = "lead_confirmed", "✓", _OUTCOME_CONFIRMED
-    elif outcome_raw == "killed":
-        style, glyph, label = "lead_negative", "○", _OUTCOME_NEGATIVE_KILLED
-    elif outcome_raw == "capped" and cut_reason == "no_candidate":
-        style, glyph, label = "lead_negative", "○", _OUTCOME_NEGATIVE_NO_CANDIDATE
-    elif outcome_raw == "capped":
-        style, glyph, label = "lead_budget_cut", "■", _OUTCOME_BUDGET_CUT
-    elif outcome_raw == "continue":
-        style, glyph, label = "lead_budget_cut", "■", _OUTCOME_CONTINUE
-    else:
-        # An outcome token this view does not yet know -- name it rather
-        # than silently folding it into an existing (and therefore wrong)
-        # category. Styled as a budget cut (the safer, less final-sounding
-        # default) since "unknown" is closer to "not settled" than to
-        # either a confirmed or a real-negative conclusion.
-        style, glyph, label = "lead_budget_cut", "?", f"{_OUTCOME_UNKNOWN_PREFIX}{outcome_raw}"
+    label, style, glyph = _classify(d, run_ended=run_ended)
 
     return LeadRow(
         lead_key=lead_key, vuln_class=vclass, host=host,
@@ -223,6 +253,11 @@ class LeadsView(Widget):
         self._rows: list[LeadRow] = []
         self._shown: list[LeadRow] = []
         self._run_ended = False
+        # ids of cached LeadRow objects mutated in place by the most recent
+        # `_load()` (content changed, identity preserved) -- drained by
+        # `_apply_content_updates()` so the on-screen text catches up
+        # without ever removing/re-adding the option (see fix round 2).
+        self._changed_ids: set[int] = set()
 
     def compose(self) -> ComposeResult:
         yield OptionList(id="leads-list")
@@ -266,17 +301,33 @@ class LeadsView(Widget):
         prev = {id(r.raw): r for r in self._rows}
         rows: list[LeadRow] = []
         for d in leads:
-            if isinstance(d, dict):
-                cached = prev.get(id(d))
-                if cached is not None and cached.outcome != _OUTCOME_IN_PROGRESS \
-                        and cached.outcome != _OUTCOME_UNFINISHED:
-                    # A settled row never changes -- reuse it. An
-                    # in-progress/unfinished row is re-evaluated every load
-                    # since `run_ended` (an input, not part of the dict) can
-                    # flip between polls.
-                    rows.append(cached)
-                else:
-                    rows.append(_row_for(d, run_ended=run_ended))
+            if not isinstance(d, dict):
+                continue
+            cached = prev.get(id(d))
+            if cached is None:
+                rows.append(_row_for(d, run_ended=run_ended))
+                continue
+            # A settled row's content never changes again (its underlying
+            # dict is replaced wholesale, not mutated, once a verdict
+            # lands -- see `aggregate.py`'s `_h_hunt_verdict` -- so a NEW
+            # `id(d)` naturally produces a fresh row above; nothing more to
+            # do here). An in-progress/unfinished row's label CAN change
+            # (`run_ended` is an input, not part of the dict) -- but a
+            # fresh `LeadRow` object every poll regardless of whether
+            # anything rendered actually changed is exactly what broke
+            # `_sync_list`'s identity-based diff in fix round 1 (every
+            # tick looked like a full rebuild, yanking scroll/highlight to
+            # the bottom). So: keep the SAME object, and mutate its fields
+            # in place ONLY when the classification genuinely differs --
+            # identity tracks content, not recomputation.
+            if cached.outcome in (_OUTCOME_IN_PROGRESS, _OUTCOME_UNFINISHED):
+                label, style, glyph = _classify(d, run_ended=run_ended)
+                if (label, style, glyph) != (cached.outcome, cached.badge_style,
+                                              cached.badge_glyph):
+                    cached.outcome, cached.badge_style, cached.badge_glyph = (
+                        label, style, glyph)
+                    self._changed_ids.add(id(cached))
+            rows.append(cached)
         self._rows = rows
 
     def visible_rows(self) -> list[LeadRow]:
@@ -346,7 +397,12 @@ class LeadsView(Widget):
         never `clear_options()` + rebuild -- so the highlighted row and
         the scroll position survive a refresh. Mirrors
         `FindingsView._sync_list()` exactly; see that method's docstring
-        for the reasoning behind each step."""
+        for the reasoning behind each step. One addition `FindingsView`
+        does not need: an in-progress/unfinished row's ON-SCREEN text can
+        go stale even though its IDENTITY (and therefore this diff) says
+        nothing moved -- `_apply_content_updates()` catches that up
+        in-place, never via remove/re-add, so it cannot perturb scroll or
+        highlight either (fix round 2)."""
         target = self.visible_rows()
         try:
             ol = self.query_one("#leads-list", OptionList)
@@ -360,15 +416,18 @@ class LeadsView(Widget):
         if not shown:
             evict, new = 0, target
         elif not target:
-            return self._rebuild(ol, target, selected)
+            self._rebuild(ol, target, selected)
+            return
         else:
             first = next((i for i, r in enumerate(shown) if r is target[0]), None)
             common = shown[first:] if first is not None else []
             if (first is None or len(common) > len(target)
                     or any(a is not b for a, b in zip(common, target))):
-                return self._rebuild(ol, target, selected)
+                self._rebuild(ol, target, selected)
+                return
             evict, new = first, target[len(common):]
         if not evict and not new:
+            self._apply_content_updates(ol)
             return
 
         at_end = ol.scroll_y >= ol.max_scroll_y
@@ -382,6 +441,22 @@ class LeadsView(Widget):
             moved = hl - evict
             ol.highlighted = moved if moved >= 0 else None
         self._restore_scroll(ol, at_end, max(0, scroll_y - evict))
+        self._apply_content_updates(ol)
+
+    def _apply_content_updates(self, ol: OptionList) -> None:
+        """Refresh the rendered text of any row `_load()` mutated in place
+        this tick (its identity survived, only its content changed) --
+        `replace_option_prompt_at_index`, never remove/re-add, so this
+        cannot move the scroll offset or the highlighted index. A no-op
+        the overwhelming majority of ticks (`_changed_ids` is only ever
+        non-empty right after an in-progress/unfinished lead's
+        classification genuinely changed -- see `_load`)."""
+        if not self._changed_ids:
+            return
+        for i, row in enumerate(self._shown):
+            if id(row) in self._changed_ids:
+                ol.replace_option_prompt_at_index(i, self._markup_for(row))
+        self._changed_ids.clear()
 
     def _rebuild(self, ol: OptionList, target: list[LeadRow],
                  selected: LeadRow | None) -> None:
@@ -393,6 +468,10 @@ class LeadsView(Widget):
             if keep is not None:
                 ol.highlighted = keep
         self._restore_scroll(ol, True, 0)
+        # A full rebuild already renders every row from its current (post-
+        # `_load`) content, so there is nothing left for
+        # `_apply_content_updates` to catch up -- just drop the markers.
+        self._changed_ids.clear()
 
     def _restore_scroll(self, ol: OptionList, follow_tail: bool, y: int) -> None:
         def apply() -> None:
