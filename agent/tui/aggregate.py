@@ -215,6 +215,16 @@ class Aggregator:
     ) -> EntityState:
         """Record that `ev` belongs to entity `entity_id`, creating it (with
         `spawned_ts`) on first sight. Never leaves `phase` as `None`."""
+        # LANDMINE (pre-existing, unreachable today): `ev_phase` is stored
+        # on the entity unvalidated, and `liveness.compute_status` indexes
+        # `PHASE_THRESHOLDS[entity.phase]` -> KeyError for any token outside
+        # `config.PHASES`. Safe only because the one non-canonical phase
+        # token in use, "session_refresh" (`session_refresh.py`
+        # `human_needed`), never travels with `host=`/`agent_id=`; the
+        # other health emit sites (`human_needed` in `orchestrator.py`,
+        # `mcp_retry`/`mcp_pool_drain` in `deepseek/mcp_bridge.py`) also
+        # pass no host. If you add `host=`/`agent_id=` to any of them,
+        # validate the phase here first.
         ent = store.get(entity_id)
         ev_phase = ev.get("phase") or None
         if ent is None:

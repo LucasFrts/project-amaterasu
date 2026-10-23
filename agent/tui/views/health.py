@@ -92,6 +92,7 @@ from dataclasses import dataclass, field
 from rich.markup import escape as _escape_markup
 from textual.app import ComposeResult
 from textual.css.query import NoMatches
+from textual.containers import VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Static
 
@@ -409,9 +410,19 @@ class HealthView(Widget):
         super().__init__(name=name, id=id, classes=classes)
         self._sections: list[Section] = []
 
+    # 1fr so the inner scroller is bounded by the pane; without a scroll
+    # container the fixed 8 sections can collectively exceed a short
+    # terminal and `humano` (LAST, and the only actionable one) becomes
+    # unreachable exactly when the run has the most alarms.
+    DEFAULT_CSS = """
+    HealthView { height: 1fr; }
+    HealthView > #health-scroll { height: 1fr; }
+    """
+
     def compose(self) -> ComposeResult:
-        for name in SECTION_ORDER:
-            yield Static(id=f"health-{name}")
+        with VerticalScroll(id="health-scroll"):
+            for name in SECTION_ORDER:
+                yield Static(id=f"health-{name}")
 
     def sections(self, state, *, now: float | None = None,
                  run_ended: bool = False) -> list[Section]:
@@ -436,10 +447,15 @@ class HealthView(Widget):
                 widget = self.query_one(f"#health-{s.name}", Static)
             except NoMatches:
                 continue
-            widget.update(self._render(s))
+            widget.update(self._render_section(s))
 
-    def _render(self, s: Section) -> str:
-        """A Textual MARKUP string (`"[$token]...[/]"`), never a raw
+    def _render_section(self, s: Section) -> str:
+        """NOT named `_render`: that shadows Textual's zero-argument
+        `Widget._render()` paint hook, which the compositor calls with no
+        argument whenever the box has leftover height (TypeError, whole app
+        down). Same avoidance as `views/leads.py::_markup_for`.
+
+        A Textual MARKUP string (`"[$token]...[/]"`), never a raw
         `rich.Text` with a `"$token"` style string -- `Static.update()`
         feeds its content through Textual's own markup parser, which
         resolves `$token` only inside that `"[...]"` syntax; a bare

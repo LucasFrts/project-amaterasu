@@ -757,3 +757,71 @@ def test_e2e_credentials_modal_submit_writes_through_dashboard_contract_not_tele
                 assert "zzz_secret" not in s.text
 
     _run(go())
+
+
+def test_e2e_health_humano_reachable_on_short_terminal_with_every_section_full(tmp_path):
+    """Review fix: 8 fixed sections can collectively overflow a short
+    terminal and `humano` is LAST (the only actionable one). The view must
+    scroll, and scrolling to the end must bring `humano` on screen."""
+    dest = _seed_from_fixture(tmp_path, apex="e2e-health-short")
+    now = _now_ts()
+    evs = []
+    for i in range(6):
+        evs += [
+            {"type": "policy_deny", "ts": now, "host": "alpha.example.com", "phase": "hunt",
+             "detail": {"tool": f"tool{i}", "category": "aggressive"}},
+            {"type": "tool_degraded", "ts": now, "host": "alpha.example.com", "phase": "hunt",
+             "detail": {"tool": f"degr{i}", "reason": "empty_output", "disabled_for_run": True}},
+            {"type": "loop_detected", "ts": now, "host": "alpha.example.com", "phase": "hunt",
+             "detail": {"reason": "consecutive_no_progress", "consecutive": 5 + i,
+                         "phase": "hunt", "host": "alpha.example.com"}},
+            {"type": "mcp_retry", "ts": now,
+             "detail": {"server": f"srv{i}", "tool": "t", "attempt": 1, "reason": "x"}},
+            {"type": "host_abandoned", "ts": now,
+             "detail": {"host": f"dead{i}.example.com", "reason": "no_signal"}},
+        ]
+    evs.append({"type": "human_needed", "ts": now, "phase": "session_refresh",
+                "detail": {"reason": "token_dead", "severity": "critical", "action": "relogin"}})
+    _append_events(dest, evs)
+
+    async def go():
+        from textual.containers import VerticalScroll
+        app = CockpitApp("e2e-health-short", targets_dir=tmp_path)
+        async with app.run_test(size=(100, 14)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("8")
+            await pilot.pause()
+            scroll = app.query_one("#health-scroll", VerticalScroll)
+            assert scroll.max_scroll_y > 0, "content must overflow a 14-row terminal"
+            scroll.scroll_end(animate=False)
+            await pilot.pause()
+            await pilot.pause()
+            humano = app.query_one("#health-humano", Static)
+            sr = scroll.region
+            assert humano.region.height > 0
+            assert sr.y <= humano.region.y and humano.region.bottom <= sr.bottom, (
+                "humano must be inside the scroller's visible window after scroll_end")
+
+    _run(go())
+
+
+def test_e2e_health_view_survives_a_framework_paint_with_leftover_height():
+    """Review fix: `HealthView` must not shadow Textual's zero-arg
+    `Widget._render()`. Mounted as a Screen's sole child with 1fr height the
+    compositor calls it with no argument."""
+    from textual.app import App
+    from amaterasu.agent.tui.views.health import HealthView
+
+    class Solo(App):
+        def compose(self):
+            yield HealthView(id="h")
+
+    async def go():
+        app = Solo()
+        async with app.run_test(size=(80, 30)) as pilot:
+            await pilot.pause()
+            await pilot.pause()
+            assert app.is_running
+
+    _run(go())
