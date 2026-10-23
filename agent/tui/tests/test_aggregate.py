@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from amaterasu.agent.tui import aggregate as aggregate_mod
 from amaterasu.agent.tui.aggregate import Aggregator, load_snapshot
 from amaterasu.agent.tui.liveness import PHASE_THRESHOLDS
 
@@ -310,3 +311,137 @@ def test_run_phase_tracks_last_seen_phase():
     a = Aggregator()
     a.apply(_sample_events())
     assert a.state.phase == "hunt"  # last non-null `phase` field in the stream
+
+
+# -- fix round 1 -----------------------------------------------------------
+
+
+def _apex_dir(tmp_path, name="example.com"):
+    targets = tmp_path / "targets"
+    d = targets / name
+    d.mkdir(parents=True)
+    return targets, d / "events.jsonl"
+
+
+def test_snapshot_resume_then_apply_equals_single_pass_fold(tmp_path):
+    events = _sample_events()
+    targets, path = _apex_dir(tmp_path)
+    _write(path, events[:10])
+    a = Aggregator()
+    a.cold_fold(path)
+    a.save_snapshot()
+
+    resumed = load_snapshot("example.com", targets_dir=targets)
+    assert resumed is not None
+    resumed.apply(events[10:])
+
+    whole = tmp_path / "whole.jsonl"
+    _write(whole, events)
+    expected = Aggregator().cold_fold(whole)
+    assert resumed.state == expected
+    # the specific fields the accumulators back
+    assert [l["lead_key"] for l in resumed.state.leads] == ["lead-1"]
+    assert resumed.state.cost.leads_without_verdict == 1
+    assert len(resumed.state.cost.top_calls) == 1
+
+
+def test_snapshot_resume_keeps_open_llm_call_pairing(tmp_path):
+    targets, path = _apex_dir(tmp_path)
+    start = _ev("llm_call_start", host="h.example.com", phase="hunt",
+                ts="2026-10-23T10:00:00Z", detail={"call_id": "c9"})
+    end = _ev("llm_call", host="h.example.com", phase="hunt",
+              ts="2026-10-23T10:00:03Z", detail={"call_id": "c9", "cost_usd": 0.1})
+    _write(path, [start])
+    a = Aggregator()
+    a.cold_fold(path)
+    a.save_snapshot()
+    resumed = load_snapshot("example.com", targets_dir=targets)
+    assert resumed.state.hosts["h.example.com"].open_llm_call is True
+    resumed.apply([end])
+    assert resumed.state.hosts["h.example.com"].open_llm_call is False
+
+
+def test_snapshot_rejected_for_same_size_different_content(tmp_path):
+    targets, path = _apex_dir(tmp_path)
+    _write(path, [_ev("heartbeat", ts="2026-10-23T10:00:00Z"),
+                  _ev("tool_run", host="aaaa.example.com", ts="2026-10-23T10:00:01Z")])
+    a = Aggregator()
+    a.cold_fold(path)
+    a.save_snapshot()
+    st = path.stat()
+    raw = path.read_bytes()
+    path.write_bytes(raw.replace(b"aaaa", b"bbbb"))
+    import os
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))  # identical size AND mtime
+    assert path.stat().st_size == st.st_size
+    assert load_snapshot("example.com", targets_dir=targets) is None
+
+
+def test_snapshot_rejected_for_append_within_same_mtime(tmp_path):
+    targets, path = _apex_dir(tmp_path)
+    _write(path, [_ev("heartbeat", ts="2026-10-23T10:00:00Z")])
+    a = Aggregator()
+    a.cold_fold(path)
+    a.save_snapshot()
+    st = path.stat()
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(_ev("heartbeat", ts="2026-10-23T10:00:01Z")) + "\n")
+    import os
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert load_snapshot("example.com", targets_dir=targets) is None
+
+
+def test_save_snapshot_after_apply_is_refused(tmp_path):
+    _, path = _apex_dir(tmp_path)
+    _write(path, [_ev("heartbeat")])
+    a = Aggregator()
+    a.cold_fold(path)
+    a.apply([_ev("heartbeat")])
+    with pytest.raises(RuntimeError):
+        a.save_snapshot()
+
+
+def test_malformed_ts_on_host_first_event_falls_back_to_last_good_ts():
+    a = Aggregator()
+    a.apply([
+        _ev("heartbeat", ts="2026-10-23T10:00:00Z"),
+        _ev("tool_run", host="new.example.com", phase="hunt", ts="garbage",
+            detail={"tool": "httpx"}),
+    ])
+    ent = a.state.hosts["new.example.com"]
+    assert ent.spawned_ts == pytest.approx(1792749600.0)
+    assert ent.last_event_ts == pytest.approx(1792749600.0)
+
+
+def test_malformed_ts_on_dispatch_marker_falls_back_to_last_good_ts():
+    a = Aggregator()
+    a.apply([
+        _ev("heartbeat", ts="2026-10-23T10:00:00Z"),
+        _ev("agent_dispatch", host="h.example.com", phase="senior", ts=None,
+            detail={"agent_id": "senior:h.example.com:1"}),
+    ])
+    ent = a.state.agents["senior:h.example.com:1"]
+    assert ent.spawned_ts == pytest.approx(1792749600.0)
+    assert ent.last_event_ts is None
+
+
+def test_idle_apply_does_not_resort_history(monkeypatch):
+    a = Aggregator()
+    a.apply([_ev("llm_call", host="h", phase="hunt", ts="2026-10-23T10:00:00Z",
+                 detail={"cost_usd": i / 100}) for i in range(500)])
+    sorts = {"n": 0}
+    real_sorted = sorted
+
+    def counting_sorted(*args, **kwargs):
+        sorts["n"] += 1
+        return real_sorted(*args, **kwargs)
+
+    # module-level name shadows the builtin for aggregate.py's own lookups
+    monkeypatch.setattr(aggregate_mod, "sorted", counting_sorted, raising=False)
+    for _ in range(100):
+        a.apply([])
+    a.apply([_ev("heartbeat")])  # an event that invalidates nothing
+    assert sorts["n"] == 0
+    a.apply([_ev("llm_call", host="h", phase="hunt", detail={"cost_usd": 9.0})])
+    assert sorts["n"] == 1
+    assert a.state.cost.top_calls[0]["detail"]["cost_usd"] == 9.0

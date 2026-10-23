@@ -25,6 +25,7 @@ requirement carried from the liveness review: a no-event entity with no
 """
 from __future__ import annotations
 
+import hashlib
 import pickle
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -60,6 +61,21 @@ def _parse_ts(raw: object) -> float | None:
         )
     except ValueError:
         return None
+
+
+def _tail_digest(path: Path, offset: int) -> str:
+    """SHA-256 of the last complete line ending at byte `offset` of `path`.
+
+    Used as part of the snapshot key: re-reading the same line at the same
+    offset on load proves the bytes the fold ended on are still there, which
+    a `(size, mtime)` pair cannot (a truncate-and-rewrite to the same size,
+    or two writes inside one mtime tick, both defeat it)."""
+    start = max(0, offset - 65536)
+    with path.open("rb") as f:
+        f.seek(start)
+        chunk = f.read(offset - start)
+    body = chunk[:-1] if chunk.endswith(b"\n") else chunk
+    return hashlib.sha256(body[body.rfind(b"\n") + 1:]).hexdigest()
 
 
 @dataclass
@@ -139,6 +155,10 @@ class Aggregator:
     def __init__(self) -> None:
         self.apex: str | None = None
         self._events_path: Path | None = None
+        # Byte offset `cold_fold` folded to. `None` once `apply()` has folded
+        # anything on top: the state then covers events past that offset, so
+        # it can no longer be keyed to the file honestly.
+        self._folded_offset: int | None = None
         self._reset_state()
 
     def _reset_state(self) -> None:
@@ -154,6 +174,12 @@ class Aggregator:
         self._closed_leads: set[str] = set()
         self._verdicted_leads: set[str] = set()
         self._leads_by_key: dict[str, dict] = {}
+        # Last good event timestamp: an event whose own `ts` is malformed
+        # still demonstrably happened, no earlier than the one before it.
+        self._last_ts: float | None = None
+        # Set only by handlers that invalidate `_finalize()`'s outputs, so an
+        # idle tick (or an unrelated event type) costs nothing.
+        self._dirty = False
 
     # -- entity bookkeeping --------------------------------------------------
 
@@ -241,6 +267,7 @@ class Aggregator:
         detail = ev.get("detail") or {}
         self.cost.llm_calls += 1
         self._llm_call_events.append(ev)
+        self._dirty = True
         for bucket, key in (
             (self.cost.cost_by_phase, ev.get("phase")),
             (self.cost.cost_by_host, ev.get("host")),
@@ -272,6 +299,7 @@ class Aggregator:
         lead_key = detail.get("lead_key")
         if not lead_key:
             return
+        self._dirty = True
         self._verdicted_leads.add(lead_key)
         self._leads_by_key[lead_key] = {**detail, "host": ev.get("host")}
         if (
@@ -283,6 +311,7 @@ class Aggregator:
     def _h_pivot(self, ev, ts, host_ent, agent_ent) -> None:
         lead_key = (ev.get("detail") or {}).get("lead_key")
         if lead_key:
+            self._dirty = True
             self._closed_leads.add(lead_key)
 
     def _h_finding(self, ev, ts, host_ent, agent_ent) -> None:
@@ -390,6 +419,10 @@ class Aggregator:
             return
         self.state.event_count += 1
         ts = _parse_ts(ev.get("ts"))
+        if ts is None:
+            ts = self._last_ts
+        else:
+            self._last_ts = ts
         if ev.get("phase"):
             self.state.phase = ev["phase"]
 
@@ -405,6 +438,9 @@ class Aggregator:
             handler(self, ev, ts, host_ent, agent_ent)
 
     def _finalize(self) -> RunState:
+        if not self._dirty:
+            return self.state
+        self._dirty = False
         # Derived, not stored incrementally: both are cheap to recompute from
         # the small accumulators above (bounded by the count of llm_call /
         # pivot / hunt_verdict events, never by the full event stream), so
@@ -432,6 +468,7 @@ class Aggregator:
         source = EventSource(path, from_session_start=False)
         for ev in source.poll():
             self._fold_one(ev)
+        self._folded_offset = source._last_size
         return self._finalize()
 
     def apply(self, events: Iterable[dict]) -> RunState:
@@ -439,6 +476,7 @@ class Aggregator:
         into the running state. No file I/O, no re-scan of prior events."""
         for ev in events:
             self._fold_one(ev)
+            self._folded_offset = None
         return self._finalize()
 
     # -- snapshot -------------------------------------------------------------
@@ -449,23 +487,38 @@ class Aggregator:
         return base / apex / _SNAPSHOT_NAME
 
     def save_snapshot(self) -> None:
-        """Persist `(file_size, mtime, state)` keyed to the file `cold_fold`
-        last read, so a later `load_snapshot` can detect the file moved on
-        since and refuse to serve a stale fold."""
-        if self.apex is None or self._events_path is None:
-            raise RuntimeError("save_snapshot() requires a prior cold_fold(path)")
-        stat = self._events_path.stat()
+        """Persist the state AND the private accumulators behind it, keyed to
+        `(byte offset folded to, digest of the last folded line)` of the file
+        `cold_fold` read. Restoring only `state` would leave the accumulators
+        empty, and the next `apply()` would silently wipe leads/top_calls."""
+        if self.apex is None or self._events_path is None or self._folded_offset is None:
+            raise RuntimeError("save_snapshot() requires a cold_fold(path) with no apply() since")
         snap_path = self.snapshot_path(self.apex, targets_dir=self._events_path.parent.parent)
         snap_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"size": stat.st_size, "mtime": stat.st_mtime, "state": self.state}
+        # One dump, so shared references (e.g. `_open_calls` -> EntityState
+        # objects inside `state`) keep their identity across the round trip.
+        payload = {
+            "offset": self._folded_offset,
+            "digest": _tail_digest(self._events_path, self._folded_offset),
+            "state": self.state,
+            "acc": {
+                "open_calls": self._open_calls,
+                "llm_call_events": self._llm_call_events,
+                "closed_leads": self._closed_leads,
+                "verdicted_leads": self._verdicted_leads,
+                "leads_by_key": self._leads_by_key,
+                "last_ts": self._last_ts,
+            },
+        }
         with snap_path.open("wb") as f:
             pickle.dump(payload, f)
 
 
 def load_snapshot(apex: str, *, targets_dir: Path | None = None) -> Aggregator | None:
-    """Return an `Aggregator` primed from a saved snapshot, or `None` if there
-    is no snapshot, it cannot be read, or `events.jsonl` has grown/changed
-    since it was taken (the `(file_size, mtime)` key no longer matches)."""
+    """Return an `Aggregator` indistinguishable from one that folded the whole
+    log, or `None` (caller cold-folds) if there is no readable snapshot or the
+    file is no longer exactly what was folded: its size differs from the
+    folded offset, or the last folded line no longer reads identically."""
     base = Path(targets_dir) if targets_dir else config.TARGETS_DIR
     events_path = base / apex / "events.jsonl"
     snap_path = Aggregator.snapshot_path(apex, targets_dir=targets_dir)
@@ -474,15 +527,25 @@ def load_snapshot(apex: str, *, targets_dir: Path | None = None) -> Aggregator |
     try:
         with snap_path.open("rb") as f:
             payload = pickle.load(f)
-    except (OSError, pickle.PickleError, EOFError, AttributeError):
+        offset = payload["offset"]
+        if events_path.stat().st_size != offset:
+            return None
+        if _tail_digest(events_path, offset) != payload["digest"]:
+            return None
+        acc = payload["acc"]
+        agg = Aggregator()
+        agg.state = payload["state"]
+        agg._open_calls = acc["open_calls"]
+        agg._llm_call_events = acc["llm_call_events"]
+        agg._closed_leads = acc["closed_leads"]
+        agg._verdicted_leads = acc["verdicted_leads"]
+        agg._leads_by_key = acc["leads_by_key"]
+        agg._last_ts = acc["last_ts"]
+    except (OSError, pickle.PickleError, EOFError, AttributeError, KeyError, TypeError):
         return None
-    stat = events_path.stat()
-    if payload.get("size") != stat.st_size or payload.get("mtime") != stat.st_mtime:
-        return None
-    agg = Aggregator()
-    agg.state = payload["state"]
     agg.cost = agg.state.cost
     agg.health = agg.state.health
     agg.apex = apex
     agg._events_path = events_path
+    agg._folded_offset = offset
     return agg
