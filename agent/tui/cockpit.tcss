@@ -95,7 +95,21 @@ Screen {
 
 #roster {
     width: 30;
+    height: 1fr;
     padding: 0 1;
+}
+
+/* The roster body scrolls (more hosts+agents than fit the terminal height
+ * must never be silently clipped) and #roster-footer -- outside the
+ * scroll, always on screen -- names how many rows are currently hidden. */
+#roster-scroll {
+    height: 1fr;
+}
+
+#roster-footer {
+    height: 1;
+    color: $text-muted;
+    text-style: dim;
 }
 
 #content {
@@ -144,6 +158,16 @@ Screen.narrow #roster-overlay {
 
 Screen.narrow #roster-overlay.hidden {
     display: none;
+}
+
+#roster-overlay-scroll {
+    height: 1fr;
+}
+
+#roster-overlay-footer {
+    height: 1;
+    color: $text-muted;
+    text-style: dim;
 }
 
 /* compact (60-100) and up: roster + content side by side. Roster width is

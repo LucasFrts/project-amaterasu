@@ -12,6 +12,7 @@ import time
 
 from rich.markup import escape as _escape_markup
 from textual.app import ComposeResult
+from textual.containers import VerticalScroll
 from textual.css.query import NoMatches
 from textual.reactive import reactive
 from textual.widget import Widget
@@ -22,7 +23,7 @@ from amaterasu.agent.tui.aggregate import RunState
 from amaterasu.agent.tui.liveness import GLYPHS, EntityState, compute_status
 
 # liveness.Status -> theme.STYLES role. Mirrors liveness.GLYPHS' key set
-# exactly (see test_roster_status_style_covers_every_liveness_status).
+# exactly (see test_shell.py::test_roster_status_style_covers_every_liveness_status).
 _STYLE_FOR_STATUS = {
     "active": "agent_active",
     "thinking": "agent_thinking",
@@ -52,9 +53,17 @@ class Roster(Widget):
         self._lines: list[str] = []
         self.markup_text = ""
         self.stalled_count = 0
+        # How many rendered rows don't fit the current viewport, per the
+        # last `update()` -- 0 means nothing is clipped. Surfaced on screen
+        # via `#roster-footer` so a truncated roster is never silently
+        # truncated (G1's whole point: the operator must not have to guess
+        # whether the roster is showing everything).
+        self.truncated_count = 0
 
     def compose(self) -> ComposeResult:
-        yield Static(id="roster-body")
+        with VerticalScroll(id="roster-scroll"):
+            yield Static(id="roster-body")
+        yield Static(id="roster-footer")
 
     def update(self, state: RunState, *, now: float | None = None) -> None:
         now = time.time() if now is None else now
@@ -79,8 +88,15 @@ class Roster(Widget):
                 markup_lines.append("  (nenhum)")
                 plain_lines.append("  (nenhum)")
                 return
-            for entity_id in sorted(entities):
-                status, ctx = compute_status(entities[entity_id], now)
+            # Compute every entity's status first, then sort stalled rows to
+            # the top of the section (ties broken alphabetically). The
+            # roster can't always show every row without scrolling (see the
+            # footer below) -- when it can't, a stalled entity must still be
+            # the one row the operator sees without pressing anything, never
+            # the one that happened to scroll off because its id sorts late.
+            rows = [(eid, *compute_status(entities[eid], now)) for eid in entities]
+            rows.sort(key=lambda r: (0 if r[1] == "stalled" else 1, r[0]))
+            for entity_id, status, ctx in rows:
                 if status == "stalled":
                     stalled += 1
                 glyph = GLYPHS[status]
@@ -103,6 +119,31 @@ class Roster(Widget):
             self.query_one("#roster-body", Static).update(self.markup_text)
         except NoMatches:
             pass
+        self._update_footer(len(markup_lines))
+
+    @staticmethod
+    def hidden_row_count(total_rows: int, viewport_height: int) -> int:
+        """How many rows don't fit a viewport `viewport_height` rows tall.
+        `0` (never negative) when everything fits, or the viewport's height
+        isn't known yet (not yet laid out -- never claim a truncation that
+        can't be measured)."""
+        if not viewport_height:
+            return 0
+        return max(0, total_rows - viewport_height)
+
+    def _update_footer(self, total_rows: int) -> None:
+        # Visible truncation indicator (G1): a `VerticalScroll` grows a
+        # native scrollbar on overflow, but that alone is easy to miss at a
+        # glance -- this footer says explicitly, in text, "there is more",
+        # so a clipped roster never silently reads as a complete one.
+        try:
+            scroll = self.query_one("#roster-scroll")
+            footer = self.query_one("#roster-footer", Static)
+        except NoMatches:
+            return
+        self.truncated_count = self.hidden_row_count(total_rows, scroll.size.height)
+        footer.update(f"… +{self.truncated_count} linha(s) — role para ver"
+                      if self.truncated_count else "")
 
     def render_text(self) -> str:
         return "\n".join(self._lines)

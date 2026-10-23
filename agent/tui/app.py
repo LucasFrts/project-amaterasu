@@ -169,7 +169,9 @@ class CockpitApp(App):
         )
         with Vertical(id="roster-overlay", classes="hidden"):
             yield Label("Hosts/Agentes")
-            yield Static(id="roster-overlay-body")
+            with VerticalScroll(id="roster-overlay-scroll"):
+                yield Static(id="roster-overlay-body")
+            yield Static(id="roster-overlay-footer")
         with Vertical(id="direct-form", classes="hidden"):
             yield Label("Direct the hunt (seed_host required)")
             yield Input(placeholder="seed_host (required)", id="direct-host", disabled=True)
@@ -249,7 +251,14 @@ class CockpitApp(App):
             self._append_findings(agg_events)
 
         current = self.query_one("#views", ContentSwitcher).current
-        if current == "hosts-view" and (ring_events or agg_events):
+        if current == "hosts-view":
+            # Unconditional, unlike the ring-event-gated views above:
+            # liveness is TIME-derived (an agent crosses the stall
+            # threshold by saying nothing), so with no new events this tick
+            # the Hosts table must still re-evaluate compute_status against
+            # "now", or it keeps showing a now-stalled agent as healthy --
+            # the exact inconsistency the Roster already avoided by always
+            # refreshing every tick regardless of new events.
             self._refresh_hosts()
         elif current == "cost-view" and agg_events:
             self._refresh_cost()
@@ -281,8 +290,13 @@ class CockpitApp(App):
         self._stalled_count = roster.stalled_count
         try:
             self.query_one("#roster-overlay-body", Static).update(roster.markup_text)
+            overlay_scroll = self.query_one("#roster-overlay-scroll")
+            overlay_footer = self.query_one("#roster-overlay-footer", Static)
         except NoMatches:
-            pass
+            return
+        hidden = Roster.hidden_row_count(len(roster.markup_text.split("\n")),
+                                          overlay_scroll.size.height)
+        overlay_footer.update(f"… +{hidden} linha(s) — role para ver" if hidden else "")
 
     def _render_statusbar(self) -> None:
         try:
@@ -492,7 +506,17 @@ class CockpitApp(App):
             self.query_one("#activity-view", ListView).focus()
 
     def action_toggle_direct_form(self) -> None:
-        self._set_direct_form("hidden" in self.query_one("#direct-form").classes)
+        show = "hidden" in self.query_one("#direct-form").classes
+        if show:
+            # Symmetric with `_apply_breakpoint`'s force-close on resize:
+            # opening the direct form must not leave the roster overlay up
+            # at the same time -- only one transient layer is ever open at
+            # once (the same invariant `esc`'s layering already assumes).
+            try:
+                self.query_one("#roster-overlay").add_class("hidden")
+            except NoMatches:
+                pass
+        self._set_direct_form(show)
 
     def action_close_direct_form(self) -> None:
         # Layering, topmost first: the direct form (it holds focus and input)

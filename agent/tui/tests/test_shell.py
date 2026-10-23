@@ -334,3 +334,121 @@ def test_resize_up_from_narrow_leaves_clean_layout(tmp_path):
             assert overlay.has_class("hidden")
 
     _run(go())
+
+
+# --- Roster: pure hidden-row-count math -------------------------------------
+
+def test_roster_hidden_row_count_pure_math():
+    assert Roster.hidden_row_count(10, 5) == 5
+    assert Roster.hidden_row_count(3, 5) == 0
+    assert Roster.hidden_row_count(10, 0) == 0  # not yet laid out -- no claim
+
+
+# --- Roster: stalled rows sort first within a section ------------------------
+
+def test_stalled_entity_sorts_before_alphabetically_earlier_healthy_ones():
+    now = 10_000.0
+    agents = {
+        "aaa-active": EntityState(kind="agent", id="aaa-active", phase="hunt",
+                                   last_event_ts=now, last_event_type="tool_run"),
+        "zzz-stalled": EntityState(kind="agent", id="zzz-stalled", phase="hunt",
+                                    last_event_ts=now - 500, last_event_type="tool_run"),
+    }
+    state = RunState(agents=agents)
+    roster = Roster()
+    roster.update(state, now=now)
+    text = roster.render_text()
+    agents_section = text.split("AGENTS")[1]
+    # "zzz-stalled" (alphabetically last) must still render before
+    # "aaa-active" because it is the stalled one -- G1's ordering guarantee.
+    assert agents_section.index("zzz-stalled") < agents_section.index("aaa-active")
+
+
+# --- Roster: visible truncation indicator when more rows than fit ----------
+
+def test_roster_shows_visible_truncation_indicator_when_overflowing(tmp_path):
+    events = [{"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"}]
+    for i in range(20):
+        events.append({"type": "agent_dispatch", "ts": "2026-10-23T00:00:00Z",
+                        "host": "www.example.com", "phase": "hunt",
+                        "detail": {"agent_id": f"hunt:www:{i}"}})
+    _seed(tmp_path / "demo", events)
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test(size=(80, 10)) as pilot:
+            await pilot.pause(0.2)
+            from textual.widgets import Static
+            footer = app.query_one("#roster-footer", Static)
+            text = str(footer.render())
+            assert "…" in text and "linha" in text
+
+    _run(go())
+
+
+# --- Issue 2: direct form and roster overlay never both open ----------------
+
+def test_opening_direct_form_force_closes_roster_overlay(tmp_path):
+    _seed(tmp_path / "demo", [{"type": "session_start", "ts": "2026-10-23T00:00:00Z"}])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test(size=(50, 24)) as pilot:
+            await pilot.pause(0.2)
+            overlay = app.query_one("#roster-overlay")
+            form = app.query_one("#direct-form")
+
+            await pilot.press("tab")
+            await pilot.pause()
+            assert not overlay.has_class("hidden")
+
+            await pilot.press("d")
+            await pilot.pause()
+            assert not form.has_class("hidden")
+            assert overlay.has_class("hidden")  # never both open at once
+
+    _run(go())
+
+
+# --- Issue 3: Hosts view re-evaluates liveness from elapsed time alone -----
+
+def test_hosts_view_reflects_stall_with_no_new_events(tmp_path):
+    _seed(tmp_path / "demo", [
+        {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"},
+        {"type": "tool_run", "ts": "2026-10-23T00:00:01Z", "host": "www.example.com",
+         "phase": "hunt", "detail": {"tool": "curl", "target": "www.example.com", "exit": 0}},
+    ])
+
+    async def go():
+        from textual.widgets import DataTable
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            import time as _time
+            app.state.hosts["www.example.com"].last_event_ts = _time.time()
+            app.action_show_view("hosts-view")
+            table = app.query_one("#hosts-view", DataTable)
+            assert table.get_row_at(0)[2] == "active"
+
+            # Push the host's last event far enough into the past to cross
+            # hunt's stall threshold, with NO new events -- the Hosts view
+            # must still re-evaluate liveness on the next tick purely from
+            # elapsed time, the same way the Roster always does.
+            import time as _time
+            app.state.hosts["www.example.com"].last_event_ts = _time.time() - 500
+            app._apply_poll_result([], [])
+            assert table.get_row_at(0)[2] == "stalled"
+
+    _run(go())
+
+
+# --- "Also fix": the comment's claimed coverage now actually exists --------
+
+def test_roster_status_style_covers_every_liveness_status():
+    from amaterasu.agent.tui import theme
+    from amaterasu.agent.tui.liveness import GLYPHS
+    from amaterasu.agent.tui.widgets.roster import _STYLE_FOR_STATUS
+
+    assert set(_STYLE_FOR_STATUS) == set(GLYPHS)
+    for style_name in _STYLE_FOR_STATUS.values():
+        assert style_name in theme.STYLES
