@@ -3680,36 +3680,48 @@ def _phase_hunt(rs: RunState) -> None:
                 continue
             _briefing = rs.strategist.current_briefing() if rs.strategist else ""
             def _run_one(p, _b=_briefing):
-                # I1: stamp THIS lead's own agent_id before it makes any
-                # provider call, so emit_llm_call_start/_emit_llm_call can
-                # attribute the call to the right agent entity -- without
-                # this, no llm_call* event ever carried an agent_id, so
-                # the TUI roster's thinking glyph (`◉`) could never appear
-                # for an agent. Best-effort, telemetry-only (never read
-                # back for any hunt-logic decision, so it carries none of
-                # the "a wave worker must never read shared state"
-                # concern the snapshot comment below is about): under
-                # HUNT_WAVE_WIDTH>1 this is the SAME EventLog instance's
-                # shared attribute every concurrent lead's own worker
-                # thread also writes, same caveat `_current_host` already
-                # has at host granularity -- a call's own event still
-                # carries whichever agent_id happened to be current at
-                # that exact emit, so a brief cross-attribution is
-                # possible but never a crash or a stuck state.
+                # Stamp THIS lead's own agent_id before it makes any provider
+                # call, so emit_llm_call_start/_emit_llm_call can attribute the
+                # call to the right agent entity -- without this, no llm_call*
+                # event ever carried an agent_id, so the TUI roster's thinking
+                # glyph (`◉`) could never appear for an agent. Telemetry-only
+                # (never read back for any hunt-logic decision).
+                #
+                # The identity is THREAD-ISOLATED on the EventLog
+                # (telemetry._ThreadScoped), so under HUNT_WAVE_WIDTH>1 each
+                # concurrent worker's set is private to that worker -- the four
+                # default-width leads can no longer collapse their llm_call*
+                # events onto the last writer's agent_id (unlike `_current_host`,
+                # whose races are value-identical because one wave == one
+                # sub["host"]). The finally-clear is just as load-bearing: this
+                # identity has a one-LEAD lifetime, and leaking it would make
+                # auth_hunt/validate/report (and the next host's cve_analyst)
+                # emit calls stamped with this finished agent.
                 elog.note_position(agent_id=p.get("agent_id"),
                                    parent=p.get("dispatch_id"))
-                return _hunt_one_lead(
-                    p["item"], on_lap=p["on_lap"], resumed=p["resumed"],
-                    host_mem=p["host_mem"], session=_host_session, briefing=_b,
-                    in_scope=in_scope, provider=provider, model=p["model"],
-                    max_turns=p["max_turns"], thinking=p["thinking"],
-                    compaction=compaction, scenarios=p.get("scenarios"),
-                    lead_lap_cap=p.get("lead_lap_cap"),
+                try:
+                    return _hunt_one_lead(
+                        p["item"], on_lap=p["on_lap"], resumed=p["resumed"],
+                        host_mem=p["host_mem"], session=_host_session, briefing=_b,
+                        in_scope=in_scope, provider=provider, model=p["model"],
+                        max_turns=p["max_turns"], thinking=p["thinking"],
+                        compaction=compaction, scenarios=p.get("scenarios"),
+                        lead_lap_cap=p.get("lead_lap_cap"),
                         # snapshot taken on the MAIN thread at prepare time —
                         # a wave worker must never read shared state
                         confirmed=p.get("confirmed"))
+                finally:
+                    elog.clear_agent_identity()
             results = wave_mod.run_wave(prepared, _run_one, width=_wave_width,
                                         wall=HUNT_WAVE_WALL_S)
+            # The wave is over: no agent identity may survive it on the main
+            # thread. The per-lead `finally` above already clears the thread
+            # that ran each lead (which IS this thread on the width<=1 inline
+            # path), but a lead abandoned at HUNT_WAVE_WALL_S never reaches its
+            # own finally, so clear here too — the whole point of the clear is
+            # that the merge/validate/report work below is NOT attributed to a
+            # hunt agent that has finished.
+            elog.clear_agent_identity()
             # MAIN THREAD: merge each result in wave order.
             broke = False
             trip_consecutive = 0

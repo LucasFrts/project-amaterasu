@@ -58,8 +58,10 @@ def test_note_position_host_set_kept_and_cleared(tmp_path):
 
 
 def test_note_position_agent_id_and_parent_set_kept_and_cleared(tmp_path):
-    """I1: agent_id/parent follow the same sentinel convention as host --
-    an omitted kwarg leaves it unchanged, an explicit None clears it."""
+    """agent_id/parent use the same _UNSET sentinel as host WITHIN one thread
+    (an omitted kwarg leaves it unchanged), but unlike host they are NOT sticky
+    across the run: the identity belongs to one dispatched lead and is dropped
+    by `clear_agent_identity()` when that lead ends."""
     log = EventLog(tmp_path)
     log.note_position(agent_id="hunt:api.t.com:1", parent="d1")
     assert log._current_agent_id == "hunt:api.t.com:1"
@@ -71,6 +73,44 @@ def test_note_position_agent_id_and_parent_set_kept_and_cleared(tmp_path):
     log.note_position(agent_id=None, parent=None)
     assert log._current_agent_id is None
     assert log._current_parent_id is None
+    # the lead-end clear is the supported way to say the same thing
+    log.note_position(agent_id="hunt:api.t.com:2", parent="d2")
+    log.clear_agent_identity()
+    assert log._current_agent_id is None
+    assert log._current_parent_id is None
+    # ... and it leaves phase/host alone: only the agent identity is this short-lived
+    log.note_position(host="api.t.com", phase="hunt")
+    log.note_position(agent_id="hunt:api.t.com:3", parent="d3")
+    log.clear_agent_identity()
+    assert log._current_host == "api.t.com"
+    assert log._current_phase == "hunt"
+
+
+def test_agent_identity_is_thread_isolated(tmp_path):
+    """Two threads setting the identity on ONE EventLog must not see each
+    other's value -- this is what keeps a HUNT_WAVE_WIDTH-wide wave from
+    stamping every lead's llm_call* events with the last writer's agent_id."""
+    log = EventLog(tmp_path)
+    log.note_position(agent_id="main:0", parent="d0")
+    seen: dict[str, tuple] = {}
+    gate = threading.Barrier(3)
+
+    def worker(n: int):
+        log.note_position(agent_id=f"hunt:h:{n}", parent=f"d{n}")
+        gate.wait(timeout=5)          # both threads have now written
+        seen[f"w{n}"] = (log._current_agent_id, log._current_parent_id)
+
+    ts = [threading.Thread(target=worker, args=(i,)) for i in (1, 2)]
+    for t in ts:
+        t.start()
+    gate.wait(timeout=5)
+    for t in ts:
+        t.join(timeout=5)
+
+    assert seen["w1"] == ("hunt:h:1", "d1")
+    assert seen["w2"] == ("hunt:h:2", "d2")
+    # the owning thread's own value survived both workers untouched
+    assert (log._current_agent_id, log._current_parent_id) == ("main:0", "d0")
 
 
 def test_health_done_when_session_end_reason_done(tmp_path):
