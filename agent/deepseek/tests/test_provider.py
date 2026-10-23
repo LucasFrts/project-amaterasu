@@ -152,7 +152,8 @@ class _RecLog:
         self._current_phase = "hunt"
         self._current_host = "api.x"
 
-    def emit(self, type, *, host=None, phase=None, detail=None, parent=None):
+    def emit(self, type, *, host=None, phase=None, detail=None, parent=None,
+             agent_id=None):
         self.events.append({"type": type, "host": host, "phase": phase, "detail": detail or {}})
         return "e0"
 
