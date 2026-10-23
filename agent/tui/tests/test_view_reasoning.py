@@ -1037,7 +1037,7 @@ def test_live_poll_does_not_wipe_an_open_chain(tmp_path):
                 f.write(json.dumps({
                     "type": "reasoning", "ts": _iso(now + 2),
                     "host": "a.example.com", "phase": "hunt",
-                    "detail": {"summary": "still thinking about lead-a"},
+                    "detail": {"summary": "marcador-de-raciocinio-xyz"},
                 }) + "\n")
             worker = app._poll()
             await worker.wait()
@@ -1047,7 +1047,12 @@ def test_live_poll_does_not_wipe_an_open_chain(tmp_path):
             # the right pane, still the right hint.
             assert app.query_one("#views", ContentSwitcher).current == "chain-view"
             body = app.query_one("#chain-body", Static).render().plain
-            assert "lead-a" in body
+            # chain-SPECIFIC markers, and the clobbering text's absence:
+            # the reasoning summary deliberately does not mention the
+            # lead, so "lead-a" alone could be satisfied by the clobber.
+            assert "cadeia de decisão" in body
+            assert "[veredicto]" in body
+            assert "marcador-de-raciocinio-xyz" not in body
             assert app._chain_lead == "lead-a"
             assert "próx lead" in app.query_one(StatusBar).render_text()
 
@@ -1055,6 +1060,6 @@ def test_live_poll_does_not_wipe_an_open_chain(tmp_path):
             # poll really delivered the event and `_append_thinking` ran,
             # not that the test passed because nothing happened at all.
             thinking_body = app.query_one("#thinking-body", Static).render().plain
-            assert "still thinking about lead-a" in thinking_body
+            assert "marcador-de-raciocinio-xyz" in thinking_body
 
     _run(go())
