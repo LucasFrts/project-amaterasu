@@ -126,15 +126,29 @@ def test_alert_message_for_picks_last_alert_when_several():
 
 
 def test_status_hint_view_range_matches_the_real_view_count():
-    """The "1-N vista" hint must track VIEW_KEYS, never drift back into a
-    literal that undercounts the real views (caught on review: "1-5 vista"
-    was still being shown with 6, then 7, views already wired)."""
-    from amaterasu.agent.tui import app as app_mod
+    """The "1-N vista" hint must track the real routing table (BINDINGS),
+    never drift back into a stale count -- caught on review twice now:
+    first "1-5 vista" shown with 6/7 views already wired, then "1-7
+    vista" shown with an 8th numbered view (Health, key "8") already
+    live. This re-derives the expected keys straight from `BINDINGS`
+    independently of `app._numbered_view_bindings` (the function the hint
+    itself is built from) -- comparing the hint to its OWN helper's
+    output would pass no matter how far that helper's output drifts from
+    the real routing table, which is exactly how the old `VIEW_KEYS`
+    duplicate shipped broken."""
+    import re
 
-    n = len(app_mod.VIEW_KEYS)
-    assert f"1-{n} vista" in app_mod._STATUS_HINTS
-    assert f"1-{n} vista" in app_mod._STATUS_HINTS_NARROW
-    assert f"1-{n} vista" in app_mod._STATUS_HINTS_CHAIN
-    # Every key VIEW_KEYS actually maps is inside that advertised range —
-    # the real invariant this hint promises the operator.
-    assert set(app_mod.VIEW_KEYS) == {str(i) for i in range(1, n + 1)}
+    from amaterasu.agent.tui.app import CockpitApp
+
+    show_view_re = re.compile(r"show_view\('([^']+)'\)")
+    numbered = {
+        b.key for b in CockpitApp.BINDINGS
+        if b.key.isdigit() and show_view_re.match(b.action)
+    }
+    n = len(numbered)
+    assert numbered == {str(i) for i in range(1, n + 1)}, (
+        "numbered show_view keys must be a contiguous 1..N run"
+    )
+    assert f"1-{n} vista" in CockpitApp._STATUS_HINTS
+    assert f"1-{n} vista" in CockpitApp._STATUS_HINTS_NARROW
+    assert f"1-{n} vista" in CockpitApp._STATUS_HINTS_CHAIN

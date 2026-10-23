@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 import time
 from collections import deque
 from pathlib import Path
@@ -84,42 +85,29 @@ RING_CAPACITY = 2000
 # ActivityView.RING_CAPACITY / views.findings.RING_CAPACITY, respectively.)
 THINKING_CAP = 100
 
-# Views, in the order the number keys select them.
-VIEW_IDS = ("activity-view", "thinking-view", "findings-view", "hosts-view",
-            "cost-view", "reasoning-view", "leads-view")
-VIEW_KEYS = {"1": "activity-view", "2": "thinking-view", "3": "findings-view",
-             "4": "hosts-view", "5": "cost-view", "6": "reasoning-view",
-             "7": "leads-view"}
-
 POLL_INTERVAL = 0.3  # seconds — within the 250-500ms band the brief asks for.
 RESIZE_DEBOUNCE = 0.05  # seconds — ~50ms, per the brief.
 
 _BANNER_TYPES = ("human_needed", "finding")
 
-# Derived from VIEW_KEYS, never a literal range -- a view added or removed
-# there (as Task 13's "leads-view" just was, key "7") must not leave the
-# status bar advertising a stale key range nobody can act on. VIEW_KEYS is
-# a contiguous "1".."N" mapping (see its own definition above), so the
-# count alone is the upper bound.
-_VIEW_RANGE_HINT = f"1-{len(VIEW_KEYS)} vista"
+_SHOW_VIEW_RE = re.compile(r"show_view\('([^']+)'\)")
 
-# Short on purpose: the status bar's right zone never truncates (see
-# widgets/statusbar.py), so a verbose hint string would permanently starve
-# the center zone's budget on any realistic terminal width.
-_STATUS_HINTS = f"{_VIEW_RANGE_HINT}  p pausa  r retoma  d dirige  h hist  q sai"
-# Not folded into _STATUS_HINTS: the right zone never truncates (see
-# widgets/statusbar.py), so a longer hint string permanently starves the
-# center zone's budget on every width, not just narrow ones -- it already
-# broke test_stalled_agent_visible_without_navigating's 80-column default
-# the first time this was tried. `/` to filter is Activity-view-local and
-# discoverable from the filter placeholder itself ("/ filtra").
-# Context-swapped hint set for the narrow breakpoint (40-60 cols), the only
-# width where the roster is hidden and `tab` opens it as an overlay. Kept
-# shorter than _STATUS_HINTS since the bar is at its narrowest here.
-_STATUS_HINTS_NARROW = f"tab roster  {_VIEW_RANGE_HINT}  q sai"
-# Swapped in while a decision chain is open in the Detail pane (`n` only
-# means anything there), so the key is advertised exactly when it works.
-_STATUS_HINTS_CHAIN = f"n próx lead  {_VIEW_RANGE_HINT}  q sai"
+
+def _numbered_view_bindings(bindings) -> dict[str, str]:
+    """{key: view_id} for every single-digit-keyed `show_view(...)` entry
+    in `bindings` (an iterable of `Binding`s). Derived from `BINDINGS`
+    itself -- the real routing table action dispatch follows -- instead
+    of a hand-maintained duplicate (`VIEW_KEYS`, removed) that could and
+    did drift silently out of sync with it (I3: the hint said "1-7 vista"
+    while an 8th numbered view, Health, was already live on key "8"; the
+    guard tests compared the duplicate to itself, so they passed
+    regardless)."""
+    out: dict[str, str] = {}
+    for b in bindings:
+        m = _SHOW_VIEW_RE.match(b.action)
+        if b.key.isdigit() and m:
+            out[b.key] = m.group(1)
+    return out
 
 
 def _alert_message_for(new_events: list[dict]) -> str | None:
@@ -217,6 +205,37 @@ class CockpitApp(App):
         Binding("escape", "close_direct_form", "Fechar formulário", show=False),
         Binding("q", "quit", "Sair"),
     ]
+
+    # Derived from BINDINGS itself (I3) -- `BINDINGS` is a plain local name
+    # here, still in the class body, so this never needs BINDINGS to be
+    # fully-qualified or the class to already be built. A view added or
+    # removed above (as Task 13's "leads-view", key "7", or Health's own
+    # later key "8" did) can no longer leave the status-bar hint or its
+    # own guard tests advertising a stale range -- both now read the same
+    # routing table action dispatch follows, so they cannot drift from it
+    # OR from each other.
+    _VIEW_KEYS = _numbered_view_bindings(BINDINGS)
+    _VIEW_RANGE_HINT = f"1-{len(_VIEW_KEYS)} vista" if _VIEW_KEYS else ""
+    # Short on purpose: the status bar's right zone never truncates (see
+    # widgets/statusbar.py), so a verbose hint string would permanently
+    # starve the center zone's budget on any realistic terminal width.
+    _STATUS_HINTS = f"{_VIEW_RANGE_HINT}  p pausa  r retoma  d dirige  h hist  q sai"
+    # Not folded into _STATUS_HINTS: the right zone never truncates (see
+    # widgets/statusbar.py), so a longer hint string permanently starves
+    # the center zone's budget on every width, not just narrow ones -- it
+    # already broke test_stalled_agent_visible_without_navigating's
+    # 80-column default the first time this was tried. `/` to filter is
+    # Activity-view-local and discoverable from the filter placeholder
+    # itself ("/ filtra").
+    # Context-swapped hint set for the narrow breakpoint (40-60 cols), the
+    # only width where the roster is hidden and `tab` opens it as an
+    # overlay. Kept shorter than _STATUS_HINTS since the bar is at its
+    # narrowest here.
+    _STATUS_HINTS_NARROW = f"tab roster  {_VIEW_RANGE_HINT}  q sai"
+    # Swapped in while a decision chain is open in the Detail pane (`n`
+    # only means anything there), so the key is advertised exactly when it
+    # works.
+    _STATUS_HINTS_CHAIN = f"n próx lead  {_VIEW_RANGE_HINT}  q sai"
 
     def __init__(self, apex: str, *, targets_dir: Path | None = None,
                  provider=None) -> None:
@@ -662,9 +681,9 @@ class CockpitApp(App):
             center = "aguardando eventos"
         else:
             center = self._last_thinking_text
-        hints = _STATUS_HINTS_NARROW if self._bp == "narrow" else _STATUS_HINTS
+        hints = self._STATUS_HINTS_NARROW if self._bp == "narrow" else self._STATUS_HINTS
         if self._chain_open():
-            hints = _STATUS_HINTS_CHAIN
+            hints = self._STATUS_HINTS_CHAIN
         bar.update(left=left, center=center, right=hints)
 
     # -- incremental content views ----------------------------------------------
