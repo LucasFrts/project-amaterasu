@@ -17,6 +17,7 @@ See `agent/tui/README.md` for what each view shows and the keybindings.
 from __future__ import annotations
 
 import itertools
+import json
 import time
 from collections import deque
 from pathlib import Path
@@ -48,6 +49,8 @@ from amaterasu.agent.tui.liveness import compute_status
 from amaterasu.agent.tui.thinking import compose_thinking
 from amaterasu.agent.tui.views.activity import ActivityView
 from amaterasu.agent.tui.views.activity import RING_CAPACITY as ACTIVITY_VIEW_RING_CAPACITY
+from amaterasu.agent.tui.views.reasoning import ReasoningView
+from amaterasu.agent.tui.views.reasoning import RING_CAPACITY as REASONING_VIEW_RING_CAPACITY
 from amaterasu.agent.tui.widgets.chrome import Chrome, _fmt_phase_strip
 from amaterasu.agent.tui.widgets.roster import Roster
 from amaterasu.agent.tui.widgets.statusbar import StatusBar
@@ -72,9 +75,10 @@ FINDINGS_CAP = 200
 THINKING_CAP = 100
 
 # Views, in the order the number keys select them.
-VIEW_IDS = ("activity-view", "thinking-view", "findings-view", "hosts-view", "cost-view")
+VIEW_IDS = ("activity-view", "thinking-view", "findings-view", "hosts-view",
+            "cost-view", "reasoning-view")
 VIEW_KEYS = {"1": "activity-view", "2": "thinking-view", "3": "findings-view",
-             "4": "hosts-view", "5": "cost-view"}
+             "4": "hosts-view", "5": "cost-view", "6": "reasoning-view"}
 
 POLL_INTERVAL = 0.3  # seconds — within the 250-500ms band the brief asks for.
 RESIZE_DEBOUNCE = 0.05  # seconds — ~50ms, per the brief.
@@ -122,11 +126,23 @@ class CockpitApp(App):
         Binding("3", "show_view('findings-view')", "Findings"),
         Binding("4", "show_view('hosts-view')", "Hosts"),
         Binding("5", "show_view('cost-view')", "Cost"),
+        Binding("6", "show_view('reasoning-view')", "Reasoning"),
         Binding("slash", "focus_filter", "Filtrar"),
+        Binding("t", "cycle_reasoning_mode", "Modo", show=False),
         Binding("p", "pause_run", "Pause"),
         Binding("r", "resume_run", "Resume"),
         Binding("d", "toggle_direct_form", "Direct"),
         Binding("h", "toggle_history", "Full history"),
+        # Swimlane pan. The brief's own vocabulary is "h"/"l", but "h" is
+        # already the global "Full history" binding above -- a single
+        # `BindingsMap` collapses same-key entries by last-wins per key, it
+        # does not dispatch by `check_action` the way distinct keys do (see
+        # `Screen.active_bindings`), so reusing "h" here would silently
+        # shadow "Full history" everywhere, not just on this view. "["/"]"
+        # pan back/forward instead; only active on the Reasoning view in
+        # "lanes" mode (`check_action`).
+        Binding("left_square_bracket", "pan_reasoning_lanes(60)", "Pan ←", show=False),
+        Binding("right_square_bracket", "pan_reasoning_lanes(-60)", "Pan →", show=False),
         # priority=True: Screen's own `tab` (focus_next) would otherwise win.
         # check_action() disables it everywhere except the narrow breakpoint.
         Binding("tab", "toggle_roster_overlay", "Roster", show=False, priority=True),
@@ -169,6 +185,7 @@ class CockpitApp(App):
                     yield ListView(id="findings-view")
                     yield DataTable(id="hosts-view")
                     yield VerticalScroll(Static(id="cost-body"), id="cost-view")
+                    yield ReasoningView(id="reasoning-view")
             with Vertical(id="context-panel"):
                 yield Static("", id="context-panel-body")
         yield StatusBar(id="statusbar", width=self._width)
@@ -276,6 +293,8 @@ class CockpitApp(App):
             self._refresh_hosts()
         elif current == "cost-view" and agg_events:
             self._refresh_cost()
+        elif current == "reasoning-view" and ring_events:
+            self._refresh_reasoning()
 
     # -- chrome / roster / status bar ------------------------------------------
 
@@ -427,6 +446,20 @@ class CockpitApp(App):
         ]
         self.query_one("#cost-body", Static).update("\n".join(lines))
 
+    def _refresh_reasoning(self) -> None:
+        """Feed `ReasoningView` the most recent `REASONING_VIEW_RING_CAPACITY`
+        raw events out of `self.events` -- same bounded-slice reasoning as
+        `_refresh_activity()` (a `deque` has no slice support; walking
+        `reversed(self.events)` via `itertools.islice` avoids copying the
+        whole ring just to discard most of it)."""
+        try:
+            view = self.query_one("#reasoning-view", ReasoningView)
+        except NoMatches:
+            return
+        recent = list(itertools.islice(reversed(self.events), REASONING_VIEW_RING_CAPACITY))
+        recent.reverse()
+        view.update(recent)
+
     # -- responsive breakpoints -------------------------------------------------
 
     def on_resize(self, event) -> None:
@@ -490,6 +523,14 @@ class CockpitApp(App):
             self._refresh_hosts()
         elif view_id == "cost-view":
             self._refresh_cost()
+        elif view_id == "reasoning-view":
+            self._refresh_reasoning()
+            # Without this, focus silently lands back on the (now hidden)
+            # Activity view's filter Input the next idle tick -- an Input
+            # swallows "t"/"["/"]" as text instead of letting them reach
+            # the app-level actions, so the mode cycle / pan keys would be
+            # unreachable from the keyboard despite being bound.
+            self.query_one("#reasoning-view", ReasoningView).focus_list()
 
     def action_pause_run(self) -> None:
         controls.pause(self.apex_dir)
@@ -557,6 +598,15 @@ class CockpitApp(App):
     def action_focus_filter(self) -> None:
         self.query_one("#activity-view", ActivityView).focus_filter()
 
+    def action_cycle_reasoning_mode(self) -> None:
+        self.query_one("#reasoning-view", ReasoningView).cycle_mode()
+
+    def action_pan_reasoning_lanes(self, delta_s: float) -> None:
+        self.query_one("#reasoning-view", ReasoningView).pan(delta_s)
+
+    def _on_reasoning_view(self) -> bool:
+        return self.query_one("#views", ContentSwitcher).current == "reasoning-view"
+
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action == "focus_filter":
             # `/` only means "filter" on the Activity view, and never while
@@ -569,6 +619,15 @@ class CockpitApp(App):
             # is open (tab must keep moving between its fields).
             form_open = "hidden" not in self.query_one("#direct-form").classes
             return self._bp == "narrow" and not form_open
+        if action == "cycle_reasoning_mode":
+            # `t` only means "cycle mode" while Reasoning is the visible
+            # view -- elsewhere it is not bound to anything at all.
+            return self._on_reasoning_view()
+        if action == "pan_reasoning_lanes":
+            # Pan only makes sense in the Reasoning view's "lanes" mode.
+            if not self._on_reasoning_view():
+                return False
+            return self.query_one("#reasoning-view", ReasoningView).mode == "lanes"
         return True
 
     def action_toggle_roster_overlay(self) -> None:
@@ -602,6 +661,23 @@ class CockpitApp(App):
         if row is None:
             return
         self._open_evidence((row.raw.get("detail") or {}).get("result_ref"))
+
+    @on(OptionList.OptionSelected, "#reasoning-list")
+    def _reasoning_selected(self, event: OptionList.OptionSelected) -> None:
+        """`enter` on a tree node / lane row: open the raw event behind it
+        (spec §6.2: "`↵` on any node or lane opens the raw event
+        behind it"). Looked up by the row's own node id -- no parallel
+        list to drift out of step with the rows."""
+        view = self.query_one("#reasoning-view", ReasoningView)
+        node_id = view.node_id_at(event.option_index)
+        if node_id is None:
+            return
+        ev = view.raw_event_for(node_id)
+        if ev is None:
+            self._set_error("no raw event for this node")
+            return
+        self.query_one("#thinking-body", Static).update(json.dumps(ev, indent=2, default=str))
+        self.action_show_view("thinking-view")
 
     def _open_evidence(self, ref: str | None) -> None:
         if not ref:
