@@ -1,0 +1,488 @@
+"""Incremental fold: `events.jsonl` -> derived cockpit state.
+
+Spec §9 and §14 decision 9. Replaces the whole-file re-parse `app.py` did on
+every poll (measured 88.9 ms `parse_events` + 16.9 ms `cost_report.analyze_run`
+= 105.8 ms of every 300 ms tick on an 8.4 MB / 18,973-event log). `cold_fold`
+pays for one full pass (over a finished OR in-progress log); `apply` folds
+only the newly-tailed events `datasource.EventSource.poll()` hands it — it
+never re-reads or re-scans anything already folded.
+
+`CostState` is the one and only place that maintains the fields
+`cost_report.analyze_run` computes — the same per-event logic, hand-folded
+into one pass instead of called fresh on every tick. No other module may
+call `analyze_run` per-tick — that defeats the point of this file existing;
+a later view renders `CostState` directly.
+
+Design note on `EntityState.phase`: `liveness.PHASE_THRESHOLDS[entity.phase]`
+raises `KeyError` on `None`. Every entity this module builds is therefore
+given a real phase token, in order of preference: the event's own `phase`,
+then the run's last globally-observed phase, then `config.PHASES[0]`
+("recon") — never `None`. Every entity is also given `spawned_ts` at the
+moment it is first touched, including a no-event agent created from an
+`agent_dispatch` marker before it has emitted anything of its own — the hard
+requirement carried from the liveness review: a no-event entity with no
+`spawned_ts` reads `stalled` at startup, which is a lie.
+"""
+from __future__ import annotations
+
+import pickle
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable
+
+from amaterasu.agent import config
+from amaterasu.agent.tui.datasource import EventSource
+from amaterasu.agent.tui.liveness import EntityState
+
+# File name for the incremental-fold cache. Hidden (leading dot) — this is a
+# performance cache the cockpit may delete at any time, not run data.
+_SNAPSHOT_NAME = ".cockpit_aggregate.pkl"
+
+# `llm_call_aborted` closes an open `llm_call_start` the same way a successful
+# `llm_call` does, but — like `analyze_run` — it never contributes to cost or
+# the `llm_calls` count: the attempt burned wall-clock, not tokens served.
+_ABORT_TYPE = "llm_call_aborted"
+_CALL_TYPE = "llm_call"
+_CALL_START_TYPE = "llm_call_start"
+
+
+def _parse_ts(raw: object) -> float | None:
+    """Epoch seconds for an event's `ts`, or `None` if missing/unparseable.
+    Never raises — a bad timestamp must not abort the fold."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return (
+            datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ")
+            .replace(tzinfo=timezone.utc)
+            .timestamp()
+        )
+    except ValueError:
+        return None
+
+
+@dataclass
+class CostState:
+    """Every field `cost_report.analyze_run` computes, maintained
+    incrementally. Shapes mirror `analyze_run`'s own output dict exactly so a
+    future caller can diff the two during the migration."""
+
+    cost_by_phase: dict[str, dict] = field(default_factory=dict)
+    cost_by_host: dict[str, dict] = field(default_factory=dict)
+    tool_frequency: dict[str, dict] = field(default_factory=dict)
+    loop_incidents: list = field(default_factory=list)
+    phase_fanout: dict[str, int] = field(default_factory=dict)
+    top_calls: list = field(default_factory=list)
+    leads_without_verdict: int = 0
+    capped_mid_investigation: list = field(default_factory=list)
+    budget: dict = field(
+        default_factory=lambda: {"alloc": {}, "reclaimed": 0, "abandoned": []}
+    )
+    flows: dict = field(
+        default_factory=lambda: {"recorded": 0, "cost_usd": 0.0, "stalled": 0}
+    )
+    battery: dict = field(
+        default_factory=lambda: {
+            "sent": 0,
+            "strong": 0,
+            "weak": 0,
+            "confirmed_via_gate": 0,
+        }
+    )
+    # Not in `analyze_run`'s own dict (it only ever returns `top_calls`, a
+    # length-10 slice) — this is the true total, fixing app.py:238's bug
+    # where `len(top_calls)` was displayed labelled "llm calls".
+    llm_calls: int = 0
+
+
+@dataclass
+class HealthState:
+    """Deterministic diagnostics for the Health view (spec §6.5). Everything
+    here is append-only or latest-wins, never recomputed from raw history."""
+
+    degraded_tools: dict[str, dict] = field(default_factory=dict)
+    lead_unreachable: list = field(default_factory=list)
+    loop_incidents: list = field(default_factory=list)
+    policy_denies: list = field(default_factory=list)
+    human_needed: list = field(default_factory=list)
+    # Latest `subsystem(name="arsenal_health")` detail, or None if the run
+    # never emitted one. "Latest wins" matches `cost_report.health_section`.
+    arsenal_health: dict | None = None
+
+
+@dataclass
+class RunState:
+    hosts: dict[str, EntityState] = field(default_factory=dict)
+    agents: dict[str, EntityState] = field(default_factory=dict)
+    findings: list = field(default_factory=list)
+    leads: list = field(default_factory=list)
+    cost: CostState = field(default_factory=CostState)
+    health: HealthState = field(default_factory=HealthState)
+    event_count: int = 0
+    phase: str = ""
+
+    @staticmethod
+    def empty() -> "RunState":
+        return RunState()
+
+
+class Aggregator:
+    """Folds an apex's event stream into one `RunState`, incrementally.
+
+    `cold_fold(path)` does one full pass (via `EventSource`, so malformed and
+    partial trailing lines are handled exactly as the live tailer handles
+    them). `apply(events)` folds already-parsed events — no file I/O, no
+    re-scan of anything folded before.
+    """
+
+    def __init__(self) -> None:
+        self.apex: str | None = None
+        self._events_path: Path | None = None
+        self._reset_state()
+
+    def _reset_state(self) -> None:
+        self.state = RunState()
+        # Aliases onto the same objects `self.state` holds — mutating these
+        # mutates `self.state.cost` / `self.state.health` directly.
+        self.cost = self.state.cost
+        self.health = self.state.health
+        # Private incremental accumulators for fields that are not plain
+        # running sums/dicts (see module docstring + handlers below).
+        self._open_calls: dict[str, list[EntityState]] = {}
+        self._llm_call_events: list[dict] = []
+        self._closed_leads: set[str] = set()
+        self._verdicted_leads: set[str] = set()
+        self._leads_by_key: dict[str, dict] = {}
+
+    # -- entity bookkeeping --------------------------------------------------
+
+    def _touch(
+        self,
+        store: dict[str, EntityState],
+        kind: str,
+        entity_id: str,
+        ev: dict,
+        ts: float | None,
+    ) -> EntityState:
+        """Record that `ev` belongs to entity `entity_id`, creating it (with
+        `spawned_ts`) on first sight. Never leaves `phase` as `None`."""
+        ent = store.get(entity_id)
+        ev_phase = ev.get("phase") or None
+        if ent is None:
+            phase = ev_phase or self.state.phase or config.PHASES[0]
+            ent = EntityState(
+                kind=kind,
+                id=entity_id,
+                phase=phase,
+                last_event_ts=None,
+                last_event_type=None,
+                spawned_ts=ts,
+            )
+            store[entity_id] = ent
+        if ev_phase:
+            ent.phase = ev_phase
+        if ts is not None:
+            ent.last_event_ts = ts
+        ent.last_event_type = ev.get("type")
+        return ent
+
+    def _spawn_agent_if_absent(self, agent_id: str, ev: dict, ts: float | None) -> None:
+        """`agent_dispatch` creates the CHILD agent's entity before the child
+        has emitted anything of its own — a no-event entity, so `spawned_ts`
+        is mandatory here (see module docstring). A no-op if the agent has
+        already been touched (e.g. replayed out of order)."""
+        if agent_id in self.state.agents:
+            return
+        phase = ev.get("phase") or self.state.phase or config.PHASES[0]
+        self.state.agents[agent_id] = EntityState(
+            kind="agent",
+            id=agent_id,
+            phase=phase,
+            last_event_ts=None,
+            last_event_type=None,
+            spawned_ts=ts,
+        )
+
+    # -- per-event-type handlers ---------------------------------------------
+    # Each handler receives the already-touched host/agent EntityState (or
+    # None if the event carried no host/agent_id). The generic touch in
+    # `_fold_one` already ran before any handler fires, so event_count and
+    # last_event_ts/last_event_type are correct even for a type with no
+    # handler at all — this is what keeps an unmodelled event type from ever
+    # making its emitting entity look stalled.
+
+    def _h_agent_dispatch(self, ev, ts, host_ent, agent_ent) -> None:
+        child_id = (ev.get("detail") or {}).get("agent_id")
+        if child_id:
+            self._spawn_agent_if_absent(child_id, ev, ts)
+
+    def _open_call_targets(self, host_ent, agent_ent) -> list[EntityState]:
+        return [e for e in (host_ent, agent_ent) if e is not None]
+
+    def _h_llm_call_start(self, ev, ts, host_ent, agent_ent) -> None:
+        targets = self._open_call_targets(host_ent, agent_ent)
+        for e in targets:
+            e.open_llm_call = True
+        call_id = (ev.get("detail") or {}).get("call_id")
+        if call_id:
+            self._open_calls[call_id] = targets
+
+    def _close_call(self, ev, host_ent, agent_ent) -> None:
+        call_id = (ev.get("detail") or {}).get("call_id")
+        targets = self._open_calls.pop(call_id, None) if call_id else None
+        if targets is None:
+            targets = self._open_call_targets(host_ent, agent_ent)
+        for e in targets:
+            e.open_llm_call = False
+
+    def _h_llm_call(self, ev, ts, host_ent, agent_ent) -> None:
+        self._close_call(ev, host_ent, agent_ent)
+        detail = ev.get("detail") or {}
+        self.cost.llm_calls += 1
+        self._llm_call_events.append(ev)
+        for bucket, key in (
+            (self.cost.cost_by_phase, ev.get("phase")),
+            (self.cost.cost_by_host, ev.get("host")),
+        ):
+            b = bucket.setdefault(
+                key or "—",
+                {
+                    "cost_usd": 0.0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "calls": 0,
+                    "cache_hit_tokens": 0,
+                },
+            )
+            b["cost_usd"] += detail.get("cost_usd") or 0.0
+            b["input_tokens"] += detail.get("input_tokens") or 0
+            b["output_tokens"] += detail.get("output_tokens") or 0
+            b["calls"] += 1
+            b["cache_hit_tokens"] += detail.get("cache_hit_tokens") or 0
+
+    def _h_llm_call_aborted(self, ev, ts, host_ent, agent_ent) -> None:
+        self._close_call(ev, host_ent, agent_ent)
+
+    def _h_hunt_verdict(self, ev, ts, host_ent, agent_ent) -> None:
+        detail = ev.get("detail") or {}
+        for e in (host_ent, agent_ent):
+            if e is not None:
+                e.has_verdict = True
+        lead_key = detail.get("lead_key")
+        if not lead_key:
+            return
+        self._verdicted_leads.add(lead_key)
+        self._leads_by_key[lead_key] = {**detail, "host": ev.get("host")}
+        if (
+            detail.get("outcome") == "capped"
+            and detail.get("cut_reason") != "no_progress"
+        ):
+            self.cost.capped_mid_investigation.append(lead_key)
+
+    def _h_pivot(self, ev, ts, host_ent, agent_ent) -> None:
+        lead_key = (ev.get("detail") or {}).get("lead_key")
+        if lead_key:
+            self._closed_leads.add(lead_key)
+
+    def _h_finding(self, ev, ts, host_ent, agent_ent) -> None:
+        self.state.findings.append(
+            {**(ev.get("detail") or {}), "host": ev.get("host"), "ts": ev.get("ts")}
+        )
+
+    def _h_tool_run(self, ev, ts, host_ent, agent_ent) -> None:
+        detail = ev.get("detail") or {}
+        f = self.cost.tool_frequency.setdefault(
+            detail.get("tool", "?"), {"count": 0, "duration_ms": 0}
+        )
+        f["count"] += 1
+        f["duration_ms"] += detail.get("duration_ms") or 0
+
+    def _h_loop_detected(self, ev, ts, host_ent, agent_ent) -> None:
+        detail = ev.get("detail") or {}
+        self.cost.loop_incidents.append(detail)
+        self.health.loop_incidents.append(detail)
+
+    def _h_phase_change(self, ev, ts, host_ent, agent_ent) -> None:
+        key = (ev.get("detail") or {}).get("new")
+        self.cost.phase_fanout[key] = self.cost.phase_fanout.get(key, 0) + 1
+
+    def _h_budget_alloc(self, ev, ts, host_ent, agent_ent) -> None:
+        detail = ev.get("detail") or {}
+        self.cost.budget["alloc"][detail.get("host", "—")] = detail.get("share") or 0
+
+    def _h_budget_reclaim(self, ev, ts, host_ent, agent_ent) -> None:
+        self.cost.budget["reclaimed"] += (ev.get("detail") or {}).get("amount") or 0
+
+    def _h_host_abandoned(self, ev, ts, host_ent, agent_ent) -> None:
+        detail = ev.get("detail") or {}
+        self.cost.budget["abandoned"].append(
+            {"host": detail.get("host", "—"), "reason": detail.get("reason", "—")}
+        )
+
+    def _h_flow_record_stop(self, ev, ts, host_ent, agent_ent) -> None:
+        detail = ev.get("detail") or {}
+        self.cost.flows["recorded"] += 1
+        self.cost.flows["cost_usd"] += detail.get("cost_usd") or 0.0
+        if detail.get("status") in ("stalled", "unavailable"):
+            self.cost.flows["stalled"] += 1
+
+    def _h_battery_oracle(self, ev, ts, host_ent, agent_ent) -> None:
+        detail = ev.get("detail") or {}
+        self.cost.battery["sent"] += 1
+        tier = detail.get("tier")
+        if tier == "strong":
+            self.cost.battery["strong"] += 1
+        elif tier == "weak":
+            self.cost.battery["weak"] += 1
+
+    def _h_subsystem(self, ev, ts, host_ent, agent_ent) -> None:
+        detail = ev.get("detail") or {}
+        name = detail.get("name")
+        if name == "battery_bridge":
+            self.cost.battery["confirmed_via_gate"] += detail.get("confirmed") or 0
+        elif name == "arsenal_health":
+            self.health.arsenal_health = detail
+
+    def _h_tool_degraded(self, ev, ts, host_ent, agent_ent) -> None:
+        detail = ev.get("detail") or {}
+        self.health.degraded_tools.setdefault(detail.get("tool"), detail)
+
+    def _h_policy_deny(self, ev, ts, host_ent, agent_ent) -> None:
+        self.health.policy_denies.append({**(ev.get("detail") or {}), "host": ev.get("host")})
+
+    def _h_human_needed(self, ev, ts, host_ent, agent_ent) -> None:
+        self.health.human_needed.append(
+            {**(ev.get("detail") or {}), "host": ev.get("host"), "ts": ev.get("ts")}
+        )
+
+    def _h_lead_unreachable(self, ev, ts, host_ent, agent_ent) -> None:
+        self.health.lead_unreachable.append({**(ev.get("detail") or {}), "host": ev.get("host")})
+
+    _HANDLERS = {
+        "agent_dispatch": _h_agent_dispatch,
+        _CALL_START_TYPE: _h_llm_call_start,
+        _CALL_TYPE: _h_llm_call,
+        _ABORT_TYPE: _h_llm_call_aborted,
+        "hunt_verdict": _h_hunt_verdict,
+        "pivot": _h_pivot,
+        "finding": _h_finding,
+        "tool_run": _h_tool_run,
+        "tool_call": _h_tool_run,
+        "loop_detected": _h_loop_detected,
+        "phase_change": _h_phase_change,
+        "budget_alloc": _h_budget_alloc,
+        "budget_reclaim": _h_budget_reclaim,
+        "host_abandoned": _h_host_abandoned,
+        "flow_record_stop": _h_flow_record_stop,
+        "battery_oracle": _h_battery_oracle,
+        "subsystem": _h_subsystem,
+        "tool_degraded": _h_tool_degraded,
+        "policy_deny": _h_policy_deny,
+        "human_needed": _h_human_needed,
+        "lead_unreachable": _h_lead_unreachable,
+    }
+
+    # -- the fold -------------------------------------------------------------
+
+    def _fold_one(self, ev: dict) -> None:
+        if not isinstance(ev, dict):
+            return
+        self.state.event_count += 1
+        ts = _parse_ts(ev.get("ts"))
+        if ev.get("phase"):
+            self.state.phase = ev["phase"]
+
+        host = ev.get("host")
+        host_ent = self._touch(self.state.hosts, "host", host, ev, ts) if host else None
+        agent_id = ev.get("agent_id")
+        agent_ent = (
+            self._touch(self.state.agents, "agent", agent_id, ev, ts) if agent_id else None
+        )
+
+        handler = self._HANDLERS.get(ev.get("type"))
+        if handler is not None:
+            handler(self, ev, ts, host_ent, agent_ent)
+
+    def _finalize(self) -> RunState:
+        # Derived, not stored incrementally: both are cheap to recompute from
+        # the small accumulators above (bounded by the count of llm_call /
+        # pivot / hunt_verdict events, never by the full event stream), so
+        # recomputing them here on every fold does not reintroduce the
+        # whole-log rescan this module exists to remove.
+        self.cost.top_calls = sorted(
+            self._llm_call_events,
+            key=lambda e: (
+                (e.get("detail") or {}).get("cost_usd") or 0.0,
+                (e.get("detail") or {}).get("num_turns") or 0,
+            ),
+            reverse=True,
+        )[:10]
+        self.cost.leads_without_verdict = len(self._closed_leads - self._verdicted_leads)
+        self.state.leads = list(self._leads_by_key.values())
+        return self.state
+
+    def cold_fold(self, path: Path) -> RunState:
+        """One full pass over `path`, from byte 0 (not just since the last
+        `session_start`) — a post-mortem on a finished run needs everything."""
+        path = Path(path)
+        self._reset_state()
+        self.apex = path.parent.name
+        self._events_path = path
+        source = EventSource(path, from_session_start=False)
+        for ev in source.poll():
+            self._fold_one(ev)
+        return self._finalize()
+
+    def apply(self, events: Iterable[dict]) -> RunState:
+        """Fold already-parsed events (as handed by `EventSource.poll()`)
+        into the running state. No file I/O, no re-scan of prior events."""
+        for ev in events:
+            self._fold_one(ev)
+        return self._finalize()
+
+    # -- snapshot -------------------------------------------------------------
+
+    @staticmethod
+    def snapshot_path(apex: str, *, targets_dir: Path | None = None) -> Path:
+        base = Path(targets_dir) if targets_dir else config.TARGETS_DIR
+        return base / apex / _SNAPSHOT_NAME
+
+    def save_snapshot(self) -> None:
+        """Persist `(file_size, mtime, state)` keyed to the file `cold_fold`
+        last read, so a later `load_snapshot` can detect the file moved on
+        since and refuse to serve a stale fold."""
+        if self.apex is None or self._events_path is None:
+            raise RuntimeError("save_snapshot() requires a prior cold_fold(path)")
+        stat = self._events_path.stat()
+        snap_path = self.snapshot_path(self.apex, targets_dir=self._events_path.parent.parent)
+        snap_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"size": stat.st_size, "mtime": stat.st_mtime, "state": self.state}
+        with snap_path.open("wb") as f:
+            pickle.dump(payload, f)
+
+
+def load_snapshot(apex: str, *, targets_dir: Path | None = None) -> Aggregator | None:
+    """Return an `Aggregator` primed from a saved snapshot, or `None` if there
+    is no snapshot, it cannot be read, or `events.jsonl` has grown/changed
+    since it was taken (the `(file_size, mtime)` key no longer matches)."""
+    base = Path(targets_dir) if targets_dir else config.TARGETS_DIR
+    events_path = base / apex / "events.jsonl"
+    snap_path = Aggregator.snapshot_path(apex, targets_dir=targets_dir)
+    if not snap_path.exists() or not events_path.exists():
+        return None
+    try:
+        with snap_path.open("rb") as f:
+            payload = pickle.load(f)
+    except (OSError, pickle.PickleError, EOFError, AttributeError):
+        return None
+    stat = events_path.stat()
+    if payload.get("size") != stat.st_size or payload.get("mtime") != stat.st_mtime:
+        return None
+    agg = Aggregator()
+    agg.state = payload["state"]
+    agg.cost = agg.state.cost
+    agg.health = agg.state.health
+    agg.apex = apex
+    agg._events_path = events_path
+    return agg
