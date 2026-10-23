@@ -229,6 +229,18 @@ class DeepSeekProvider:
                                  reason=getattr(exc, "reason", "") or "limit_hit",
                                  tier="deepseek")
             return "", None
+        except Exception as exc:
+            # I2: any OTHER raise (network, decode, client timeout, ...)
+            # must still close this call_id -- emit_llm_call_aborted's own
+            # docstring promises every start ends in exactly one close,
+            # "never neither". Without this, the entity reads the
+            # misleading "◉ pensando" until liveness's 1800s defense-in-
+            # depth ceiling, not because that is the real mechanism.
+            emit_llm_call_aborted(self._event_log, call_id,
+                                 reason=f"{type(exc).__name__}: {exc}",
+                                 tier="deepseek")
+            raise
+
         self.last_thoughts = list(thoughts_sink)
         from amaterasu.agent.config import llm_cost_usd
         in_tok = sum(getattr(u, "prompt_tokens", 0) or 0 for u in usage_sink)

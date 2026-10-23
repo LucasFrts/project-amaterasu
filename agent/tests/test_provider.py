@@ -64,6 +64,28 @@ def test_claude_provider_timeout_returns_empty(monkeypatch):
     assert ClaudeCodeProvider().complete("x", model="m", max_turns=1, timeout=1, tools_on=False) == ""
 
 
+def test_claude_provider_missing_binary_closes_llm_call_start(monkeypatch, tmp_path):
+    """I2: a missing/unexecutable `claude` binary raises OSError
+    (FileNotFoundError), not TimeoutExpired -- the old except clause only
+    caught the timeout case, leaving llm_call_start open forever."""
+    def boom(*a, **k):
+        raise FileNotFoundError("claude: command not found")
+    monkeypatch.setattr(prov.subprocess, "run", boom)
+
+    log = EventLog(tmp_path)
+    p = ClaudeCodeProvider()
+    p.event_log = log
+    out = p.complete("x", model="m", max_turns=1, timeout=1, tools_on=False)
+    assert out == ""
+
+    lines = (tmp_path / "events.jsonl").read_text().splitlines()
+    recs = [json.loads(l) for l in lines]
+    starts = [r for r in recs if r["type"] == "llm_call_start"]
+    aborted = [r for r in recs if r["type"] == "llm_call_aborted"]
+    assert len(starts) == len(aborted) == 1
+    assert starts[0]["detail"]["call_id"] == aborted[0]["detail"]["call_id"]
+
+
 class _CP:
     def __init__(self, rc, out):
         self.returncode, self.stdout, self.stderr = rc, out, ""

@@ -286,6 +286,28 @@ def test_complete_no_llm_call_on_limit_hit(monkeypatch):
     assert any(e["type"] == "limit_hit" for e in log.events)
 
 
+def test_complete_closes_llm_call_start_on_non_limithit_exception(monkeypatch):
+    """I2: a network/decode/client-timeout error (anything other than
+    LimitHit) must still close the call_id, not leave it dangling until
+    liveness's 1800s defense-in-depth ceiling. The old code only closed
+    on LimitHit."""
+    log = _RecLog()
+    prov = DeepSeekProvider([], client=_FakeClient([]), event_log=log)
+
+    def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
+                      usage_sink=None, **kw):
+        raise ConnectionError("network blew up")
+
+    monkeypatch.setattr("amaterasu.agent.deepseek.provider.run_loop", fake_run_loop)
+    with pytest.raises(ConnectionError):
+        prov.complete("hi", model="deepseek-chat")
+
+    starts = [e for e in log.events if e["type"] == "llm_call_start"]
+    aborted = [e for e in log.events if e["type"] == "llm_call_aborted"]
+    assert len(starts) == len(aborted) == 1
+    assert starts[0]["detail"]["call_id"] == aborted[0]["detail"]["call_id"]
+
+
 def test_complete_no_emit_when_no_event_log(monkeypatch):
     """No error when event_log is None (default)."""
     prov = DeepSeekProvider([])

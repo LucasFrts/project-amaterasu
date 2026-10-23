@@ -189,6 +189,17 @@ class ClaudeCodeProvider:
             emit_llm_call_aborted(self.event_log, call_id, reason="timeout",
                                  tier="claude_code")
             return "", None
+        except OSError as exc:
+            # I2: a missing/unexecutable `claude` binary raises OSError
+            # (FileNotFoundError is a subclass), not TimeoutExpired -- the
+            # old except clause only caught the timeout case, so this
+            # path left the call_id open and the entity read "◉ pensando"
+            # until liveness's 1800s defense-in-depth ceiling.
+            emit_llm_call_aborted(self.event_log, call_id,
+                                 reason=f"{type(exc).__name__}: {exc}",
+                                 tier="claude_code")
+            return "", None
+
         try:
             obj = json.loads(p.stdout)
         except Exception:
