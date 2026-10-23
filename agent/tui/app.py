@@ -23,15 +23,13 @@ from collections import deque
 from pathlib import Path
 
 from textual import on, work
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, ScreenStackError
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.widgets import (
     ContentSwitcher,
     DataTable,
-    Footer,
-    Header,
     Input,
     Label,
     ListItem,
@@ -120,20 +118,29 @@ class CockpitApp(App):
 
     CSS_PATH = "cockpit.tcss"
 
+    # Descriptions are Portuguese throughout — not just for the (now
+    # removed) default `Footer`, but because Textual's own command palette
+    # (^p, `ENABLE_COMMAND_PALETTE`) surfaces these same strings
+    # independently of any widget this module composes, so they are
+    # operator-facing regardless. "thinking-view" (key "2") is labelled
+    # "Detalhe", not "Thinking" — it is a stale name from the pre-rebuild
+    # cockpit; this view now shows the raw event/evidence a row was
+    # expanded from (see `_activity_selected`/`_reasoning_selected`), not a
+    # dedicated "thinking" stream (that content lives in the Reasoning view).
     BINDINGS = [
-        Binding("1", "show_view('activity-view')", "Activity"),
-        Binding("2", "show_view('thinking-view')", "Thinking"),
-        Binding("3", "show_view('findings-view')", "Findings"),
+        Binding("1", "show_view('activity-view')", "Atividade"),
+        Binding("2", "show_view('thinking-view')", "Detalhe"),
+        Binding("3", "show_view('findings-view')", "Achados"),
         Binding("4", "show_view('hosts-view')", "Hosts"),
-        Binding("5", "show_view('cost-view')", "Cost"),
-        Binding("6", "show_view('reasoning-view')", "Reasoning"),
+        Binding("5", "show_view('cost-view')", "Custo"),
+        Binding("6", "show_view('reasoning-view')", "Raciocínio"),
         Binding("slash", "focus_filter", "Filtrar"),
         Binding("t", "cycle_reasoning_mode", "Modo", show=False),
         Binding("f", "toggle_reasoning_agent_filter", "Filtro agente", show=False),
-        Binding("p", "pause_run", "Pause"),
-        Binding("r", "resume_run", "Resume"),
-        Binding("d", "toggle_direct_form", "Direct"),
-        Binding("h", "toggle_history", "Full history"),
+        Binding("p", "pause_run", "Pausar"),
+        Binding("r", "resume_run", "Retomar"),
+        Binding("d", "toggle_direct_form", "Direto"),
+        Binding("h", "toggle_history", "Histórico completo"),
         # Swimlane pan. The brief's own vocabulary is "h"/"l", but "h" is
         # already the global "Full history" binding above -- a single
         # `BindingsMap` collapses same-key entries by last-wins per key, it
@@ -142,13 +149,13 @@ class CockpitApp(App):
         # shadow "Full history" everywhere, not just on this view. "["/"]"
         # pan back/forward instead; only active on the Reasoning view in
         # "lanes" mode (`check_action`).
-        Binding("left_square_bracket", "pan_reasoning_lanes(60)", "Pan ←", show=False),
-        Binding("right_square_bracket", "pan_reasoning_lanes(-60)", "Pan →", show=False),
+        Binding("left_square_bracket", "pan_reasoning_lanes(60)", "Rolar ←", show=False),
+        Binding("right_square_bracket", "pan_reasoning_lanes(-60)", "Rolar →", show=False),
         # priority=True: Screen's own `tab` (focus_next) would otherwise win.
         # check_action() disables it everywhere except the narrow breakpoint.
-        Binding("tab", "toggle_roster_overlay", "Roster", show=False, priority=True),
-        Binding("escape", "close_direct_form", "Close form", show=False),
-        Binding("q", "quit", "Quit"),
+        Binding("tab", "toggle_roster_overlay", "Painel", show=False, priority=True),
+        Binding("escape", "close_direct_form", "Fechar formulário", show=False),
+        Binding("q", "quit", "Sair"),
     ]
 
     def __init__(self, apex: str, *, targets_dir: Path | None = None) -> None:
@@ -171,11 +178,26 @@ class CockpitApp(App):
         self._bp = "compact"
         self._resize_timer = None
         self._pending_width = self._width
+        # Wall-clock anchor for the Chrome meta line's "tempo" field — the
+        # operator's elapsed-watching-this-cockpit time, not the run's own
+        # duration (the log may be hours old by the time this mounts; see
+        # `events_path`'s `session_start` handling in `datasource.py`).
+        self._started_at = time.time()
 
     # -- layout ------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
-        yield Header(show_clock=True)
+        # No default `Header`/`Footer`: both are replaced by this
+        # cockpit's own chrome. `Header` showed only "CockpitApp" + a
+        # clock, strictly less useful than `Chrome`'s meta line (apex,
+        # elapsed, cost, findings) and phase strip. `Footer` listed every
+        # binding's `description` in English — operator-facing chrome
+        # must be Portuguese (see BINDINGS above), and it would just
+        # duplicate `StatusBar`'s own right-zone hint string
+        # (`_STATUS_HINTS`), which is already Portuguese and already
+        # width-aware (never truncates). Keeping both widgets and
+        # re-translating `Footer` would leave two chrome systems saying
+        # the same thing, one of them redundant on every render.
         yield Chrome(id="chrome", width=self._width)
         with Horizontal(id="main-split"):
             yield Roster(id="roster")
@@ -204,7 +226,7 @@ class CockpitApp(App):
             yield Input(placeholder="seed_host (required)", id="direct-host", disabled=True)
             yield Input(placeholder="vuln_class (optional)", id="direct-vuln", disabled=True)
             yield Input(placeholder="hint (optional)", id="direct-hint", disabled=True)
-        yield Footer()
+        # No `yield Footer()` — see the comment above `Chrome` in this method.
 
     def on_mount(self) -> None:
         self.query_one("#hosts-view", DataTable).add_columns("host", "phase", "health")
@@ -214,6 +236,15 @@ class CockpitApp(App):
         self.set_interval(POLL_INTERVAL, self._poll)
         # Keys 1-5/p/r/d/h/q must reach the app bindings, never a form field.
         self.query_one("#activity-view", ActivityView).focus_list()
+
+    def on_unmount(self) -> None:
+        # Cancel a still-pending resize debounce so it never fires after the
+        # screen stack is gone (see the `ScreenStackError` guard in
+        # `_apply_breakpoint`) -- belt-and-suspenders, the guard alone is
+        # enough to not crash, but there is no reason to let a dead timer
+        # fire at all once the app is going away.
+        if self._resize_timer is not None:
+            self._resize_timer.stop()
 
     # -- initial state / aggregator wiring -----------------------------------
 
@@ -316,9 +347,11 @@ class CockpitApp(App):
         return False
 
     def _refresh_chrome(self) -> None:
+        running = self._is_running()
         try:
             self.query_one(Chrome).update(
-                self.state, running=self._is_running(), thinking=self._last_thinking_text)
+                self.state, running=running, thinking=self._last_thinking_text,
+                apex=self.apex, elapsed_s=time.time() - self._started_at, stale=not running)
         except NoMatches:
             pass
 
@@ -486,7 +519,18 @@ class CockpitApp(App):
         self._width = width
         bp = theme.breakpoint_for(width)
         self._bp = bp
-        screen = self.screen
+        try:
+            screen = self.screen
+        except ScreenStackError:
+            # The debounce timer (`RESIZE_DEBOUNCE` after `on_resize`) can
+            # still be pending when the app is torn down mid-test (or on a
+            # real quit) -- the chrome/status-bar height fix below made an
+            # extra resize pass fire during initial layout settling on some
+            # terminal sizes, which is enough to outlive a short-lived test
+            # app's screen stack. Nothing left to restyle once there is no
+            # screen; bail out quietly rather than letting the pending
+            # timer crash an otherwise-finished run.
+            return
         for cls in ("tiny", "narrow", "compact", "full", "wide"):
             screen.set_class(cls == bp, cls)
         if bp != "narrow":

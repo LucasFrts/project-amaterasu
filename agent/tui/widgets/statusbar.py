@@ -9,6 +9,7 @@ what's happening at least still sees how to act.
 """
 from __future__ import annotations
 
+from rich.markup import escape as _escape_markup
 from textual.app import ComposeResult
 from textual.css.query import NoMatches
 from textual.widget import Widget
@@ -57,7 +58,17 @@ class StatusBar(Widget):
     def update(self, *, left: str = "", center: str = "", right: str = "") -> None:
         self._left, self._center, self._right = left, center, right
         try:
-            self.query_one("#statusbar-body", Static).update(self.render_text())
+            # Escaped at the Static boundary only, after truncation —
+            # `render_text()`'s width budget is computed on the raw
+            # (unescaped) text, matching what the operator actually sees;
+            # escaping first would inflate the apparent length of any
+            # dynamic text that happens to contain "[" or "]" (a host id,
+            # an agent id) and crop it short for no visible reason. Same
+            # markup-consumption hazard as `widgets/chrome.py`'s phase
+            # strip — `Static.update()` parses its argument as markup by
+            # default.
+            self.query_one("#statusbar-body", Static).update(
+                _escape_markup(self.render_text()))
         except NoMatches:
             pass
 

@@ -27,6 +27,27 @@ Screen {
     margin: 1;
 }
 
+/* Chrome and StatusBar are plain `Widget` subclasses (no DEFAULT_CSS of
+ * their own) composed directly as top-level children of the Screen's
+ * implicit Vertical. A top-level child with no explicit `height` does not
+ * shrink-to-content here -- it greedily claims almost all remaining
+ * vertical space, starving `#main-split` (roster + content) down to a
+ * sliver and pushing the status bar below the visible viewport entirely.
+ * Every composed child of the Screen needs an explicit height; `#roster`
+ * and `#main-split` already had one, these two did not. */
+#chrome {
+    height: auto;
+}
+
+#statusbar {
+    height: 1;
+}
+
+#meta-line {
+    height: 1;
+    color: $text-muted;
+}
+
 #status-row {
     height: 1;
     margin-bottom: 1;
@@ -43,6 +64,16 @@ Screen {
 #thinking-banner {
     height: 1;
     color: $accent;
+}
+
+#stale-banner {
+    height: 1;
+    color: $warning;
+    text-style: bold;
+}
+
+#stale-banner.hidden {
+    display: none;
 }
 
 #error-banner {

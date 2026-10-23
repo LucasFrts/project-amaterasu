@@ -1,0 +1,29 @@
+{"type": "session_start", "ts": "2026-01-01T00:00:00Z", "phase": "recon", "detail": {"note": "previous session, superseded"}}
+{"type": "tool_run", "ts": "2026-01-01T00:00:05Z", "host": "alpha.example.com", "phase": "recon", "detail": {"tool": "subfinder", "target": "alpha.example.com", "duration_ms": 500}}
+{"type": "finding", "ts": "2026-01-01T00:05:00Z", "host": "alpha.example.com", "phase": "recon", "detail": {"vuln_class": "info-disclosure", "summary": "stray .git directory", "confirmed": true}}
+{"type": "session_start", "ts": "2026-01-01T01:00:00Z", "phase": "recon", "detail": {"note": "current session"}}
+{"type": "phase_change", "ts": "2026-01-01T01:00:01Z", "host": "alpha.example.com", "phase": "recon", "detail": {"from": null, "new": "recon"}}
+{"type": "phase_change", "ts": "2026-01-01T01:00:02Z", "host": "alpha.example.com", "phase": "fingerprint", "detail": {"from": "recon", "new": "fingerprint"}}
+{"type": "phase_change", "ts": "2026-01-01T01:00:03Z", "host": "alpha.example.com", "phase": "triage", "detail": {"from": "fingerprint", "new": "triage"}}
+{"type": "phase_change", "ts": "2026-01-01T01:00:04Z", "host": "alpha.example.com", "phase": "battery", "detail": {"from": "triage", "new": "battery"}}
+{"type": "phase_change", "ts": "2026-01-01T01:00:05Z", "host": "alpha.example.com", "phase": "explore_bot", "detail": {"from": "battery", "new": "explore_bot"}}
+{"type": "phase_change", "ts": "2026-01-01T01:00:06Z", "host": "alpha.example.com", "phase": "cve_analyst", "detail": {"from": "explore_bot", "new": "cve_analyst"}}
+{"type": "phase_change", "ts": "2026-01-01T01:00:07Z", "host": "alpha.example.com", "phase": "hunt", "detail": {"from": "cve_analyst", "new": "hunt"}}
+{"type": "agent_dispatch", "ts": "2026-01-01T01:00:08Z", "host": "alpha.example.com", "agent_id": "hunt:alpha:1", "phase": "hunt", "detail": {"agent_id": "hunt:alpha:1", "parent": null, "persona": "ssrf_hunter"}}
+{"type": "agent_dispatch", "ts": "2026-01-01T01:00:09Z", "host": "beta.example.com", "agent_id": "hunt:alpha:1", "phase": "hunt", "detail": {"agent_id": "hunt:beta:1", "parent": "hunt:alpha:1", "persona": "idor_hunter"}}
+{"type": "tool_run", "ts": "2026-01-01T01:00:10Z", "host": "alpha.example.com", "agent_id": "hunt:alpha:1", "phase": "hunt", "detail": {"tool": "httpx", "target": "alpha.example.com", "duration_ms": 320}}
+{"type": "tool_run", "ts": "2026-01-01T01:00:20Z", "host": "beta.example.com", "agent_id": "hunt:beta:1", "phase": "hunt", "detail": {"tool": "nuclei", "target": "beta.example.com", "duration_ms": 4100}}
+{"type": "heartbeat", "ts": "2026-01-01T01:00:30Z", "host": "alpha.example.com", "agent_id": "hunt:alpha:1", "phase": "hunt", "detail": {}}
+{"type": "heartbeat", "ts": "2026-01-01T01:00:45Z", "host": "beta.example.com", "agent_id": "hunt:beta:1", "phase": "hunt", "detail": {}}
+{"type": "reasoning", "ts": "2026-01-01T01:01:00Z", "host": "alpha.example.com", "agent_id": "hunt:alpha:1", "phase": "hunt", "detail": {"summary": "testando SSRF cego em /api/webhook", "confidence": 0.6, "next_action": "enviar payload de colisao de DNS"}}
+{"type": "hypothesis", "ts": "2026-01-01T01:01:10Z", "host": "beta.example.com", "agent_id": "hunt:beta:1", "phase": "hunt", "detail": {"vuln_class": "idor", "summary": "endpoint /orders/{id} aceita qualquer id numerico"}}
+{"type": "llm_call", "ts": "2026-01-01T01:01:20Z", "host": "alpha.example.com", "agent_id": "hunt:alpha:1", "phase": "hunt", "detail": {"call_id": "c1", "cost_usd": 0.1234, "input_tokens": 1200, "output_tokens": 300, "num_turns": 3}}
+{"type": "llm_call", "ts": "2026-01-01T01:01:30Z", "host": "beta.example.com", "agent_id": "hunt:beta:1", "phase": "hunt", "detail": {"call_id": "c2", "cost_usd": 0.0876, "input_tokens": 800, "output_tokens": 150, "num_turns": 2}}
+{"type": "finding", "ts": "2026-01-01T01:02:00Z", "host": "beta.example.com", "agent_id": "hunt:beta:1", "phase": "hunt", "detail": {"vuln_class": "idor", "summary": "IDOR confirmado em /orders/{id}", "confirmed": true}}
+{"type": "hunt_verdict", "ts": "2026-01-01T01:02:05Z", "host": "beta.example.com", "agent_id": "hunt:beta:1", "phase": "hunt", "detail": {"lead_key": "beta.example.com:idor:orders", "outcome": "confirmed", "vuln_class": "idor"}}
+{"type": "phase_change", "ts": "2026-01-01T01:02:10Z", "host": "alpha.example.com", "phase": "auth_hunt", "detail": {"from": "hunt", "new": "auth_hunt"}}
+{"type": "phase_change", "ts": "2026-01-01T01:02:15Z", "host": "alpha.example.com", "phase": "strix_exploit", "detail": {"from": "auth_hunt", "new": "strix_exploit"}}
+{"type": "phase_change", "ts": "2026-01-01T01:02:20Z", "host": "alpha.example.com", "phase": "validate", "detail": {"from": "strix_exploit", "new": "validate"}}
+{"type": "phase_change", "ts": "2026-01-01T01:02:25Z", "host": "alpha.example.com", "phase": "report", "detail": {"from": "validate", "new": "report"}}
+{"type": "phase_change", "ts": "2026-01-01T01:02:26Z", "host": "alpha.example.com", "phase": "hunt", "detail": {"from": "report", "new": "hunt"}}
+{"type": "heartbeat", "ts": "2026-01-01T01:03:00Z", "host": "alpha.example.com", "agent_id": "hunt:alpha:1", "phase": "hunt", "detail": {}}
