@@ -306,7 +306,13 @@ class CockpitApp(App):
             with Vertical(id="content"):
                 with ContentSwitcher(initial="activity-view", id="views"):
                     yield ActivityView(id="activity-view")
-                    yield VerticalScroll(Static(id="thinking-body"), id="thinking-view")
+                    # markup=False: this pane renders three kinds of
+                    # remote/model-influenced text verbatim (reasoning
+                    # `summary`, a raw event's `json.dumps`, a raw evidence
+                    # file) -- none of it is ever meant to carry Rich
+                    # markup, and an unmatched bracket in any of them (e.g.
+                    # an endpoint path like "[id]") must not raise.
+                    yield VerticalScroll(Static(id="thinking-body", markup=False), id="thinking-view")
                     yield FindingsView(id="findings-view")
                     yield DataTable(id="hosts-view")
                     yield CostView(id="cost-view")
@@ -1201,13 +1207,20 @@ class CockpitApp(App):
                 self.query_one(overlay_id).add_class("hidden")
             except NoMatches:
                 pass
+        # Build the card BEFORE mutating `_pending_action` (C2 fix): if
+        # rendering `action`'s text raises, the state must still read as
+        # "nothing pending" -- a raise AFTER `_pending_action` was already
+        # set, with the modal still hidden, is unrecoverable (the confirm
+        # key requires pending+visible, esc's first branch requires
+        # visible, and the chat input is only re-enabled on an action-free
+        # answer -- see `_apply_chat_answer` above).
+        self.query_one("#confirm-modal-widget", ConfirmModal).open_for(action)
         if self._pending_action is not None:
             # Backstop: the input lock should make this unreachable, but
             # a proposal replaced by another must never vanish unrecorded.
             log_action(self.cockpit_log_path, self._pending_action,
                        status="superseded", reason="substituída por nova proposta")
         self._pending_action = action
-        self.query_one("#confirm-modal-widget", ConfirmModal).open_for(action)
         self.query_one("#confirm-modal").remove_class("hidden")
         # Defocus whatever had focus (typically the chat input the
         # operator just typed into) so a stray keypress goes nowhere

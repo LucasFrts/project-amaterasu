@@ -113,7 +113,10 @@ class Chrome(Widget):
             yield LoadingIndicator(id="spinner")
         yield Static("idle", id="thinking-banner")
         yield Static("", id="stale-banner", classes="hidden")
-        yield Static("", id="error-banner", classes="hidden")
+        # markup=False: `_set_error` messages can include a chat-originated
+        # `reason` string, which must never crash the status bar on an
+        # unmatched bracket.
+        yield Static("", id="error-banner", classes="hidden", markup=False)
         yield Static("", id="alert-banner", classes="hidden")
 
     def render_phase_strip(self) -> str:

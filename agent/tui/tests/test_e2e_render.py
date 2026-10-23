@@ -1718,3 +1718,65 @@ def test_e2e_second_question_while_card_still_open_is_ignored_not_raced(tmp_path
             assert input_widget.disabled is False
 
     _run(go())
+
+
+def test_confirm_card_with_bracketed_model_text_does_not_crash_and_opens_visible(tmp_path):
+    """C2: `summary_pt`/`target` are model/remote text and may contain an
+    unmatched bracket (e.g. an endpoint path like "[/api/v1/users]"). Must
+    render visibly, not raise and not silently eat the text."""
+    from amaterasu.agent.tui.chat import ProposedAction
+    from amaterasu.agent.tui.widgets.confirm import ConfirmModal
+
+    apex_dir = tmp_path / "e2e-bracket"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    (apex_dir / "events.jsonl").write_text("", encoding="utf-8")
+
+    action = ProposedAction(
+        kind="pause", target="api.x.com",
+        summary_pt="o endpoint [/api/v1/users] respondeu 500",
+    )
+
+    async def go():
+        app = CockpitApp("e2e-bracket", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            app._open_confirm(action)
+            await pilot.pause()
+            assert "hidden" not in app.query_one("#confirm-modal").classes
+            assert app._pending_action is action
+            modal = app.query_one("#confirm-modal-widget", ConfirmModal)
+            body = modal.query_one("#confirm-text")
+            # The literal text must survive -- escaped, not eaten.
+            assert "/api/v1/users" in str(body.content)
+
+    _run(go())
+
+
+def test_open_confirm_render_failure_leaves_no_pending_action(tmp_path, monkeypatch):
+    """C2: if rendering the card's text ever raises for some other reason,
+    `_pending_action` must NOT have been set and the modal must stay
+    hidden -- the old ordering left a pending-but-hidden action that no
+    key (enter/esc) could ever clear."""
+    import amaterasu.agent.tui.widgets.confirm as confirm_mod
+    from amaterasu.agent.tui.chat import ProposedAction
+
+    apex_dir = tmp_path / "e2e-renderfail"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    (apex_dir / "events.jsonl").write_text("", encoding="utf-8")
+
+    action = ProposedAction(kind="pause", target="api.x.com", summary_pt="ok")
+
+    def _boom(_action):
+        raise ValueError("boom")
+
+    async def go():
+        app = CockpitApp("e2e-renderfail", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            await pilot.pause()
+            monkeypatch.setattr(confirm_mod, "render_confirm_text", _boom)
+            with pytest.raises(ValueError):
+                app._open_confirm(action)
+            assert app._pending_action is None
+            assert "hidden" in app.query_one("#confirm-modal").classes
+
+    _run(go())

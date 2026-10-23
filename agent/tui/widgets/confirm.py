@@ -15,6 +15,7 @@ no running app, no mount required.
 """
 from __future__ import annotations
 
+from rich.markup import escape as _escape_markup
 from textual.app import ComposeResult
 from textual.css.query import NoMatches
 from textual.widget import Widget
@@ -86,7 +87,9 @@ class ConfirmModal(Widget):
         # Destructive vs. plain background -- see DESTRUCTIVE_KINDS above.
         self.set_class(is_destructive(action), "confirm-tinted")
         try:
-            self.query_one("#confirm-text", Static).update(render_confirm_text(action))
+            self.query_one("#confirm-text", Static).update(
+                _escape_markup(render_confirm_text(action))
+            )
         except NoMatches:
             pass
 
