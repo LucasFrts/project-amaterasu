@@ -6,43 +6,70 @@ via `agent/graph.py`'s causal edges projected onto agent granularity); the
 swimlanes answer "what is happening right now and for how long" (one
 rendered lane string per agent, markers over a time window).
 
-Pins, per the brief:
+All fixtures build `ts` off a fixed epoch `_ANCHOR`, never a literal
+calendar date compared implicitly against the real wall clock -- a test
+pinned to "today" quietly breaks on some future today for no reason the
+next reader has context for. Every call into a `now`-dependent path
+("`tree()`"'s liveness badges via `update()`, `lanes()`) passes `now=`
+explicitly for the same reason.
+
+Pins, per the brief and the fix-round-1 review:
   - a parented hunt agent nests under its real parent, in event order;
   - an agent with no resolvable parent becomes a tree ROOT, never an
     invented edge and never a dropped node (Task 2 threading gaps must
     degrade honestly);
+  - a 2-node mutual cycle and a 3rd node chaining into one are both
+    rejected without dropping or crashing (Critical #2, fix round 1);
   - a stalled agent's lane ends in a continuous "■═…" stall span, not a
-    scattered run of individual marks;
+    scattered run of individual marks, and that span GROWS across ticks
+    with zero new events -- liveness is time-derived, not event-derived
+    (Critical #1, fix round 1);
+  - an event outside the visible window is EXCLUDED, never clamped into
+    column 0 as if it were current (Important #2, fix round 1);
   - `mode` cycles tree -> lanes -> narrative -> chat -> tree, the exact
     order Tasks 10/11 build "narrative"/"chat" into;
-  - `enter` on a node/lane resolves back to the raw event behind it.
+  - `enter` on a node/lane resolves back to the raw event behind it;
+  - every one of the 5 liveness styles `_status_badge` can emit renders
+    through the real `theme.badge()` path (Important #4, fix round 1).
 """
 from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timezone
 
 import pytest
 
 from amaterasu.agent.tui.app import CockpitApp
+from amaterasu.agent.tui.liveness import GLYPHS
+from amaterasu.agent.tui import theme
 from amaterasu.agent.tui.views.reasoning import (
     LANE_CONTINUING,
     LANE_STALLED,
     PAGE_LIMIT,
     ReasoningView,
+    _status_badge,
+    lane_width_for_terminal,
 )
 
 _TIMEOUT = 15
+
+# A fixed epoch, decoupled from the real calendar -- see module docstring.
+_ANCHOR = 2_000_000_000.0
 
 
 def _run(coro):
     return asyncio.run(asyncio.wait_for(coro, timeout=_TIMEOUT))
 
 
-def _ev(etype: str, *, eid: str, ts: str, agent_id: str | None = None,
+def _iso(t: float) -> str:
+    return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _ev(etype: str, *, eid: str, ts: float, agent_id: str | None = None,
         parent: str | None = None, host: str = "api.example.com",
         phase: str = "hunt", detail: dict | None = None) -> dict:
-    ev = {"type": etype, "id": eid, "ts": ts, "host": host, "phase": phase,
+    ev = {"type": etype, "id": eid, "ts": _iso(ts), "host": host, "phase": phase,
           "detail": detail or {}}
     if agent_id:
         ev["agent_id"] = agent_id
@@ -60,19 +87,19 @@ def state_with_parent_edges() -> list[dict]:
     2 documents (an `agent_dispatch` marker whose id becomes the child's
     parent)."""
     return [
-        _ev("reasoning", eid="r1", ts="2026-10-23T10:00:00Z", agent_id="strategist",
+        _ev("reasoning", eid="r1", ts=_ANCHOR, agent_id="strategist",
             detail={"summary": "plan"}),
-        _ev("agent_dispatch", eid="d1", ts="2026-10-23T10:00:01Z", agent_id="strategist",
+        _ev("agent_dispatch", eid="d1", ts=_ANCHOR + 1, agent_id="strategist",
             detail={"agent_id": "hunt:api:1"}),
-        _ev("agent_dispatch", eid="d2", ts="2026-10-23T10:00:02Z", agent_id="strategist",
+        _ev("agent_dispatch", eid="d2", ts=_ANCHOR + 2, agent_id="strategist",
             detail={"agent_id": "hunt:api:2"}),
-        _ev("agent_dispatch", eid="d3", ts="2026-10-23T10:00:03Z", agent_id="strategist",
+        _ev("agent_dispatch", eid="d3", ts=_ANCHOR + 3, agent_id="strategist",
             detail={"agent_id": "hunt:www:3"}),
-        _ev("tool_run", eid="e1", ts="2026-10-23T10:00:05Z", agent_id="hunt:api:1",
+        _ev("tool_run", eid="e1", ts=_ANCHOR + 5, agent_id="hunt:api:1",
             parent="d1", detail={"tool": "httpx"}),
-        _ev("tool_run", eid="e2", ts="2026-10-23T10:00:06Z", agent_id="hunt:api:2",
+        _ev("tool_run", eid="e2", ts=_ANCHOR + 6, agent_id="hunt:api:2",
             parent="d2", detail={"tool": "ffuf"}),
-        _ev("tool_run", eid="e3", ts="2026-10-23T10:00:07Z", agent_id="hunt:www:3",
+        _ev("tool_run", eid="e3", ts=_ANCHOR + 7, agent_id="hunt:www:3",
             parent="d3", detail={"tool": "sqlmap"}),
     ]
 
@@ -82,9 +109,9 @@ def state_without_parents() -> list[dict]:
     case: every agent must surface as its own root, none invented, none
     dropped."""
     return [
-        _ev("tool_run", eid="e1", ts="2026-10-23T10:00:00Z", agent_id="hunt:a:1"),
-        _ev("tool_run", eid="e2", ts="2026-10-23T10:00:01Z", agent_id="hunt:b:2"),
-        _ev("tool_run", eid="e3", ts="2026-10-23T10:00:02Z", agent_id="hunt:c:3"),
+        _ev("tool_run", eid="e1", ts=_ANCHOR, agent_id="hunt:a:1"),
+        _ev("tool_run", eid="e2", ts=_ANCHOR + 1, agent_id="hunt:b:2"),
+        _ev("tool_run", eid="e3", ts=_ANCHOR + 2, agent_id="hunt:c:3"),
     ]
 
 
@@ -92,16 +119,11 @@ def state_with_stalled_agent(now: float) -> list[dict]:
     """`hunt:www:3`'s last event is far enough in the past (well past the
     240s `hunt` stall threshold) that it reads `stalled` at `now`, with
     plenty of window left after it for a non-trivial continuation span."""
-    from datetime import datetime, timezone
     last_ts = now - 400  # > PHASE_THRESHOLDS["hunt"] (240s)
-
-    def _iso(t: float) -> str:
-        return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
     return [
-        _ev("tool_run", eid="e1", ts=_iso(last_ts - 10), agent_id="hunt:www:3",
+        _ev("tool_run", eid="e1", ts=last_ts - 10, agent_id="hunt:www:3",
             detail={"tool": "sqlmap"}),
-        _ev("tool_run", eid="e2", ts=_iso(last_ts), agent_id="hunt:www:3",
+        _ev("tool_run", eid="e2", ts=last_ts, agent_id="hunt:www:3",
             detail={"tool": "sqlmap"}),
     ]
 
@@ -118,8 +140,7 @@ def test_tree_falls_back_to_flat_when_parent_missing():
 
 
 def test_lane_marks_stalled_span_continuously():
-    import time
-    now = time.time()
+    now = _ANCHOR + 1000
     lane = ReasoningView().lanes(state_with_stalled_agent(now), now=now)["hunt:www:3"]
     assert lane.endswith(LANE_STALLED + LANE_CONTINUING * lane.count(LANE_CONTINUING))
     assert lane.count(LANE_CONTINUING) > 0
@@ -139,7 +160,7 @@ def test_enter_on_node_exposes_raw_event():
     assert v.raw_event_for("e3")["type"] == "tool_run"
 
 
-# -- additional coverage -----------------------------------------------------
+# -- additional coverage: tree nesting / roots / no-invented-edges ----------
 
 def test_root_agent_is_also_a_node_not_just_a_container():
     """Would fail if roots were synthesized labels rather than real nodes:
@@ -166,40 +187,208 @@ def test_self_parent_edge_does_not_create_a_cycle():
     wire the agent as its own parent -- it stays a root instead of forming
     a 1-node cycle `_agent_edges` would otherwise be unable to render."""
     events = [
-        _ev("agent_dispatch", eid="d1", ts="2026-10-23T10:00:00Z", agent_id="hunt:a:1"),
-        _ev("tool_run", eid="e1", ts="2026-10-23T10:00:01Z", agent_id="hunt:a:1", parent="d1"),
+        _ev("agent_dispatch", eid="d1", ts=_ANCHOR, agent_id="hunt:a:1"),
+        _ev("tool_run", eid="e1", ts=_ANCHOR + 1, agent_id="hunt:a:1", parent="d1"),
     ]
     t = ReasoningView().tree(events)
     assert [n.agent_id for n in t.roots()] == ["hunt:a:1"]
     assert t.child("hunt:a:1").children_ids() == []
 
 
+# -- cycle hardening (Critical #2, fix round 1) ------------------------------
+
+def test_tree_lines_visited_set_survives_a_manually_constructed_cycle():
+    """Defense in depth, tested in isolation from `_agent_edges`: a cyclic
+    `AgentTree` built directly (bypassing the edge-assignment guard
+    entirely) must still render without hanging or raising. If this ever
+    regresses, a future bug in `_agent_edges` would turn into a stack
+    overflow inside a live poll tick instead of a wrong-but-safe tree."""
+    from amaterasu.agent.tui.views.reasoning import AgentTree, TreeNode, _tree_lines
+
+    a = TreeNode(agent_id="A")
+    b = TreeNode(agent_id="B")
+    a.children.append(b)
+    b.children.append(a)  # manual cycle -- never producible by _agent_edges
+    t = AgentTree(_nodes={"A": a, "B": b}, _root_ids=["A"])
+    lines = _tree_lines(t, [], now=_ANCHOR)
+    assert {nid for nid, _ in lines} == {"A", "B"}
+
+
+def test_mutual_two_node_cycle_drops_neither_node():
+    """A points to B as parent, B points to A as parent -- a classic 2-node
+    cycle `parent_owner == child_owner` alone never catches. Neither node
+    may vanish from the tree: one of them must win as the real parent, the
+    other must surface as a root (not both dropped, which is what the
+    unguarded version of `_agent_edges` did before this fix -- both had a
+    resolvable parent "in nodes", so neither ever reached `roots`)."""
+    events = [
+        _ev("tool_run", eid="da", ts=_ANCHOR, agent_id="A"),
+        _ev("tool_run", eid="db", ts=_ANCHOR + 1, agent_id="B"),
+        # A's event points at B's event (A's candidate parent is B) ...
+        _ev("tool_run", eid="ea", ts=_ANCHOR + 2, agent_id="A", parent="db"),
+        # ... and B's event points at A's event (B's candidate parent is A).
+        _ev("tool_run", eid="eb", ts=_ANCHOR + 3, agent_id="B", parent="da"),
+    ]
+    t = ReasoningView().tree(events)
+    all_ids = {"A", "B"}
+    assert all_ids <= set(t.node_ids())  # neither node vanished
+    roots = {n.agent_id for n in t.roots()}
+    assert roots  # at least one of them is a root -- the cycle was broken
+    assert roots & all_ids
+    # whichever one is the root, it has no parent; the structure is a
+    # simple forest, not a loop -- walking children never revisits a root.
+    for root in t.roots():
+        assert root.agent_id not in root.children_ids()
+
+
+def test_third_node_chaining_into_a_cycle_still_renders_without_crashing():
+    """C's resolved parent is A, and A/B form the same mutual cycle as
+    above. This must not recurse forever or raise -- it pins both halves
+    of the fix: the cycle itself is rejected at edge-assignment time, and
+    `_tree_lines`'s visited-set is defense in depth if it weren't."""
+    events = [
+        _ev("tool_run", eid="da", ts=_ANCHOR, agent_id="A"),
+        _ev("tool_run", eid="db", ts=_ANCHOR + 1, agent_id="B"),
+        _ev("tool_run", eid="ea", ts=_ANCHOR + 2, agent_id="A", parent="db"),
+        _ev("tool_run", eid="eb", ts=_ANCHOR + 3, agent_id="B", parent="da"),
+        _ev("tool_run", eid="ec", ts=_ANCHOR + 4, agent_id="C", parent="ea"),
+    ]
+    v = ReasoningView()
+    t = v.tree(events)
+    assert {"A", "B", "C"} <= set(t.node_ids())
+    assert t.child("A").children_ids() == ["C"]
+    # Rendering (the recursive walk) must terminate and cover every node
+    # exactly once -- would hang/crash before the visited-set + the
+    # upstream cycle rejection.
+    from amaterasu.agent.tui.views.reasoning import _tree_lines
+    lines = _tree_lines(t, events, now=_ANCHOR + 100)
+    rendered_ids = [nid for nid, _ in lines]
+    assert sorted(rendered_ids) == ["A", "B", "C"]
+    assert len(rendered_ids) == len(set(rendered_ids))  # no node rendered twice
+
+
+# -- liveness is time-derived: the stall bar must GROW with zero new events
+# (Critical #1, fix round 1) -----------------------------------------------
+
+def test_stall_bar_grows_across_ticks_with_zero_new_events():
+    """The defining feature of the lanes mode: a stalled agent's "■═══"
+    bar keeps growing as wall-clock time passes, even with not one new
+    event arriving. Same `events`, same agent, two different `now`s --
+    pure function, no sleeping, no app involved."""
+    events = [_ev("tool_run", eid="e1", ts=_ANCHOR, agent_id="hunt:www:3")]
+    v = ReasoningView()
+    lane_t1 = v.lanes(events, now=_ANCHOR + 250)["hunt:www:3"]  # just past the 240s threshold
+    lane_t2 = v.lanes(events, now=_ANCHOR + 500)["hunt:www:3"]  # same events, later "now"
+    assert lane_t2.count(LANE_CONTINUING) > lane_t1.count(LANE_CONTINUING)
+
+
 def test_active_agent_lane_has_no_stall_markers():
     """An agent whose last event is recent must show no "■"/"═" at all --
     the stall span is not a decorative default, it is conditional on the
     liveness verdict."""
-    now = __import__("time").time()
-    events = [
-        _ev("tool_run", eid="e1", ts=_iso(now - 5), agent_id="hunt:x:1"),
-    ]
+    now = _ANCHOR + 1000
+    events = [_ev("tool_run", eid="e1", ts=now - 5, agent_id="hunt:x:1")]
     lane = ReasoningView().lanes(events, now=now)["hunt:x:1"]
     assert LANE_STALLED not in lane
     assert LANE_CONTINUING not in lane
 
 
-def _iso(t: float) -> str:
-    from datetime import datetime, timezone
-    return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+# -- out-of-window events are EXCLUDED, never clamped (Important #2) -------
 
+def test_out_of_window_event_is_excluded_not_clamped_to_column_zero():
+    """An event an hour before a 600s window starts must leave NO mark on
+    the lane -- clamping it into column 0 would render it visually
+    identical to genuinely current activity, which the operator cannot
+    tell apart from the real thing. Would fail against the old `col_for()`
+    clamp (`min(width-1, max(0, ...))` with no window check), which placed
+    exactly such an event at column 0."""
+    from amaterasu.agent.tui.views.reasoning import LANE_TOOL
+    now = _ANCHOR + 100_000
+    stale_ts = now - 10_000   # outside a 600s window
+    recent_ts = now - 10      # inside it
+    events = [
+        _ev("tool_run", eid="e1", ts=stale_ts, agent_id="hunt:x:1"),
+        _ev("tool_run", eid="e2", ts=recent_ts, agent_id="hunt:x:1"),
+    ]
+    v = ReasoningView()
+    lane = v.lanes(events, window_s=600, now=now)["hunt:x:1"]
+    assert lane.count(LANE_TOOL) == 1  # only the in-window event left a mark
+    assert v.lane_excluded_count() == 1
+
+
+def test_lane_excluded_count_zero_when_nothing_is_out_of_window():
+    now = _ANCHOR
+    events = [_ev("tool_run", eid="e1", ts=now - 5, agent_id="hunt:x:1")]
+    v = ReasoningView()
+    v.lanes(events, window_s=600, now=now)
+    assert v.lane_excluded_count() == 0
+
+
+# -- swimlane width scales to terminal width (Important #1) -----------------
+
+def test_lane_width_for_terminal_scales_with_width():
+    assert lane_width_for_terminal(200) > lane_width_for_terminal(80)
+
+
+def test_lane_width_for_terminal_has_a_floor():
+    """A tiny terminal still gets a bar that reads as a bar, not a
+    sliver -- never negative, never zero."""
+    assert lane_width_for_terminal(10) >= 10
+
+
+# -- every liveness status _status_badge can emit (Important #4) ------------
+
+def _status_scenario(status: str, now: float) -> list[dict]:
+    if status == "active":
+        return [_ev("tool_run", eid="e1", ts=now - 5, agent_id="hunt:a:1")]
+    if status == "thinking":
+        return [_ev("llm_call_start", eid="e1", ts=now - 5, agent_id="hunt:a:1")]
+    if status == "starting":
+        # No event of its own -- only the dispatch marker that spawned it,
+        # emitted BY the parent ("strategist"), within STARTING_CEILING_S.
+        return [_ev("agent_dispatch", eid="d1", ts=now - 5, agent_id="strategist",
+                     detail={"agent_id": "hunt:a:1"})]
+    if status == "stalled":
+        return [_ev("tool_run", eid="e1", ts=now - 400, agent_id="hunt:a:1")]
+    if status == "inactive":
+        return [
+            _ev("tool_run", eid="e1", ts=now - 400, agent_id="hunt:a:1"),
+            _ev("hunt_verdict", eid="e2", ts=now - 400, agent_id="hunt:a:1",
+                detail={"outcome": "confirmed"}),
+        ]
+    raise ValueError(status)
+
+
+@pytest.mark.parametrize("status", sorted(GLYPHS))
+def test_status_badge_covers_every_liveness_status_through_the_real_badge_path(status):
+    """Parametrized over `liveness.GLYPHS` itself (not a hand-kept copy of
+    its keys), the same pattern Task 8 used to close an identical gap:
+    which of the 5 styles fired in a test depended on unfrozen wall-clock
+    time rather than being explicitly exercised. `theme.badge()` raises on
+    an unknown style token, so an untested status is a crash path, not
+    just an uncovered one -- and before this fix, "thinking"/"inactive"
+    were not merely untested, they were UNREACHABLE: `_status_badge` never
+    set `open_llm_call`/`has_verdict` on the `EntityState` it built, so
+    `compute_status` could never return either."""
+    now = _ANCHOR + 2000
+    events = _status_scenario(status, now)
+    badge = _status_badge("hunt:a:1", events, now)
+    assert GLYPHS[status] in badge.plain
+    assert f"agent_{status}" in theme.STYLES  # the token theme.badge() actually used
+
+
+def test_the_parametrization_really_covers_every_status():
+    assert set(GLYPHS) == {"active", "thinking", "starting", "stalled", "inactive"}
+
+
+# -- paging / modes / misuse -------------------------------------------------
 
 def test_never_materializes_more_than_page_limit():
-    import time
-    now = time.time()
-    events = []
-    for i in range(80):
-        events.append(_ev("tool_run", eid=f"e{i}", ts=_iso(now - i), agent_id=f"hunt:h{i}:1"))
+    now = _ANCHOR
+    events = [_ev("tool_run", eid=f"e{i}", ts=now - i, agent_id=f"hunt:h{i}:1")
+              for i in range(80)]
     v = ReasoningView()
-    v.update(events)
+    v.update(events, now=now)
     assert len(v.visible_rows()) <= PAGE_LIMIT
     assert v.hidden_count() == len(events) - PAGE_LIMIT
     assert v.hidden_count() > 0
@@ -208,9 +397,9 @@ def test_never_materializes_more_than_page_limit():
 def test_narrative_mode_renders_placeholder_not_crash():
     v = ReasoningView()
     v.mode = "narrative"
-    v.update(state_with_parent_edges())
+    v.update(state_with_parent_edges(), now=_ANCHOR + 100)
     assert v.visible_rows()
-    assert "narrative" in v.visible_rows()[0][1] or "narrative" in str(v.visible_rows())
+    assert "narrative" in v.visible_rows()[0][1]
 
 
 def test_pan_moves_the_lane_window_back_and_reports_offset_on_screen():
@@ -279,4 +468,66 @@ def test_events_reaching_the_app_appear_in_the_reasoning_view(tmp_path):
             await pilot.press("t")
             await pilot.pause()
             assert view.mode == "lanes"
+    _run(go())
+
+
+def test_poll_refreshes_reasoning_view_even_with_zero_new_events(tmp_path):
+    """Critical #1 (fix round 1), pinned at the wiring level: the previous
+    `elif current == "reasoning-view" and ring_events:` gate meant a tick
+    with NO new events never called `_refresh_reasoning()` at all, so the
+    swimlane's stall bar froze the instant the agent went quiet -- exactly
+    the instant it stalled. The fix mirrors `hosts-view`'s own
+    unconditional branch. This spies on `_refresh_reasoning` directly
+    (rather than asserting on lane geometry, which the pure-function tests
+    above already cover) so it fails precisely on the wiring gate, not on
+    anything else that could also make geometry assertions pass or fail."""
+    apex_dir = tmp_path / "demo"
+    _seed(apex_dir, [{"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"}])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            calls = []
+            original = app._refresh_reasoning
+            app._refresh_reasoning = lambda: (calls.append(1), original())[-1]
+            # A poll tick that delivers ZERO new ring events and ZERO new
+            # aggregator events -- the exact shape of an idle tick while
+            # nothing is happening, which is precisely when a liveness view
+            # most needs to keep re-evaluating "now".
+            app._apply_poll_result([], [])
+            assert calls, (
+                "reasoning-view must refresh every tick regardless of "
+                "ring_events -- liveness is time-derived, not event-derived"
+            )
+    _run(go())
+
+
+def test_reasoning_lane_width_follows_terminal_width(tmp_path, monkeypatch):
+    """Important #1 (fix round 1): `_refresh_reasoning` must thread the
+    app's real tracked width into `ReasoningView.update()`, not always
+    render at the module's `DEFAULT_LANE_WIDTH` fallback regardless of the
+    terminal. Spies on `ReasoningView.update` to capture the `width` kwarg
+    actually passed in production."""
+    apex_dir = tmp_path / "demo"
+    _seed(apex_dir, [{"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"}])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test(size=(220, 50)) as pilot:
+            await pilot.pause()
+            await pilot.press("6")
+            await pilot.pause()
+            view = app.query_one("#reasoning-view", ReasoningView)
+            captured = {}
+            original = ReasoningView.update
+            def spy(self, events, *, width=40, now=None):
+                captured["width"] = width
+                return original(self, events, width=width, now=now)
+            monkeypatch.setattr(ReasoningView, "update", spy)
+            app._refresh_reasoning()
+            assert captured["width"] == lane_width_for_terminal(app._width)
+            assert captured["width"] != 40 or app._width - 23 == 40
     _run(go())

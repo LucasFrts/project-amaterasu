@@ -84,6 +84,20 @@ LANE_CONTINUING = "═"  # ═
 DEFAULT_LANE_WIDTH = 40
 DEFAULT_WINDOW_S = 600.0
 
+# `_lane_markup`'s agent_id column width + 1 separating space -- subtracted
+# from the real terminal width so the lane bar itself is what actually fits
+# on screen, not clipped by Textual at render time with no visible reason.
+_LANE_LABEL_WIDTH = 23
+
+
+def lane_width_for_terminal(total_width: int) -> int:
+    """Swimlane column count that fits inside `total_width`, scaling the
+    time window to the terminal per the brief ("Time window scales to
+    terminal width") instead of always rendering at `DEFAULT_LANE_WIDTH`
+    regardless of how wide the real terminal is. Floored so a narrow
+    terminal still gets a bar that reads as a bar, not a sliver."""
+    return max(10, total_width - _LANE_LABEL_WIDTH)
+
 # Never render more tree nodes / lane rows than this per refresh -- the same
 # "say so on screen, never silently truncate" rule `views/activity.py`
 # enforces via PAGE_LIMIT/hidden_count().
@@ -145,23 +159,53 @@ class AgentTree:
         return list(self._nodes)
 
 
+def _creates_cycle(parent_of: dict[str, str | None], child: str, candidate_parent: str) -> bool:
+    """Would `parent_of[child] = candidate_parent` close a cycle?
+
+    Walks `candidate_parent`'s own (already-committed) ancestor chain; if
+    it ever reaches `child`, `child` is already an ancestor of
+    `candidate_parent`, so wiring `child`'s parent to `candidate_parent`
+    would loop back on itself. `parent` is data off disk (hostile:
+    `ev["parent"]` is never validated on write, and this repo has already
+    shipped one telemetry-corruption bug) -- a self-loop (`candidate_parent
+    == child`) is the 1-hop case of exactly this check, not a separate
+    special case."""
+    seen = {child}
+    cur: str | None = candidate_parent
+    while cur is not None:
+        if cur in seen:
+            return True
+        seen.add(cur)
+        cur = parent_of.get(cur)
+    return False
+
+
 def _agent_edges(events: list[dict], *, apex: str = "run") -> tuple[dict[str, str | None], list[str]]:
     """Project `graph.py`'s event-id causal edges onto agent_id granularity.
 
     Returns `(parent_of, order)`: `parent_of[agent_id]` is the first
-    resolvable parent agent_id (or `None` if the agent has no resolvable
-    parent -- it is a root); `order` is every agent_id seen, in first-seen
-    order (insertion order downstream, so sibling order matches event
-    order, which is what the brief's own test pins)."""
+    resolvable, CYCLE-SAFE parent agent_id (or `None` if the agent has no
+    resolvable parent -- it is a root); `order` is every agent_id seen, in
+    first-seen order (insertion order downstream, so sibling order matches
+    event order, which is what the brief's own test pins).
+
+    A candidate edge that would close a cycle (a 1-node self-loop, a
+    mutual 2-node loop, or any longer cycle `parent` chains can form) is
+    REJECTED, not applied -- the agent whose edge was rejected stays a
+    root, honest and consistent with how an unresolvable parent already
+    becomes a root. Rejecting is enough on its own to keep the tree a true
+    forest; `_tree_lines`'s `walk()` still carries a visited-set as
+    defense in depth in case this invariant is ever broken by a future
+    change here."""
     owner_of: dict[str, str] = {}
     order: list[str] = []
     for ev in events:
         if not isinstance(ev, dict):
             continue
         eid, aid = ev.get("id"), ev.get("agent_id")
-        if eid and aid:
+        if eid and aid and isinstance(eid, str) and isinstance(aid, str):
             owner_of[eid] = aid
-        if aid and aid not in order:
+        if aid and isinstance(aid, str) and aid not in order:
             order.append(aid)
 
     parent_of: dict[str, str | None] = {aid: None for aid in order}
@@ -173,10 +217,13 @@ def _agent_edges(events: list[dict], *, apex: str = "run") -> tuple[dict[str, st
         if child_owner is None:
             continue  # the causal child isn't owned by any agent at all
         parent_owner = owner_of.get(edge["source"])
-        if parent_owner is None or parent_owner == child_owner:
+        if parent_owner is None:
             continue  # no resolvable agent-level parent -- stays a root
-        if parent_of.get(child_owner) is None:
-            parent_of[child_owner] = parent_owner
+        if parent_of.get(child_owner) is not None:
+            continue  # first resolvable parent already won
+        if _creates_cycle(parent_of, child_owner, parent_owner):
+            continue  # would loop back on itself -- child stays a root
+        parent_of[child_owner] = parent_owner
     return parent_of, order
 
 
@@ -196,22 +243,60 @@ def _build_tree(events: list[dict], *, apex: str = "run") -> AgentTree:
 def _status_badge(agent_id: str, events: list[dict], now: float) -> Text:
     """Liveness badge for one agent's tree row -- reuses `liveness.GLYPHS`
     and `compute_status` (never redefined here), routed through
-    `theme.badge()` so color stays confined to this one span."""
+    `theme.badge()` so color stays confined to this one span.
+
+    Builds the same `EntityState` fields `aggregate.py`'s incremental fold
+    builds (`has_verdict`, `open_llm_call`, `spawned_ts` off a dispatch
+    marker when the agent has no event of its own yet) by scanning this
+    agent's events directly -- without these, only 3 of the 5 `Status`
+    values (`active`/`stalled`/the zero-signal branch of `stalled`) were
+    ever reachable, since `open_llm_call`/`has_verdict` stayed False and
+    a childless-but-dispatched agent had no `spawned_ts` at all (caught by
+    parametrizing every status through this function in the test file)."""
     last_ts = None
     first_ts = None
     phase = None
+    has_verdict = False
+    open_llm_call = False
+    own_events = False
     for ev in events:
         if ev.get("agent_id") != agent_id:
             continue
+        own_events = True
         ts = _parse_ts(ev.get("ts"))
         if ts is not None:
             first_ts = ts if first_ts is None else min(first_ts, ts)
             last_ts = ts if last_ts is None else max(last_ts, ts)
         if ev.get("phase"):
             phase = ev["phase"]
+        t = ev.get("type")
+        if t == "llm_call_start":
+            open_llm_call = True
+        elif t in ("llm_call", "llm_call_aborted"):
+            open_llm_call = False
+        elif t == "hunt_verdict":
+            has_verdict = True
+    if not own_events:
+        # Zero events of its own -- look for the `agent_dispatch` marker
+        # that SPAWNED it (mirrors `aggregate.py`'s
+        # `_spawn_agent_if_absent`): that marker is emitted BY the parent
+        # (its own `agent_id` is the parent's, not this agent's), so the
+        # scan above never matches it.
+        for ev in events:
+            if ev.get("type") != "agent_dispatch":
+                continue
+            if (ev.get("detail") or {}).get("agent_id") != agent_id:
+                continue
+            ts = _parse_ts(ev.get("ts"))
+            if ts is not None:
+                first_ts = ts if first_ts is None else min(first_ts, ts)
+            if ev.get("phase"):
+                phase = ev["phase"]
     entity = EntityState(
         kind="agent", id=agent_id, phase=phase or "hunt",
-        last_event_ts=last_ts, last_event_type=None, spawned_ts=first_ts,
+        last_event_ts=last_ts, last_event_type=None,
+        has_verdict=has_verdict, open_llm_call=open_llm_call,
+        spawned_ts=first_ts,
     )
     status, context = compute_status(entity, now)
     glyph = GLYPHS[status]
@@ -223,10 +308,23 @@ def _status_badge(agent_id: str, events: list[dict], now: float) -> Text:
 def _tree_lines(tree: AgentTree, events: list[dict], now: float) -> list[tuple[str, Text]]:
     """`(agent_id, rendered line)` pairs, depth-first, indented by depth.
     Returns every node -- callers apply PAGE_LIMIT and report what's
-    clipped, this function never truncates."""
+    clipped, this function never truncates.
+
+    `visited` is defense in depth, not the primary cycle guard (that is
+    `_agent_edges`'s `_creates_cycle` check, which should make a cycle
+    impossible to construct in the first place): a legitimate tree never
+    revisits a node (each has exactly one parent), so this never fires on
+    real data -- but if that invariant is ever broken by a future change
+    upstream, recursing on a cyclic structure would blow the stack inside
+    a live poll tick instead of just rendering wrong. Skipping an
+    already-visited node here is strictly better than that."""
     out: list[tuple[str, Text]] = []
+    visited: set[str] = set()
 
     def walk(node: TreeNode, depth: int) -> None:
+        if node.agent_id in visited:
+            return
+        visited.add(node.agent_id)
         badge = _status_badge(node.agent_id, events, now)
         line = Text("  " * depth)
         line.append_text(badge)
@@ -267,7 +365,15 @@ def _glyph_for(ev: dict) -> str | None:
 
 def _build_lanes(
     events: list[dict], *, window_s: float, width: int, now: float | None = None,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], int]:
+    """Returns `(lanes, excluded_count)`. `excluded_count` is how many
+    events with a parseable `ts` fell OUTSIDE `[start_ts, now_ts]` and were
+    therefore left off the lane entirely -- never clamped into column 0.
+    Clamping would render a stale event (an hour old, outside a 10-minute
+    window) visually identical to genuinely current activity: silently
+    WRONG, not just silently incomplete, and the operator has no way to
+    tell the two apart on screen. `col_for()` is only ever called with a
+    timestamp already known to be inside the window."""
     by_agent: dict[str, list[dict]] = {}
     all_ts: list[float] = []
     for ev in events:
@@ -289,6 +395,10 @@ def _build_lanes(
         frac = (ts - start_ts) / window_s
         return min(width - 1, max(0, int(frac * width)))
 
+    def in_window(ts: float) -> bool:
+        return start_ts <= ts <= now_ts
+
+    excluded = 0
     result: dict[str, str] = {}
     for agent_id, evs in by_agent.items():
         cols = [" "] * width
@@ -302,6 +412,9 @@ def _build_lanes(
             last_ts = ts if last_ts is None else max(last_ts, ts)
             if ev.get("phase"):
                 phase = ev["phase"]
+            if not in_window(ts):
+                excluded += 1
+                continue
             glyph = _glyph_for(ev)
             if glyph is not None:
                 cols[col_for(ts)] = glyph
@@ -310,13 +423,23 @@ def _build_lanes(
             last_event_ts=last_ts, last_event_type=None, spawned_ts=first_ts,
         )
         status, _ = compute_status(entity, now_ts)
-        if status == "stalled" and last_ts is not None:
-            stall_idx = col_for(last_ts)
-            cols[stall_idx] = LANE_STALLED
-            for i in range(stall_idx + 1, width):
-                cols[i] = LANE_CONTINUING
+        if status == "stalled":
+            if last_ts is not None and in_window(last_ts):
+                stall_idx = col_for(last_ts)
+                cols[stall_idx] = LANE_STALLED
+                for i in range(stall_idx + 1, width):
+                    cols[i] = LANE_CONTINUING
+            else:
+                # The transition into "stalled" happened before the
+                # visible window even starts (or there is no last event at
+                # all) -- the whole window is already-stalled. Fabricating
+                # a "■" transition marker inside the window would claim a
+                # moment that isn't real; filling the whole lane with the
+                # continuing marker says "stalled this entire window" and
+                # nothing more than that.
+                cols = [LANE_CONTINUING] * width
         result[agent_id] = "".join(cols)
-    return result
+    return result, excluded
 
 
 # -- the widget ---------------------------------------------------------------
@@ -343,6 +466,8 @@ class ReasoningView(Widget):
         self._rows: list[tuple[str, str]] = []  # (node_id, markup)
         self._shown: list[tuple[str, str]] = []
         self._pan_s: float = 0.0  # swimlane pan offset, seconds back from "now"
+        self._hidden: int = 0
+        self._lane_excluded: int = 0
 
     def compose(self) -> ComposeResult:
         yield OptionList(id="reasoning-list")
@@ -366,8 +491,11 @@ class ReasoningView(Widget):
         return self.mode
 
     def pan(self, delta_s: float) -> None:
-        """`h`/`l` pan over the swimlane window -- never negative (can't pan
-        past "now" into the future)."""
+        """Pan over the swimlane window (bound in `app.py` to `[`/`]`, not
+        the brief's own `h`/`l` -- `h` is already the global "Full
+        history" binding; see `app.py`'s `BINDINGS` comment for why reusing
+        it was rejected). Never negative (can't pan past "now" into the
+        future)."""
         self._pan_s = max(0.0, self._pan_s + delta_s)
         self._refresh_view()
 
@@ -385,9 +513,20 @@ class ReasoningView(Widget):
     ) -> dict[str, str]:
         """`{agent_id: lane_string}` over the trailing `window_s` seconds
         ending at `now` (defaults to the latest event timestamp seen).
-        Caches `events` for `raw_event_for()`."""
+        Caches `events` for `raw_event_for()`. Also stashes how many
+        events fell outside the window as `lane_excluded_count()` -- the
+        on-screen "say so" counterpart to `col_for()` never clamping a
+        stale event into column 0."""
         self._cache_events(events)
-        return _build_lanes(events, window_s=window_s, width=width, now=now)
+        result, excluded = _build_lanes(events, window_s=window_s, width=width, now=now)
+        self._lane_excluded = excluded
+        return result
+
+    def lane_excluded_count(self) -> int:
+        """How many events the last `lanes()`/`update()` call left out of
+        the swimlane because their `ts` fell outside the visible window --
+        `0` means nothing was excluded, never a hidden truncation."""
+        return self._lane_excluded
 
     def raw_event_for(self, node_id: str) -> dict | None:
         """The raw event behind one tree node / lane row, for `enter`.
@@ -417,12 +556,21 @@ class ReasoningView(Widget):
 
     # -- production entry point ----------------------------------------------
 
-    def update(self, events: list[dict], *, width: int = DEFAULT_LANE_WIDTH) -> None:
+    def update(
+        self, events: list[dict], *, width: int = DEFAULT_LANE_WIDTH,
+        now: float | None = None,
+    ) -> None:
         """Rebuild the view from `events` (required -- see module docstring
         on `views/activity.py`'s rejected defensive-`getattr` design, the
-        same rule applies here)."""
+        same rule applies here).
+
+        `now` defaults to the real wall clock (production: liveness is
+        time-derived, not event-derived -- see `app.py`'s unconditional
+        per-tick refresh of this view) but is an explicit override so a
+        test can simulate two ticks seconds apart in real wall-clock time
+        without actually sleeping."""
         self._lane_width = width
-        now = _wall_clock()
+        now = now if now is not None else _wall_clock()
         if self.mode == "tree":
             t = self.tree(events)
             lines = _tree_lines(t, events, now)
@@ -461,8 +609,11 @@ class ReasoningView(Widget):
                 ol.add_options([Option(markup) for _, markup in target])
             self._shown = list(target)
         label = f"modo: {self.mode}"
-        if self.mode == "lanes" and self._pan_s:
-            label += f"  (deslocado -{int(self._pan_s)}s)"
+        if self.mode == "lanes":
+            if self._pan_s:
+                label += f"  (deslocado -{int(self._pan_s)}s)"
+            if self._lane_excluded:
+                label += f"  {self._lane_excluded} evento(s) fora da janela"
         hidden = self.hidden_count()
         if hidden:
             label += f"  … +{hidden} nó(s)"

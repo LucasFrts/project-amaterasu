@@ -82,13 +82,28 @@ today (see `aggregate.py`'s own docstring on `save_snapshot`).
     via `telemetry.host_phase` / `telemetry.host_health`.
   - `5` **Cost** — a summary from `cost_report.analyze_run` (top LLM
     calls, leads without a verdict, reclaimed budget, tool frequency).
+  - `6` **Reasoning** (`views/reasoning.py`, Task 9) — the same agent
+    graph shown two ways, `t` cycles between them: a causal **tree**
+    (`agent_id` nested under whatever dispatched it, derived by projecting
+    `agent/graph.py`'s own `ev["parent"]` causal edges onto agent
+    granularity) and time-right **swimlanes** (one marker-string row per
+    agent over a trailing window, `▶`/`▪`/`⚠`/`◆` for activity, a
+    continuous `■═…` span for a stalled agent that keeps growing with
+    zero new events — liveness here, like Hosts, is time-derived, so this
+    view refreshes every tick regardless of whether new events arrived).
+    `[`/`]` pan the swimlane window back/forward; `enter` on any node/lane
+    opens the raw event behind it in the Thinking pane. `narrative`/`chat`
+    are reserved mode slots for later tasks; selecting one shows an
+    explicit "not implemented yet" placeholder, never a crash.
 
 ## Keybindings
 
 | Key | Action |
 |---|---|
-| `1`-`5` | switch view (Activity / Thinking / Findings / Hosts / Cost) |
-| `enter` | (Activity view) open the highlighted row's evidence file |
+| `1`-`6` | switch view (Activity / Thinking / Findings / Hosts / Cost / Reasoning) |
+| `enter` | (Activity view) open the highlighted row's evidence file; (Reasoning view) open the highlighted node/lane's raw event |
+| `t` | (Reasoning view only) cycle mode: tree → lanes → narrative → chat → tree |
+| `[` / `]` | (Reasoning view, lanes mode only) pan the swimlane window back / forward. The brief's own vocabulary is `h`/`l`; `h` is already "toggle full-history" below, and Textual can't dispatch two different actions off one key within the same bindings map, so this uses `[`/`]` instead — see `app.py`'s `BINDINGS` comment. |
 | `p` | pause the run (`controls.pause`) |
 | `r` | resume the run (`controls.resume`) |
 | `d` | open/close the direct form (`seed_host` required, `vuln_class` + `hint` optional) — submits on `enter` in the hint field via `controls.send_direction`; an empty `seed_host` raises `ValueError`, which the cockpit catches and shows in the error banner instead of crashing |

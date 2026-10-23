@@ -49,7 +49,7 @@ from amaterasu.agent.tui.liveness import compute_status
 from amaterasu.agent.tui.thinking import compose_thinking
 from amaterasu.agent.tui.views.activity import ActivityView
 from amaterasu.agent.tui.views.activity import RING_CAPACITY as ACTIVITY_VIEW_RING_CAPACITY
-from amaterasu.agent.tui.views.reasoning import ReasoningView
+from amaterasu.agent.tui.views.reasoning import ReasoningView, lane_width_for_terminal
 from amaterasu.agent.tui.views.reasoning import RING_CAPACITY as REASONING_VIEW_RING_CAPACITY
 from amaterasu.agent.tui.widgets.chrome import Chrome, _fmt_phase_strip
 from amaterasu.agent.tui.widgets.roster import Roster
@@ -282,19 +282,26 @@ class CockpitApp(App):
             # there is still no reason to pay it while another view is on
             # screen.
             self._refresh_activity()
-        elif current == "hosts-view":
-            # Unconditional, unlike the ring-event-gated views above:
-            # liveness is TIME-derived (an agent crosses the stall
-            # threshold by saying nothing), so with no new events this tick
-            # the Hosts table must still re-evaluate compute_status against
-            # "now", or it keeps showing a now-stalled agent as healthy --
-            # the exact inconsistency the Roster already avoided by always
-            # refreshing every tick regardless of new events.
-            self._refresh_hosts()
+        elif current in ("hosts-view", "reasoning-view"):
+            # Unconditional, unlike the ring-event-gated views above. General
+            # rule (got wrong twice now): ANY view that renders LIVENESS
+            # refreshes on elapsed wall-clock time, never only on event
+            # arrival -- an agent crosses the stall threshold by going
+            # silent, so a view gated on `ring_events` keeps showing it as
+            # healthy for as long as nothing new arrives, which is exactly
+            # the window it is actually stalled in. Hosts already got this
+            # right; Reasoning's swimlane is the purest case of it in the
+            # whole cockpit -- the "■═══" bar growing with ZERO new events
+            # is the feature (spec: "visible as geometry without reading a
+            # word"), so gating it on `ring_events` (as first shipped, a
+            # straight copy of Activity/Cost's pattern) disabled the one
+            # thing this mode exists to show.
+            if current == "hosts-view":
+                self._refresh_hosts()
+            else:
+                self._refresh_reasoning()
         elif current == "cost-view" and agg_events:
             self._refresh_cost()
-        elif current == "reasoning-view" and ring_events:
-            self._refresh_reasoning()
 
     # -- chrome / roster / status bar ------------------------------------------
 
@@ -451,14 +458,17 @@ class CockpitApp(App):
         raw events out of `self.events` -- same bounded-slice reasoning as
         `_refresh_activity()` (a `deque` has no slice support; walking
         `reversed(self.events)` via `itertools.islice` avoids copying the
-        whole ring just to discard most of it)."""
+        whole ring just to discard most of it). `width` scales the
+        swimlane's time window to the real terminal (`self._width`) instead
+        of the module's `DEFAULT_LANE_WIDTH` fallback -- see
+        `lane_width_for_terminal`."""
         try:
             view = self.query_one("#reasoning-view", ReasoningView)
         except NoMatches:
             return
         recent = list(itertools.islice(reversed(self.events), REASONING_VIEW_RING_CAPACITY))
         recent.reverse()
-        view.update(recent)
+        view.update(recent, width=lane_width_for_terminal(self._width))
 
     # -- responsive breakpoints -------------------------------------------------
 
@@ -512,6 +522,11 @@ class CockpitApp(App):
         if bar is not None:
             bar.width_hint = width
             self._render_statusbar()
+        try:
+            if self.query_one("#views", ContentSwitcher).current == "reasoning-view":
+                self._refresh_reasoning()
+        except NoMatches:
+            pass
 
     # -- actions -------------------------------------------------------------
 
@@ -525,12 +540,48 @@ class CockpitApp(App):
             self._refresh_cost()
         elif view_id == "reasoning-view":
             self._refresh_reasoning()
-            # Without this, focus silently lands back on the (now hidden)
-            # Activity view's filter Input the next idle tick -- an Input
-            # swallows "t"/"["/"]" as text instead of letting them reach
-            # the app-level actions, so the mode cycle / pan keys would be
-            # unreachable from the keyboard despite being bound.
-            self.query_one("#reasoning-view", ReasoningView).focus_list()
+        self._focus_view(view_id)
+
+    def _focus_view(self, view_id: str) -> None:
+        """(Re)focus the widget `view_id`'s content actually wants focus,
+        right after a view switch.
+
+        GENERAL bug, not Reasoning-specific (first framed too narrowly in
+        this module's own history: fixed only for `reasoning-view`, then
+        caught on review reproducing it identically by switching to Hosts
+        with Reasoning never involved at all). `ContentSwitcher.current`
+        only toggles CSS `display`; it does not touch the focus chain. The
+        widget that had focus before the switch (typically Activity's
+        `#activity-list` OptionList, or its `#activity-filter` Input once
+        `/` has been pressed) stops being displayed, and Textual's own
+        focus-reassignment -- triggered once, at the moment that widget
+        blurs -- picks "the next focusable widget in DOM order" with no
+        regard for `display: none`, which on this screen is always
+        `#activity-filter` (the first focusable widget composed). An
+        `Input` then swallows every single-key binding ("1".."6", "p",
+        "r", "d", "t", "[", "]", ...) as typed text instead of letting it
+        reach the app-level action. Confirmed empirically (see Task 9's
+        fix-round-1 report) that the steal is exactly one reassignment at
+        switch time, not a recurring idle re-grab: explicitly (re)focusing
+        here, once, is enough and it sticks."""
+        try:
+            if view_id == "activity-view":
+                self.query_one("#activity-view", ActivityView).focus_list()
+            elif view_id == "hosts-view":
+                self.query_one("#hosts-view", DataTable).focus()
+            elif view_id == "findings-view":
+                self.query_one("#findings-view", ListView).focus()
+            elif view_id == "reasoning-view":
+                self.query_one("#reasoning-view", ReasoningView).focus_list()
+            else:
+                # thinking-view / cost-view: plain `Static` bodies, nothing
+                # meaningful to focus -- clearing focus explicitly still
+                # prevents the steal (confirmed empirically: an explicit
+                # `set_focus(None)` sticks exactly like an explicit
+                # `.focus()` call does).
+                self.screen.set_focus(None)
+        except NoMatches:
+            pass
 
     def action_pause_run(self) -> None:
         controls.pause(self.apex_dir)

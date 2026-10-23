@@ -458,3 +458,77 @@ def test_roster_status_style_covers_every_liveness_status():
     assert set(_STYLE_FOR_STATUS) == set(GLYPHS)
     for style_name in _STYLE_FOR_STATUS.values():
         assert style_name in theme.STYLES
+
+
+# --- switching views must not strand focus on a hidden Input ---------------
+#
+# Found during Task 9's review (Important #5): first framed as a Reasoning-
+# view-specific bug and fixed only in that one branch of `action_show_view`.
+# It is general. `ContentSwitcher.current` toggles `display` only; it does
+# not touch the focus chain, so the widget that had focus before the switch
+# (Activity's `#activity-list`, or `#activity-filter` once `/` has been
+# pressed) blurs, and Textual's own focus-reassignment picks "the next
+# focusable widget in DOM order" with no regard for `display: none` -- which
+# on this screen is always `#activity-filter`. An `Input` then swallows
+# every single-key binding ("1".."6", "p", "r", "d", "t", "[", "]", ...) as
+# typed text. Reproduces with NO Reasoning view involved at all: switching
+# straight to Hosts after mount (never touching `/` or Reasoning) already
+# strands focus there.
+
+def test_switching_to_hosts_does_not_strand_focus_on_the_activity_input(tmp_path):
+    _seed(tmp_path / "demo", [
+        {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"},
+    ])
+
+    async def go():
+        from textual.widgets import Input
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("4")  # Hosts -- no Reasoning view, no "/" ever pressed
+            await pilot.pause()
+            assert app.query_one("#views").current == "hosts-view"
+            assert not app.focused or app.focused.id != "activity-filter"
+
+            calls = []
+            import amaterasu.agent.tui.controls as controls
+            original_pause = controls.pause
+            controls.pause = lambda *a, **k: calls.append(1)
+            try:
+                await pilot.press("p")
+                await pilot.pause()
+            finally:
+                controls.pause = original_pause
+            assert calls, (
+                "'p' must reach action_pause_run, not get typed into a "
+                "hidden Activity filter Input"
+            )
+            assert app.query_one("#activity-filter", Input).value == ""
+    _run(go())
+
+
+def test_switching_view_action_directly_recovers_focus_even_from_the_filter(tmp_path):
+    """Same quirk, confirmed at the `action_show_view` call site directly
+    rather than through a keypress: calling it while the Activity filter
+    legitimately has focus (e.g. after `/`) must still leave focus on the
+    new view's own widget, not the (now hidden) filter. (A literal `"4"`
+    keypress while the filter is focused is correctly consumed as filter
+    TEXT by Textual's own Input -- that is intentional, not this bug --
+    so this test drives the action directly, the same seam
+    `action_show_view` tests elsewhere in this file already use.)"""
+    _seed(tmp_path / "demo", [
+        {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"},
+    ])
+
+    async def go():
+        from textual.widgets import DataTable
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("slash")
+            await pilot.pause()
+            assert app.focused.id == "activity-filter"
+            app.action_show_view("hosts-view")
+            await pilot.pause()
+            assert isinstance(app.focused, DataTable)
+    _run(go())
