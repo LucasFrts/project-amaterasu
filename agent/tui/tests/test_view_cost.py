@@ -222,3 +222,20 @@ def test_missing_tool_duration_is_not_rendered_as_zero_seconds():
     v.update(state_with(tool_frequency={"httpx": {"count": 3}}))
     line = next(l for l in v.render_text().splitlines() if l.startswith("httpx:"))
     assert "0.0s" not in line and "—" in line
+
+
+def test_phase_and_host_buckets_with_no_cost_key_are_not_rendered_as_zero():
+    """The key is genuinely ABSENT (not `"cost_usd": None`), so a call site
+    that defaults it (`b.get('cost_usd', 0.0)`) hands the helper a real
+    0.0 and renders `$0.0000`. With an explicit None key the default would
+    never apply, which is why the test above cannot guard these sites."""
+    v = CostView()
+    v.update(state_with(
+        cost_by_phase={"triage": {"calls": 2}},
+        cost_by_host={"nokey.example.com": {"calls": 2}},
+    ))
+    lines = v.render_text().splitlines()
+    phase = next(l for l in lines if l.startswith("triage:"))
+    host = next(l for l in lines if l.startswith("nokey.example.com:"))
+    assert "não medido" in phase and "$" not in phase
+    assert "não medido" in host and "$" not in host
