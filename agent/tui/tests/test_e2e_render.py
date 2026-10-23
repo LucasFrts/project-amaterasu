@@ -1757,9 +1757,15 @@ def test_open_confirm_render_failure_leaves_no_pending_action(tmp_path, monkeypa
     """C2: if rendering the card's text ever raises for some other reason,
     `_pending_action` must NOT have been set and the modal must stay
     hidden -- the old ordering left a pending-but-hidden action that no
-    key (enter/esc) could ever clear."""
+    key (enter/esc) could ever clear.
+
+    The failure is now CONTAINED rather than propagated: it is also recorded,
+    the widget's own `_action` is reset (so `confirm()` isn't left armed behind
+    a hidden card) and the chat input is re-enabled (so the operator isn't left
+    with a disabled input and no layer for `esc` to reach)."""
     import amaterasu.agent.tui.widgets.confirm as confirm_mod
     from amaterasu.agent.tui.chat import ProposedAction
+    from amaterasu.agent.tui.widgets.confirm import ConfirmModal
 
     apex_dir = tmp_path / "e2e-renderfail"
     apex_dir.mkdir(parents=True, exist_ok=True)
@@ -1775,9 +1781,12 @@ def test_open_confirm_render_failure_leaves_no_pending_action(tmp_path, monkeypa
         async with app.run_test(size=(120, 38)) as pilot:
             await pilot.pause()
             monkeypatch.setattr(confirm_mod, "render_confirm_text", _boom)
-            with pytest.raises(ValueError):
-                app._open_confirm(action)
+            app._set_chat_input_enabled(False)      # the real pre-proposal state
+            app._open_confirm(action)               # contained, not raised
             assert app._pending_action is None
             assert "hidden" in app.query_one("#confirm-modal").classes
+            modal = app.query_one("#confirm-modal-widget", ConfirmModal)
+            assert modal.action is None             # confirm() cannot fire
+            assert app.query_one("#reasoning-chat-input", Input).disabled is False
 
     _run(go())

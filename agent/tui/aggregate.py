@@ -13,9 +13,12 @@ into one pass instead of called fresh on every tick. No other module may
 call `analyze_run` per-tick — that defeats the point of this file existing;
 a later view renders `CostState` directly.
 
-Design note on `EntityState.phase`: `liveness.PHASE_THRESHOLDS[entity.phase]`
-raises `KeyError` on `None`. Every entity this module builds is therefore
-given a real phase token, in order of preference: the event's own `phase`,
+Design note on `EntityState.phase`: `liveness.compute_status` is total over
+`entity.phase` (it looks the threshold up with `PHASE_THRESHOLDS.get(...,
+DEFAULT_THRESHOLD)`, so neither `None` nor a non-canonical token raises — see
+the comment in `_touch`). Entities are nonetheless always given a real phase
+token rather than `None`, so the roster renders a phase instead of a blank and
+the threshold used is the one that actually fits the work: the event's own `phase`,
 then the run's last globally-observed phase, then `config.PHASES[0]`
 ("recon") — never `None`. Every entity is also given `spawned_ts` at the
 moment it is first touched, including a no-event agent created from an

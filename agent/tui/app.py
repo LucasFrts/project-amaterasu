@@ -1324,7 +1324,23 @@ class CockpitApp(App):
         # key requires pending+visible, esc's first branch requires
         # visible, and the chat input is only re-enabled on an action-free
         # answer -- see `_apply_chat_answer` above).
-        self.query_one("#confirm-modal-widget", ConfirmModal).open_for(action)
+        # ... and a raise must not leave the WIDGET half-opened either: it
+        # assigns `self._action` before rendering, so an exception there used
+        # to leave the card hidden and action-free from the app's point of
+        # view but still holding a pending action internally, with the chat
+        # input disabled and no visible layer for `esc` to close. Reset both
+        # halves and give the operator the input back.
+        try:
+            self.query_one("#confirm-modal-widget", ConfirmModal).open_for(action)
+        except Exception as exc:
+            try:
+                self.query_one("#confirm-modal-widget", ConfirmModal).close()
+            except NoMatches:
+                pass
+            self._set_chat_input_enabled(True)
+            log_action(self.cockpit_log_path, action, status="dropped",
+                       reason=f"falha ao renderizar o cartão: {type(exc).__name__}")
+            return
         if self._pending_action is not None:
             # Backstop: the input lock should make this unreachable, but
             # a proposal replaced by another must never vanish unrecorded.

@@ -83,13 +83,17 @@ class ConfirmModal(Widget):
         return self._action
 
     def open_for(self, action: ProposedAction) -> None:
+        # Render FIRST, adopt the action only once it succeeded: a raise in
+        # `render_confirm_text` must leave this widget action-free, matching
+        # `app.py::_open_confirm`'s own "a failed open reads as nothing
+        # pending" invariant. Adopting it first left `_action` set behind a
+        # hidden card -- no layer for `esc`, but `confirm()` still armed.
+        text = _escape_markup(render_confirm_text(action))
         self._action = action
         # Destructive vs. plain background -- see DESTRUCTIVE_KINDS above.
         self.set_class(is_destructive(action), "confirm-tinted")
         try:
-            self.query_one("#confirm-text", Static).update(
-                _escape_markup(render_confirm_text(action))
-            )
+            self.query_one("#confirm-text", Static).update(text)
         except NoMatches:
             pass
 
