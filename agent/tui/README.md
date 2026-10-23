@@ -46,13 +46,20 @@ responsive via `theme.breakpoint_for` (`<40` tiny / `40-60` narrow /
 `60-100` compact / `100-140` full / `>140` wide), applied as a class on the
 `Screen` from a ~50ms-debounced resize handler.
 
-**`Aggregator.save_snapshot()` limitation:** it raises `RuntimeError` if
-called after any `apply()` — it is only valid immediately after a fresh
-`cold_fold`. The cockpit's poll loop therefore never calls it; snapshotting
-mid-run is not supported by this module as written. A future resumable-
-snapshot feature would need `Aggregator` to track enough state to re-key
-itself after incremental `apply()` calls, which it deliberately does not do
-today (see `aggregate.py`'s own docstring on `save_snapshot`).
+**`Aggregator.save_snapshot()` wiring (I7, fixed):** it raises `RuntimeError`
+if called after any `apply()` — it is only valid immediately after a fresh
+`cold_fold`. This used to mean the cockpit's poll loop never called it
+anywhere, so `load_snapshot()` always returned `None` and every attach paid
+the full cold fold the snapshot exists to avoid. Now wired at the two call
+sites that genuinely are "a cold_fold with no apply() since": right after
+the mount-time `cold_fold` (`_load_initial_state`) and right after `h`'s own
+re-fold (`action_toggle_history`). Both calls are best-effort (a write
+failure only costs a slower NEXT attach, never the current one). Mid-run
+snapshotting (during the poll loop's incremental `apply()` calls) is still
+not supported — a future resumable-snapshot feature there would need
+`Aggregator` to track enough state to re-key itself after incremental
+`apply()` calls, which it deliberately does not do today (see
+`aggregate.py`'s own docstring on `save_snapshot`).
 
 ## What it shows
 

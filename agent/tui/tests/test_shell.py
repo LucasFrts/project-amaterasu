@@ -537,6 +537,77 @@ def test_switching_view_action_directly_recovers_focus_even_from_the_filter(tmp_
     _run(go())
 
 
+# --- I7: snapshot wiring -----------------------------------------------------
+
+def test_mount_writes_a_snapshot_a_second_attach_can_load(tmp_path):
+    """I7: save_snapshot() previously had no production caller, so
+    load_snapshot() always returned None and every attach paid the full
+    cold fold. Mounting once must leave a snapshot file behind, and a
+    SECOND app instance attached to the same apex must load from it
+    (never raise, and read the same state) rather than cold-folding
+    again."""
+    from amaterasu.agent.tui.aggregate import Aggregator
+
+    _seed(tmp_path / "demo", [
+        {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"},
+        {"type": "agent_dispatch", "ts": "2026-10-23T00:00:00Z", "host": "www.example.com",
+         "phase": "hunt", "detail": {"agent_id": "hunt:www:1"}},
+    ])
+    snap_path = Aggregator.snapshot_path("demo", targets_dir=tmp_path)
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            assert snap_path.exists()
+
+        app2 = CockpitApp("demo", targets_dir=tmp_path)
+        async with app2.run_test() as pilot2:
+            await pilot2.pause()
+            assert "www.example.com" in app2.state.hosts
+
+    _run(go())
+
+
+def test_full_history_reset_also_refreshes_the_snapshot(tmp_path):
+    """I7: action_toggle_history ('h') does its own cold_fold -- the other
+    exact 'cold fold with no apply() since' state save_snapshot requires
+    -- and must refresh the snapshot too, not just the first mount. Pinned
+    by CONTENT (a host present only in events added after the first
+    mount), not by mtime -- a stale snapshot whose timestamp happens to
+    update without the content changing would still be a lie."""
+    from amaterasu.agent.tui.aggregate import Aggregator, load_snapshot
+
+    apex_dir = tmp_path / "demo"
+    _seed(apex_dir, [
+        {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "hunt"},
+    ])
+    snap_path = Aggregator.snapshot_path("demo", targets_dir=tmp_path)
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            assert snap_path.exists()
+            loaded = load_snapshot("demo", targets_dir=tmp_path)
+            assert "late.example.com" not in loaded.state.hosts
+
+            with (apex_dir / "events.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "type": "agent_dispatch", "ts": "2026-10-23T00:01:00Z",
+                    "host": "late.example.com", "phase": "hunt",
+                    "detail": {"agent_id": "hunt:late:1"},
+                }) + "\n")
+
+            await pilot.press("h")
+            await pilot.pause()
+            loaded_after = load_snapshot("demo", targets_dir=tmp_path)
+            assert loaded_after is not None
+            assert "late.example.com" in loaded_after.state.hosts
+
+    _run(go())
+
+
 # --- I9: chat answer counter survives an unreported cost and `h` ----------
 
 def test_chat_answer_counter_survives_unreported_cost_and_full_history_reset(tmp_path):

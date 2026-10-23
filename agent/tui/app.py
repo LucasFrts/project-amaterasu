@@ -416,6 +416,17 @@ class CockpitApp(App):
         if agg is None:
             agg = Aggregator()
             agg.cold_fold(self.events_path)
+            # I7: wire up the snapshot half of the spec (previously dead --
+            # save_snapshot() had no production caller, so load_snapshot()
+            # above always returned None and every attach paid the full
+            # cold fold). This is exactly the state save_snapshot requires
+            # ("a cold_fold with no apply() since"); best-effort -- a
+            # snapshot write failure only costs a slower NEXT attach, never
+            # this one, so it must not block mounting on it.
+            try:
+                agg.save_snapshot()
+            except Exception:
+                pass
         self.aggregator = agg
         self.state = agg.state
         self._agg_source = self._make_agg_source()
@@ -979,6 +990,13 @@ class CockpitApp(App):
         self.query_one("#activity-view", ActivityView).update([])
         self.aggregator = Aggregator()
         self.aggregator.cold_fold(self.events_path)
+        # I7: this re-fold is the other exact "cold fold with no apply()
+        # since" state save_snapshot requires -- see _load_initial_state's
+        # own comment. Best-effort for the same reason.
+        try:
+            self.aggregator.save_snapshot()
+        except Exception:
+            pass
         self.aggregator.state.cost.chat_cost_usd = prior_chat_cost_usd
         self.aggregator.state.cost.chat_answers = prior_chat_answers
         self.state = self.aggregator.state
