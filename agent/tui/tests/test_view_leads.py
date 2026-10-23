@@ -44,10 +44,11 @@ def _lead(**kw) -> dict:
 
 
 def state_with_verdict(*, turns_used: int, cut_reason: str,
-                        outcome: str = "capped") -> RunState:
+                        outcome: str = "capped",
+                        max_turns: int | None = None) -> RunState:
     return RunState(leads=[_lead(
         turns_used=turns_used, cut_reason=cut_reason, reason=cut_reason,
-        outcome=outcome,
+        outcome=outcome, max_turns=max_turns,
     )])
 
 
@@ -83,6 +84,16 @@ def test_row_shows_turns_used_and_names_the_unrecorded_limit():
     assert "limite não registrado" in r.text
     assert "budget" in r.text
     assert "7/" not in r.text  # never a fabricated denominator
+
+
+def test_row_shows_the_real_denominator_when_max_turns_is_known():
+    """I10: orchestrator.py now threads max_turns through agent_dispatch's
+    detail -- a lead whose entry carries one renders the real fraction,
+    not the named gap."""
+    r = LeadsView().rows(state_with_verdict(turns_used=7, cut_reason="budget",
+                                            max_turns=15))[0]
+    assert "turnos: 7/15" in r.text
+    assert "limite não registrado" not in r.text
 
 
 def test_live_lead_without_verdict_shows_as_in_progress_not_dead():

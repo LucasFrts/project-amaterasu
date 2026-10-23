@@ -33,21 +33,24 @@ from the event envelope, not `detail` (`aggregate.py` folds it in:
 `{**detail, "host": ev.get("host")}`). This matches the brief's field list
 exactly -- nothing in it had to be substituted or invented.
 
-A REAL GAP FOUND WHILE BUILDING THIS, fixed by NOT rendering around it:
-**no lead ever carries its own `max_turns`.** `hunt_runner.run_hunt`'s
-returned dict (`hres`, read into `turns_used`) tracks only turns SPENT,
-never the budget it was spent against -- that value is computed once,
-per-lead, in `orchestrator.py`'s wave-prepare loop
-(`converter_max_turns(...)`) and stays a local variable there; it is never
-threaded into the `hunt_verdict` detail, by any real emit site, ever. This
-view does not carry a `max_turns` field at all (an earlier draft did,
-rendering "7/15" whenever a lead dict happened to supply one -- which no
-real emitted lead ever does, so the only thing that ever exercised that
-branch was a hand-fabricated test value; that is exactly the "dead code
-that reads as tested" defect this branch keeps finding, so the field was
-removed rather than left dormant). `_turns_text` shows the real count plus
-an explicit, named gap for the limit (`_LIMIT_GAP`) -- never a denominator
-nobody recorded.
+FIXED (I10, review round N): `max_turns` IS now threaded through. It was
+computed once, per-lead, in `orchestrator.py`'s wave-prepare loop
+(`converter_max_turns(...)`) right next to the `agent_dispatch` emit this
+same loop already carries `lead_key`/`vuln_class` on -- it just was not
+being added to that `detail` dict. Now it is, and `aggregate.py`'s
+`_h_agent_dispatch` seeds it onto the lead entry at dispatch time, and
+`_h_hunt_verdict` preserves it across the verdict replace (no real
+`hunt_verdict` emit site carries `max_turns` itself, so that handler falls
+back to whatever the dispatch entry already had). `_turns_text` renders
+the real denominator when the lead's entry has one, and keeps the named
+gap (`_LIMIT_GAP`) for the leads that genuinely don't -- a senior-consult
+dispatch, or any pre-existing lead folded from a log written before this
+fix landed. (An earlier draft of this view carried a `max_turns` field
+with no real emit site ever populating it, rendering "7/15" only for a
+hand-fabricated test value -- the exact "dead code that reads as tested"
+defect this branch keeps finding; that field was removed at the time
+rather than left dormant. This fix is different: the value is now a real,
+live emit, not a dormant field.)
 
 A SECOND REAL GAP, now fixed: an earlier draft of this view only ever saw
 CLOSED leads, because `state.leads` was populated exclusively by
@@ -150,6 +153,7 @@ class LeadRow:
     vuln_class: str
     host: str
     turns_used: int | None
+    max_turns: int | None
     cut_reason: str | None
     outcome: str
     badge_style: str
@@ -167,21 +171,23 @@ class LeadRow:
         """Plain row text: lead · class · host · turns · verdict · cut
         reason -- the brief's six columns, in order, readable with color
         stripped (NO_COLOR) same as every other view in this cockpit."""
-        turns = _turns_text(self.turns_used)
+        turns = _turns_text(self.turns_used, self.max_turns)
         cut = self.cut_reason if self.cut_reason else "—"
         key = theme.truncate(self.lead_key, _LEAD_KEY_MAX)
         return (f"{key} · {self.vuln_class} · {self.host} · "
                 f"turnos: {turns} · {self.outcome} · motivo do corte: {cut}")
 
 
-def _turns_text(used: int | None) -> str:
-    """The real turn count, plus a named gap for the limit -- never a
-    denominator. See the module docstring: no real `hunt_verdict` emit site
-    ever carries a `max_turns`, so this view does not pretend to know one;
-    it says so explicitly (`_LIMIT_GAP`) rather than going silent about it
-    or inventing a number to divide by."""
+def _turns_text(used: int | None, max_turns: int | None = None) -> str:
+    """The real turn count, over the real limit when this lead's entry has
+    one (I10: threaded from `agent_dispatch`'s own `max_turns` detail) --
+    a named gap (`_LIMIT_GAP`) only for leads that genuinely don't (a
+    senior-consult dispatch, or a pre-existing lead folded from a log
+    written before this fix landed), never an invented denominator."""
     if used is None:
         return _NA_TURNS
+    if max_turns is not None:
+        return f"{used}/{max_turns}"
     return f"{used} ({_LIMIT_GAP})"
 
 
@@ -231,12 +237,13 @@ def _row_for(d: dict, *, run_ended: bool) -> LeadRow:
     vclass = str(d.get("vuln_class") or "?")
     host = str(d.get("host") or "-")
     turns_used = d.get("turns_used")
+    max_turns = d.get("max_turns")
     cut_reason = d.get("cut_reason") or d.get("reason")
     label, style, glyph = _classify(d, run_ended=run_ended)
 
     return LeadRow(
         lead_key=lead_key, vuln_class=vclass, host=host,
-        turns_used=turns_used, cut_reason=cut_reason,
+        turns_used=turns_used, max_turns=max_turns, cut_reason=cut_reason,
         outcome=label, badge_style=style, badge_glyph=glyph, raw=d,
     )
 
@@ -346,7 +353,7 @@ class LeadsView(Widget):
         badge = theme.badge(row.badge_style, row.badge_glyph, row.outcome)
         key = theme.truncate(row.lead_key, _LEAD_KEY_MAX)
         cut = row.cut_reason if row.cut_reason else "—"
-        turns = _turns_text(row.turns_used)
+        turns = _turns_text(row.turns_used, row.max_turns)
         line = Text()
         line.append(f"{key}  {row.vuln_class}  {row.host}  turnos: {turns}  ")
         line.append_text(badge)
@@ -368,7 +375,7 @@ class LeadsView(Widget):
         badge = theme.badge(row.badge_style, row.badge_glyph, row.outcome)
         key = theme.truncate(row.lead_key, _LEAD_KEY_MAX)
         cut = row.cut_reason if row.cut_reason else "—"
-        turns = _turns_text(row.turns_used)
+        turns = _turns_text(row.turns_used, row.max_turns)
         prefix = f"{key}  {row.vuln_class}  {row.host}  turnos: {turns}  "
         suffix = f"  corte: {cut}"
         plain_badge = _escape_markup(badge.plain)

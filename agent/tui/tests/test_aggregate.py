@@ -380,6 +380,33 @@ def test_lead_dispatch_entry_is_updated_not_duplicated_by_its_own_verdict():
     assert lead["turns_used"] == 4
 
 
+def test_lead_max_turns_from_dispatch_survives_the_verdict_replace():
+    """I10: orchestrator.py now threads max_turns through agent_dispatch's
+    own detail. No real hunt_verdict emit site carries max_turns itself,
+    so _h_hunt_verdict's full-dict replace must fall back to whatever the
+    dispatch entry already seeded, or this would silently vanish the
+    instant the lead closes."""
+    a = Aggregator()
+    a.apply([
+        _ev("agent_dispatch", host="live.example.com", phase="hunt",
+            ts="2026-10-23T10:00:00Z",
+            detail={"vuln_class": "idor", "lead_key": "lead-open",
+                    "agent_id": "hunt:live.example.com:1", "max_turns": 15}),
+    ])
+    leads_by_key = {l["lead_key"]: l for l in a.state.leads}
+    assert leads_by_key["lead-open"]["max_turns"] == 15
+
+    a.apply([
+        _ev("hunt_verdict", host="live.example.com", phase="hunt",
+            ts="2026-10-23T10:00:05Z",
+            detail={"lead_key": "lead-open", "outcome": "killed",
+                    "cut_reason": "agent_killed", "turns_used": 4}),
+    ])
+    lead = a.state.leads[0]
+    assert lead["turns_used"] == 4
+    assert lead["max_turns"] == 15, "max_turns must survive the verdict replace"
+
+
 def test_agent_dispatch_without_a_lead_key_never_seeds_a_lead():
     """A senior-consult (or any other) `agent_dispatch` with no `lead_key`
     in its detail -- the shape the existing sample fixture already uses --

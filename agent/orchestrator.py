@@ -3646,9 +3646,21 @@ def _phase_hunt(rs: RunState) -> None:
                 # event this lead's hunt agent emits in process() below (unless a finer
                 # causal parent already exists there, e.g. finding -> reasoning).
                 _agent_id = _safe_agent_id(elog, "hunt", sub["host"])
+                # Computed BEFORE the agent_dispatch emit (I10) so the TUI's
+                # Leads view can read the real per-lead turn budget straight
+                # off the dispatch event instead of rendering "limite não
+                # registrado" for a limit this process already knows.
+                # depth-ab arm B: a converter class earns a per-lead turn-budget
+                # floor + a deeper progress-gated lap cap; both are no-ops under
+                # arm A (converter_max_turns returns base, converter_lead_lap_cap
+                # returns None -> run_hunt uses HUNT_LEAD_LAP_CAP as before).
+                _max_turns = converter_max_turns(item.get("vuln_class"), hunt_max_turns(
+                    case=("suspected" if item.get("case") == "always_on"
+                          else item.get("case")), seed=item.get("seed")))
                 _dispatch_id = elog.emit("agent_dispatch", host=sub["host"], phase="hunt",
                                          detail={"vuln_class": item.get("vuln_class"),
-                                                 "lead_key": key, "agent_id": _agent_id})
+                                                 "lead_key": key, "agent_id": _agent_id,
+                                                 "max_turns": _max_turns})
                 prepared.append({
                     "lead": lead, "item": item, "key": key,
                     "agent_id": _agent_id, "dispatch_id": _dispatch_id,
@@ -3657,13 +3669,7 @@ def _phase_hunt(rs: RunState) -> None:
                     "confirmed": list(sd.state.get("confirmed") or []),
                     "probes_before": probes_before,
                     "model": pick("hunt", case=item.get("case"), seed=item.get("seed")),
-                    # depth-ab arm B: a converter class earns a per-lead turn-budget
-                    # floor + a deeper progress-gated lap cap; both are no-ops under
-                    # arm A (converter_max_turns returns base, converter_lead_lap_cap
-                    # returns None -> run_hunt uses HUNT_LEAD_LAP_CAP as before).
-                    "max_turns": converter_max_turns(item.get("vuln_class"), hunt_max_turns(
-                        case=("suspected" if item.get("case") == "always_on"
-                              else item.get("case")), seed=item.get("seed"))),
+                    "max_turns": _max_turns,
                     "lead_lap_cap": converter_lead_lap_cap(item.get("vuln_class")),
                     "thinking": think("hunt", case=item.get("case"), seed=item.get("seed")),
                     "scenarios": _forge_scenarios(

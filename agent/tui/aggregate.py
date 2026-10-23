@@ -302,6 +302,13 @@ class Aggregator:
                 "lead_key": lead_key, "host": ev.get("host"),
                 "vuln_class": normalize_vuln_class(detail.get("vuln_class") or ""),
                 "outcome": None,
+                # I10: the real per-lead turn budget, when this dispatch
+                # carried one (orchestrator.py's wave-prepare loop; the
+                # senior-consult dispatch above never reaches this branch
+                # at all, so it never has to invent one). None is the
+                # honest "not recorded for this lead" case views/leads.py
+                # already renders as a named gap.
+                "max_turns": detail.get("max_turns"),
             }
 
     def _open_call_targets(self, host_ent, agent_ent) -> list[EntityState]:
@@ -362,7 +369,15 @@ class Aggregator:
             return
         self._dirty = True
         self._verdicted_leads.add(lead_key)
-        self._leads_by_key[lead_key] = {**detail, "host": ev.get("host")}
+        # I10: `detail` here never carries `max_turns` (no real
+        # `hunt_verdict` emit site does) -- preserve the one the dispatch
+        # entry seeded, or this replace would silently drop it the
+        # instant the lead closes.
+        prior_max_turns = (self._leads_by_key.get(lead_key) or {}).get("max_turns")
+        self._leads_by_key[lead_key] = {
+            **detail, "host": ev.get("host"),
+            "max_turns": detail.get("max_turns", prior_max_turns),
+        }
         if (
             detail.get("outcome") == "capped"
             and detail.get("cut_reason") != "no_progress"
