@@ -2668,6 +2668,14 @@ def _phase_report(rs: RunState) -> None:
             if _s:
                 shots[_h] = _s
         _shot_txt = f"\n\nScreenshots on disk (visual evidence): {shots}" if shots else ""
+        # Telemetry identity (additive): one agent_id per report dispatch, with a
+        # dispatch marker as its causal parent — same pattern as hunt/auth_hunt/
+        # senior/explore_bot above. A report agent can stall exactly like any
+        # other dispatched agent, so it needs roster coverage too.
+        _agent_id = _safe_agent_id(rs.elog, "report", rs.apex_host)
+        _dispatch_id = rs.elog.emit("agent_dispatch", host=rs.apex_host, phase="report",
+                                    detail={"agent_id": _agent_id,
+                                            "confirmed_count": len(rs.apex.state["confirmed"])})
         rres = run_agent("report",
                          f"Write a report for: {rs.apex.state['confirmed']}{_shot_txt}",
                          rs.in_scope, provider=_judgment_provider(rs.senior_provider, rs.provider),
@@ -2678,6 +2686,9 @@ def _phase_report(rs: RunState) -> None:
         # lose them and never write an error notice as the report body.
         (rs.apex.dir / "report.md").write_text(
             rres["raw"] or _fallback_report(rs.apex.state), encoding="utf-8")
+        rs.elog.subsystem("report", host=rs.apex_host, phase="report",
+                          agent_id=_agent_id, parent=_dispatch_id,
+                          llm_report_used=bool(rres["raw"]))
     # Source-grounded hypotheses (config-gated, unconfirmed) are appended to
     # whichever report body was written — they must surface even when there
     # are zero confirmed findings. Persist them to each host's state too (the
