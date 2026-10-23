@@ -862,11 +862,23 @@ class CockpitApp(App):
             self.screen.set_focus(None)
 
     def action_open_credentials_modal(self) -> None:
-        # Topmost transient layer (see `action_close_direct_form`'s
-        # layering comment) -- opening it must not leave any OTHER
-        # transient layer up at the same time, same invariant
-        # `action_toggle_direct_form` already enforces for the direct
-        # form vs. the roster overlay.
+        # Topmost transient layer EXCEPT the confirm card (Task 17) --
+        # opening it must not leave any OTHER transient layer up at the
+        # same time, same invariant `action_toggle_direct_form` already
+        # enforces for the direct form vs. the roster overlay. This is
+        # the direction that was previously unguarded: `_open_confirm`
+        # already hides `#cred-modal` on ITS way in, but nothing hid the
+        # confirm card on CREDENTIALS's way in -- the exact shape of bug
+        # this branch already shipped once (Task 7: `tab` was gated
+        # against the direct form, but the form opened unconditionally,
+        # so both could end up open at once). Here the stakes are higher
+        # than that one: a pending confirm card EXECUTES on `↵`, so a
+        # critical human_needed arriving while one is up must DECLINE it
+        # outright, not merely hide it -- leaving it pending-but-hidden
+        # would let it silently resurface and get confirmed well after
+        # the operator last read the target it named.
+        if "hidden" not in self.query_one("#confirm-modal").classes:
+            self._close_confirm(refocus=False)
         for overlay_id in ("#direct-form", "#roster-overlay"):
             try:
                 self.query_one(overlay_id).add_class("hidden")
@@ -1044,8 +1056,14 @@ class CockpitApp(App):
         # Topmost transient layer -- see `action_close_direct_form`'s
         # layering comment for the full order. Opening it must not leave
         # any OTHER transient layer up at the same time, same invariant
-        # every other overlay in this module already enforces.
-        for overlay_id in ("#direct-form", "#roster-overlay", "#cred-modal"):
+        # every other overlay in this module already enforces. The
+        # credentials modal gets the PROPER close (not a raw class
+        # toggle) so it doesn't leave a stale focus reference behind --
+        # same reasoning as `action_open_credentials_modal`'s own
+        # symmetric guard against a confirm card left open underneath it.
+        if "hidden" not in self.query_one("#cred-modal").classes:
+            self._set_credentials_modal(False)
+        for overlay_id in ("#direct-form", "#roster-overlay"):
             try:
                 self.query_one(overlay_id).add_class("hidden")
             except NoMatches:

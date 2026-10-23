@@ -1088,3 +1088,97 @@ def test_e2e_chat_proposed_action_requires_confirmation_then_executes(tmp_path):
         assert actions[-1]["detail"]["status"] == "executed"
 
     _run(go())
+
+
+def test_e2e_confirm_card_declines_when_credentials_modal_opens_over_it(tmp_path):
+    """Task 17 follow-up fix: opening order "card up, then modal". This
+    branch already shipped exactly this shape of bug once (Task 7: `tab`
+    was gated against the direct form, but the form opened
+    unconditionally, so both ended up open at once -- the guard existed
+    in only one direction). Here the stakes are higher: a pending
+    confirm card EXECUTES on `enter`, so a critical human_needed arriving
+    while one is open must DECLINE it outright, not merely hide it
+    underneath the modal -- otherwise it could silently resurface and
+    get confirmed well after the operator last read the target it
+    named."""
+    from amaterasu.agent.tui.chat import ProposedAction
+
+    apex_dir = tmp_path / "e2e-exclusion-1"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    (apex_dir / "events.jsonl").write_text("", encoding="utf-8")
+
+    async def go():
+        app = CockpitApp("e2e-exclusion-1", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+
+            action = ProposedAction(kind="pause", target="e2e-exclusion-1")
+            app._open_confirm(action)
+            await pilot.pause()
+            assert "hidden" not in app.query_one("#confirm-modal").classes
+            assert app._pending_action is not None
+
+            app.action_open_credentials_modal()
+            await pilot.pause()
+
+            # Exactly one of the two layers is visible -- never both.
+            confirm_visible = "hidden" not in app.query_one("#confirm-modal").classes
+            cred_visible = "hidden" not in app.query_one("#cred-modal").classes
+            assert (confirm_visible, cred_visible) == (False, True)
+            # The declined proposal must not silently resurface later --
+            # `_pending_action` is CLEARED, not merely hidden underneath.
+            assert app._pending_action is None
+
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # `esc` dismissed exactly the ONE visible layer (credentials);
+            # the already-declined confirm card is not re-surfaced by it.
+            assert "hidden" in app.query_one("#cred-modal").classes
+            assert "hidden" in app.query_one("#confirm-modal").classes
+
+    _run(go())
+
+
+def test_e2e_confirm_card_closes_credentials_modal_when_it_opens_over_it(tmp_path):
+    """The symmetric opening order: "modal up, then card". This direction
+    was already guarded before the fix above (`_open_confirm` hides
+    `#cred-modal` on its own way in) -- pinned here alongside the other
+    direction so the mutual-exclusion invariant is tested both ways, not
+    just the one that was missing."""
+    from amaterasu.agent.tui.chat import ProposedAction
+
+    apex_dir = tmp_path / "e2e-exclusion-2"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    (apex_dir / "events.jsonl").write_text("", encoding="utf-8")
+
+    async def go():
+        app = CockpitApp("e2e-exclusion-2", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+
+            app.action_open_credentials_modal()
+            await pilot.pause()
+            assert "hidden" not in app.query_one("#cred-modal").classes
+
+            action = ProposedAction(kind="pause", target="e2e-exclusion-2")
+            app._open_confirm(action)
+            await pilot.pause()
+
+            confirm_visible = "hidden" not in app.query_one("#confirm-modal").classes
+            cred_visible = "hidden" not in app.query_one("#cred-modal").classes
+            assert (confirm_visible, cred_visible) == (True, False)
+
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # `esc` dismissed exactly the ONE visible layer (the confirm
+            # card, declined); the credentials modal -- already closed by
+            # the card's own opening -- is not re-surfaced by this `esc`.
+            assert "hidden" in app.query_one("#confirm-modal").classes
+            assert "hidden" in app.query_one("#cred-modal").classes
+            assert app._pending_action is None
+
+    _run(go())
