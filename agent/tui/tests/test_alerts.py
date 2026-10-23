@@ -372,3 +372,79 @@ def test_press_a_acknowledges_confirmed_finding_banner_in_real_app(tmp_path):
             assert not chrome.alert_visible
 
     _run(go())
+
+
+# -- Trigger #3 must not re-fire when history is re-folded (`h`) -------------
+
+def _critical_events(now, with_ids: bool):
+    crit = {"type": "human_needed", "ts": _ts(now - timedelta(seconds=1)),
+            "host": "a.example.com",
+            "detail": {"reason": "token_dead", "severity": "critical", "action": "run X"}}
+    if with_ids:
+        crit["id"] = "e7"
+    return [
+        {"type": "session_start", "ts": _ts(now - timedelta(seconds=10)), "phase": "hunt"},
+        {"type": "tool_run", "ts": _ts(now - timedelta(seconds=2)),
+         "host": "a.example.com", "phase": "hunt", "detail": {"tool": "httpx"}},
+        crit,
+    ]
+
+
+def _h_does_not_reopen(tmp_path, with_ids: bool):
+    apex = f"h-demo-{with_ids}"
+    _write_events(tmp_path / apex, _critical_events(datetime.now(timezone.utc), with_ids))
+
+    async def go():
+        app = CockpitApp(apex, targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            assert "hidden" not in app.query_one("#cred-modal").classes
+            await pilot.press("escape")
+            await pilot.pause()
+            assert "hidden" in app.query_one("#cred-modal").classes
+
+            # `h` rewinds the tail: the next poll returns the whole history.
+            await pilot.press("h")
+            for _ in range(4):
+                await pilot.pause(0.4)
+            assert any(e.get("type") == "human_needed" for e in app.events), (
+                "history was not re-read; the test would pass vacuously")
+            assert "hidden" in app.query_one("#cred-modal").classes
+
+    _run(go())
+
+
+def test_history_refold_does_not_reopen_handled_critical_modal(tmp_path):
+    _h_does_not_reopen(tmp_path, with_ids=True)
+
+
+def test_history_refold_does_not_reopen_modal_for_records_without_ids(tmp_path):
+    _h_does_not_reopen(tmp_path, with_ids=False)
+
+
+def test_new_critical_record_after_history_refold_still_opens_modal(tmp_path):
+    path = _write_events(tmp_path / "h-new-demo",
+                         _critical_events(datetime.now(timezone.utc), True))
+
+    async def go():
+        app = CockpitApp("h-new-demo", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            await pilot.press("escape")
+            await pilot.press("h")
+            for _ in range(3):
+                await pilot.pause(0.4)
+            assert "hidden" in app.query_one("#cred-modal").classes
+            new = {"id": "e8", "type": "human_needed",
+                   "ts": _ts(datetime.now(timezone.utc)), "host": "a.example.com",
+                   "detail": {"reason": "captcha", "severity": "critical",
+                              "action": "solve"}}
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(new) + "\n")
+            for _ in range(4):
+                await pilot.pause(0.4)
+            assert "hidden" not in app.query_one("#cred-modal").classes
+
+    _run(go())

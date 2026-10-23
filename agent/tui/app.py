@@ -244,6 +244,9 @@ class CockpitApp(App):
         # lead_key of the decision chain shown in the Detail pane, or None
         # when it shows anything else. Drives `n` and the hint swap.
         self._chain_lead: str | None = None
+        # Critical human_needed records the modal has already surfaced
+        # (by event id), so a re-folded history (`h`) cannot reopen it.
+        self._surfaced_human_needed: set = set()
         # Task 17: the chat-proposed action currently on the confirm card,
         # or `None` -- the one bit of state `action_confirm_pending_action`
         # and `check_action` both read.
@@ -579,18 +582,34 @@ class CockpitApp(App):
         away what they have already typed."""
         if self._run_ended():
             return
+        # Novelty is decided by record identity, never by "this arrived in
+        # the batch": `action_toggle_history` rewinds the tail cursor, so
+        # the next batch is the WHOLE history, and a record the operator
+        # already handled must not reopen the modal. (`Chrome` gets the
+        # same property from re-deriving its count off `state.findings`.)
+        fresh = False
         for ev in new_events:
             if ev.get("type") != "human_needed":
                 continue
-            if (ev.get("detail") or {}).get("severity") != "critical":
+            detail = ev.get("detail") or {}
+            if detail.get("severity") != "critical":
                 continue
-            try:
-                already_open = "hidden" not in self.query_one("#cred-modal").classes
-            except NoMatches:
-                return
-            if not already_open:
-                self.action_open_credentials_modal()
+            key = ev.get("id") or (ev.get("ts"), ev.get("host"), detail.get("reason"))
+            if key in self._surfaced_human_needed:
+                continue
+            self._surfaced_human_needed.add(key)
+            fresh = True
+        # One modal per batch on purpose: several new criticals share the
+        # same credentials modal and the same remedy, so opening it once
+        # (not once per record) is intended.
+        if not fresh:
             return
+        try:
+            already_open = "hidden" not in self.query_one("#cred-modal").classes
+        except NoMatches:
+            return
+        if not already_open:
+            self.action_open_credentials_modal()
 
     def action_acknowledge_alert(self) -> None:
         try:
