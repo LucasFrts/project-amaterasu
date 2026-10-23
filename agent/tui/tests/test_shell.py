@@ -223,6 +223,25 @@ def test_resize_to_a_wide_terminal_shows_the_roster_at_full_width(tmp_path):
     _run(go())
 
 
+def test_wide_context_panel_never_shows_blank(tmp_path):
+    """I8: at >140 columns the context panel used to be permanently
+    reserved (40 columns + a border) and permanently empty -- nothing in
+    this module populates it. It must stay hidden until something sets
+    `_context_panel_text`, reclaiming those columns instead of showing a
+    decorative empty border."""
+    _seed(tmp_path / "demo", [{"type": "session_start", "ts": "2026-10-23T00:00:00Z"}])
+
+    async def go():
+        app = CockpitApp("demo", targets_dir=tmp_path)
+        async with app.run_test(size=(150, 40)) as pilot:
+            await pilot.pause()
+            await pilot.pause()
+            assert app.screen.has_class("wide")
+            assert app.query_one("#context-panel").display is False
+
+    _run(go())
+
+
 # --- cockpit.tcss mounts cleanly (a TCSS syntax error must fail in CI) -----
 
 def test_cockpit_tcss_mounts_without_error(tmp_path):

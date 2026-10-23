@@ -307,6 +307,14 @@ class CockpitApp(App):
         self._agg_source: EventSource | None = None
         self._last_thinking_text = "idle"
         self._stalled_count = 0
+        # I8: nothing in this module (or RunState) populates the wide-
+        # breakpoint context panel yet -- spec §11's target theory /
+        # current lead / blockers content has no aggregate.py source to
+        # read today. Rather than reserve 40 columns + a border for a
+        # permanently blank panel, its display is gated on this string
+        # being non-empty; it stays "" (and the panel stays hidden) until
+        # a real content source exists to set it.
+        self._context_panel_text = ""
 
         self._width = 80
         self._bp = "compact"
@@ -869,7 +877,11 @@ class CockpitApp(App):
         except NoMatches:
             pass
         try:
-            self.query_one("#context-panel").display = (bp == "wide")
+            # I8: never show the panel blank -- see the field's own
+            # comment in __init__.
+            self.query_one("#context-panel").display = (
+                bp == "wide" and bool(self._context_panel_text)
+            )
         except NoMatches:
             pass
         try:
