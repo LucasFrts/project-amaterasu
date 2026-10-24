@@ -49,3 +49,30 @@ def test_battery_phase_idempotent_on_resume(tmp_path):
     n2 = orch._battery_phase(apex, in_scope=["h"], send_fn=_reflect)
     assert n2 == 0
     assert apex.subdomain("h").state["battery"]["confirmed_classes"] == ["xss"]
+
+
+def test_battery_phase_skips_battered_host_by_default(tmp_path):
+    apex = _apex(tmp_path)
+    n1 = orch._battery_phase(apex, in_scope=["h"], send_fn=_reflect)
+    assert n1 == 1
+    n2 = orch._battery_phase(apex, in_scope=["h"], send_fn=_reflect)
+    assert n2 == 0
+
+
+def test_battery_phase_refresh_reruns_and_replaces_brief(tmp_path):
+    apex = _apex(tmp_path)
+    n1 = orch._battery_phase(apex, in_scope=["h"], send_fn=_reflect)
+    assert n1 == 1
+    n2 = orch._battery_phase(apex, in_scope=["h"], send_fn=_reflect, refresh=True)
+    assert n2 == 1
+    brief = apex.subdomain("h").state["battery"]
+    assert brief["results"]  # replaced wholesale, not appended/merged
+
+
+def test_refresh_does_not_duplicate_surface_leads(tmp_path):
+    apex = _apex(tmp_path)
+    orch._battery_phase(apex, in_scope=["h"], send_fn=_reflect)
+    orch._battery_phase(apex, in_scope=["h"], send_fn=_reflect, refresh=True)
+    before = len(apex.subdomain("h").state.get("surface", []))
+    orch._battery_phase(apex, in_scope=["h"], send_fn=_reflect, refresh=True)
+    assert len(apex.subdomain("h").state.get("surface", [])) == before

@@ -1360,12 +1360,13 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
 
 
 def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
-                    budget: int | None = None) -> int:
-    """Run the battery on every subdomain (idempotent: skips an already-battered host)."""
+                    budget: int | None = None, refresh: bool = False) -> int:
+    """Run the battery on every subdomain (idempotent: skips an already-battered
+    host, unless refresh=True re-runs it and replaces the prior brief wholesale)."""
     ran = 0
     for sub in apex.state.get("subdomains", []):
         sd = apex.subdomain(sub["host"])
-        if sd.state.get("battery"):
+        if sd.state.get("battery") and not refresh:
             continue  # resume / re-entry: keep the prior brief, no duplicates
         base_url = _host_seed_url(sub["host"])
         try:
