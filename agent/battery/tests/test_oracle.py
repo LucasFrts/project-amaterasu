@@ -188,3 +188,27 @@ def test_time_oracle_scores_even_when_status_is_blocked():
     spec = OracleSpec(type="time", expect="5000")
     r = evaluate(spec, baseline=base, responses=[slow, slow], marker=None)
     assert r.hit and r.tier == "strong"
+
+
+def test_encoded_reflection_next_to_page_markup_is_weak():
+    body = "<div>&lt;/x MARK123&gt;</div>"
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<div></div>"},
+                 responses=[{"status": 200, "body": body}], marker="MARK123",
+                 payload="'\"></xMARK123>")
+    assert r.hit is True and r.tier == "weak"
+    assert r.evidence["context"] == "inert"
+
+
+def test_unencoded_breakout_is_strong():
+    body = "<div></xMARK123></div>"
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<div></div>"},
+                 responses=[{"status": 200, "body": body}], marker="MARK123",
+                 payload="'\"></xMARK123>")
+    assert r.hit is True and r.tier == "strong"
+
+
+def test_executable_context_still_strong_without_payload_arg():
+    body = "<script>var a='MARK123'</script>"
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<script></script>"},
+                 responses=[{"status": 200, "body": body}], marker="MARK123")
+    assert r.tier == "strong"

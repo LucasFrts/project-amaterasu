@@ -172,7 +172,7 @@ def _script_spans(body: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _reflection(spec: OracleSpec, baseline, responses, marker) -> OracleResult:
+def _reflection(spec: OracleSpec, baseline, responses, marker, payload: str = "") -> OracleResult:
     if not marker:
         return OracleResult(False, "none", "reflection", {"why": "no marker"})
     if marker in _body(baseline):
@@ -182,12 +182,19 @@ def _reflection(spec: OracleSpec, baseline, responses, marker) -> OracleResult:
         return OracleResult(False, "none", "reflection", {"why": "marker not reflected"})
 
     # strong if any occurrence lands in an executable (script) context, or a
-    # tag/attr breakout char survives unencoded adjacent to the marker.
+    # breakout char that the INJECTED PAYLOAD itself contained survives
+    # unencoded adjacent to the marker. Proximity alone is not enough — real
+    # page markup around a harmless, HTML-encoded reflection (e.g.
+    # "&lt;/x MARKER&gt;") also puts '<'/'>' within the window, so the
+    # breakout claim must be anchored to a dangerous char the payload
+    # actually sent, not to whatever punctuation the template happens to
+    # wrap the marker in.
     executable = any(s <= body.index(marker) < e for (s, e) in _script_spans(body))
     idx = body.index(marker)
     window = body[max(0, idx - 2): idx + len(marker) + 2]
-    breakout = any(c in window for c in ("<", ">"))
-    survived = [c for c in _DANGEROUS if c in window]
+    payload_chars = {c for c in _DANGEROUS if c in (payload or "")}
+    survived = sorted(c for c in payload_chars if c in window)
+    breakout = bool(survived)
     if executable or breakout:
         return OracleResult(True, "strong", "reflection",
                             {"context": "executable" if executable else "tag-breakout",
@@ -306,8 +313,17 @@ _DISPATCH = {
 
 
 def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
-             marker: str | None, collaborator: OOBCollaborator | None = None) -> OracleResult:
-    """Judge `responses` against `spec`. Pure; `responses` are send_fn-shape dicts."""
+             marker: str | None, payload: str = "",
+             collaborator: OOBCollaborator | None = None) -> OracleResult:
+    """Judge `responses` against `spec`. Pure; `responses` are send_fn-shape dicts.
+
+    `payload` is the string actually injected for the primary send (the
+    caller's responsibility to pass the post-mutation value, not a template
+    default). Only `reflection` consumes it, to anchor a tag-breakout claim
+    to a dangerous char the payload itself contained; every other oracle
+    ignores it, and omitting it keeps a reflection verdict capped at
+    weak/inert unless the executable-context branch fires.
+    """
     otype = normalize_type(spec.type)
     # time is exempt from the not-judgeable gate: a blocked/404/WAF response
     # still carries real latency, so a timing signal is meaningful even when
@@ -319,6 +335,8 @@ def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
                 return OracleResult(False, "none", otype, {"why": f"not-judgeable:{reason}"})
     if otype == "oob":
         return _oob(spec, baseline, responses, marker, collaborator)
+    if otype == "reflection":
+        return _reflection(spec, baseline, responses, marker, payload=payload)
     fn = _DISPATCH.get(otype)
     if fn is None:
         return OracleResult(False, "none", otype, {"why": f"unknown oracle type {otype!r}"})

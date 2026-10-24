@@ -220,7 +220,8 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
 
         # 4: oracle
         verdict = oracle_mod.evaluate(sc.oracle, baseline=baseline, responses=responses,
-                                      marker=sc.marker, collaborator=collaborator)
+                                      marker=sc.marker, payload=sc.payload,
+                                      collaborator=collaborator)
         results.append({"scenario_id": sc.template_id, "vuln_class": sc.vuln_class,
                         "tier": verdict.tier, "oracle": verdict,
                         "request": {"method": method, "url": url},
