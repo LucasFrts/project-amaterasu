@@ -1450,11 +1450,11 @@ def _battery_escalation(lead_class: str, capped: set, brief: dict) -> dict | Non
             ev = cand.get("battery_evidence")
             if ev:
                 return ev
-    # Confirmed (the class is in `capped`) but no staged candidate carried
-    # matching evidence (e.g. an authz lead routed/validated outside
-    # staged_candidates) — still escalate, with a minimal evidence stub rather
-    # than inventing detail the battery never produced.
-    return {"tier": "strong", "otype": "battery-confirmed"}
+    # Confirmed (the class is in `capped`) but no staged candidate carries real
+    # oracle evidence for it. Never synthesize a placeholder that would read as
+    # proof to the hunter — drop the escalation; the lead is hunted as an
+    # ordinary (non-escalation) lead instead, which is strictly safe.
+    return None
 
 
 def _route_authz_leads(cands, *, theory, identities, scope_gate, send_fn,
@@ -1486,9 +1486,13 @@ def _battery_bridge(sd, *, validate_fn, identities=None, **vkw) -> dict:
 
     Promotes weak signals to warm leads, feeds strong staged candidates to the
     7-Q gate (carrying battery evidence; the gate still promotes), and records
-    the classes it confirmed so the hunt depth-caps them instead of re-proving.
-    Authz-class candidates are left to the session-aware impact_validation /
-    auth_hunt path when no identities exist yet.
+    the classes it confirmed so the hunt escalates them (chains to impact)
+    instead of re-proving them. A confirmed authz-routed candidate's real
+    authz-replay evidence is persisted back into staged_candidates (not just
+    depth_capped_classes) so a later _battery_escalation lookup for that class
+    finds real evidence rather than nothing. Authz-class candidates are left to
+    the session-aware impact_validation / auth_hunt path when no identities
+    exist yet.
     """
     from amaterasu.agent.vuln_catalog import normalize_vuln_class
     brief = sd.state.get("battery") or {}
@@ -1511,6 +1515,7 @@ def _battery_bridge(sd, *, validate_fn, identities=None, **vkw) -> dict:
     # authz leads: route id-bearing endpoints to impact_validation replay (needs a
     # session), then gate any strong cross/unauth verdict like any staged candidate.
     authz = brief.get("authz_candidates") or []
+    confirmed_authz: list[dict] = []
     if authz and identities:
         theory = getattr(vkw.get("strategist"), "current_theory", None)
         for staged_authz in _route_authz_leads(
@@ -1523,10 +1528,16 @@ def _battery_bridge(sd, *, validate_fn, identities=None, **vkw) -> dict:
                 acls = normalize_vuln_class(staged_authz.get("vuln_class", ""))
                 if acls not in capped:
                     capped.append(acls)
+                # Persist the REAL authz-replay evidence into staged_candidates
+                # (not just depth_capped_classes) so a later _battery_escalation
+                # lookup for this class finds the actual verdict, not nothing.
+                confirmed_authz.append(staged_authz)
     if capped:
         brief = dict(brief)
         brief["depth_capped_classes"] = sorted(
             set((brief.get("depth_capped_classes") or []) + capped))
+        if confirmed_authz:
+            brief["staged_candidates"] = list(staged) + confirmed_authz
         sd.set_battery(brief)
     return {"validated": validated, "confirmed": confirmed,
             "depth_capped_classes": capped, "signals_promoted": signals_promoted}
@@ -3570,7 +3581,7 @@ def _phase_hunt(rs: RunState) -> None:
                 _esc_evidence = _battery_escalation(lead.vuln_class, _battery_capped,
                                                      _battery_brief)
                 if _esc_evidence is not None:
-                    elog.emit("lead_skipped", host=sub["host"], phase="hunt",
+                    elog.emit("lead_escalated", host=sub["host"], phase="hunt",
                               detail={"lead_key": key, "reason": "battery_escalation",
                                       "vuln_class": normalize_vuln_class(lead.vuln_class or "")})
                     item["escalate"] = True
