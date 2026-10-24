@@ -131,6 +131,35 @@ def test_spinner_frames_disjoint_from_status_glyphs() -> None:
     assert spinner_vocab.isdisjoint(set(GLYPHS.values()))
 
 
+def test_spinner_frames_are_markup_inert() -> None:
+    # A frame is interpolated directly next to Rich markup tags by callers
+    # (e.g. `f"{spinner_frame(t)}[dim]{apex}[/dim]"`, no separating space),
+    # so any frame (or the resting frame) containing a Rich markup control
+    # character crashes that render with `rich.errors.MarkupError` --
+    # intermittently, once every few frames, since only some cycle
+    # positions sit next to a tag. Without this test, a frame set like
+    # `("-", "\\", "|", "/")` (a prior draft) passes every other test in
+    # this file (it IS disjoint from GLYPHS, IS single-display-column, DOES
+    # cycle) while still crashing the Home screen's render loop, because
+    # none of those tests render the frame next to a markup tag the way the
+    # real row renderer does. Escaping is not an escape hatch here either:
+    # `rich.markup.escape("\\")` returns two characters, which would break
+    # the single-display-column invariant instead.
+    markup_significant = {"\\", "[", "]"}
+    spinner_vocab = set(motion._SPINNER_FRAMES) | {motion._SPINNER_RESTING_FRAME}
+    assert spinner_vocab.isdisjoint(markup_significant)
+
+    from rich.console import Console
+    from rich.text import Text
+
+    console = Console(file=__import__("io").StringIO(), width=40)
+    for frame in spinner_vocab:
+        # Must not raise MarkupError when sitting directly against a tag.
+        rendered = Text.from_markup(f"{frame}[bold]x[/bold]")
+        assert rendered.plain == f"{frame}x"
+        console.print(f"{frame}[bold]x[/bold]")
+
+
 def test_spinner_frame_cycles_through_its_own_vocabulary(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_motion_env(monkeypatch)
     frames = {motion.spinner_frame(t) for t in [i / 6.0 for i in range(0, 60)]}

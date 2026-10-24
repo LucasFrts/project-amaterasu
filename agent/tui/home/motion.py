@@ -48,7 +48,21 @@ BREATHE_STEPS = 4
 # `test_spinner_frames_disjoint_from_status_glyphs` in
 # `test_home_motion.py`, which pins that disjointness so a future glyph
 # (or spinner) change can't silently re-collide the two vocabularies.
-_SPINNER_FRAMES: tuple[str, ...] = ("-", "\\", "|", "/")
+#
+# Markup-inert, not just ASCII-safe: a frame is interpolated directly next
+# to Rich markup tags by callers (e.g. `f"{spinner_frame(t)}[dim]{apex}
+# [/dim]"`), with no separating space, so a frame containing a Rich markup
+# control character would corrupt or crash that render. An earlier draft
+# used "\\" (backslash) as one of the four frames -- Rich's own markup
+# escape character -- which raises `rich.errors.MarkupError` one frame in
+# four the instant it sits immediately before a tag (confirmed live:
+# `Console.print(f"{frame}[bold]x[/bold]")`), and isn't fixable by escaping
+# at the call site either: `rich.markup.escape("\\")` returns TWO
+# characters, which would silently break the single-display-column
+# invariant `test_spinner_frame_is_single_display_column` pins. So every
+# frame here must avoid "\\", "[", and "]" -- pinned by
+# `test_spinner_frames_are_markup_inert` in `test_home_motion.py`.
+_SPINNER_FRAMES: tuple[str, ...] = ("-", "|", "/", "~")
 
 # The resting frame shown when motion is disabled. Plain "-" reads as
 # neutral/paused, never as any particular liveness status (contrast: an
