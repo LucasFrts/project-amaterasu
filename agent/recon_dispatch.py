@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.parse import urlparse
 
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.config import (
@@ -517,20 +518,81 @@ def _harvest_archive_pairs(hosts: list[str], *, gate) -> list[tuple[dict, str]]:
     same fail-closed target gate every dispatch function in this module uses,
     checked BEFORE dispatch, not just on the results after. waybackurls takes
     a bare host (same convention as dispatch_content_discovery_stages);
-    gau/katana need a full target URL."""
+    gau/katana need a full target URL. Iterates `sorted(HARVEST_TOOLS)`, not
+    the frozenset directly -- frozenset iteration order is hash-randomized
+    per interpreter, which previously made dispatch order, record order and
+    (via `_richness`'s tiebreak) even which source "won" a merge collision
+    non-reproducible across runs (fix-round finding 4/15)."""
     pairs: list[tuple[dict, str]] = []
     for host in hosts or []:
         h = (host or "").strip().lower()
         if not h or not _valid_host(h) or not gate.allows("https://" + h):
             continue
-        for tool in HARVEST_TOOLS:
+        for tool in sorted(HARVEST_TOOLS):
             dispatch_target = h if tool == "waybackurls" else target_url(h)
             pairs.append(({"tool": tool, "host": h}, dispatch_target))
     return pairs
 
 
+def _ffuf_seed_base(url: str) -> str | None:
+    """Normalize a harvested URL into an ffuf-safe brute base: scheme://netloc
+    plus the path's directory, with the query string and fragment dropped.
+
+    Seeding ffuf with the raw harvested URL (including its query string) was
+    the fix-round finding 2/7/11/17 bug: `-u {target}/FUZZ` then put FUZZ
+    inside a query VALUE (`.../a?id=1/FUZZ`), so the wordlist brute-forced a
+    parameter value instead of a path, found nothing, and the resulting noise
+    record's query_params collided with and overwrote the genuine captured
+    example value on merge. Returns None for a URL with no parseable
+    scheme/netloc (never raises)."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    path = parsed.path or "/"
+    if "/" in path:
+        parent, last = path.rsplit("/", 1)
+        # A last segment that looks like a file (has a dot, e.g. "app.js")
+        # bases ffuf on its parent directory instead of brute-forcing
+        # alongside a concrete filename.
+        directory = parent if last and "." in last else path
+    else:
+        directory = "/"
+    if not directory.startswith("/"):
+        directory = "/" + directory
+    directory = directory.rstrip("/") or ""
+    return f"{parsed.scheme}://{parsed.netloc}{directory}"
+
+
+def _harvest_ffuf_seeds(urls: list[str]) -> dict[str, list[str]]:
+    """Bucket harvested URLs into ffuf seed bases keyed by DESTINATION host --
+    not the recon host that produced them. Multiple recon hosts whose archive
+    output names one shared third-party host must share ONE `FFUF_PAGE_CAP`
+    against that host, not get `FFUF_PAGE_CAP` each (fix-round finding 9).
+    Deduped on the query/fragment-stripped directory base (so N query-value
+    variants of the same path collapse to one ffuf call) and iterated in
+    sorted order for reproducibility (finding 4/15)."""
+    seen_per_dest: dict[str, set[str]] = {}
+    out: dict[str, list[str]] = {}
+    for u in sorted(set(urls or [])):
+        base = _ffuf_seed_base(u)
+        if base is None:
+            continue
+        dest = urlparse(base).netloc
+        seen = seen_per_dest.setdefault(dest, set())
+        if base in seen:
+            continue
+        seen.add(base)
+        out.setdefault(dest, []).append(base)
+    return out
+
+
 def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
-                      capture_rows: list[dict] | None = None) -> list[RequestRecord]:
+                      capture_rows: list[dict] | None = None,
+                      fuzz_ok: bool = False, pacer=None,
+                      stats: dict | None = None) -> list[RequestRecord]:
     """Harvest the three sources into one deduped `RequestRecord` corpus
     (Task 6, request-corpus-pipeline plan): the archive/active-crawl tools in
     `HARVEST_TOOLS` (gau, katana, waybackurls), a bounded ffuf per-page pass
@@ -540,47 +602,104 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
     stages, dispatch_screenshot_stages) -- this stage writes no evidence file
     of its own today.
 
+    `fuzz_ok` (default False) gates the ffuf pass the same way
+    `fingerprint.collect`'s own `fuzz_ok` gates its single ffuf call --
+    ffuf is `safety: active` in `arsenal/tools.yaml` (high-volume wordlist
+    brute), so it never fires unless the caller explicitly opts a run into
+    active content discovery (fix-round finding 6). When it does, each
+    dispatch is routed through `pacer.acquire(dest_host)` (when a `pacer` is
+    given) so this stage's active traffic is counted by the same cross-
+    cutting rate ceiling as `probe_corpus` and the battery executor
+    (finding 3/9/10/18), and through `_dispatch_targets` (the same
+    `RECON_DISPATCH_WAVE_WALL_S`-bounded wave every other stage in this
+    module uses) so one slow/hanging host cannot stall the whole harvest
+    (finding 3/10/18) -- never a bare serial loop.
+
     Every URL passes the scope gate before it can become a record: the
     archive-tool pass is gated at dispatch (same as every other stage here)
     AND again on parse via `_scope_lines`/`_ffuf_urls`; capture rows are
     gated on the capture's own URL. A tool that fails or returns nothing is
     skipped, never fatal -- `_dispatch_targets` already yields None for a
     raising/overrunning call, and a per-record `from_url`/`from_capture`
-    failure is a refused record, never an aborted batch (see corpus.py)."""
+    failure is a refused record, never an aborted batch (see corpus.py).
+
+    `stats`, when given, is filled in place with `by_source` (per-tool raw
+    URL counts -- zero, not absent, for a tool that ran and found nothing),
+    `dispatch_failed` (archive-pass calls that raised/overran), `ffuf_calls`,
+    `harvested` (pre-dedup record count) and `merge` (the `corpus.merge`
+    stats dict: `skipped`/`merged`) -- fix-round finding 5, the one source of
+    truth Task 8's telemetry needs."""
     pairs = _harvest_archive_pairs(hosts, gate=gate)
     records: list[RequestRecord | None] = []
-    # Per-host dedup list of URLs the archive pass found -- what the bounded
-    # ffuf pass below is seeded from (never a blind root brute).
-    urls_by_host: dict[str, list[str]] = {}
+    by_source: dict[str, int] = {tool: 0 for tool in sorted(HARVEST_TOOLS)}
+    dispatch_failed = 0
+    all_urls: list[str] = []
     for pair, res in _dispatch_targets(pairs, runner_fn=runner_fn):
-        if res is None:
-            continue
         stage, _dispatch_target = pair
         tool = stage["tool"]
-        h = stage["host"]
+        if res is None:
+            dispatch_failed += 1
+            continue
         stdout = getattr(res, "stdout", "") or ""
         for u in _scope_lines(stdout, gate.allows):
             records.append(from_url(u, source=tool))
-            seen_for_host = urls_by_host.setdefault(h, [])
-            if u not in seen_for_host:
-                seen_for_host.append(u)
+            by_source[tool] += 1
+            all_urls.append(u)
 
     # Bounded ffuf per-page discovery: only on paths the harvest already
-    # found, capped at FFUF_PAGE_CAP per host -- a dense host can't turn one
-    # harvest pass into an unbounded number of active-fuzz tool calls.
-    for h, urls in urls_by_host.items():
-        for u in urls[:FFUF_PAGE_CAP]:
-            try:
-                res = runner_fn("ffuf", u)
-            except Exception:
-                continue
-            stdout = getattr(res, "stdout", "") or ""
-            for found in _ffuf_urls(u, stdout, gate.allows):
-                records.append(from_url(found, source="ffuf"))
+    # found, per DESTINATION host at FFUF_PAGE_CAP (finding 9), only when the
+    # caller opted into active fuzzing (finding 6), through the same
+    # wave-wall-bounded dispatch (finding 3/10/18) and seeded from the
+    # query-stripped directory base (finding 2/7/11/17).
+    ffuf_calls = 0
+    ffuf_found = 0
+    if fuzz_ok:
+        seeds_by_dest = _harvest_ffuf_seeds(all_urls)
+        ffuf_pairs: list[tuple[dict, str]] = []
+        for dest in sorted(seeds_by_dest):
+            for base in seeds_by_dest[dest][:FFUF_PAGE_CAP]:
+                ffuf_pairs.append(({"tool": "ffuf", "host": dest, "base": base}, base))
 
+        def _paced_runner(tool, target, **kwargs):
+            if pacer is not None:
+                pacer.acquire(urlparse(target).netloc or target)
+            return runner_fn(tool, target, **kwargs)
+
+        for pair, res in _dispatch_targets(ffuf_pairs, runner_fn=_paced_runner):
+            if res is None:
+                continue
+            _stage, base = pair
+            ffuf_calls += 1
+            stdout = getattr(res, "stdout", "") or ""
+            for found in _ffuf_urls(base, stdout, gate.allows):
+                records.append(from_url(found, source="ffuf"))
+                ffuf_found += 1
+
+    capture_count = 0
     for cap in capture_rows or []:
-        rec = from_capture(cap, source="crawl")
+        row = cap
+        # An authed capture (a dual-context crawl/replay harvest, which
+        # always stamps `captured_as` to the live context name -- see
+        # `auth_hunt.build_authed_surface`/`crawl.harvest_instances`) must
+        # not be read back as "unauth" just because its identity headers
+        # were already stripped at capture time (fix-round finding 19):
+        # stamp auth_level from the capture's own identity evidence BEFORE
+        # `from_capture` -- never override an explicit auth_level the caller
+        # already set.
+        if row.get("captured_as") and not row.get("auth_level"):
+            row = {**row, "auth_level": "authed"}
+        rec = from_capture(row, source="crawl")
         if rec is not None and gate.allows(rec.url):
             records.append(rec)
+            capture_count += 1
 
-    return merge(records)
+    harvested = len(records)
+    merge_stats: dict = {}
+    out = merge(records, stats=merge_stats)
+    if stats is not None:
+        stats["by_source"] = dict(by_source, ffuf=ffuf_found, crawl=capture_count)
+        stats["dispatch_failed"] = dispatch_failed
+        stats["ffuf_calls"] = ffuf_calls
+        stats["harvested"] = harvested
+        stats["merge"] = merge_stats
+    return out

@@ -243,13 +243,87 @@ def test_no_corpus_falls_back_to_the_existing_surface_path(tmp_path):
 def test_battery_phase_threads_a_given_pacer_down_to_run_battery(tmp_path):
     """Finding 3/10/14 (the reachable slice of it): `_battery_phase` (the
     real production call site, not `_run_battery` directly) must actually
-    pass a given `pacer` all the way down. Production wiring of
-    `corpus_items_by_host` itself still has no producer (Task 6's
-    `harvest_requests` does not exist yet -- see `_battery_phase`'s
-    docstring), so that half is intentionally left unexercised here."""
+    pass a given `pacer` all the way down. `_battery_phase` itself takes
+    `corpus_items_by_host` as a plain parameter and is exercised with a real
+    corpus below (`test_phase_battery_entry_point_builds_and_threads_a_
+    nonempty_corpus`); this test stays focused on the pacer-threading claim
+    alone."""
     apex, _sd = _apex(tmp_path)
     rec = _Recorder()
     pacer = Pacer(per_host_rps=10_000, per_apex_rps=10_000, sleep_fn=lambda s: None)
     ran = orch._battery_phase(apex, in_scope=["h"], send_fn=rec, pacer=pacer)
     assert ran == 1
     assert pacer.stats()["acquired"] > 0
+
+
+class _AllowAllGate:
+    def allows(self, url):
+        return True
+
+
+class _FakeRunState:
+    """Minimal duck-typed stand-in for `orchestrator.RunState` -- only the
+    attributes `_phase_battery`/`_build_corpus_items_by_host` actually read.
+    Deliberately NOT the real dataclass (which needs ~30 unrelated fields):
+    this test's whole point is exercising the real `_phase_battery(rs)`
+    dispatcher, not re-deriving its construction."""
+    def __init__(self, apex, *, runner_fn, send_fn):
+        self.apex = apex
+        self.gate = _AllowAllGate()
+        self.runner_fn = runner_fn
+        self.in_scope = ["h"]
+        self.elog = None
+        self.battery_send_fn = send_fn
+
+    def set_phase(self, phase):
+        pass
+
+
+class _Res:
+    def __init__(self, stdout=""):
+        self.stdout = stdout
+
+
+def test_phase_battery_entry_point_builds_and_threads_a_nonempty_corpus(tmp_path, monkeypatch):
+    """Fix-round findings 1/14/16: before this fix, `harvest_requests` /
+    `probe_corpus` / `rank_corpus` had zero production callers -- the real
+    `_phase_battery(rs)` entry point called `_battery_phase` WITHOUT
+    `corpus_items_by_host`, so a real orchestrator run never saw a
+    non-empty corpus and `_corpus_endpoints` never ran. This test drives the
+    REAL `_phase_battery(rs)` dispatcher (not `_run_battery`/`_battery_phase`
+    directly) and goes red if that wiring is ever removed."""
+    # A real-looking host -- `harvest_requests` gates every host through
+    # `recon._valid_host`, which the bare "h" the other tests in this file
+    # use (safe for them: they call `_run_battery`/`_battery_endpoints`
+    # directly with a `base_url`, never through the harvest's own host
+    # validation) would fail.
+    apex, _sd = _apex(tmp_path, host="example.com")
+
+    def runner_fn(tool, target, **kwargs):
+        if tool == "gau":
+            return _Res(stdout="http://example.com/legacy/export?path=1\n")
+        return _Res(stdout="")
+
+    def send_fn(method, url, headers, body):
+        return {"status": 200, "headers": {}, "body": "ok"}
+
+    rs = _FakeRunState(apex, runner_fn=runner_fn, send_fn=send_fn)
+    rs.in_scope = ["example.com"]
+
+    captured = {}
+    real_run_battery = orch._run_battery
+
+    def _spy_run_battery(sd, **kwargs):
+        captured["corpus_items"] = kwargs.get("corpus_items")
+        return real_run_battery(sd, **kwargs)
+
+    monkeypatch.setattr(orch, "_run_battery", _spy_run_battery)
+
+    orch._phase_battery(rs)
+
+    assert captured["corpus_items"], (
+        "corpus_items_by_host reached _run_battery empty -- the harvest -> "
+        "probe -> rank pipeline did not produce a corpus from the real "
+        "_phase_battery(rs) entry point")
+    assert any(item["record"].url.endswith("/legacy/export")
+              for item in captured["corpus_items"])

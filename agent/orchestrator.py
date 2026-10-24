@@ -1539,12 +1539,12 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
     `pacer`, when given, is threaded into every host's `_run_battery` call
     (one shared cross-cutting rate ceiling for the whole phase, not a
     per-host instance). `corpus_items_by_host` (keyed by subdomain host),
-    when given, is this host's ranked corpus (Task 5's `rank_corpus` output);
-    a real production harvest -> probe -> rank pipeline (Task 6) does not
-    exist yet, so today's only caller passes neither of these and every host
-    runs the unchanged mined-surface path -- see
-    docs/superpowers/plans/2026-10-24-request-corpus-pipeline.md's Task 6
-    status note."""
+    when given, is this host's ranked corpus (Task 5's `rank_corpus`
+    output). `_phase_battery` builds it via `_build_corpus_items_by_host`
+    (the harvest -> probe -> rank pipeline, Tasks 6/4/5) and passes it here;
+    a host missing from the mapping (empty corpus, or the pipeline failed
+    open) still runs the unchanged mined-surface path -- see
+    `_corpus_endpoints`/`_battery_endpoints`."""
     ran = 0
     for sub in apex.state.get("subdomains", []):
         sd = apex.subdomain(sub["host"])
@@ -2157,6 +2157,72 @@ def _phase_fingerprint(rs: RunState) -> None:
                           f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
 
 
+def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, list[dict]]:
+    """Harvest -> probe -> rank the request corpus (Tasks 6/4/5,
+    request-corpus-pipeline plan) for every subdomain this run has already
+    enumerated, producing the per-host ranked rows `_battery_phase`'s
+    `corpus_items_by_host` consumes via `_corpus_endpoints`.
+
+    This is the one production call site that wires `harvest_requests` /
+    `probe_corpus` / `rank_corpus` together -- without it those three
+    functions never run outside their own tests (fix-round findings
+    1/14/16), and `_run_battery` silently stays on the old mined-`surface`
+    path forever. Active ffuf discovery inside `harvest_requests` is reserved
+    for core-tier hosts (`fuzz_ok=True` only for `core_hosts`), the same
+    reservation `fingerprint.collect`'s own `fuzz_ok` already applies a phase
+    earlier -- never the wildcard/internal tier. The run's single `pacer`
+    (built in `_phase_battery`) is threaded into both the harvest's ffuf pass
+    and the probe pass, so this stage's active traffic shares the same
+    cross-cutting rate ceiling as the battery executor.
+
+    Fail-open: any stage raising returns `{}` (never a half-built mapping)
+    so a corpus-pipeline bug degrades to `_battery_endpoints`' existing
+    surface-only fallback, it never sinks the battery phase."""
+    try:
+        from amaterasu.agent import recon_dispatch as recon_dispatch_mod
+        from amaterasu.agent.corpus_probe import probe_corpus
+        from amaterasu.agent.corpus_probe import _host_of as _corpus_host_of
+        from amaterasu.agent.corpus_rank import CORPUS_BUDGET_PER_HOST, rank_corpus
+
+        subs = rs.apex.state.get("subdomains", [])
+        hosts = [s["host"] for s in subs]
+        if not hosts:
+            return {}
+        core_hosts = {s["host"] for s in subs if s.get("tier", "core") == "core"}
+        core_list = [h for h in hosts if h in core_hosts]
+        other_hosts = [h for h in hosts if h not in core_hosts]
+
+        records = []
+        if core_list:
+            records += recon_dispatch_mod.harvest_requests(
+                core_list, apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn,
+                fuzz_ok=True, pacer=pacer)
+        if other_hosts:
+            records += recon_dispatch_mod.harvest_requests(
+                other_hosts, apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn,
+                fuzz_ok=False, pacer=pacer)
+        if not records:
+            return {}
+
+        rows = probe_corpus(records, send_fn=send_fn, scope_gate=rs.gate, pacer=pacer)
+        by_host: dict[str, list[dict]] = {}
+        for row in rows:
+            rec = row.get("record")
+            url = getattr(rec, "url", None) if rec is not None else None
+            if not url:
+                continue
+            by_host.setdefault(_corpus_host_of(url), []).append(row)
+
+        out: dict[str, list[dict]] = {}
+        for host, host_rows in by_host.items():
+            ranked = rank_corpus(host_rows, budget=CORPUS_BUDGET_PER_HOST)
+            if ranked:
+                out[host] = ranked
+        return out
+    except Exception:  # noqa: BLE001 - a corpus bug must never sink the battery phase
+        return {}
+
+
 def _phase_battery(rs: RunState) -> None:
     """battery: the deterministic pre-hunt exploit battery (seed-only, zero-LLM).
 
@@ -2164,8 +2230,9 @@ def _phase_battery(rs: RunState) -> None:
     (agent/pacer.py, spec §9) actually bounds total volume across every
     subdomain this phase touches, using the repo-default rates
     (config.RATE_PER_HOST_RPS/RATE_PER_APEX_RPS). `corpus_items_by_host` is
-    not threaded yet — the harvest -> probe -> rank pipeline that would
-    produce it (Task 6) is not implemented; see `_battery_phase`'s docstring.
+    now built by `_build_corpus_items_by_host` (the harvest -> probe -> rank
+    pipeline, Task 6/4/5) and threaded into `_battery_phase` -- see that
+    function's docstring for the per-host endpoint shape it produces.
     """
     rs.set_phase("battery")
     bsend = rs.battery_send_fn or replay_mod.build_send_fn()
@@ -2173,8 +2240,10 @@ def _phase_battery(rs: RunState) -> None:
     from amaterasu.agent.pacer import Pacer
     pacer = Pacer(per_host_rps=config_mod.RATE_PER_HOST_RPS,
                   per_apex_rps=config_mod.RATE_PER_APEX_RPS)
+    corpus_items_by_host = _build_corpus_items_by_host(rs, pacer=pacer, send_fn=bsend)
     n_battery = _battery_phase(rs.apex, in_scope=rs.in_scope, send_fn=bsend, elog=rs.elog,
-                                refresh=rs.battery_refresh, pacer=pacer)
+                                refresh=rs.battery_refresh, pacer=pacer,
+                                corpus_items_by_host=corpus_items_by_host)
     print(f"battery: ran on {n_battery} host(s)")
 
 

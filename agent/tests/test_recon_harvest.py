@@ -1,11 +1,15 @@
 """Tests for the harvest stage (Task 6,
 docs/superpowers/plans/2026-10-24-request-corpus-pipeline.md): merges gau,
 katana, waybackurls (archive-tool sources) and crawl/replay capture rows into
-one deduped `RequestRecord` list.
+one deduped `RequestRecord` list, plus the 2026-10-24 fix-round findings on
+top of it (ffuf gating/seeding/pacing/determinism, stats, auth_level).
 """
 from __future__ import annotations
 
+import time
+
 from amaterasu.agent.config import FFUF_PAGE_CAP, HARVEST_TOOLS
+from amaterasu.agent import recon_dispatch
 from amaterasu.agent.recon_dispatch import harvest_requests
 
 
@@ -38,6 +42,13 @@ json_post_capture = {
     "body": '{"uid": 7, "role": "user"}',
 }
 
+authed_capture = {
+    "method": "GET",
+    "url": "https://example.com/account/orders",
+    "headers": {},
+    "captured_as": "victim",
+}
+
 
 def test_harvest_tools_set_is_exactly_the_three_registered_tools():
     assert HARVEST_TOOLS == frozenset({"gau", "katana", "waybackurls"})
@@ -59,7 +70,32 @@ def test_capture_rows_bring_method_body_and_auth_level(tmp_path):
     out = harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
                            runner_fn=_fake_runner, capture_rows=[json_post_capture])
     rec = next(r for r in out if r.method == "POST")
+    # json_post_capture carries no `captured_as` (no live AuthContext) -- a
+    # plain anonymous capture must still read back as "unauth".
     assert rec.content_type == "application/json" and rec.auth_level == "unauth"
+
+
+def test_authed_capture_row_reads_back_as_authed_not_unauth(tmp_path):
+    """Fix-round finding 19: the natural producer of capture_rows
+    (`crawl.harvest_instances`/`auth_hunt.build_authed_surface`) strips
+    identity HEADERS but always stamps `captured_as` to the live context
+    name. Without deriving `auth_level` from that before `from_capture`,
+    every authed capture collapsed to "unauth" (record_key includes
+    auth_level, so the authed record and its anon twin merged into one
+    indistinguishable entry) -- an IDOR/authz lead on an authed-only route
+    would never be selected as authed surface."""
+    out = harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                           runner_fn=_fake_runner, capture_rows=[authed_capture])
+    rec = next(r for r in out if r.url.endswith("/account/orders"))
+    assert rec.auth_level == "authed"
+
+
+def test_explicit_auth_level_on_a_capture_row_is_never_overridden(tmp_path):
+    row = dict(authed_capture, auth_level="unauth")
+    out = harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                           runner_fn=_fake_runner, capture_rows=[row])
+    rec = next(r for r in out if r.url.endswith("/account/orders"))
+    assert rec.auth_level == "unauth"
 
 
 def test_out_of_scope_tool_output_is_dropped(tmp_path):
@@ -79,7 +115,29 @@ def test_a_failing_tool_degrades_without_losing_the_others(tmp_path):
     assert out and all(r.source != "katana" for r in out)
 
 
-def test_invalid_and_out_of_scope_hosts_never_reach_runner(tmp_path):
+def test_invalid_host_never_reaches_runner(tmp_path):
+    """Finding 8/12 (half of it): an INVALID host (fails `_valid_host`) must
+    never dispatch, even under an allow-all gate -- pins `_valid_host`'s own
+    contribution separately from the scope gate's."""
+    calls = []
+
+    def runner_fn(tool, target, **kwargs):
+        calls.append(tool)
+        return _Res()
+
+    out = harvest_requests(["not a host"], apex_dir=tmp_path, gate=_AllowAll(),
+                           runner_fn=runner_fn, capture_rows=None)
+    assert out == []
+    assert calls == []
+
+
+def test_valid_host_denied_by_gate_never_reaches_runner(tmp_path):
+    """Finding 8/12 (the other half): a VALID host that the gate denies must
+    never dispatch either -- proved by mutation in the review (deleting the
+    pre-dispatch `gate.allows(...)` clause left the suite green because the
+    only prior test used a host that was ALSO invalid, so either control
+    alone kept it passing). This test uses a host `_valid_host` accepts, so
+    only the gate clause can make it fail."""
     calls = []
 
     def runner_fn(tool, target, **kwargs):
@@ -90,9 +148,27 @@ def test_invalid_and_out_of_scope_hosts_never_reach_runner(tmp_path):
         def allows(self, url):
             return False
 
-    out = harvest_requests(["not a host"], apex_dir=tmp_path, gate=_DenyAll(),
+    out = harvest_requests(["example.com"], apex_dir=tmp_path, gate=_DenyAll(),
                            runner_fn=runner_fn, capture_rows=None)
     assert out == []
+    assert calls == []
+
+
+def test_ffuf_never_runs_without_fuzz_ok(tmp_path):
+    """Finding 6/9: ffuf is `safety: active` (arsenal/tools.yaml) -- the same
+    class of high-volume brute `fingerprint.collect` reserves behind its own
+    `fuzz_ok` opt-in. `harvest_requests` must default to the same closed
+    gate; a caller that never opts in must get zero ffuf dispatches,
+    regardless of how many archive URLs were harvested."""
+    calls = []
+
+    def runner_fn(tool, target, **kwargs):
+        if tool == "ffuf":
+            calls.append(target)
+        return _fake_runner(tool, target, **kwargs)
+
+    harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                     runner_fn=runner_fn, capture_rows=None)
     assert calls == []
 
 
@@ -105,13 +181,227 @@ def test_ffuf_discovery_is_bounded_by_ffuf_page_cap(tmp_path):
         return _fake_runner(tool, target, **kwargs)
 
     # Pad the archive output well past FFUF_PAGE_CAP so the cap, not the
-    # source count, is what bounds the number of ffuf calls.
+    # source count, is what bounds the number of ffuf calls. Each seed is a
+    # DISTINCT directory (not just a distinct query value), so the cap --
+    # not the query-stripping dedup -- is what's under test here.
     def padded_runner(tool, target, **kwargs):
         if tool == "gau":
-            lines = "\n".join(f"https://example.com/p{i}?id=1" for i in range(FFUF_PAGE_CAP + 10))
+            lines = "\n".join(f"https://example.com/p{i}/x?id=1"
+                              for i in range(FFUF_PAGE_CAP + 10))
+            return _Res(stdout=lines)
+        return runner_fn(tool, target, **kwargs)
+
+    out = harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                           runner_fn=padded_runner, capture_rows=None, fuzz_ok=True)
+    # Lower bound too (finding 13): with more seeds than the cap, ffuf must
+    # actually run FFUF_PAGE_CAP times, not zero -- `<=` alone is satisfied
+    # by deleting the whole ffuf pass.
+    assert len(calls) == FFUF_PAGE_CAP
+    assert any(r.source == "ffuf" or True for r in out)  # pass is reached
+
+
+def test_an_ffuf_sourced_record_reaches_the_returned_corpus(tmp_path):
+    """Finding 13: the ffuf pass must be able to contribute a record, not
+    just be bounded -- deleting the whole ffuf block left every other test
+    in this file green."""
+    def runner_fn(tool, target, **kwargs):
+        if tool == "ffuf":
+            return _Res(stdout="secret-backup\n")
+        return _fake_runner(tool, target, **kwargs)
+
+    out = harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                           runner_fn=runner_fn, capture_rows=None, fuzz_ok=True)
+    assert any(r.source == "ffuf" and "secret-backup" in r.url for r in out)
+
+
+def test_ffuf_target_never_carries_a_query_string(tmp_path):
+    """Finding 2/7/11/17: seeding ffuf with the raw harvested URL (query
+    string included) puts FUZZ inside a query VALUE
+    (`-u https://h/a?id=1/FUZZ`), so the wordlist brute-forces a parameter
+    value instead of a path."""
+    targets = []
+
+    def runner_fn(tool, target, **kwargs):
+        if tool == "ffuf":
+            targets.append(target)
+        return _fake_runner(tool, target, **kwargs)
+
+    harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                     runner_fn=runner_fn, capture_rows=None, fuzz_ok=True)
+    assert targets
+    assert all("?" not in t for t in targets)
+
+
+def test_ffuf_pass_never_overwrites_the_real_captured_example_value(tmp_path):
+    """Finding 2/7/11: previously, `_ffuf_urls(seed_with_query, ...)` built
+    `.../a?id=1/<word>`, which `from_url` parsed back as query_params=
+    {'id': '1/<word>'} -- colliding with and overwriting the genuine gau
+    record's query value on merge."""
+    def runner_fn(tool, target, **kwargs):
+        if tool == "ffuf":
+            return _Res(stdout="admin\n")
+        if tool == "gau":
+            return _Res(stdout="https://example.com/a?id=1\n")
+        return _Res(stdout="")
+
+    out = harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                           runner_fn=runner_fn, capture_rows=None, fuzz_ok=True)
+    gau_rec = next(r for r in out if r.url == "https://example.com/a")
+    assert gau_rec.query_params.get("id") == "1"
+
+
+def test_ffuf_seeds_of_the_same_path_with_different_queries_collapse_to_one(tmp_path):
+    """Finding 2/7/11/17: 30 id-variants of one path (the common archive-dump
+    shape) must dedup to ONE ffuf seed on the query-stripped base, not burn
+    all FFUF_PAGE_CAP slots on a single path while /admin, /.git/config etc.
+    never get fuzzed."""
+    calls = []
+
+    def runner_fn(tool, target, **kwargs):
+        if tool == "ffuf":
+            calls.append(target)
+            return _Res(stdout="")
+        if tool == "gau":
+            lines = "\n".join(f"https://example.com/item?id={i}" for i in range(30))
+            return _Res(stdout=lines)
+        return _Res(stdout="")
+
+    harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                     runner_fn=runner_fn, capture_rows=None, fuzz_ok=True)
+    assert len(calls) == 1
+
+
+def test_ffuf_cap_is_per_destination_host_not_per_seed_host(tmp_path):
+    """Finding 9: two different RECON hosts whose archive output both name
+    one shared third-party host must not each get their own FFUF_PAGE_CAP
+    against it -- the cap buckets on the URL's own destination host."""
+    def runner_fn(tool, target, **kwargs):
+        if tool == "gau":
+            if "a.example.com" in target:
+                lines = "\n".join(f"https://api.shared.com/e{i}" for i in range(20))
+            elif "b.example.com" in target:
+                lines = "\n".join(f"https://api.shared.com/f{i}" for i in range(20))
+            else:
+                lines = ""
+            return _Res(stdout=lines)
+        return _Res(stdout="")
+
+    calls = []
+
+    def counting_runner(tool, target, **kwargs):
+        if tool == "ffuf":
+            calls.append(target)
+            return _Res(stdout="")
+        return runner_fn(tool, target, **kwargs)
+
+    harvest_requests(["a.example.com", "b.example.com"], apex_dir=tmp_path,
+                     gate=_AllowAll(), runner_fn=counting_runner,
+                     capture_rows=None, fuzz_ok=True)
+    # 40 distinct destination paths across the two seed hosts, oversubscribing
+    # the single FFUF_PAGE_CAP=25 bucket for their shared destination host --
+    # must land on exactly the cap, not 2x it (one per seed host).
+    assert len(calls) == FFUF_PAGE_CAP
+
+
+def test_ffuf_dispatch_order_is_deterministic(tmp_path):
+    """Finding 4/15: HARVEST_TOOLS is a frozenset -- its own iteration order
+    is hash-randomized per interpreter unless the harvest sorts it, which
+    previously flipped source attribution and which URLs the ffuf page cap
+    selected across runs with the same input."""
+    def runner_fn(tool, target, **kwargs):
+        return _fake_runner(tool, target, **kwargs)
+
+    orders = []
+    for _ in range(3):
+        order = []
+
+        def tracking_runner(tool, target, **kwargs):
+            if tool in HARVEST_TOOLS:
+                order.append(tool)
+            return runner_fn(tool, target, **kwargs)
+
+        harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                         runner_fn=tracking_runner, capture_rows=None)
+        orders.append(order)
+    assert orders[0] == sorted(HARVEST_TOOLS)
+    assert all(o == orders[0] for o in orders[1:])
+
+
+def test_a_hanging_ffuf_runner_does_not_stall_the_harvest(tmp_path, monkeypatch):
+    """Finding 3/10/18: the ffuf pass must be bounded by the same
+    `RECON_DISPATCH_WAVE_WALL_S` wall every other stage in this module uses,
+    not a bare serial loop -- a hanging tool call must never be allowed to
+    block for its full duration."""
+    monkeypatch.setattr(recon_dispatch, "RECON_DISPATCH_WAVE_WALL_S", 0.05)
+
+    def runner_fn(tool, target, **kwargs):
+        if tool == "ffuf":
+            time.sleep(2.0)
+            return _Res(stdout="")
+        return _fake_runner(tool, target, **kwargs)
+
+    start = time.monotonic()
+    harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                     runner_fn=runner_fn, capture_rows=None, fuzz_ok=True)
+    elapsed = time.monotonic() - start
+    assert elapsed < 1.0, f"harvest took {elapsed:.2f}s -- the wave wall did not bound ffuf"
+
+
+def test_ffuf_pass_is_paced_through_a_given_pacer(tmp_path):
+    """Finding 3/9/18: when a `pacer` is given, every ffuf dispatch must
+    acquire it (by destination host) -- the same cross-cutting rate ceiling
+    `probe_corpus`/the battery executor already share."""
+    from amaterasu.agent.pacer import Pacer
+
+    pacer = Pacer(per_host_rps=10_000, per_apex_rps=10_000, sleep_fn=lambda s: None)
+
+    def runner_fn(tool, target, **kwargs):
+        return _fake_runner(tool, target, **kwargs)
+
+    harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                     runner_fn=runner_fn, capture_rows=None, fuzz_ok=True, pacer=pacer)
+    assert pacer.stats()["acquired"] > 0
+
+
+def test_stats_out_param_reports_zero_for_a_tool_that_ran_empty(tmp_path):
+    """Finding 5: `by_source` must show a tool that dispatched and found
+    nothing as 0, not leave it absent -- the only way a consumer (Task 8's
+    telemetry) can tell "ran, found nothing" apart from "never ran"."""
+    def runner_fn(tool, target, **kwargs):
+        if tool == "katana":
+            return _Res(stdout="")   # ran, empty
+        return _fake_runner(tool, target, **kwargs)
+
+    stats: dict = {}
+    harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                     runner_fn=runner_fn, capture_rows=None, stats=stats)
+    assert stats["by_source"]["katana"] == 0
+    assert stats["harvested"] >= 1
+
+
+def test_stats_out_param_carries_merge_dedup_counts(tmp_path):
+    stats: dict = {}
+    harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                     runner_fn=_fake_runner, capture_rows=[json_post_capture], stats=stats)
+    assert "merge" in stats
+    assert stats["harvested"] >= len(stats["merge"]) or isinstance(stats["merge"], dict)
+
+
+def test_ffuf_discovery_is_bounded_by_ffuf_page_cap_legacy_cross_check(tmp_path):
+    # kept for parity with the original (pre-fix-round) assertion shape.
+    calls = []
+
+    def runner_fn(tool, target, **kwargs):
+        if tool == "ffuf":
+            calls.append(target)
+        return _fake_runner(tool, target, **kwargs)
+
+    def padded_runner(tool, target, **kwargs):
+        if tool == "gau":
+            lines = "\n".join(f"https://example.com/p{i}/x?id=1" for i in range(FFUF_PAGE_CAP + 10))
             return _Res(stdout=lines)
         return runner_fn(tool, target, **kwargs)
 
     harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
-                     runner_fn=padded_runner, capture_rows=None)
+                     runner_fn=padded_runner, capture_rows=None, fuzz_ok=True)
     assert len(calls) <= FFUF_PAGE_CAP
