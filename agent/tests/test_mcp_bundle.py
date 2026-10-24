@@ -11,8 +11,13 @@ def test_bundle_has_no_external_paths():
     for name, srv in cfg["mcpServers"].items():
         for arg in srv.get("args", []):
             if arg.endswith(".py"):
-                # vendored python servers must live inside amaterasu/
-                assert arg.startswith("amaterasu/") or "-m" in srv["args"], (name, arg)
+                # vendored python servers must live inside amaterasu/ — either
+                # repo-relative, or rooted via ${AMATERASU_IMPORT_ROOT} (Task 3,
+                # docs/superpowers/plans/2026-10-24-mcp-import-rooting.md) so the
+                # path resolves regardless of the spawning process' cwd.
+                assert (arg.startswith("amaterasu/")
+                        or arg.startswith("${AMATERASU_IMPORT_ROOT}/amaterasu/")
+                        or "-m" in srv["args"]), (name, arg)
 
 
 def test_registry_has_cve_server():
