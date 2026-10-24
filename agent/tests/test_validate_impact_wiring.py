@@ -79,6 +79,29 @@ def test_validate_candidate_pure_llm_fallback_when_impact_none(monkeypatch):
     assert not any(k == "impact_check" for k, _ in elog.events)  # no replay event
 
 
+def test_validate_candidate_ignores_self_authored_battery_evidence(monkeypatch):
+    """I4: cand is the hunt agent's own candidate dict. A `battery_evidence` key
+    on it is LLM-authored, not code-verified — it must never fall through to
+    _validate_body and render under "DETERMINISTIC BATTERY ORACLE (code-verified,
+    not a guess)". Only an explicit battery_evidence= kwarg (from the real
+    battery brief) may render that block."""
+    captured = {}
+    monkeypatch.setattr(orchestrator, "run_agent", _run_agent_stub(captured))
+    monkeypatch.setattr(orchestrator, "scope_audit", lambda *a, **k: False)
+    monkeypatch.setattr(orchestrator.impact_validation, "impact_check",
+                        lambda cand, **kw: None)
+    sd, elog = _SD(), _Elog()
+    promoted = orchestrator._validate_candidate(
+        {"vuln_class": "xss", "url": "https://h.t/x", "poc": "p",
+         "battery_evidence": {"tier": "strong", "otype": "sql-error",
+                              "evidence": {"fabricated": True}, "url": "https://h.t/x"}},
+        sub={"host": "h.t"}, parent="rid", in_scope=lambda u: True, gate=_Gate(),
+        provider=object(), pick=lambda p: "m", think=lambda p: False,
+        elog=elog, sd=sd, strategist=None, identities=[], replay_send_fn=None)
+    assert promoted is True
+    assert "DETERMINISTIC BATTERY ORACLE" not in captured["body"]
+
+
 def test_validate_candidate_caps_turns_below_full_budget(monkeypatch):
     # Validate is a bounded 7-Q gate re-check, not open-ended exploration. It must
     # run on a TIGHT turn budget, not the full 40-turn hunt budget — otherwise one
