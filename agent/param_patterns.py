@@ -11,11 +11,35 @@ reachable through its sampled tail.
 Patterns live in the tracked `agent/data/param_patterns.yaml` so tests never
 depend on the gitignored vendored clone under
 `dependencies/audit-sources/` (refreshed by `tools/vendor_gf_patterns.py`).
+
+Two independent match sources, never conflated:
+
+- **name match** — the param name itself against a glob pattern
+  (`fnmatch`). This is the real signal and always outranks the other source.
+- **path match** — a path-shaped pattern (e.g. `*file*`) found as a whole
+  "word" inside the URL's *path* only (never the query string or the host).
+  The query string is excluded on purpose: it is a bag of sibling param
+  *names*, and matching against it would let one param's name classify a
+  completely different param sitting next to it in the same request (the
+  bug this module used to have — a request's `utm_source` param used to
+  make every other param on that URL match `ssrf` via the `*source*`
+  pattern). The host is excluded because a target's own domain name
+  (`target.com`, `shop.example.com`, …) frequently collides with short
+  pattern literals (`*target*`) and would classify every param on every
+  request to that host.
+
+  A path match requires >= 4 literal characters and a word-boundary hit
+  (never a bare substring), so short bucket literals like `s`, `q`, `id`,
+  `cat`, `go`, `src` can never fire off a URL — they still work fine as
+  name matches, where a short literal next to a real param name is a much
+  stronger signal than the same literal sitting inside an arbitrary URL.
 """
 from __future__ import annotations
 
 import fnmatch
+import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 import yaml
 
@@ -29,6 +53,12 @@ _DEFAULT_PATH = Path(__file__).resolve().parent / "data" / "param_patterns.yaml"
 
 _CACHE: dict[str, list[str]] | None = None
 _CACHE_PATH: Path | None = None
+
+# A path-match literal shorter than this is never trusted against a URL —
+# patterns like "s", "q", "id", "cat", "go", "src" exist only as name
+# patterns; sub-4-char literals are nearly guaranteed to appear incidentally
+# in an arbitrary scheme/host/path (e.g. "s" inside "https").
+_MIN_PATH_LITERAL = 4
 
 
 def load_patterns(path: Path | None = None) -> dict[str, list[str]]:
@@ -61,49 +91,92 @@ def _specificity(pattern: str) -> int:
     return len(pattern.replace("*", ""))
 
 
-def _matches(pattern: str, name: str, url: str) -> bool:
-    if fnmatch.fnmatch(name, pattern):
-        return True
-    # A path-shaped pattern (no name match) can still fire off the URL, e.g.
-    # a `/file/` path segment feeding a query-string param named something
-    # else entirely.
+def _name_match(pattern: str, name: str) -> bool:
+    return bool(name) and fnmatch.fnmatch(name, pattern)
+
+
+def _path_match(pattern: str, url: str) -> bool:
+    """A path-shaped signal, deliberately narrow: literal must be
+    >= `_MIN_PATH_LITERAL` chars and hit a word boundary inside the URL's
+    *path* component only — never the query string (sibling param names
+    live there) and never the scheme/host (a target's own domain routinely
+    collides with short pattern literals)."""
+    if not url:
+        return False
     literal = pattern.strip("*").lower()
-    return bool(literal) and url and literal in url.lower()
+    if len(literal) < _MIN_PATH_LITERAL:
+        return False
+    path = urlparse(url).path.lower()
+    if not path:
+        return False
+    return re.search(rf"(?<![a-z0-9]){re.escape(literal)}(?![a-z0-9])", path) is not None
+
+
+def _best_matches(name: str, url: str) -> dict[str, tuple[int, int]]:
+    """bucket -> (best_name_specificity, best_path_specificity) for every
+    bucket with at least one match. A name match and a path match for the
+    same bucket are tracked independently — a name match always outranks a
+    path match regardless of either one's literal length (see module
+    docstring); this function never merges the two into one score."""
+    patterns = load_patterns()
+    out: dict[str, tuple[int, int]] = {}
+    for bucket in BUCKETS:
+        best_name = 0
+        best_path = 0
+        for pat in patterns.get(bucket, []):
+            if _name_match(pat, name):
+                best_name = max(best_name, _specificity(pat))
+            elif _path_match(pat, url):
+                best_path = max(best_path, _specificity(pat))
+        if best_name or best_path:
+            out[bucket] = (best_name, best_path)
+    return out
 
 
 def classify(param: str, *, url: str = "") -> list[str]:
-    """Ordered bucket matches for `param`, best (most specific) match first.
+    """Ordered bucket matches for `param`, best match first: every bucket
+    matched by the param *name* sorts ahead of every bucket matched only by
+    a path-shaped URL signal (a name match is never outranked by a URL
+    coincidence), and within each tier higher specificity sorts first.
     `[]` means no pattern recognized this param — it is NOT filtered out of
     the corpus, just unprioritized; see module docstring."""
     name = (param or "").strip().lower()
-    patterns = load_patterns()
-    hits: list[tuple[str, int]] = []
-    for bucket in BUCKETS:
-        best = 0
-        for pat in patterns.get(bucket, []):
-            if _matches(pat, name, url):
-                best = max(best, _specificity(pat))
-        if best:
-            hits.append((bucket, best))
-    hits.sort(key=lambda h: (-h[1], BUCKETS.index(h[0])))
-    return [bucket for bucket, _ in hits]
+    hits = _best_matches(name, url)
+    ordered = sorted(
+        hits.items(),
+        key=lambda h: (
+            0 if h[1][0] else 1,   # name match before path-only match
+            -h[1][0], -h[1][1],
+            BUCKETS.index(h[0]),
+        ),
+    )
+    return [bucket for bucket, _ in ordered]
 
 
 def rank_key(param: str, *, url: str = "") -> tuple:
     """Total, deterministic sort key: classified requests rank ahead of
-    unbucketed ones, more specific matches rank ahead of generic ones, and
-    bucket order + the param name itself break any remaining tie — so two
-    runs over the same corpus rank identically."""
+    unbucketed ones, a name match ranks ahead of a path-only match, more
+    specific matches rank ahead of less specific ones, and bucket order +
+    the param name itself break any remaining tie — so two runs over the
+    same corpus rank identically.
+
+    Name-derived and path-derived specificity are separate tuple
+    components (name first) rather than one merged score: a path-only
+    signal from the URL must never be able to outrank, or tie-break ahead
+    of, a real name match on a sibling param in the same request."""
     name = (param or "").strip().lower()
-    patterns = load_patterns()
-    best_spec = 0
-    best_bucket_idx = len(BUCKETS)
-    for bucket in BUCKETS:
-        for pat in patterns.get(bucket, []):
-            if _matches(pat, name, url):
-                spec = _specificity(pat)
-                if spec > best_spec:
-                    best_spec = spec
-                    best_bucket_idx = BUCKETS.index(bucket)
-    classified = 0 if best_spec else 1
-    return (classified, -best_spec, best_bucket_idx, name)
+    hits = _best_matches(name, url)
+    if not hits:
+        return (1, 1, 0, 0, len(BUCKETS), name)
+
+    best_bucket, (best_name_spec, best_path_spec) = max(
+        hits.items(),
+        key=lambda h: (
+            0 if h[1][0] else 1,
+            h[1][0], h[1][1],
+            -BUCKETS.index(h[0]),
+        ),
+    )
+    name_classified = 0 if best_name_spec else 1
+    return (0, name_classified, -best_name_spec, -best_path_spec,
+            BUCKETS.index(best_bucket), name)

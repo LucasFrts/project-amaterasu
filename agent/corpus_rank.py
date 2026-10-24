@@ -26,7 +26,11 @@ _GENERIC_TIER = len(BUCKETS)
 
 
 def _why(vuln_class: str, inject_at: str, param: str, param_echo: bool) -> str:
-    base = f"{vuln_class} match on {inject_at} param '{param}'"
+    # `inject_at` is itself "param" on the common case, so folding in the
+    # literal word "param" too used to render "... match on param param
+    # '<name>'" (finding #9) — say where the match landed without the
+    # duplicated word, for every `inject_at` value.
+    base = f"{vuln_class} match on {inject_at} '{param}'"
     return f"{base} (echoed)" if param_echo else base
 
 

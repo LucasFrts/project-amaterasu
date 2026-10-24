@@ -58,6 +58,29 @@ def test_unbucketed_params_keep_a_share_of_the_budget():
     assert sum(1 for item in out if item["vuln_class"] == "generic") >= 3
 
 
+def test_unbucketed_params_keep_a_share_of_the_budget_on_https_urls():
+    # Regression for findings #1/#2/#6/#7: the old URL-substring fallback
+    # matched bare 1-2 char literals ("s" in xss, "id" inside "https"/path
+    # words, ...) against the WHOLE url on every https:// request, so the
+    # generic pool was always empty in production even though the sibling
+    # test above (http://, carefully avoiding incidental substrings) stayed
+    # green. This test deliberately uses plain https:// URLs with ordinary
+    # unrecognized param names -- no special-casing to dodge the old bug.
+    bucketed_names = ["id", "redirect_uri", "url", "file", "user_id", "q"]
+    rows = []
+    for i in range(100):
+        name = bucketed_names[i % len(bucketed_names)]
+        record = from_url(f"https://app.example.com/bucketed{i}?{name}=1", source="gau")
+        rows.append(_row(record))
+    for i in range(100):
+        record = from_url(f"https://app.example.com/widgets/{i}?zzxx{i}=1", source="gau")
+        rows.append(_row(record))
+
+    out = rank_corpus(rows, budget=20, tail_fraction=0.15)
+
+    assert sum(1 for item in out if item["vuln_class"] == "generic") >= 3
+
+
 def test_one_endpoint_cannot_consume_the_whole_budget():
     query = "&".join(f"p{i}=1" for i in range(50))
     record = from_url(f"https://h/many?{query}", source="gau")
@@ -80,6 +103,28 @@ def test_ranking_is_deterministic_across_runs():
         rows.append(_row(record))
 
     assert rank_corpus(rows, budget=50) == rank_corpus(rows, budget=50)
+
+
+def test_why_string_does_not_duplicate_the_word_param():
+    # Regression for finding #9: _why used to render "... match on param
+    # param 'name'" whenever inject_at == "param" (the common case),
+    # because it interpolated inject_at next to the literal word "param".
+    record = from_url("https://h/a?redirect_uri=1", source="gau")
+    out = rank_corpus([_row(record)], budget=10)
+    assert "param param" not in out[0]["why"]
+
+
+def test_sibling_param_name_does_not_relabel_an_unrelated_param_via_url():
+    # Regression for finding #8/#9: a sibling query param's name used to
+    # leak through the URL-substring fallback and outrank/relabel a
+    # DIFFERENT param's own, correct name match on the same request.
+    record = from_url(
+        "https://app.target.com/account/profile?next=/a&utm_source=c",
+        source="gau",
+    )
+    out = rank_corpus([_row(record)], budget=10)
+    next_item = next(item for item in out if item["param"] == "next")
+    assert next_item["vuln_class"] == "open-redirect"
 
 
 def test_body_and_header_injection_points_survive_ranking():
