@@ -30,7 +30,8 @@ def analyze_run(events: list[dict]) -> dict:
               # without grepping raw events.
               "scenarios_assembled": 0, "scenarios_dropped_over_budget": 0,
               "scenarios_executed": 0, "scenarios_never_sent": 0,
-              "not_judgeable": 0, "budget": 0}
+              "not_judgeable": 0, "budget": 0,
+              "corpus": None}
     # T8: battery_skipped was loud in the stream (reason-tagged) but had no
     # run-summary reader — a run where every host was skipped (the stage
     # never really ran) was indistinguishable from "no bugs". reason -> the
@@ -59,6 +60,11 @@ def analyze_run(events: list[dict]) -> dict:
             battery["budget"] = d.get("budget") or battery["budget"]
         elif t == "battery_skipped":
             battery_skipped[d.get("reason") or "unknown"].append(ev.get("host") or "—")
+        elif t == "subsystem" and d.get("name") == "corpus":
+            # Task 8 (request-corpus-pipeline plan): one per-run corpus
+            # telemetry event -- surfaced additively, never replacing the
+            # existing battery line.
+            battery["corpus"] = {k: v for k, v in d.items() if k != "name"}
         # count_battery_escalations' own predicate (orchestrator.py), inlined
         # here rather than imported so this module stays a pure one-pass
         # aggregator over `events` — this was previously a number that only
@@ -196,6 +202,15 @@ def _format(report: dict, records: list[dict] | None = None) -> str:
                      f"budget={b.get('budget', 0)}")
         for reason, hosts in sorted(skipped.items()):
             lines.append(f"  skipped ({reason}): {len(hosts)} host(s) — {', '.join(hosts)}")
+    c = b.get("corpus")
+    if c:
+        lines.append(f"== corpus: harvested {c.get('harvested', 0)} | deduped "
+                     f"{c.get('deduped', 0)} | probed {c.get('probed', 0)} | live "
+                     f"{c.get('live', 0)} | dead {c.get('dead', 0)} | ranked "
+                     f"{c.get('ranked', 0)} | generic_tail {c.get('generic_tail', 0)} "
+                     f"| dropped_over_budget {c.get('dropped_over_budget', 0)} | "
+                     f"probe_refused {c.get('probe_refused', 0)} | paced_waits_s "
+                     f"{c.get('paced_waits_s', 0.0):.2f} ==")
     lines.append(f"== leads without verdict: {report['leads_without_verdict']} ==")
     lines.append(f"== capped mid-investigation: {len(report['capped_mid_investigation'])} ==")
     for lk in report["capped_mid_investigation"]:

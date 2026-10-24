@@ -211,5 +211,8 @@ def test_cost_report_counts_battery():
     assert out["battery"]["weak"] == 1
     assert out["battery"]["confirmed_via_gate"] == 2
     assert out["battery"]["escalations"] == 0
+    # "corpus" (Task 8, request-corpus-pipeline plan) is additive: None when
+    # no "corpus" subsystem event was seen.
+    assert out["battery"]["corpus"] is None
     text = cost_report._format(out)
     assert "battery:" in text

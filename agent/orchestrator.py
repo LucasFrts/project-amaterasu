@@ -2177,9 +2177,24 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
 
     Fail-open: any stage raising returns `{}` (never a half-built mapping)
     so a corpus-pipeline bug degrades to `_battery_endpoints`' existing
-    surface-only fallback, it never sinks the battery phase."""
+    surface-only fallback, it never sinks the battery phase.
+
+    Task 8 (request-corpus-pipeline plan): also emits one "corpus" subsystem
+    event (`rs.elog`) carrying every stage's count -- harvested/by_source
+    (straight from `harvest_requests`' own `stats=`, the one source of
+    truth), deduped (this function's own cross-batch `corpus.merge` call),
+    probed/live/dead/param_echo/probe_refused (`probe_corpus`'s own row
+    shape), ranked/by_bucket/generic_tail (`rank_corpus`'s own `vuln_class`
+    field on each selected item -- never recomputed), dropped_over_budget
+    (the same `corpus.injection_points` count `rank_corpus._expand` itself
+    expands minus what it actually selected), and paced_waits_s (the one
+    shared `Pacer.stats()`). So a stage that silently truncates or a tool
+    that silently contributed nothing stays visible, never indistinguishable
+    from "found nothing" (spec acceptance)."""
     try:
         from amaterasu.agent import recon_dispatch as recon_dispatch_mod
+        from amaterasu.agent.corpus import injection_points as _corpus_injection_points
+        from amaterasu.agent.corpus import merge as _corpus_merge
         from amaterasu.agent.corpus_probe import probe_corpus
         from amaterasu.agent.corpus_probe import _host_of as _corpus_host_of
         from amaterasu.agent.corpus_rank import CORPUS_BUDGET_PER_HOST, rank_corpus
@@ -2192,19 +2207,42 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
         core_list = [h for h in hosts if h in core_hosts]
         other_hosts = [h for h in hosts if h not in core_hosts]
 
+        harvest_stats: dict = {"harvested": 0, "dispatch_failed": 0, "ffuf_calls": 0, "by_source": {}}
+
+        def _merge_harvest_stats(batch_stats: dict) -> None:
+            harvest_stats["harvested"] += batch_stats.get("harvested", 0)
+            harvest_stats["dispatch_failed"] += batch_stats.get("dispatch_failed", 0)
+            harvest_stats["ffuf_calls"] += batch_stats.get("ffuf_calls", 0)
+            for tool, n in (batch_stats.get("by_source") or {}).items():
+                harvest_stats["by_source"][tool] = harvest_stats["by_source"].get(tool, 0) + n
+
         records = []
         if core_list:
+            _batch_stats: dict = {}
             records += recon_dispatch_mod.harvest_requests(
                 core_list, apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn,
-                fuzz_ok=True, pacer=pacer)
+                fuzz_ok=True, pacer=pacer, stats=_batch_stats)
+            _merge_harvest_stats(_batch_stats)
         if other_hosts:
+            _batch_stats = {}
             records += recon_dispatch_mod.harvest_requests(
                 other_hosts, apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn,
-                fuzz_ok=False, pacer=pacer)
+                fuzz_ok=False, pacer=pacer, stats=_batch_stats)
+            _merge_harvest_stats(_batch_stats)
         if not records:
             return {}
 
-        rows = probe_corpus(records, send_fn=send_fn, scope_gate=rs.gate, pacer=pacer)
+        # Final cross-batch dedup, ahead of `probe_corpus` (which merges
+        # again internally -- idempotent on an already-deduped list), so
+        # this function has its own `deduped` count to report rather than
+        # estimating it from the two per-batch harvests.
+        deduped_records = _corpus_merge(records)
+
+        rows = probe_corpus(deduped_records, send_fn=send_fn, scope_gate=rs.gate, pacer=pacer)
+        live_rows = [row for row in rows if row.get("live")]
+        probe_refused = sum(1 for row in rows if row.get("refused"))
+        param_echo_count = sum(1 for row in rows if row.get("param_echo"))
+
         by_host: dict[str, list[dict]] = {}
         for row in rows:
             rec = row.get("record")
@@ -2213,11 +2251,50 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
                 continue
             by_host.setdefault(_corpus_host_of(url), []).append(row)
 
+        by_bucket: dict[str, int] = {}
+        generic_tail = 0
+        ranked_total = 0
+        dropped_over_budget = 0
         out: dict[str, list[dict]] = {}
         for host, host_rows in by_host.items():
             ranked = rank_corpus(host_rows, budget=CORPUS_BUDGET_PER_HOST)
             if ranked:
                 out[host] = ranked
+            ranked_total += len(ranked)
+            candidate_points = 0
+            for row in host_rows:
+                if not row.get("live"):
+                    continue
+                rec = row.get("record")
+                if rec is None:
+                    continue
+                candidate_points += len(_corpus_injection_points(rec))
+            dropped_over_budget += max(0, candidate_points - len(ranked))
+            for item in ranked:
+                vuln_class = item.get("vuln_class")
+                if vuln_class == "generic":
+                    generic_tail += 1
+                else:
+                    by_bucket[vuln_class] = by_bucket.get(vuln_class, 0) + 1
+
+        if rs.elog is not None:
+            rs.elog.emit("subsystem", phase="battery", detail={
+                "name": "corpus",
+                "harvested": harvest_stats["harvested"],
+                "by_source": harvest_stats["by_source"],
+                "deduped": len(deduped_records),
+                "probed": len(rows),
+                "live": len(live_rows),
+                "dead": len(rows) - len(live_rows),
+                "param_echo": param_echo_count,
+                "probe_refused": probe_refused,
+                "ranked": ranked_total,
+                "by_bucket": by_bucket,
+                "generic_tail": generic_tail,
+                "dropped_over_budget": dropped_over_budget,
+                "paced_waits_s": pacer.stats()["total_wait_s"] if pacer is not None else 0.0,
+            })
+
         return out
     except Exception:  # noqa: BLE001 - a corpus bug must never sink the battery phase
         return {}
