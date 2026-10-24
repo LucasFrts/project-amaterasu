@@ -272,6 +272,22 @@ def test_orcamento_shows_capped_mid_investigation():
 
 # -- humano: non-critical reads differently, no action_key --------------------
 
+def test_critical_but_non_credentials_human_needed_has_no_action_key():
+    """Task 6 round-1 review finding 1: a critical `human_needed` whose
+    reason the credentials modal has no remedy for (e.g. `mcp_bridge.py`'s
+    `arsenal_mcp_required_but_absent`) must still badge as a critical line
+    (severity drives the badge), but must NOT set action_key or render the
+    'press c' hint -- that is reserved for the reasons in
+    `credentials.CREDENTIALS_REASONS`. Before the fix, `severity ==
+    'critical'` alone was sufficient and this case wrongly got action_key='c'."""
+    s = section("humano", state_with(human_needed(
+        reason="arsenal_mcp_required_but_absent",
+        action="check arsenal MCP server spawn", severity="critical")))
+    assert s.action_key is None
+    assert '"c"' not in s.text
+    assert "arsenal_mcp_required_but_absent" in s.text
+
+
 def test_noncritical_human_needed_has_no_action_key():
     s = section("humano", state_with(human_needed(
         reason="cf_headless_refresh_disabled", action="manual relogin", severity="info")))

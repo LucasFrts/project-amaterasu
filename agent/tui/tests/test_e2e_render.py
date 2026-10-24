@@ -621,6 +621,54 @@ def test_e2e_c_does_nothing_without_an_actionable_alarm(tmp_path):
     _run(go())
 
 
+def test_e2e_non_credentials_critical_human_needed_does_not_open_credentials_modal(tmp_path):
+    """Task 6 round-1 review finding 1: a critical `human_needed` whose
+    `reason` the credentials modal is NOT a remedy for -- e.g.
+    `mcp_bridge.py`'s `arsenal_mcp_required_but_absent` ("check the arsenal
+    MCP server spawn") -- must NOT auto-open the modal (`app.py`'s
+    `_maybe_open_human_needed_modal`) and must NOT make `c` a live binding
+    (`health.py`'s `_build_humano` action_key), even though `severity` is
+    identical to the credentials-answerable case. Before the fix, gating was
+    on `severity != "critical"` alone, so this alarm wrongly opened the
+    username/password form."""
+    dest = _seed_from_fixture(tmp_path, apex="e2e-arsenal-alarm")
+    now = _now_ts()
+    _append_events(dest, [
+        {"type": "tool_run", "ts": now, "host": "alpha.example.com",
+         "phase": "hunt", "detail": {"tool": "httpx", "duration_ms": 10}},
+        {"type": "human_needed", "ts": now,
+         "detail": {"reason": "arsenal_mcp_required_but_absent",
+                     "severity": "critical",
+                     "action": "check arsenal MCP server spawn"}},
+    ])
+
+    async def go():
+        from amaterasu.agent.tui.views.health import HealthView
+        app = CockpitApp("e2e-arsenal-alarm", targets_dir=tmp_path)
+        async with app.run_test(size=(120, 38)) as pilot:
+            for _ in range(3):
+                await pilot.pause()
+            assert "hidden" in app.query_one("#cred-modal").classes, (
+                "a non-credentials critical must not auto-open the credentials modal")
+            assert not app.check_action("open_credentials_modal", ())
+
+            await pilot.press("8")
+            await pilot.pause()
+            view = app.query_one("#health-view", HealthView)
+            sections = {s.name: s for s in view.sections(app.state, run_ended=False)}
+            assert "arsenal_mcp_required_but_absent" in sections["humano"].text
+            # Still renders as a critical Health line (not demoted/hidden) --
+            # just without the credentials-modal action.
+            assert sections["humano"].action_key is None
+            assert '"c"' not in sections["humano"].text
+
+            await pilot.press("c")
+            await pilot.pause()
+            assert "hidden" in app.query_one("#cred-modal").classes
+
+    _run(go())
+
+
 def test_e2e_health_view_renders_real_events_in_every_section(tmp_path):
     """Task 14 wiring proof: real `policy_deny`/`tool_degraded`/
     `loop_detected`/`human_needed` events, folded through the real app's

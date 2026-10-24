@@ -42,6 +42,34 @@ from amaterasu.agent import credentials as credentials_mod
 _ROWS = ("A", "B")
 _FIELDS = ("username", "password", "note")
 
+# `app.py::_maybe_open_human_needed_modal`'s module docstring states the
+# pre-existing contract this file must not break: "a critical `human_needed`
+# opens the credentials modal" -- full stop, `severity == "critical"` is the
+# whole gate, matching `agent.notify.should_desktop_notify`'s own policy.
+# `agent/tui/tests/test_alerts.py` (Task 18 / spec §10) pins exactly this:
+# ANY critical reason -- including a synthetic one its own fixture invents
+# ("captcha") that is not a real production emit site -- must open the modal.
+#
+# Task 6 review finding 1 found one REAL exception to that contract: an
+# arsenal MCP spawn failure (`mcp_bridge.py`'s
+# `arsenal_mcp_required_but_absent`) is critical, but its remedy is "check
+# the arsenal MCP server spawn", not "type a username/password" -- routing
+# it to this modal mistrains the operator into answering the wrong alarm
+# with the wrong form.
+#
+# Resolving the two without breaking either: a DENYLIST of the specific
+# reasons proven NOT to be a credentials remedy, not an allowlist of the
+# ones that are. An allowlist would silently exclude every reason this repo
+# does not yet enumerate here -- including `test_alerts.py`'s own
+# "captcha" and any future session-recovery reason nobody remembers to add
+# to the list -- regressing the general contract back to "most criticals
+# open nothing" for anything novel. `app.py::_maybe_open_human_needed_modal`
+# and `health.py::_build_humano` both gate on this denylist, not on
+# severity alone.
+NOT_CREDENTIALS_REASONS = frozenset({
+    "arsenal_mcp_required_but_absent",
+})
+
 
 class CredentialsModal(Widget):
     """`open_for(apex_dir)` loads the existing store (if any) into the

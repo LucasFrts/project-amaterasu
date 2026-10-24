@@ -100,6 +100,7 @@ from textual.widgets import Static
 
 from amaterasu.agent.tui import theme
 from amaterasu.agent.tui.liveness import GLYPHS, compute_status
+from amaterasu.agent.tui.widgets.credentials import NOT_CREDENTIALS_REASONS
 
 SECTION_ORDER = [
     "travados", "ferramentas", "loops", "portoes",
@@ -376,19 +377,30 @@ def _build_humano(state, *, run_ended: bool, **_) -> Section:
         action = d.get("action", "—")
         host = d.get("host") or "-"
         critical = severity == "critical"
-        hint = ' (pressione "c" para responder)' if critical and not run_ended else ""
+        # The credentials modal ('c') is still the remedy for every critical
+        # EXCEPT the reasons in `NOT_CREDENTIALS_REASONS` -- a denylist, not
+        # an allowlist, so this does not regress the pre-existing contract
+        # (`app.py`'s own module docstring, pinned by
+        # `test_alerts.py`: "a critical human_needed opens the credentials
+        # modal") for any reason not explicitly proven otherwise. The one
+        # proven exception (Task 6 review finding 1): mcp_bridge.py's
+        # `arsenal_mcp_required_but_absent` ("check the arsenal MCP server
+        # spawn") still badges as a critical Health line, it just offers no
+        # 'c' hint and never sets action_key -- badging it the same as a
+        # credentials-answerable critical mistrained the operator into
+        # opening the wrong form for an unrelated failure.
+        actionable = critical and reason not in NOT_CREDENTIALS_REASONS
+        hint = ' (pressione "c" para responder)' if actionable and not run_ended else ""
         lines.append(f"[{severity}] {host}: {reason} — ação: {action}{hint}")
         badge_keys.append("humano_critical" if critical else "humano_info")
-        # On a live run, any recorded critical alarm is actionable -- the
-        # modal exists precisely because today this is "a banner the next
-        # event overwrites, with no way to respond": there is no recorded
-        # "resolved" marker (human_needed is append-only, see
-        # `aggregate.py`'s `HealthState` docstring), so this view does not
-        # invent one either -- it offers the response action for as long
-        # as the run is live and a critical alarm is on record, same as
-        # the real banner today does (next event overwrites it, this
-        # action just gives the operator a way to act on it first).
-        if critical and not run_ended:
+        # On a live run, any recorded ACTIONABLE critical alarm is actionable
+        # via this modal -- see `actionable` above for why severity alone no
+        # longer qualifies. There is no recorded "resolved" marker
+        # (human_needed is append-only, see `aggregate.py`'s `HealthState`
+        # docstring), so this view does not invent one either -- it offers
+        # the response action for as long as the run is live and a
+        # credentials-answerable critical alarm is on record.
+        if actionable and not run_ended:
             action_key = "c"
     lines, badge_keys = _trim(lines, badge_keys)
     return Section(name="humano", lines=lines, empty_text=empty,

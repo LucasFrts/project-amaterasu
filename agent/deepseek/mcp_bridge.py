@@ -451,6 +451,18 @@ class McpBridge:
                 _log.info(f"mcp_bridge: skipping '{name}' (filtered out by allowed_tools)")
                 self._emit_skip(name, "filtered")
                 continue
+            # Shape-guard the registry ENTRY ITSELF before any `.get()` on it --
+            # a bare str/list/None entry (a hand-edit that writes
+            # `"rag": "python3 -m ..."` instead of an object) must skip just
+            # this server, same as every other malformed-shape case below.
+            # Review finding (Task 6 round 1): this check used to sit AFTER
+            # `cfg.get("command", "")`, so a non-dict `cfg` raised
+            # `AttributeError` straight out of `_build`/`__init__` and killed
+            # every already-resolved sibling server, not just this one.
+            if not isinstance(cfg, dict):
+                _log.warning(f"mcp_bridge: skipping '{name}' (registry entry is not an object)")
+                self._emit_skip(name, "malformed-argv")
+                continue
             cmd = cfg.get("command", "")
             args_val = cfg.get("args", [])
             # Hardening belt-and-braces with `env` below: a malformed

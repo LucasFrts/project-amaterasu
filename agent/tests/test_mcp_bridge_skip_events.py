@@ -291,6 +291,27 @@ def test_args_list_with_non_str_member_skips_only_that_server():
     assert hits[0]["reason"] == "malformed-argv"
 
 
+def test_non_dict_registry_entry_skips_only_that_server():
+    """Round-1 review finding 2: a registry entry that is a bare str/list/null
+    instead of an object used to raise `AttributeError` out of `cfg.get(...)`
+    (the FIRST statement touching `cfg` in `_build`), BEFORE the existing
+    malformed-argv isinstance check ever ran -- killing every already-resolved
+    sibling server, not just the malformed one. Probes the three shapes the
+    finding names: str, list, None."""
+    for bad_cfg in ("python3 -m amaterasu.rag.mcp_server", ["python3", "-m", "x"], None):
+        elog = _FakeEventLog()
+        registry = {"mcpServers": {
+            "bad": bad_cfg,
+            "healthy": {"command": "python3", "args": ["-m", "x"]},
+        }}
+        bridge = McpBridge(registry=registry, env={}, spawn=_FakeSession, event_log=elog)
+        assert "healthy" in bridge._sessions, f"sibling died for bad_cfg={bad_cfg!r}"
+        assert "bad" not in bridge._sessions
+        hits = _skipped(elog, "bad")
+        assert len(hits) == 1
+        assert hits[0]["reason"] == "malformed-argv"
+
+
 def test_registry_pythonpath_prepends_to_inherited_pythonpath():
     """Registry `env.PYTHONPATH` must PREPEND to the inherited value, not
     replace it -- an operator-set PYTHONPATH must survive for every python
