@@ -64,22 +64,30 @@ def test_registry_file_contains_no_absolute_filesystem_path():
                     pytest.fail(f"absolute path literal found in registry: {token!r} (line: {line!r})")
 
 
-def test_no_tracked_file_in_the_repo_contains_the_real_import_root():
-    """Task 5 acceptance criterion, repo-wide: the single-file spot check
-    above (`test_registry_file_contains_no_absolute_filesystem_path`) could
-    not catch Task 4's actual bug — a SECOND tracked copy of the MCP
-    registry (the repo-root `.mcp.json`) getting the absolute import root
-    baked into it by `install.sh`/`assemble()`. Iterate every tracked file
-    (`git ls-files -z`, run from the repo root, which `import_root()`'s own
-    child directory is) and assert none of them contain the real machine's
-    import root as a literal string. Binary files are skipped (they cannot
-    contain the path as a text literal in any way this check cares about)."""
-    root = import_root()
-    repo_root = root / "amaterasu"
-    needle = str(root)
+def test_mcp_json_registries_do_not_bake_an_absolute_pythonpath():
+    """Task 5 acceptance criterion, repo-wide, but SCOPED to the thing that
+    actually matters: round 1 of this fix replaced a repo-wide raw-path-
+    substring sweep (`needle = str(import_root())`, i.e. the checkout's
+    PARENT dir) that was green only by accident of this worktree's unusually
+    deep path. Run the identical substring sweep from the REAL checkout
+    (`/home/lucas/projects/bug-bounty/amaterasu`, import_root() ==
+    `/home/lucas/projects/bug-bounty`) and 46 tracked files legitimately
+    contain that prefix -- `agent/tests/test_reference_skills.py` (hardcodes
+    `cwd="/home/lucas/projects/bug-bounty"`), `.dsh/skills/amaterasu-pipeline/
+    SKILL.md`, 17+ `docs/superpowers/plans/*.md` -- none of which are MCP
+    registries. Worse, the needle flips with wherever an operator happened to
+    clone, so the assertion is machine-dependent. This version instead walks
+    every tracked `*.json` file, parses the ones shaped like an MCP registry
+    (top-level `mcpServers` dict), and asserts no server's `env.PYTHONPATH`
+    is an absolute path -- the literal condition Task 4's regression (the
+    repo-root `.mcp.json` getting the real import root baked in by
+    install.sh/assemble()) would trip. It also pins the complementary half of
+    that acceptance criterion: `.mcp.json` itself must be untracked AND
+    gitignored (assemble()'s generated artifact, never committed source)."""
+    repo_root = Path(__file__).resolve().parents[2]
 
     out = subprocess.run(
-        ["git", "ls-files", "-z"], cwd=repo_root, capture_output=True, check=True,
+        ["git", "ls-files", "-z", "*.json"], cwd=repo_root, capture_output=True, check=True,
     ).stdout
     paths = [p for p in out.decode().split("\0") if p]
     assert paths, "git ls-files returned nothing -- is this actually a git checkout?"
@@ -88,20 +96,39 @@ def test_no_tracked_file_in_the_repo_contains_the_real_import_root():
     for rel in paths:
         path = repo_root / rel
         try:
-            data = path.read_bytes()
-        except OSError:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            continue  # binary/non-utf8 file -- not a path-literal risk here
-        if needle in text:
-            offenders.append(rel)
+        servers = data.get("mcpServers") if isinstance(data, dict) else None
+        if not isinstance(servers, dict):
+            continue
+        for name, cfg in servers.items():
+            env = (cfg or {}).get("env") or {}
+            pythonpath = env.get("PYTHONPATH", "")
+            if isinstance(pythonpath, str) and pythonpath.startswith("/"):
+                offenders.append((rel, name, pythonpath))
 
     assert not offenders, (
-        f"tracked file(s) contain the real import root {needle!r} as a "
-        f"literal string -- these must be generated/gitignored, not "
-        f"committed source: {offenders!r}"
+        f"tracked MCP registry file(s) bake an absolute PYTHONPATH -- these "
+        f"must stay ${{AMATERASU_IMPORT_ROOT}}-relative, never a committed "
+        f"absolute path: {offenders!r}"
+    )
+
+    tracked = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", ".mcp.json"],
+        cwd=repo_root, capture_output=True, text=True,
+    )
+    assert tracked.returncode != 0, (
+        ".mcp.json must not be tracked source -- it is assemble()'s "
+        "generated artifact (Task 5)"
+    )
+    ignored = subprocess.run(
+        ["git", "check-ignore", "-v", str(repo_root / ".mcp.json")],
+        cwd=repo_root, capture_output=True, text=True,
+    )
+    assert ignored.returncode == 0, (
+        f".mcp.json is not gitignored: check-ignore exited "
+        f"{ignored.returncode}, stdout={ignored.stdout!r} stderr={ignored.stderr!r}"
     )
 
 

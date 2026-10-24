@@ -95,7 +95,11 @@ def _link_or_copy(dst: Path, src: Path, link: bool) -> None:
 
 def assemble(root: Path, *, link: bool = True) -> dict:
     """Build skills/ + agents/ + commands/ under `root`. Idempotent."""
-    root = Path(root)
+    # Resolve eagerly: `root.parent` below is baked verbatim into the
+    # generated .mcp.json's PYTHONPATH, so a relative `root` (e.g. a caller
+    # that passes a cwd-relative path) must not leak a cwd-relative "."
+    # into that env var -- the exact bug this branch exists to close.
+    root = Path(root).resolve()
     skills_src, roles_src = root / "arsenal" / "skills", root / "agent" / "roles"
     skills_dst, agents_dst, cmds_dst = root / "skills", root / "agents", root / "commands"
 
