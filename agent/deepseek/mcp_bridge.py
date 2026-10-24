@@ -18,6 +18,7 @@ import queue
 from amaterasu.agent.config import (ARSENAL_MCP_CALL_TIMEOUT, MCP_CALL_BUDGET,
                                      MCP_CALL_TIMEOUT, MCP_LOCK_WAIT,
                                      MCP_RETRY_BACKOFF, ARSENAL_SESSION_POOL_SIZE)
+from amaterasu.agent.mcp.rooting import ensure_import_root_env
 
 
 class McpBusy(Exception):
@@ -65,19 +66,20 @@ class _SessionPool:
     single bare session."""
 
     def __init__(self, spawn, argv: list[str], *, size: int, timeout: float,
-                 event_log=None, name: str = ""):
+                 event_log=None, name: str = "", env: dict | None = None):
         self._spawn = spawn
         self._argv = argv
         self._timeout = timeout              # per-attempt ceiling the retry-budget reads
         self._event_log = event_log
         self._name = name
+        self._env = env
         self._q: queue.Queue = queue.Queue(maxsize=max(1, size))
         # _members is mutated (append/remove/list) only by the one thread holding a
         # checked-out session (plus construction/close) — relied on as atomic on
         # CPython (GIL). No separate lock: the queue is the sync primitive.
         self._members: list = []
         for _ in range(max(1, size)):
-            s = spawn(argv, timeout=timeout)
+            s = spawn(argv, timeout=timeout, env=self._env)
             self._members.append(s)
             self._q.put(s)
 
@@ -110,7 +112,7 @@ class _SessionPool:
         except ValueError:
             pass
         try:
-            fresh = self._spawn(self._argv, timeout=self._timeout)
+            fresh = self._spawn(self._argv, timeout=self._timeout, env=self._env)
             self._members.append(fresh)
             self._q.put(fresh)
         except Exception as exc:
@@ -162,9 +164,11 @@ class _SessionPool:
 
 class McpStdioSession:
     """Newline-delimited JSON-RPC over a spawned process' stdio."""
-    def __init__(self, argv: list[str], *, timeout: float = MCP_CALL_TIMEOUT):
+    def __init__(self, argv: list[str], *, timeout: float = MCP_CALL_TIMEOUT,
+                 env: dict | None = None):
         self._proc = subprocess.Popen(argv, stdin=subprocess.PIPE,
-                                      stdout=subprocess.PIPE, text=True, bufsize=1)
+                                      stdout=subprocess.PIPE, text=True, bufsize=1,
+                                      env=env)
         self._id = 0
         self._timeout = timeout
         self._rbuf = b""                       # unparsed stdout bytes (see _read_line)
@@ -302,6 +306,17 @@ class McpBridge:
             if any(r is None for r in resolved) or not resolved[0]:
                 _log.warning(f"mcp_bridge: skipping '{name}' (unresolved env/command)")
                 continue
+            env_cfg = cfg.get("env", {}) or {}
+            resolved_env = {k: _resolve(v, self._env) for k, v in env_cfg.items()}
+            if any(v is None for v in resolved_env.values()):
+                _log.warning(f"mcp_bridge: skipping '{name}' (unresolved env var)")
+                continue
+            # Registry env wins over the inherited value of the same name, but
+            # rooting is applied last so the import root stays on PYTHONPATH no
+            # matter what the registry or inherited env set.
+            spawn_env = dict(self._env)
+            spawn_env.update(resolved_env)
+            spawn_env = ensure_import_root_env(spawn_env)
             timeout = ARSENAL_MCP_CALL_TIMEOUT if name == "arsenal" else MCP_CALL_TIMEOUT
             # Arsenal is hit concurrently by a width>1 wave and holds the lock for a
             # whole slow tool call; give it a pool of independent sessions. Every
@@ -310,7 +325,8 @@ class McpBridge:
             try:
                 session = _SessionPool(self._spawn, resolved,
                                        size=pool_size, timeout=timeout,
-                                       event_log=self._event_log, name=name)
+                                       event_log=self._event_log, name=name,
+                                       env=spawn_env)
                 tools = session.list_tools()
             except Exception as exc:                  # spawn/list failed -> skip
                 _log.warning(f"mcp_bridge: skipping '{name}' ({exc})")
