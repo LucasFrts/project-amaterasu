@@ -2348,43 +2348,45 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
                 ranked_total = 0
                 dropped_over_budget = 0
                 dropped_over_budget_unknown = False
+                # Task 9 (controller ruling, ruling 2): every counter is
+                # accumulated into `detail` INSIDE this loop, immediately
+                # after `out[host]` is assigned -- never only after the loop
+                # closes. A raise from `rank_corpus` on host N (host N+1
+                # onward never reached) now still leaves `detail["ranked"]`
+                # etc. describing exactly the hosts that made it into `out`,
+                # instead of emitting `ranked=0` while `out` quietly holds a
+                # real ranked corpus for host 1..N-1.
                 for host, host_rows in by_host.items():
-                    ranked = rank_corpus(host_rows, budget=CORPUS_BUDGET_PER_HOST)
+                    # `rank_corpus`'s own `stats=` out-param is now the one
+                    # source of truth for this host's selection counts --
+                    # never re-derived by re-running `corpus.injection_points`
+                    # over the live rows a second time (Task 9 folded minor:
+                    # that duplicated `_expand`'s own selection logic across
+                    # two modules and would silently drift the moment
+                    # `_expand` changes it).
+                    host_stats: dict = {}
+                    try:
+                        ranked = rank_corpus(host_rows, budget=CORPUS_BUDGET_PER_HOST,
+                                              stats=host_stats)
+                    except Exception:  # noqa: BLE001 - one host's rank fault must not cost the rest
+                        dropped_over_budget_unknown = True
+                        continue
                     if ranked:
                         out[host] = ranked
                     ranked_total += len(ranked)
-                    for item in ranked:
-                        vuln_class = item.get("vuln_class")
-                        if vuln_class == "generic":
-                            generic_tail += 1
-                        else:
-                            by_bucket[vuln_class] = by_bucket.get(vuln_class, 0) + 1
-                    # Telemetry-only: how many of this host's live injection
-                    # points were cut by the rank budget. Isolated in its own
-                    # try/except so a bug in THIS computation alone (e.g. a
-                    # bad `_corpus_injection_points` call) can never discard
-                    # the `out[host]` ranked corpus already assigned above --
-                    # fix-round finding 1. On a fault this host's
-                    # contribution to `dropped_over_budget` is simply unknown
-                    # (flagged below), never a reason to wipe the corpus.
-                    try:
-                        candidate_points = 0
-                        for row in host_rows:
-                            if not row.get("live"):
-                                continue
-                            rec = row.get("record")
-                            if rec is None:
-                                continue
-                            candidate_points += len(_corpus_injection_points(rec))
-                        dropped_over_budget += max(0, candidate_points - len(ranked))
-                    except Exception:  # noqa: BLE001 - telemetry must never cost the corpus
+                    for vuln_class, n in host_stats.get("by_bucket", {}).items():
+                        by_bucket[vuln_class] = by_bucket.get(vuln_class, 0) + n
+                    generic_tail += host_stats.get("generic_tail", 0)
+                    host_dropped = host_stats.get("dropped_over_budget")
+                    if isinstance(host_dropped, int):
+                        dropped_over_budget += host_dropped
+                    else:
                         dropped_over_budget_unknown = True
-
-                detail["ranked"] = ranked_total
-                detail["by_bucket"] = by_bucket
-                detail["generic_tail"] = generic_tail
-                detail["dropped_over_budget"] = ("unknown" if dropped_over_budget_unknown
-                                                   else dropped_over_budget)
+                    detail["ranked"] = ranked_total
+                    detail["by_bucket"] = dict(by_bucket)
+                    detail["generic_tail"] = generic_tail
+                    detail["dropped_over_budget"] = ("unknown" if dropped_over_budget_unknown
+                                                       else dropped_over_budget)
     except Exception as exc:  # noqa: BLE001 - a corpus bug must never sink the battery phase
         # Deliberately does NOT reset `out` to `{}` -- `out` only ever gains
         # entries from the per-host ranking loop above, so if the raise
@@ -2405,7 +2407,9 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
     # "no_hosts"` is excluded: no subdomains existed yet, which is not this
     # stage's own defect -- upstream recon/fingerprint specs already alarm on
     # that absence of input.
-    if error is None and reason != "no_hosts" and detail.get("ranked", 0) == 0:
+    if error is None and reason != "no_hosts" and (
+            harvest_stats["dispatch_failed"] > 0
+            or (harvest_stats["harvested"] > 0 and detail.get("ranked", 0) == 0)):
         error = "corpus produced zero ranked items" + (f" (reason={reason})" if reason else "")
 
     if rs.elog is not None:

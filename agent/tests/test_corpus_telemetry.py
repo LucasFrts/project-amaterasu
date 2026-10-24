@@ -351,15 +351,16 @@ def test_pre_send_refusal_is_not_miscounted_as_dead_or_probed(tmp_path, monkeypa
 # test below would FAIL against the round-1 code.
 
 def test_injection_points_fault_does_not_discard_the_already_ranked_corpus(tmp_path, monkeypatch):
-    """Finding 1 (round 2): the `dropped_over_budget` telemetry computation
-    (`corpus.injection_points` over each live row) used to run INSIDE the
-    same try/except that builds `out`, so a bug there raised past the
-    per-host loop and the outer handler reset `out` -- discarding a corpus
-    that had already been probed and ranked -- while `detail` was still `{}`,
-    so the emitted event read harvested=1/probed=0/live=0/ranked=0 despite
-    real probe traffic having been sent. The fault must now be isolated:
-    `out` keeps its ranked hosts, `detail` carries the real stage counts, and
-    only `dropped_over_budget` degrades (to the string "unknown")."""
+    """Finding 1 (round 2), SUPERSEDED by Task 9's folded minor: the
+    `dropped_over_budget` telemetry used to be the orchestrator re-running
+    `corpus.injection_points` over each live row itself, isolated in its own
+    try/except so a bug there couldn't discard the already-ranked `out`.
+    Task 9 removed that re-derivation entirely -- `rank_corpus`'s own
+    `stats=` out-param is now the one source of truth for this count (see
+    `test_orchestrator_no_longer_calls_injection_points_for_dropped_over_budget`),
+    so patching `corpus.injection_points` to explode no longer has any
+    effect on this path at all: the corpus survives AND `dropped_over_budget`
+    stays a real measured int, not "unknown"."""
     import amaterasu.agent.corpus as corpus_mod
 
     def _boom(rec):
@@ -382,7 +383,7 @@ def test_injection_points_fault_does_not_discard_the_already_ranked_corpus(tmp_p
     assert ev["probed"] > 0
     assert ev["live"] > 0
     assert ev["ranked"] > 0
-    assert ev["dropped_over_budget"] == "unknown"
+    assert isinstance(ev["dropped_over_budget"], int)
     assert "error" not in ev
 
 
@@ -424,6 +425,290 @@ def test_no_hosts_does_not_stamp_an_error(tmp_path, monkeypatch):
     ev = _corpus_events(tmp_path, elog)[0]
     assert ev["reason"] == "no_hosts"
     assert "error" not in ev
+
+
+# --- Task 9 (controller ruling, 2026-10-24): close the two Task 8 survivors --
+#
+# Ruling 1: the dead-corpus alarm fired on the normal case (`reason ==
+# "no_records"` with `dispatch_failed == 0` -- a clean-but-empty harvest,
+# e.g. every `--mock` run) because the old condition excluded only
+# `no_hosts`. Ruling 2: the ranking counters (`ranked`/`by_bucket`/
+# `generic_tail`/`dropped_over_budget`) were assigned into `detail` only
+# AFTER the `for host, host_rows in by_host.items()` loop closed, so a raise
+# from `rank_corpus` on any host after the first left the emitted `ranked`
+# at 0 even though `out` already held a real ranked corpus for host 1.
+# Folded minors: `rank_corpus(stats=...)` must report its own expansion
+# counts rather than the orchestrator re-deriving `dropped_over_budget` via
+# a second `injection_points` expansion; a raising `elog.emit` must not sit
+# inside the fail-open `try` around the harvest/probe/rank computation (it
+# already doesn't -- the round-1/2 fix moved it out -- but a corpus bug must
+# never discard a fully-built corpus via a `paced_waits_s` coercion crash
+# either); `cost_report._format` must aggregate multiple `corpus` events
+# instead of keeping only the last, and must render a missing counter as
+# `?` rather than `0`.
+
+def test_clean_empty_harvest_does_not_stamp_error(tmp_path, monkeypatch):
+    """Ruling 1: a clean-but-empty harvest (every tool ran, found nothing --
+    `reason == 'no_records'`, `dispatch_failed == 0`) is the NORMAL state for
+    every `--mock` run (CLAUDE.md sanctions `--mock` as the pipeline-wiring
+    gate) and for a real target with no gau/waybackurls archive history. If
+    this branch still stamps `error` on it, the alarm fires on every such
+    run and a genuine corpus break becomes indistinguishable from the
+    expected offline outcome -- training the operator to ignore it."""
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=lambda tool, target, **kw: _Res(stdout=""),
+                        send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+    assert ev["reason"] == "no_records"
+    assert ev["dispatch_failed"] == 0
+    assert "error" not in ev
+
+
+def test_clean_empty_harvest_grades_fired_not_error(tmp_path, monkeypatch):
+    """Ruling 1, asserted through the real consumer: eval/health_report.py's
+    `grade()` must not read this as ERROR -- that escalation is what turned
+    the normal offline outcome into a false alarm."""
+    import json
+    from amaterasu.eval import health_report
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=lambda tool, target, **kw: _Res(stdout=""),
+                        send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    events = [json.loads(l) for l in
+              (tmp_path / "run" / "events.jsonl").read_text().splitlines()]
+    graded = health_report.grade(events)
+    assert graded["corpus"]["status"] != health_report.ERROR
+    assert graded["corpus"]["status"] == health_report.FIRED
+
+
+def test_harvested_but_zero_ranked_still_stamps_error(tmp_path, monkeypatch):
+    """Ruling 1, positive case retained: hosts existed, harvest produced
+    records, but every probed record came back dead -- `ranked == 0` is
+    corpus's OWN defect (not an absent-input case), so `error` must still
+    be stamped."""
+    import amaterasu.agent.corpus_probe as corpus_probe_mod
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    def _all_dead(records, *, send_fn, scope_gate, pacer=None, cap=None, stats=None):
+        return [{"record": r, "live": False, "refused": None, "param_echo": False,
+                  "sent": True, "baseline_sent": False} for r in records]
+
+    monkeypatch.setattr(corpus_probe_mod, "probe_corpus", _all_dead)
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+    assert ev["ranked"] == 0
+    assert ev["harvested"] > 0
+    assert "error" in ev
+
+
+def test_rank_corpus_raising_on_second_host_leaves_ranked_matching_out(tmp_path, monkeypatch):
+    """Ruling 2: `rank_corpus` raises on the SECOND host. The already-ranked
+    first host must survive in `out` (round-2 fix), AND the emitted `ranked`
+    count must equal the number of items actually present in `out` -- not
+    0, which is what the pre-Task-9 code emitted because the counters were
+    assigned only after the per-host loop closed. The faulted host's
+    `dropped_over_budget` contribution must read 'unknown', never a hard 0
+    that reads as a measured zero."""
+    import amaterasu.agent.corpus_rank as corpus_rank_mod
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    apex = Apex(tmp_path / "apex")
+    for host in ("a.example.com", "b.example.com"):
+        apex.add_subdomain(host, live=True, tech=[])
+        sd = apex.subdomain(host)
+        sd.state["fingerprint"] = {"server": "nginx"}
+        sd.save()
+
+    def _two_host_runner(tool, target, **kwargs):
+        # `target` is already a full URL for gau (`target_url(h)`, e.g.
+        # "https://a.example.com") or a bare host for waybackurls -- never
+        # re-wrap it in another scheme.
+        if tool == "gau":
+            base = target if "://" in target else f"https://{target}"
+            return _Res(stdout=f"{base}/a?id=1&foo=2\n{base}/b?x=1&y=2\n")
+        return _Res(stdout="")
+
+    real_rank_corpus = corpus_rank_mod.rank_corpus
+    calls = {"n": 0}
+
+    def _raise_on_second(rows, *, budget, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise ValueError("rank_corpus exploded on host 2")
+        return real_rank_corpus(rows, budget=budget)
+
+    monkeypatch.setattr(corpus_rank_mod, "rank_corpus", _raise_on_second)
+
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_two_host_runner, send_fn=_send_fn, elog=elog)
+    from amaterasu.agent.pacer import Pacer
+    pacer = Pacer(per_host_rps=10_000, per_apex_rps=10_000, sleep_fn=lambda s: None)
+    out = orch._build_corpus_items_by_host(rs, pacer=pacer, send_fn=_send_fn)
+
+    # Exactly one host ranked (the other raised) -- the ranked-items count
+    # actually present in `out` must match what the event reports.
+    actual_ranked = sum(len(v) for v in out.values())
+    assert actual_ranked > 0
+
+    ev = _corpus_events(tmp_path, elog)[0]
+    assert ev["ranked"] == actual_ranked
+    assert ev["dropped_over_budget"] == "unknown"
+
+
+def test_rank_corpus_stats_out_param_populates_five_counters():
+    """Folded minor: `rank_corpus` must report its own expansion counts
+    through a `stats: dict | None` out-parameter (the shape
+    `recon_dispatch.harvest_requests(stats=...)`/`corpus.merge(stats=...)`
+    already use) -- `candidates`, `selected`, `dropped_over_budget`,
+    `by_bucket`, `generic_tail` -- so a caller never has to re-derive the
+    drop count by re-running `corpus.injection_points` over the live rows."""
+    from amaterasu.agent.corpus import from_url
+    from amaterasu.agent.corpus_rank import rank_corpus
+
+    rows = []
+    for i in range(5):
+        rec = from_url(f"http://example.com/p{i}?id={i}&foo=bar", source="gau")
+        rows.append({"record": rec, "live": True, "param_echo": False})
+
+    stats: dict = {}
+    ranked = rank_corpus(rows, budget=1, stats=stats)
+    assert ranked, "budget=1 must still select at least one item"
+    assert {"candidates", "selected", "dropped_over_budget", "by_bucket",
+            "generic_tail"} <= set(stats)
+    assert stats["selected"] == len(ranked)
+    assert stats["candidates"] > stats["selected"]
+    assert stats["dropped_over_budget"] == stats["candidates"] - stats["selected"]
+
+
+def test_orchestrator_no_longer_calls_injection_points_for_dropped_over_budget(tmp_path, monkeypatch):
+    """Folded minor, asserted as a non-call: with `rank_corpus`'s own
+    `stats=` now carrying `dropped_over_budget`, the orchestrator must stop
+    re-expanding `corpus.injection_points` over the live rows to compute it.
+    Monkeypatch `injection_points` to raise -- the drop count must still be
+    correct, proving the orchestrator no longer calls it for this purpose."""
+    import amaterasu.agent.corpus as corpus_mod
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+    monkeypatch.setattr(corpus_rank_mod, "CORPUS_BUDGET_PER_HOST", 1)
+
+    def _boom(rec):
+        raise ValueError("injection_points must not be called here anymore")
+
+    monkeypatch.setattr(corpus_mod, "injection_points", _boom)
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+    assert ev["ranked"] > 0
+    assert ev["dropped_over_budget"] != "unknown"
+    assert ev["dropped_over_budget"] > 0
+
+
+def test_raising_elog_emit_still_returns_the_ranked_corpus_via_phase_battery(tmp_path, monkeypatch):
+    """Folded minor: a telemetry-emit fault must never degrade the battery
+    phase -- re-asserted through the real `_phase_battery` entry point
+    (the unit-level version already lives in
+    `test_telemetry_failure_never_discards_the_computed_corpus` above)."""
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+    apex, _sd = _apex(tmp_path)
+
+    class _BoomLog:
+        def emit(self, *a, **kw):
+            raise RuntimeError("elog exploded")
+
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=_BoomLog())
+    out = orch._build_corpus_items_by_host(
+        rs, pacer=__import__("amaterasu.agent.pacer", fromlist=["Pacer"]).Pacer(
+            per_host_rps=10_000, per_apex_rps=10_000, sleep_fn=lambda s: None),
+        send_fn=_send_fn)
+    assert out, "a raising elog.emit must not discard the already-ranked corpus"
+
+
+def test_cost_report_aggregates_two_corpus_events_instead_of_keeping_only_the_last():
+    """Folded minor: `cost_report.analyze_run` overwrote `battery['corpus']`
+    on every 'corpus' subsystem event, so a second battery pass's event hid
+    the first's drops entirely (events with harvested 500 then 2 printed
+    only the 2). Scalars must sum across events; per-source/per-bucket dicts
+    must union (summing shared keys)."""
+    from amaterasu.agent import cost_report
+
+    events = [
+        {"type": "subsystem", "detail": {
+            "name": "corpus", "harvested": 500, "dispatch_failed": 3,
+            "by_source": {"gau": 400, "katana": 100}, "deduped": 300,
+            "probed": 300, "live": 50, "dead": 250, "ranked": 40,
+            "by_bucket": {"idor": 20}, "generic_tail": 5,
+            "dropped_over_budget": 10, "paced_waits_s": 1.5,
+        }},
+        {"type": "subsystem", "detail": {
+            "name": "corpus", "harvested": 2, "dispatch_failed": 0,
+            "by_source": {"gau": 2}, "deduped": 2, "probed": 2, "live": 2,
+            "dead": 0, "ranked": 2, "by_bucket": {"idor": 1}, "generic_tail": 0,
+            "dropped_over_budget": 0, "paced_waits_s": 0.1,
+        }},
+    ]
+    report = cost_report.analyze_run(events)
+    c = report["battery"]["corpus"]
+    assert c["harvested"] == 502
+    assert c["dispatch_failed"] == 3
+    assert c["by_source"] == {"gau": 402, "katana": 100}
+    assert c["ranked"] == 42
+    assert c["by_bucket"] == {"idor": 21}
+    assert c["paced_waits_s"] == 1.6
+
+
+def test_cost_report_format_renders_missing_counter_as_question_mark():
+    """Folded minor: an absent counter must render as `?`, never `0` --
+    `0` reads as a measured zero (the exact ambiguity this task removes)."""
+    from amaterasu.agent import cost_report
+
+    report = {
+        "cost_by_phase": {}, "tool_frequency": {}, "loop_incidents": [],
+        "phase_fanout": {}, "top_calls": [], "leads_without_verdict": 0,
+        "capped_mid_investigation": [], "budget": {"alloc": {}, "reclaimed": 0,
+                                                     "abandoned": []},
+        "flows": {"recorded": 0, "cost_usd": 0.0, "stalled": 0},
+        "battery": {"sent": 0, "strong": 0, "weak": 0, "confirmed_via_gate": 0,
+                     "escalations": 0,
+                     "corpus": {"harvested": 10}},
+    }
+    out = cost_report._format(report)
+    assert "ranked ?" in out
+    assert "live ?" in out
+
+
+def test_paced_waits_s_non_numeric_does_not_crash_the_cost_report():
+    """Folded minor: `paced_waits_s` is emitted with no numeric coercion
+    while `cost_report._format` applies `:.2f` to it, so a non-numeric
+    value from an injected pacer must not crash the whole run's cost
+    report."""
+    from amaterasu.agent import cost_report
+
+    report = {
+        "cost_by_phase": {}, "tool_frequency": {}, "loop_incidents": [],
+        "phase_fanout": {}, "top_calls": [], "leads_without_verdict": 0,
+        "capped_mid_investigation": [], "budget": {"alloc": {}, "reclaimed": 0,
+                                                     "abandoned": []},
+        "flows": {"recorded": 0, "cost_usd": 0.0, "stalled": 0},
+        "battery": {"sent": 0, "strong": 0, "weak": 0, "confirmed_via_gate": 0,
+                     "escalations": 0,
+                     "corpus": {"harvested": 1, "paced_waits_s": "not-a-number"}},
+    }
+    cost_report._format(report)  # must not raise
 
 
 def test_per_host_probe_cap_truncation_is_counted_not_silent(tmp_path, monkeypatch):

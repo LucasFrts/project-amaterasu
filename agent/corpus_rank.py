@@ -143,7 +143,8 @@ def _interleave(classified: list[dict], generic: list[dict], tail_fraction: floa
     return out
 
 
-def rank_corpus(rows: list[dict], *, budget: int, tail_fraction: float = 0.15) -> list[dict]:
+def rank_corpus(rows: list[dict], *, budget: int, tail_fraction: float = 0.15,
+                 stats: dict | None = None) -> list[dict]:
     """Rank every live row's injection points and truncate to `budget`.
 
     A `tail_fraction` share of the budget is reserved for unbucketed
@@ -151,11 +152,30 @@ def rank_corpus(rows: list[dict], *, budget: int, tail_fraction: float = 0.15) -
     wholesale (spec sec 1.5), and truncation round-robins by URL so one
     endpoint with many params cannot eat the whole budget. The reserved
     share is interleaved through the output (`_interleave`), not appended
-    after it, so it is still reachable after a downstream truncation."""
+    after it, so it is still reachable after a downstream truncation.
+
+    `stats`, when given, is filled in place with this call's own expansion
+    counts -- `candidates` (every live injection point expanded, bucketed or
+    not), `selected` (what actually made it past the budget, == len of the
+    return value), `dropped_over_budget` (`candidates - selected`),
+    `by_bucket` (selected count per non-generic `vuln_class`) and
+    `generic_tail` (selected count whose `vuln_class == 'generic'`) -- the
+    one source of truth for these counts (Task 9, request-corpus-pipeline
+    plan): a caller must read them here rather than re-deriving
+    `dropped_over_budget` by re-running `corpus.injection_points` over the
+    live rows a second time, which duplicates this module's own selection
+    logic and silently drifts the moment `_expand` changes it."""
+    if stats is not None:
+        stats.clear()
+        stats.update({"candidates": 0, "selected": 0, "dropped_over_budget": 0,
+                      "by_bucket": {}, "generic_tail": 0})
+
     if budget <= 0:
         return []
 
     classified, generic = _expand(rows)
+    if stats is not None:
+        stats["candidates"] = len(classified) + len(generic)
 
     tail_budget = min(len(generic), int(budget * tail_fraction)) if generic else 0
     main_budget = budget - tail_budget
@@ -168,4 +188,20 @@ def rank_corpus(rows: list[dict], *, budget: int, tail_fraction: float = 0.15) -
 
     classified_items = [item for _, item in classified_selected]
     generic_items = [item for _, item in generic_selected]
-    return _interleave(classified_items, generic_items, tail_fraction)
+    result = _interleave(classified_items, generic_items, tail_fraction)
+
+    if stats is not None:
+        by_bucket: dict[str, int] = {}
+        generic_tail = 0
+        for item in result:
+            vuln_class = item.get("vuln_class")
+            if vuln_class == "generic":
+                generic_tail += 1
+            else:
+                by_bucket[vuln_class] = by_bucket.get(vuln_class, 0) + 1
+        stats["selected"] = len(result)
+        stats["by_bucket"] = by_bucket
+        stats["generic_tail"] = generic_tail
+        stats["dropped_over_budget"] = stats["candidates"] - stats["selected"]
+
+    return result

@@ -63,8 +63,32 @@ def analyze_run(events: list[dict]) -> dict:
         elif t == "subsystem" and d.get("name") == "corpus":
             # Task 8 (request-corpus-pipeline plan): one per-run corpus
             # telemetry event -- surfaced additively, never replacing the
-            # existing battery line.
-            battery["corpus"] = {k: v for k, v in d.items() if k != "name"}
+            # existing battery line. Task 9 (controller ruling, folded
+            # minor): a second battery pass emits a SECOND "corpus" event,
+            # and this used to overwrite `battery["corpus"]` rather than
+            # aggregate -- hiding the first pass's drops entirely (events
+            # with harvested 500 then 2 printed only the 2). Scalars are
+            # summed across every corpus event in the run; `by_source`/
+            # `by_bucket` are unioned (summing shared keys); `reason`/
+            # `error` keep the LAST event's value (the most recent run state
+            # is the relevant one to flag).
+            cur = battery["corpus"]
+            detail_no_name = {k: v for k, v in d.items() if k != "name"}
+            if cur is None:
+                battery["corpus"] = dict(detail_no_name)
+            else:
+                for key, val in detail_no_name.items():
+                    if key in ("reason", "error"):
+                        cur[key] = val
+                    elif isinstance(val, dict):
+                        merged = dict(cur.get(key) or {})
+                        for sub_k, sub_v in val.items():
+                            merged[sub_k] = (merged.get(sub_k) or 0) + (sub_v or 0)
+                        cur[key] = merged
+                    elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                        cur[key] = (cur.get(key) or 0) + val
+                    else:
+                        cur[key] = val
         # count_battery_escalations' own predicate (orchestrator.py), inlined
         # here rather than imported so this module stays a pure one-pass
         # aggregator over `events` — this was previously a number that only
@@ -204,19 +228,35 @@ def _format(report: dict, records: list[dict] | None = None) -> str:
             lines.append(f"  skipped ({reason}): {len(hosts)} host(s) — {', '.join(hosts)}")
     c = b.get("corpus")
     if c:
-        lines.append(f"== corpus: harvested {c.get('harvested', 0)} "
-                     f"(dispatch_failed {c.get('dispatch_failed', 0)}, ffuf_calls "
-                     f"{c.get('ffuf_calls', 0)}) | deduped {c.get('deduped', 0)} "
-                     f"(merge_skipped {c.get('merge_skipped', 0)}, merge_collapsed "
-                     f"{c.get('merge_collapsed', 0)}) | probed {c.get('probed', 0)} rows "
-                     f"/ requests_sent {c.get('requests_sent', 0)} wire "
-                     f"(not_sent {c.get('not_sent', 0)}, probe_cap_dropped "
-                     f"{c.get('probe_cap_dropped', 0)}) | live {c.get('live', 0)} | "
-                     f"dead {c.get('dead', 0)} | ranked {c.get('ranked', 0)} | "
-                     f"generic_tail {c.get('generic_tail', 0)} | "
-                     f"dropped_over_budget {c.get('dropped_over_budget', 0)} | "
-                     f"probe_refused {c.get('probe_refused', 0)} | paced_waits_s "
-                     f"{c.get('paced_waits_s', 0.0):.2f} ==")
+        # Task 9 (controller ruling, folded minors): a counter ABSENT from
+        # the detail dict renders as "?" -- never "0", which reads as a
+        # measured zero (the exact ambiguity this task removes) -- and
+        # `paced_waits_s` is coerced to a float before `:.2f` formats it, so
+        # a non-numeric value from an injected pacer can never crash the
+        # whole run's cost report.
+        def _c(key):
+            val = c.get(key)
+            return "?" if val is None else val
+
+        try:
+            paced_waits_s = float(c.get("paced_waits_s", 0.0))
+        except (TypeError, ValueError):
+            paced_waits_s = 0.0
+
+        lines.append(f"== corpus: harvested {_c('harvested')} "
+                     f"(dispatch_failed {_c('dispatch_failed')}, ffuf_calls "
+                     f"{_c('ffuf_calls')}) | deduped {_c('deduped')} "
+                     f"(merge_skipped {_c('merge_skipped')}, merge_collapsed "
+                     f"{_c('merge_collapsed')}) | probed {_c('probed')} rows "
+                     f"/ requests_sent {_c('requests_sent')} wire "
+                     f"(not_sent {_c('not_sent')}, probe_cap_dropped "
+                     f"{_c('probe_cap_dropped')}) | live {_c('live')} | "
+                     f"dead {_c('dead')} | ranked {_c('ranked')} | "
+                     f"generic_tail {_c('generic_tail')} | "
+                     f"dropped_over_budget {_c('dropped_over_budget')} | "
+                     f"probe_refused {_c('probe_refused')} | paced_waits_s "
+                     f"{paced_waits_s:.2f} | by_source {c.get('by_source') or {}} | "
+                     f"by_bucket {c.get('by_bucket') or {}} ==")
         if c.get("reason"):
             lines.append(f"   (reason: {c['reason']})")
         if c.get("error"):
