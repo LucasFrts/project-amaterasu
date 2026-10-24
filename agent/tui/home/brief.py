@@ -19,7 +19,15 @@ the picker-row fields (host/live counts) directly from the SAME parsed
 half-ignored and a single-target brief does not re-scan (and re-parse every
 OTHER target's events.jsonl) the whole targets directory. The bulk Home
 screen path scans once and calls `build_brief` directly per already-scanned
-row instead of going through this wrapper at all.
+row instead of going through this wrapper at all -- and because `build_brief`
+touches no filesystem itself, that bulk caller MUST supply its own
+`spawned_ts=spawn_anchor(apex_dir)` per row (the module-level helper below,
+the same pidfile-mtime-then-state.json-mtime derivation `brief_for_target`
+uses internally). Skipping it renders every RUNNING, event-less row --
+including every target the operator just launched from this very screen --
+as the honest-but-loud `stalled` reading (see
+`test_running_with_no_spawn_anchor_at_all_reads_stalled`), indistinguishable
+from a genuinely wedged run.
 
 Status and glyph are not recomputed here -- they come straight from
 `liveness.compute_status`/`GLYPHS`, the same module the cockpit itself uses,
@@ -92,7 +100,18 @@ def _blocker_key_and_text(ev: dict) -> tuple[tuple[str, object], str] | None:
     detail = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
     reason = detail.get("reason") or detail.get("marker")
     text = f"{ev_type}: {reason}" if reason else str(ev_type)
-    return (ev_type, reason), text
+    # `reason` goes into a dedupe set's key below (`seen: set[...]`), so it
+    # must be hashable. Today's emitters only ever write a str reason, but
+    # a hand-edited/torn events.jsonl line or a future structured-reason
+    # emitter can hand this a dict/list, which would raise `TypeError:
+    # unhashable type` out of the `if key in seen:` membership test on the
+    # very FIRST such event (not only on a duplicate) -- aborting the whole
+    # brief for that target, in violation of this module's own
+    # degrade-don't-raise contract (`_parse_ts`'s docstring, the
+    # bad-utf8/non-dict-event-line test). Project to something hashable for
+    # the key; `text` above already stringifies `reason` via the f-string.
+    key_reason = reason if isinstance(reason, (str, int, float, bool, type(None))) else repr(reason)
+    return (ev_type, key_reason), text
 
 
 def _subdomain_counts(state: dict | None) -> tuple[int, int] | None:
@@ -361,6 +380,27 @@ def _default_mtime(path: Path) -> float | None:
         return None
 
 
+def spawn_anchor(
+    apex_dir: Path, *, mtime_fn: Callable[[Path], float | None] | None = None,
+) -> float | None:
+    """The spawn-time anchor (epoch seconds) for a run with not one event
+    yet: the orchestrator's pidfile mtime (written at session_start) if
+    present, else `state.json`'s own mtime, else `None`. Public and
+    module-level -- not inlined into `brief_for_target` -- because the
+    bulk Home screen path (`build_brief` called directly per
+    `picker.scan_targets` row, per this module's own docstring) has no
+    other way to get a real anchor for a RUNNING, event-less row: skipping
+    it reads as the honest-but-loud `stalled` for every freshly launched
+    target (see `test_running_with_no_spawn_anchor_at_all_reads_stalled`).
+    `mtime_fn` defaults to a real `Path.stat().st_mtime` read; inject it
+    for hermetic tests the same way `brief_for_target` does."""
+    mtime = mtime_fn or _default_mtime
+    anchor = mtime(runlock.path(apex_dir))
+    if anchor is None:
+        anchor = mtime(apex_dir / "state.json")
+    return anchor
+
+
 def _parse_state(raw: str | None) -> dict | None:
     if raw is None:
         return None
@@ -454,14 +494,12 @@ def brief_for_target(
     if counts is not None:
         row["subdomain_count"], row["live_count"] = counts
 
-    # Spawn-time anchor for a run with not one event yet: the pidfile's
-    # mtime (written at session_start) if present, else state.json's own
-    # mtime. Both are already on disk and deterministic -- this lets a
-    # just-launched run read `starting`, not the false "stalled"/"sem
-    # sinal" alarm that `None` unconditionally produced.
-    spawned_ts = mtime(runlock.path(apex_dir))
-    if spawned_ts is None:
-        spawned_ts = mtime(apex_dir / "state.json")
+    # Spawn-time anchor for a run with not one event yet -- see
+    # `spawn_anchor`'s docstring. Both candidate mtimes are already on disk
+    # and deterministic -- this lets a just-launched run read `starting`,
+    # not the false "stalled"/"sem sinal" alarm that `None` unconditionally
+    # produced.
+    spawned_ts = spawn_anchor(apex_dir, mtime_fn=mtime)
 
     return build_brief(
         row, state=state, events=events, running=running, now=now,

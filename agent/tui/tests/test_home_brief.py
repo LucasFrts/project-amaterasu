@@ -1,4 +1,7 @@
 import json
+import os
+
+import pytest
 
 from amaterasu.agent import config
 from amaterasu.agent.tui import liveness
@@ -282,18 +285,130 @@ def test_running_with_no_spawn_anchor_at_all_reads_stalled():
     assert b.status == "stalled"
 
 
-def test_absent_subdomains_key_is_not_fabricated_as_zero_hosts():
+def test_absent_subdomains_key_is_not_fabricated_as_zero_hosts(tmp_path):
     """An absent (or non-list) `subdomains` key in `state.json` means
     recon never wrote one -- "no measurement taken" -- distinct from a
     present-but-empty list, which IS a real measured zero. Collapsing
     both via `or []` would render an unscanned target identically to one
-    scanned and found empty."""
-    row = _row(phase="recon", subdomain_count=None)
-    state = {"phase": "recon"}  # no "subdomains" key at all
-    b = B.build_brief(row, state=state, events=None, running=True,
-                       now=1_793_000_000.0, spawned_ts=1_793_000_000.0 - 5.0)
+    scanned and found empty.
+
+    Regression this pins: `build_brief` derives `host_part` solely from
+    `row["subdomain_count"]` -- it never calls `_subdomain_counts` (only
+    `brief_for_target` does, at the real call site the diff changed). A
+    version of this test that called `build_brief` directly with a
+    hand-built row could not fail even if `_subdomain_counts` were
+    reverted to the fabricating `state.get("subdomains") or []`, so this
+    goes through `brief_for_target` with an injected `read_fn` instead,
+    the way the change is actually exercised."""
+    def fake_read(path):
+        if path.name == "state.json":
+            return json.dumps({"phase": "recon"})  # no "subdomains" key
+        return None
+
+    b = B.brief_for_target("unscanned.com", targets_dir=tmp_path,
+                            now=1_793_000_000.0, read_fn=fake_read,
+                            is_running_fn=lambda d: False)
     assert "0 hosts mapeados" not in b.headline
     assert "sem medição de hosts" in b.headline
+
+
+def test_present_empty_subdomains_list_is_a_real_measured_zero(tmp_path):
+    """The flip side of the test above: a PRESENT but empty `subdomains`
+    list is an actual measurement (recon ran, found nothing), not an
+    absence -- it must render as "0 hosts mapeados"/"nenhum subdomínio
+    mapeado ainda", not fall into the "sem medição de hosts" branch.
+    Without `_subdomain_counts`'s `isinstance(subs, list)` guard
+    (collapsed via `state.get("subdomains") or []`) the two cases here and
+    above would be indistinguishable."""
+    def fake_read(path):
+        if path.name == "state.json":
+            return json.dumps({"phase": "recon", "subdomains": []})
+        return None
+
+    b = B.brief_for_target("scanned-empty.com", targets_dir=tmp_path,
+                            now=1_793_000_000.0, read_fn=fake_read,
+                            is_running_fn=lambda d: False)
+    assert "sem medição de hosts" not in b.headline
+    assert "0 hosts mapeados" in b.headline
+    assert any("nenhum subdomínio mapeado ainda" in f for f in b.facts)
+
+
+def test_spawn_anchor_derives_from_pidfile_mtime(tmp_path):
+    """Finding 1/5: the bulk Home-screen path (`build_brief` called
+    directly per `picker.scan_targets` row, with no I/O of its own) must
+    be able to get a real anchor through the public `spawn_anchor` helper
+    -- the same derivation `brief_for_target` used to do inline. Without
+    this helper existing (or a caller that forgets to call it), a
+    RUNNING, event-less row built straight from a scan reads `stalled`."""
+    from amaterasu.agent import runlock
+
+    apex_dir = tmp_path / "freshly-launched.com"
+    apex_dir.mkdir()
+    pid_path = runlock.path(apex_dir)
+    pid_path.write_text("12345", encoding="utf-8")
+
+    now = 1_793_000_000.0
+    os.utime(pid_path, (now - 5.0, now - 5.0))
+
+    anchor = B.spawn_anchor(apex_dir)
+    assert anchor == pytest.approx(now - 5.0, abs=1.0)
+
+    # The bulk path: a scan_targets-shaped row (no "spawn anchor" field at
+    # all), running=True, zero events, anchor supplied via the helper --
+    # must read `starting`, not the false `stalled` alarm.
+    row = {"apex": "freshly-launched.com", "phase": "recon",
+           "subdomain_count": 0, "live_count": 0}
+    b = B.build_brief(row, state={"phase": "recon"}, events=None,
+                       running=True, now=now, spawned_ts=anchor)
+    assert b.status != "stalled"
+    assert not any("travad" in blk for blk in b.blockers)
+
+
+def test_bulk_row_without_spawn_anchor_helper_would_regress_to_stalled():
+    """Pins the failure mode Finding 1/5 describes directly: a
+    `scan_targets`-shaped row carries no spawn anchor field, so a T4-style
+    caller that forgets `spawn_anchor(...)` and passes `spawned_ts=None`
+    (the `build_brief` default) gets the loud `stalled` alarm on a run
+    that may have started a second ago. This is the exact call shape a
+    bulk Home-screen caller would use if it skipped the helper."""
+    row = {"apex": "just-launched.com", "phase": "recon",
+           "subdomain_count": 0, "live_count": 0}
+    b = B.build_brief(row, state={"phase": "recon"}, events=None,
+                       running=True, now=1_793_000_000.0)
+    assert b.status == "stalled"
+
+
+def test_blocker_with_non_str_reason_does_not_crash(tmp_path):
+    """Finding 3: a `limit_hit`/`human_needed` event whose `detail.reason`
+    is a dict (a hand-edited/torn events.jsonl line, or a future
+    structured-reason emitter) must degrade, not raise `TypeError:
+    unhashable type` out of the `if key in seen:` dedupe -- on the FIRST
+    such event, not only on a duplicate."""
+    events = [{"ts": "2026-10-24T09:00:00Z", "type": "limit_hit",
+               "detail": {"reason": {"k": 1}}}]
+    row = _row(phase="hunt")
+    b = B.build_brief(row, state={"phase": "hunt"}, events=events,
+                       running=True, now=1_793_000_000.0)
+    assert isinstance(b, B.Brief)
+    assert any("limit_hit" in blk for blk in b.blockers)
+
+
+def test_brief_for_target_survives_dict_reason_blocker_event(tmp_path):
+    """Finding 3, at the real I/O entry point: the Home screen has no
+    caller yet to contain a crash from `brief_for_target`, so this must
+    not raise even when read through the full wrapper."""
+    apex_dir = tmp_path / "a.com"
+    apex_dir.mkdir()
+    (apex_dir / "state.json").write_text(json.dumps({"phase": "hunt"}),
+                                          encoding="utf-8")
+    (apex_dir / "events.jsonl").write_text(
+        json.dumps({"ts": "2026-10-24T09:00:00Z", "type": "limit_hit",
+                    "detail": {"reason": {"k": 1}}}) + "\n",
+        encoding="utf-8",
+    )
+    b = B.brief_for_target("a.com", targets_dir=tmp_path, now=1_793_000_000.0,
+                            is_running_fn=lambda d: False)
+    assert isinstance(b, B.Brief)
 
 
 def test_event_line_missing_ts_key_degrades_instead_of_raising():
