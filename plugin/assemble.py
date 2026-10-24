@@ -5,6 +5,8 @@ import json
 import shutil
 from pathlib import Path
 
+from amaterasu.agent.mcp.rooting import import_root
+
 # (name, description, body) for the generated slash commands. Bodies are PROMPTS
 # (Claude runs the engine via Bash with the user's args), not shell scripts.
 _COMMANDS = [
@@ -123,16 +125,25 @@ def assemble(root: Path, *, link: bool = True) -> dict:
         (cmds_dst / f"{name}.md").write_text(render_command(name, desc, body), encoding="utf-8")
 
     # Claude Code's plugin loader discovers MCP servers from a `.mcp.json` at
-    # the plugin root — copy the canonical bundle there so the interactive
+    # the plugin root — write the canonical bundle there so the interactive
     # plugin gets the same MCP hands (rag/memory/replay/arsenal/capabilities/
     # burp/hackerone/chrome) the autonomous CLI already wires via
     # --mcp-config. Previously never copied, so the interactive plugin had
     # zero MCP servers regardless of amaterasu-mcp.json's content.
+    #
+    # The generated copy is NOT a byte-identical copy of the tracked
+    # registry: the tracked file references ${AMATERASU_IMPORT_ROOT}
+    # relatively (CLAUDE.md package rooting), but an installed plugin is
+    # launched by Claude Code from an arbitrary cwd with nobody to export
+    # that var first — so this is the one place an absolute path belongs.
+    # Substitute only that one placeholder; ${BURP_MCP_PROXY_JAR} and
+    # friends are left for the runtime to resolve.
     n_mcp_servers = 0
     mcp_src = root / "agent" / "mcp" / "amaterasu-mcp.json"
     if mcp_src.exists():
-        shutil.copy(mcp_src, root / ".mcp.json")
-        n_mcp_servers = len(json.loads(mcp_src.read_text())["mcpServers"])
+        text = mcp_src.read_text().replace("${AMATERASU_IMPORT_ROOT}", str(import_root()))
+        (root / ".mcp.json").write_text(text, encoding="utf-8")
+        n_mcp_servers = len(json.loads(text)["mcpServers"])
 
     return {"skills": n_skills, "agents": n_agents, "commands": len(_COMMANDS),
             "mcp_servers": n_mcp_servers}
