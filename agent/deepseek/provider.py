@@ -102,6 +102,9 @@ class DeepSeekProvider:
                     "human_needed",
                     {"reason": "mcp_bridge_unavailable",
                      "severity": "critical",
+                     "remedy": "operator",  # Task 8: declared at the emit
+                                            # site -- same class of fix as
+                                            # arsenal_mcp_required_but_absent.
                      "action": "check mcp_config (valid JSON, 'mcpServers' an "
                                "object) -- the whole MCP bridge failed to "
                                "construct, so every mcp__* tool (arsenal, rag, "

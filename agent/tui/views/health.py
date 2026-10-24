@@ -100,7 +100,7 @@ from textual.widgets import Static
 
 from amaterasu.agent.tui import theme
 from amaterasu.agent.tui.liveness import GLYPHS, compute_status
-from amaterasu.agent.tui.widgets.credentials import NOT_CREDENTIALS_REASONS
+from amaterasu.agent.tui.widgets.credentials import is_credentials_actionable
 
 SECTION_ORDER = [
     "travados", "ferramentas", "loops", "portoes",
@@ -378,18 +378,21 @@ def _build_humano(state, *, run_ended: bool, **_) -> Section:
         host = d.get("host") or "-"
         critical = severity == "critical"
         # The credentials modal ('c') is still the remedy for every critical
-        # EXCEPT the reasons in `NOT_CREDENTIALS_REASONS` -- a denylist, not
-        # an allowlist, so this does not regress the pre-existing contract
-        # (`app.py`'s own module docstring, pinned by
-        # `test_alerts.py`: "a critical human_needed opens the credentials
-        # modal") for any reason not explicitly proven otherwise. The one
-        # proven exception (Task 6 review finding 1): mcp_bridge.py's
-        # `arsenal_mcp_required_but_absent` ("check the arsenal MCP server
-        # spawn") still badges as a critical Health line, it just offers no
-        # 'c' hint and never sets action_key -- badging it the same as a
-        # credentials-answerable critical mistrained the operator into
-        # opening the wrong form for an unrelated failure.
-        actionable = critical and reason not in NOT_CREDENTIALS_REASONS
+        # EXCEPT a reason `is_credentials_actionable` says is not -- checking
+        # the record's own `detail["remedy"]` first (Task 8), and falling
+        # back to `NOT_CREDENTIALS_REASONS` (a denylist, not an allowlist)
+        # only for a record with no `remedy` at all, so this does not regress
+        # the pre-existing contract (`app.py`'s own module docstring, pinned
+        # by `test_alerts.py`: "a critical human_needed opens the credentials
+        # modal") for any reason not explicitly proven otherwise. Two proven
+        # exceptions so far (Task 6 review finding 1, Task 8 round 2):
+        # mcp_bridge.py's `arsenal_mcp_required_but_absent` and provider.py's
+        # `mcp_bridge_unavailable` ("check arsenal MCP server spawn" /
+        # "check mcp_config") still badge as critical Health lines, they just
+        # offer no 'c' hint and never set action_key -- badging either the
+        # same as a credentials-answerable critical mistrained the operator
+        # into opening the wrong form for an unrelated failure.
+        actionable = critical and is_credentials_actionable(d)
         hint = ' (pressione "c" para responder)' if actionable and not run_ended else ""
         lines.append(f"[{severity}] {host}: {reason} — ação: {action}{hint}")
         badge_keys.append("humano_critical" if critical else "humano_info")

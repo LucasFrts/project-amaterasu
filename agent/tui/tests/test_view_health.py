@@ -48,6 +48,8 @@ VERIFIED AGAINST THE REAL EMIT SITES (`agent/orchestrator.py`,
 """
 from __future__ import annotations
 
+import pytest
+
 from amaterasu.agent.tui.aggregate import CostState, HealthState, RunState
 from amaterasu.agent.tui.views.health import HealthView, Section, section
 
@@ -272,20 +274,27 @@ def test_orcamento_shows_capped_mid_investigation():
 
 # -- humano: non-critical reads differently, no action_key --------------------
 
-def test_critical_but_non_credentials_human_needed_has_no_action_key():
-    """Task 6 round-1 review finding 1: a critical `human_needed` whose
-    reason the credentials modal has no remedy for (e.g. `mcp_bridge.py`'s
-    `arsenal_mcp_required_but_absent`) must still badge as a critical line
-    (severity drives the badge), but must NOT set action_key or render the
-    'press c' hint -- that is reserved for the reasons in
-    `credentials.CREDENTIALS_REASONS`. Before the fix, `severity ==
-    'critical'` alone was sufficient and this case wrongly got action_key='c'."""
+@pytest.mark.parametrize("reason,action", [
+    ("arsenal_mcp_required_but_absent", "check arsenal MCP server spawn"),
+    # Task 8 round 2: provider.py's `mcp_bridge_unavailable` is the SECOND
+    # real non-credentials critical (Task 6's own fix shipped without this
+    # case covered) -- parameterized here so both are pinned by one test
+    # instead of drifting independently.
+    ("mcp_bridge_unavailable", "check mcp_config"),
+])
+def test_critical_but_non_credentials_human_needed_has_no_action_key(reason, action):
+    """Task 6 round-1 review finding 1 (+ Task 8 round 2): a critical
+    `human_needed` whose reason the credentials modal has no remedy for
+    must still badge as a critical line (severity drives the badge), but
+    must NOT set action_key or render the 'press c' hint -- that is reserved
+    for a reason `credentials.is_credentials_actionable` says is
+    credentials-answerable. Before the fix, `severity == 'critical'` alone
+    was sufficient and this case wrongly got action_key='c'."""
     s = section("humano", state_with(human_needed(
-        reason="arsenal_mcp_required_but_absent",
-        action="check arsenal MCP server spawn", severity="critical")))
+        reason=reason, action=action, severity="critical")))
     assert s.action_key is None
     assert '"c"' not in s.text
-    assert "arsenal_mcp_required_but_absent" in s.text
+    assert reason in s.text
 
 
 def test_noncritical_human_needed_has_no_action_key():

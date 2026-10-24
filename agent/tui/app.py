@@ -66,7 +66,7 @@ from amaterasu.agent.tui.views.reasoning import RING_CAPACITY as REASONING_VIEW_
 from amaterasu.agent.tui.widgets.chrome import Chrome, _fmt_phase_strip
 from amaterasu.agent.tui.widgets.confirm import ConfirmModal
 from amaterasu.agent.tui.widgets.credentials import (
-    NOT_CREDENTIALS_REASONS, CredentialsModal)
+    CredentialsModal, is_credentials_actionable)
 from amaterasu.agent.tui.widgets.roster import Roster
 from amaterasu.agent.tui.widgets.statusbar import StatusBar
 
@@ -642,17 +642,21 @@ class CockpitApp(App):
         away what they have already typed.
 
         Still gated on `severity == "critical"` alone for every reason EXCEPT
-        the ones in `NOT_CREDENTIALS_REASONS` (Task 6 review finding 1): a
-        critical `human_needed` whose remedy is proven NOT "type a
-        username/password" -- e.g. `mcp_bridge.py`'s
-        `arsenal_mcp_required_but_absent` -- must never steal the screen with
-        this form; it still renders as a badged Health line via the normal
+        the ones `is_credentials_actionable` says are not (Task 6 review
+        finding 1, Task 8 round 2): a critical `human_needed` whose remedy is
+        proven NOT "type a username/password" -- e.g. `mcp_bridge.py`'s
+        `arsenal_mcp_required_but_absent` or `provider.py`'s
+        `mcp_bridge_unavailable` -- must never steal the screen with this
+        form; it still renders as a badged Health line via the normal
         aggregate/health path, just without the modal and without the
         `has_actionable_human_needed` 'c' hint (see `health.py::_build_humano`).
-        See `credentials.py`'s own comment for why this is a denylist, not an
-        allowlist (an allowlist would silently stop opening the modal for any
-        reason not yet enumerated there, including `test_alerts.py`'s own
-        synthetic 'captcha' case)."""
+        `is_credentials_actionable` checks the record's own `detail["remedy"]`
+        first, falling back to `credentials.NOT_CREDENTIALS_REASONS` (a
+        denylist, not an allowlist) only for a record with no `remedy` --
+        see `credentials.py`'s own comment for why a denylist (an allowlist
+        would silently stop opening the modal for any reason not yet
+        enumerated there, including `test_alerts.py`'s own synthetic
+        'captcha' case)."""
         if self._run_ended():
             return
         # Novelty is decided by record identity, never by "this arrived in
@@ -667,7 +671,7 @@ class CockpitApp(App):
             detail = ev.get("detail") or {}
             if detail.get("severity") != "critical":
                 continue
-            if detail.get("reason") in NOT_CREDENTIALS_REASONS:
+            if not is_credentials_actionable(detail):
                 continue
             key = ev.get("id") or (ev.get("ts"), ev.get("host"), detail.get("reason"))
             if key in self._surfaced_human_needed:

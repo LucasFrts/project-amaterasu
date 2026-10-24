@@ -622,15 +622,25 @@ def test_e2e_c_does_nothing_without_an_actionable_alarm(tmp_path):
 
 
 def test_e2e_non_credentials_critical_human_needed_does_not_open_credentials_modal(tmp_path):
-    """Task 6 round-1 review finding 1: a critical `human_needed` whose
-    `reason` the credentials modal is NOT a remedy for -- e.g.
-    `mcp_bridge.py`'s `arsenal_mcp_required_but_absent` ("check the arsenal
-    MCP server spawn") -- must NOT auto-open the modal (`app.py`'s
-    `_maybe_open_human_needed_modal`) and must NOT make `c` a live binding
-    (`health.py`'s `_build_humano` action_key), even though `severity` is
-    identical to the credentials-answerable case. Before the fix, gating was
-    on `severity != "critical"` alone, so this alarm wrongly opened the
-    username/password form."""
+    """Task 6 round-1 review finding 1 (+ Task 8 round 2): a critical
+    `human_needed` whose `reason` the credentials modal is NOT a remedy for
+    -- `mcp_bridge.py`'s `arsenal_mcp_required_but_absent` ("check the
+    arsenal MCP server spawn") AND `provider.py`'s `mcp_bridge_unavailable`
+    ("check mcp_config"), the second non-credentials critical, shipped by
+    Task 6's own round-2 fix without this e2e case covered -- must NOT
+    auto-open the modal (`app.py`'s `_maybe_open_human_needed_modal`) and
+    must NOT make `c` a live binding (`health.py`'s `_build_humano`
+    action_key), even though `severity` is identical to the
+    credentials-answerable case. Before the fix, gating was on
+    `severity != "critical"` alone, so either alarm wrongly opened the
+    username/password form.
+
+    Both reasons are exercised inside this ONE running app (append a second
+    event, re-pause, re-assert) rather than a second `app.run_test()` --
+    this suite already flakes against its 15s timeout under xdist, so a
+    second full render is avoided; the per-reason detail is instead pinned
+    cheaply via `health.py`'s builder in
+    `test_view_health.py::test_critical_but_non_credentials_human_needed_has_no_action_key`."""
     dest = _seed_from_fixture(tmp_path, apex="e2e-arsenal-alarm")
     now = _now_ts()
     _append_events(dest, [
@@ -664,6 +674,31 @@ def test_e2e_non_credentials_critical_human_needed_does_not_open_credentials_mod
 
             await pilot.press("c")
             await pilot.pause()
+            assert "hidden" in app.query_one("#cred-modal").classes
+
+            # Second reason (Task 8), same running app, no second render:
+            # a NEWLY-tailed mcp_bridge_unavailable record must also not
+            # auto-open the modal, and must also render without a 'c' hint.
+            _append_events(dest, [
+                {"type": "human_needed", "ts": _now_ts(),
+                 "detail": {"reason": "mcp_bridge_unavailable",
+                            "severity": "critical",
+                            "action": "check mcp_config"}},
+            ])
+            # A bare `pilot.pause()` processes pending messages, not real
+            # wall time -- the new record is only picked up once `_poll`'s
+            # own `set_interval(POLL_INTERVAL, ...)` timer actually fires,
+            # so this waits past one real interval instead of guessing at
+            # a message-queue-drain count.
+            from amaterasu.agent.tui.app import POLL_INTERVAL
+            await pilot.pause(POLL_INTERVAL + 0.2)
+            assert "hidden" in app.query_one("#cred-modal").classes, (
+                "mcp_bridge_unavailable must not auto-open the credentials modal either")
+            assert not app.check_action("open_credentials_modal", ())
+            sections = {s.name: s for s in view.sections(app.state, run_ended=False)}
+            assert "mcp_bridge_unavailable" in sections["humano"].text
+            assert sections["humano"].action_key is None
+            assert '"c"' not in sections["humano"].text
             assert "hidden" in app.query_one("#cred-modal").classes
 
     _run(go())

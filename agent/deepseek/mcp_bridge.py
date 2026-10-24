@@ -454,6 +454,8 @@ class McpBridge:
             "human_needed",
             {"reason": "arsenal_mcp_required_but_absent",
              "severity": "critical",
+             "remedy": "operator",  # Task 8: declared at the emit site, not
+                                    # left for the TUI denylist to guess.
              "action": "check arsenal MCP server spawn (command/env "
                        "resolution, container health) -- "
                        "allowed_tools lists mcp__arsenal__* but no "

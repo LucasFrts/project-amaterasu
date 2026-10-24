@@ -65,10 +65,44 @@ _FIELDS = ("username", "password", "note")
 # to the list -- regressing the general contract back to "most criticals
 # open nothing" for anything novel. `app.py::_maybe_open_human_needed_modal`
 # and `health.py::_build_humano` both gate on this denylist, not on
-# severity alone.
+# severity alone (through `is_credentials_actionable` below, which also
+# checks the emitter's own `remedy` field first).
+#
+# Task 8 (controller ruling): Task 6's round-2 fix introduced a SECOND real
+# exception -- `provider.py`'s `mcp_bridge_unavailable` (the whole MCP
+# bridge failed to construct; remedy is "check mcp_config", not a
+# credential) -- and shipped it without adding it here, so it defaulted to
+# credentials-answerable and auto-opened the same wrong form a second time.
+# Added below. See `agent/tests/test_mcp_bridge_skip_events.py::
+# test_every_critical_human_needed_reason_is_explicitly_classified` for the
+# seam meant to catch a third occurrence: it scans every critical
+# `human_needed` emit site in `agent/**.py` and fails if a new reason is
+# neither here nor in that test's credentials-answerable set.
 NOT_CREDENTIALS_REASONS = frozenset({
     "arsenal_mcp_required_but_absent",
+    "mcp_bridge_unavailable",
 })
+
+
+def is_credentials_actionable(detail: dict) -> bool:
+    """Whether a critical `human_needed` record (the caller has already
+    checked `severity == "critical"`) is answerable by this modal.
+
+    Checks the emitter's own `detail["remedy"]` field first -- `"operator"`
+    or `"credentials"` -- since the emitter is the one place that actually
+    knows what would resolve its own alarm; a UI-side denylist in a
+    different package has to be told, and (twice now) has been told late.
+    Falls back to `NOT_CREDENTIALS_REASONS` (the pre-existing denylist)
+    only when the record carries no `remedy` at all, so every record
+    emitted before this field existed keeps behaving exactly as it did.
+    The single point `app.py` and `health.py` both call, so there is one
+    seam to fix instead of two to keep in sync."""
+    remedy = detail.get("remedy")
+    if remedy == "operator":
+        return False
+    if remedy == "credentials":
+        return True
+    return detail.get("reason") not in NOT_CREDENTIALS_REASONS
 
 
 class CredentialsModal(Widget):

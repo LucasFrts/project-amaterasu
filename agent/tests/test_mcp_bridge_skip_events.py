@@ -363,3 +363,130 @@ def test_registry_pythonpath_prepends_to_inherited_pythonpath():
     assert "/opt/custom" in parts
     assert parts.index("/opt/custom") > 0        # import root stays first
     assert len(parts) == len(set(parts))          # no duplicate entries
+
+
+# -- Task 8: pin that every critical human_needed reason is classified --------
+
+import ast
+from pathlib import Path
+
+_AGENT_DIR = Path(__file__).resolve().parents[1]  # .../agent
+
+# The pre-existing, documented default: a critical human_needed reason that
+# carries no explicit `remedy` field and is not in NOT_CREDENTIALS_REASONS is
+# treated as credentials-answerable (app.py's own module docstring: "a
+# critical human_needed opens the credentials modal", full stop). These are
+# the two REAL emit sites that rely on that default today
+# (session_refresh.py:81, orchestrator.py:_auth_hunt_recover) -- Task 8's
+# write-set does not touch either file, so this test enumerates them by hand
+# rather than inventing a `remedy` field for sites nobody asked to change.
+# A reason that is neither here nor in NOT_CREDENTIALS_REASONS is, by
+# definition, UNCLASSIFIED, and the test below must fail on it.
+_CREDENTIALS_ANSWERABLE_REASONS = frozenset({
+    "token_dead",
+    "cf_headless_refresh_disabled",
+    "no_live_auth_session",
+    "no_auth_session_registered",
+})
+
+
+def _literal_strings(node) -> list[str]:
+    """Every string literal `node` could evaluate to -- a bare string
+    constant, or a ternary (`IfExp`) of two further literal-string
+    expressions (the only two shapes any real `reason`/`severity` value
+    uses in this repo today)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.IfExp):
+        return _literal_strings(node.body) + _literal_strings(node.orelse)
+    return []
+
+
+def _resolve_name_in_function(func_node, name: str) -> list[str]:
+    """`name = <expr>` resolved to its literal string(s) by scanning
+    `func_node`'s own body for the assignment (handles the
+    `session_refresh.py` shape: `reason = "a" if cond else "b"` assigned one
+    statement before the `emit()` call that references the bare name)."""
+    for stmt in ast.walk(func_node):
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            tgt = stmt.targets[0]
+            if isinstance(tgt, ast.Name) and tgt.id == name:
+                return _literal_strings(stmt.value)
+    return []
+
+
+def _scan_critical_human_needed_reasons() -> dict[str, str]:
+    """Every call anywhere under `agent/` (any method name -- `.emit(...)`,
+    `_record_or_emit(...)`, …) whose first positional argument is the
+    literal string `"human_needed"` and whose `detail` (second positional
+    arg, or a `detail=` keyword) is a dict literal carrying a literal
+    `"severity": "critical"` -- returns `{reason: "path:lineno"}` for every
+    reason string such a call could emit. Scans the SOURCE, not a
+    hand-written list of emit sites, so a new critical emit site is caught
+    the moment it lands (Task 8 step 3's ruling)."""
+    found: dict[str, str] = {}
+    for path in sorted(_AGENT_DIR.rglob("*.py")):
+        rel_parts = path.relative_to(_AGENT_DIR).parts
+        if "tests" in rel_parts or path.stem.startswith("test_"):
+            continue
+        try:
+            tree = ast.parse(path.read_text(), filename=str(path))
+        except SyntaxError:
+            continue
+        rel = path.relative_to(_AGENT_DIR.parent)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            first = node.args[0]
+            if not (isinstance(first, ast.Constant) and first.value == "human_needed"):
+                continue
+            detail_node = node.args[1] if len(node.args) >= 2 else None
+            for kw in node.keywords:
+                if kw.arg == "detail":
+                    detail_node = kw.value
+            if not isinstance(detail_node, ast.Dict):
+                continue
+            severity_literals: list[str] = []
+            reason_node = None
+            for k, v in zip(detail_node.keys, detail_node.values):
+                if isinstance(k, ast.Constant) and k.value == "severity":
+                    severity_literals = _literal_strings(v)
+                if isinstance(k, ast.Constant) and k.value == "reason":
+                    reason_node = v
+            if "critical" not in severity_literals:
+                continue
+            reasons = _literal_strings(reason_node) if reason_node is not None else []
+            if not reasons and isinstance(reason_node, ast.Name):
+                for fn in ast.walk(tree):
+                    if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        fn_end = fn.end_lineno or fn.lineno
+                        if fn.lineno <= node.lineno <= fn_end:
+                            reasons = _resolve_name_in_function(fn, reason_node.id)
+            for r in reasons:
+                found.setdefault(r, f"{rel}:{node.lineno}")
+    return found
+
+
+def test_every_critical_human_needed_reason_is_explicitly_classified():
+    """Task 8 step 3 (controller ruling): every critical `human_needed`
+    reason found by SCANNING `agent/**.py` must be explicitly classified --
+    either credentials-answerable (`_CREDENTIALS_ANSWERABLE_REASONS` above)
+    or in `credentials.NOT_CREDENTIALS_REASONS` (the operator-only
+    denylist). An unclassified reason here means a future critical alarm
+    will silently default to opening the credentials modal -- the exact
+    mistraining this task exists to end, for the second time."""
+    from amaterasu.agent.tui.widgets.credentials import NOT_CREDENTIALS_REASONS
+
+    found = _scan_critical_human_needed_reasons()
+    assert found, ("scanner found zero critical human_needed emit sites -- "
+                   "it no longer matches this repo's emit shape, check it "
+                   "before trusting a green run of this test")
+    unclassified = {
+        reason: loc for reason, loc in found.items()
+        if reason not in NOT_CREDENTIALS_REASONS
+        and reason not in _CREDENTIALS_ANSWERABLE_REASONS
+    }
+    assert not unclassified, (
+        f"critical human_needed reason(s) not explicitly classified "
+        f"(add to NOT_CREDENTIALS_REASONS or to this test's "
+        f"_CREDENTIALS_ANSWERABLE_REASONS): {unclassified}")
