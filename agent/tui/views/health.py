@@ -37,8 +37,10 @@ Data shapes consumed, with their real emit sites:
     `orchestrator.py`, all shaped `{"tool", "category"}`) -- `portoes`.
   - `RunState.health.mcp_events` (`agent/deepseek/mcp_bridge.py`'s
     `mcp_retry`/`mcp_pool_drain` -- newly folded by `aggregate.py` in this
-    task; neither event type was read by any cockpit view before) --
-    `mcp`.
+    task; neither event type was read by any cockpit view before --
+    plus `mcp_server_skipped`, added later so a dropped MCP server
+    (filtered/unresolved-command/malformed-env/unresolved-env/
+    spawn-failed) is never silent) -- `mcp`.
   - `RunState.cost.budget` (alloc/reclaimed/abandoned) and
     `RunState.cost.capped_mid_investigation` -- `orcamento`.
   - `RunState.health.human_needed` (`session_refresh.py:77`,
@@ -136,6 +138,7 @@ SECTION_BADGE: dict[str, tuple[str, str]] = {
     "portoes": ("gate_denied", "✗"),
     "mcp": ("evidence_weak", "↻"),
     "mcp_pool_drain": ("phase_blocked", "⚠"),
+    "mcp_server_skipped": ("phase_blocked", "⚠"),
     "orcamento": ("lead_budget_cut", "■"),
     "humano_critical": ("finding_critical", "⚠"),
     "humano_info": ("evidence_weak", "⚠"),
@@ -153,6 +156,7 @@ _BADGE_LABELS: dict[str, str] = {
     "portoes": "bloqueado",
     "mcp": "retry",
     "mcp_pool_drain": "pool reduzido",
+    "mcp_server_skipped": "servidor pulado",
     "orcamento": "orçamento",
     "humano_critical": "crítico",
     "humano_info": "info",
@@ -301,11 +305,13 @@ def _build_egress(state, **_) -> Section:
 _MCP_LABELS = {
     "mcp_retry": "retry transitório",
     "mcp_pool_drain": "pool de sessões reduzido permanentemente",
+    "mcp_server_skipped": "servidor MCP pulado",
 }
 
 
 def _build_mcp(state, **_) -> Section:
-    empty = "Nenhum mcp_retry ou mcp_pool_drain registrado nesta execução."
+    empty = ("Nenhum mcp_retry, mcp_pool_drain ou mcp_server_skipped "
+              "registrado nesta execução.")
     lines = []
     badge_keys: list[str | None] = []
     for d in state.health.mcp_events:
@@ -317,6 +323,14 @@ def _build_mcp(state, **_) -> Section:
             lines.append(f"{server}: {label} — {d.get('remaining', '?')} sessão(ões) "
                          f"restante(s), motivo: {reason}")
             badge_keys.append("mcp_pool_drain")
+        elif etype == "mcp_server_skipped":
+            # Whole-server loss (filtered/unresolved-command/malformed-env/
+            # unresolved-env/spawn-failed) is a bigger deal than one call's
+            # transient retry -- every tool that server exposed is gone for the
+            # rest of the run -- so it gets the same alarm style as a permanent
+            # pool drain, not the softer `mcp` retry style.
+            lines.append(f"{server}: {label} (motivo: {reason})")
+            badge_keys.append("mcp_server_skipped")
         else:
             tool = d.get("tool", "?")
             lines.append(f"{server}: {label} de {tool} (tentativa {d.get('attempt', '?')}, "

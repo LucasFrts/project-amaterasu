@@ -66,13 +66,22 @@ class _SessionPool:
     single bare session."""
 
     def __init__(self, spawn, argv: list[str], *, size: int, timeout: float,
-                 event_log=None, name: str = "", env: dict | None = None):
+                 event_log=None, name: str = "",
+                 env_fn: Callable[[], dict] | None = None):
         self._spawn = spawn
         self._argv = argv
         self._timeout = timeout              # per-attempt ceiling the retry-budget reads
         self._event_log = event_log
         self._name = name
-        self._env = env
+        # A CALLABLE, not a frozen dict: every spawn (including a fault respawn,
+        # which can happen hours into a run) re-invokes this to pick up anything
+        # that changed in the live process env since the pool was built — e.g.
+        # orchestrator.run() exports AMATERASU_EVENTS_FILE/APEX_DIR/RUN_ID AFTER
+        # the provider (and therefore this bridge) is constructed
+        # (orchestrator.py's _make_provider precedes those exports). A frozen
+        # snapshot would mean every respawned python MCP child -- memory, replay,
+        # arsenal's audit log -- never sees those vars for the rest of the run.
+        self._env_fn = env_fn
         self._q: queue.Queue = queue.Queue(maxsize=max(1, size))
         # _members is mutated (append/remove/list) only by the one thread holding a
         # checked-out session (plus construction/close) — relied on as atomic on
@@ -89,8 +98,8 @@ class _SessionPool:
         # pre-existing fake/spawn stub with no `env` parameter (every test
         # built before this pool carried an env) keeps working unmodified.
         kwargs = {"timeout": self._timeout}
-        if self._env is not None:
-            kwargs["env"] = self._env
+        if self._env_fn is not None:
+            kwargs["env"] = self._env_fn()
         return self._spawn(self._argv, **kwargs)
 
     def _checkout(self):
@@ -304,6 +313,16 @@ class McpBridge:
         # before `_build`'s own per-server `ensure_import_root_env(spawn_env)`
         # ever runs. `ensure_import_root_env` is idempotent (rooting.py), so
         # rooting twice (here and again in `_build`) is safe belt-and-braces.
+        # Caller-supplied `env` (every test passes one, e.g. env={}) is honored
+        # verbatim and frozen, same as before this comment -- deterministic
+        # tests must stay deterministic. The production default (env=None,
+        # DeepSeekProvider never passes one) is different: `self._env` below is
+        # still used once, here, to resolve this run's ${VAR} tokens in the
+        # registry (argv + env blocks), but the actual per-spawn child env is
+        # recomputed from the LIVE os.environ at spawn time (see `_build`'s
+        # `env_fn`), because run()'s AMATERASU_EVENTS_FILE/APEX_DIR/RUN_ID
+        # exports land after this bridge (and its initial spawns) are built.
+        self._env_is_live = env is None
         self._env = ensure_import_root_env(env if env is not None else os.environ)
         self._spawn = spawn or McpStdioSession
         self._allowed = allowed_tools
@@ -312,16 +331,72 @@ class McpBridge:
         self._index: dict[str, tuple[str, str]] = {}  # fq name -> (server, tool)
         self._schemas: list[dict] = []
         self._build(registry.get("mcpServers", {}))
+        self._alarm_if_arsenal_required_but_absent()
+
+    def _emit_skip(self, name: str, reason: str, *, extra: dict | None = None) -> None:
+        """Best-effort `mcp_server_skipped` event alongside the existing
+        `_log.warning`/`_log.info` at each skip site in `_build`. Without this, a
+        skipped server (filtered / unresolved-command / malformed-env /
+        unresolved-env / spawn-failed) leaves no trace anywhere in events.jsonl,
+        cost_report or the TUI health view -- the only signal was a stdlib
+        logger the repo configures no handler for, which goes to Python's
+        last-resort stderr handler and is invisible under the TUI. Folded into
+        the health view's existing `mcp` section via `_h_mcp_event`
+        (`agent/tui/aggregate.py`'s `_HANDLERS`) -- no new plumbing there.
+        Never allowed to raise: this runs inside `__init__`/`_build`, and a
+        broken event_log must not take the whole bridge down with it."""
+        if self._event_log is None:
+            return
+        try:
+            self._event_log.emit("mcp_server_skipped",
+                                 detail={"server": name, "reason": reason,
+                                         **(extra or {})})
+        except Exception:
+            pass
+
+    def _alarm_if_arsenal_required_but_absent(self) -> None:
+        """Arsenal absent from `self._sessions` while `allowed_tools` itself
+        lists `mcp__arsenal__*` patterns is never a legitimate configuration --
+        the hunt loop was explicitly told arsenal tools are callable, and every
+        lead that needs them (OOB oracle, response-differ, h1-idor-scanner, …)
+        silently dies at `suspected` with the run still reporting "0 findings"
+        clean. Routed through the existing `human_needed` event type
+        (`session_refresh.py`'s own shape: reason/severity/action) rather than a
+        new one, so it lands in the Health view's `humano` critical section
+        (`health.py::_build_humano`) with zero new TUI plumbing."""
+        if self._allowed is None or "arsenal" in self._sessions:
+            return
+        if not any(p.startswith("mcp__arsenal__") for p in self._allowed):
+            return
+        _log.error("mcp_bridge: allowed_tools lists mcp__arsenal__* but no "
+                   "arsenal MCP session was built -- every lead needing "
+                   "arsenal (OOB oracle, response-differ, h1-idor-scanner, …) "
+                   "will silently die at suspected")
+        if self._event_log is None:
+            return
+        try:
+            self._event_log.emit(
+                "human_needed",
+                detail={"reason": "arsenal_mcp_required_but_absent",
+                        "severity": "critical",
+                        "action": "check arsenal MCP server spawn (command/env "
+                                  "resolution, container health) -- "
+                                  "allowed_tools lists mcp__arsenal__* but no "
+                                  "arsenal session was built"})
+        except Exception:
+            pass
 
     def _build(self, servers: dict) -> None:
         for name, cfg in servers.items():
             if not _server_allowed(name, self._allowed):
                 _log.info(f"mcp_bridge: skipping '{name}' (filtered out by allowed_tools)")
+                self._emit_skip(name, "filtered")
                 continue
             argv = [cfg.get("command", "")] + list(cfg.get("args", []))
             resolved = [_resolve(t, self._env) for t in argv]
             if any(r is None for r in resolved) or not resolved[0]:
                 _log.warning(f"mcp_bridge: skipping '{name}' (unresolved env/command)")
+                self._emit_skip(name, "unresolved-command")
                 continue
             env_cfg = cfg.get("env", {}) or {}
             # A malformed `env` block (not a dict, or a key/value that isn't a
@@ -335,17 +410,32 @@ class McpBridge:
                 for k, v in env_cfg.items()
             ):
                 _log.warning(f"mcp_bridge: skipping '{name}' (malformed env block)")
+                self._emit_skip(name, "malformed-env")
                 continue
             resolved_env = {k: _resolve(v, self._env) for k, v in env_cfg.items()}
             if any(v is None for v in resolved_env.values()):
                 _log.warning(f"mcp_bridge: skipping '{name}' (unresolved env var)")
+                self._emit_skip(name, "unresolved-env")
                 continue
             # Registry env wins over the inherited value of the same name, but
             # rooting is applied last so the import root stays on PYTHONPATH no
-            # matter what the registry or inherited env set.
-            spawn_env = dict(self._env)
-            spawn_env.update(resolved_env)
-            spawn_env = ensure_import_root_env(spawn_env)
+            # matter what the registry or inherited env set. The BASE env is
+            # re-read from the live process (`os.environ`) at every spawn --
+            # including a fault respawn, possibly hours into a run -- when this
+            # bridge was built without an explicit `env` (the production path):
+            # a frozen base_env snapshot taken at construction would never see
+            # AMATERASU_EVENTS_FILE/AMATERASU_APEX_DIR/AMATERASU_RUN_ID, which
+            # orchestrator.run() exports AFTER the provider/bridge is built
+            # (_make_provider precedes those exports). A caller-supplied `env`
+            # (every test) stays frozen/deterministic, matching prior behavior.
+            if self._env_is_live:
+                def _env_fn(_overlay=resolved_env):
+                    return ensure_import_root_env({**os.environ, **_overlay})
+            else:
+                _frozen = ensure_import_root_env({**self._env, **resolved_env})
+
+                def _env_fn(_frozen=_frozen):
+                    return _frozen
             timeout = ARSENAL_MCP_CALL_TIMEOUT if name == "arsenal" else MCP_CALL_TIMEOUT
             # Arsenal is hit concurrently by a width>1 wave and holds the lock for a
             # whole slow tool call; give it a pool of independent sessions. Every
@@ -355,10 +445,11 @@ class McpBridge:
                 session = _SessionPool(self._spawn, resolved,
                                        size=pool_size, timeout=timeout,
                                        event_log=self._event_log, name=name,
-                                       env=spawn_env)
+                                       env_fn=_env_fn)
                 tools = session.list_tools()
             except Exception as exc:                  # spawn/list failed -> skip
                 _log.warning(f"mcp_bridge: skipping '{name}' ({exc})")
+                self._emit_skip(name, "spawn-failed", extra={"exc": str(exc)[:120]})
                 continue
             self._sessions[name] = session
             for t in tools:

@@ -328,6 +328,22 @@ def test_health_state_matches_hand_fold_of_sample_stream(tmp_path):
     assert health.mcp_events[1]["remaining"] == 1
 
 
+def test_mcp_server_skipped_folds_into_health_mcp_events(tmp_path):
+    """Regression for review finding 1 (Task 3 round 2): `mcp_server_skipped`
+    (McpBridge._build dropping a whole server) had no `_HANDLERS` entry before
+    this fix, so it silently fell on the floor instead of reaching
+    `HealthState.mcp_events` -- fails red without the `_HANDLERS` registration."""
+    path = tmp_path / "events.jsonl"
+    _write(path, [
+        {"id": "e1", "ts": "2026-01-01T00:00:00Z", "type": "mcp_server_skipped",
+         "detail": {"server": "cve", "reason": "malformed-env"}},
+    ])
+    state = Aggregator().cold_fold(path)
+    assert [e["type"] for e in state.health.mcp_events] == ["mcp_server_skipped"]
+    assert state.health.mcp_events[0]["server"] == "cve"
+    assert state.health.mcp_events[0]["reason"] == "malformed-env"
+
+
 def test_findings_and_leads_are_populated():
     a = Aggregator()
     a.apply(_sample_events())

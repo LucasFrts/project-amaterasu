@@ -215,6 +215,19 @@ def test_mcp_section_shows_retry_and_pool_drain():
     assert "1" in s.text
 
 
+def test_mcp_section_shows_server_skipped():
+    """Regression for review finding 1 (Task 3 round 2): a whole MCP server
+    dropped at build time (McpBridge._build's `mcp_server_skipped` event) must
+    be visible in this section, not just mcp_retry/mcp_pool_drain."""
+    state = RunState(health=HealthState(mcp_events=[
+        {"type": "mcp_server_skipped", "server": "arsenal",
+         "reason": "spawn-failed", "host": None},
+    ]))
+    s = section("mcp", state)
+    assert "arsenal" in s.text
+    assert "spawn-failed" in s.text
+
+
 # -- orcamento: budget alloc/reclaim/abandoned/capped -------------------------
 
 def test_orcamento_shows_abandoned_host_and_reason():
