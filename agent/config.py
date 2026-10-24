@@ -143,6 +143,19 @@ OPTIONAL_PHASES: list[str] = []
 PARAM_DISCOVERY_ENDPOINT_CAP = 20   # max endpoints arjun probes per host per run
 PARAM_DISCOVERY_HOST_CAP = 25       # max hosts param-discovery runs on per run
 
+# --- Harvest stage (2026-10-24 request-corpus-pipeline Task 6) --------------
+# Archive/active-crawl tools harvest_requests() runs itself (see
+# recon_dispatch.py:harvest_requests) to build RequestRecord corpus entries --
+# distinct from CONTENT_DISCOVERY_TOOLS (recon_dispatch.py), which only
+# produces bare URL -> endpoint-matrix leads, never a RequestRecord. waybackurls
+# is reused here (already registered elsewhere) rather than rebuilt.
+HARVEST_TOOLS = frozenset({"gau", "katana", "waybackurls"})
+# Caps ffuf's per-page discovery pass in harvest_requests(): ffuf runs ONLY on
+# paths the harvest already found (never a blind root brute) and only on the
+# first FFUF_PAGE_CAP of them per host, so a dense host can't turn one harvest
+# pass into an unbounded number of active-fuzz tool calls.
+FFUF_PAGE_CAP: int = 25
+
 # --- Battery scenario budget (per host, 2026-10-23 corpus-absorption task) --
 # T3 (slice-0 fix wave, 2026-10-31): this used to be 400 while the executor's
 # own send cap (agent.battery.executor.DEFAULT_MAX_SCENARIOS) stayed 100 — the

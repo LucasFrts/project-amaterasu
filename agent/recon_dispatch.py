@@ -10,7 +10,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from amaterasu.agent import wave as wave_mod
-from amaterasu.agent.config import RECON_DISPATCH_WAVE_WALL_S, RECON_DISPATCH_WAVE_WIDTH
+from amaterasu.agent.config import (
+    FFUF_PAGE_CAP, HARVEST_TOOLS, RECON_DISPATCH_WAVE_WALL_S, RECON_DISPATCH_WAVE_WIDTH)
+from amaterasu.agent.corpus import RequestRecord, from_capture, from_url, merge
 from amaterasu.agent.endpoint_matrix import (
     _is_static, endpoint_vuln_classes, is_sensitive, url_to_endpoint)
 from amaterasu.agent.evidence_paths import container_path, evidence_dir
@@ -508,3 +510,77 @@ def dispatch_param_discovery_stages(stages: list[dict], *, gate, runner_fn) -> l
                             "rank_boost": 1, "method": "GET", "resource": "",
                             "case": "recon-endpoint", "source": "recon-dispatch"})
     return out
+
+
+def _harvest_archive_pairs(hosts: list[str], *, gate) -> list[tuple[dict, str]]:
+    """One (stage, dispatch_target) pair per (host, HARVEST_TOOLS tool) --
+    same fail-closed target gate every dispatch function in this module uses,
+    checked BEFORE dispatch, not just on the results after. waybackurls takes
+    a bare host (same convention as dispatch_content_discovery_stages);
+    gau/katana need a full target URL."""
+    pairs: list[tuple[dict, str]] = []
+    for host in hosts or []:
+        h = (host or "").strip().lower()
+        if not h or not _valid_host(h) or not gate.allows("https://" + h):
+            continue
+        for tool in HARVEST_TOOLS:
+            dispatch_target = h if tool == "waybackurls" else target_url(h)
+            pairs.append(({"tool": tool, "host": h}, dispatch_target))
+    return pairs
+
+
+def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
+                      capture_rows: list[dict] | None = None) -> list[RequestRecord]:
+    """Harvest the three sources into one deduped `RequestRecord` corpus
+    (Task 6, request-corpus-pipeline plan): the archive/active-crawl tools in
+    `HARVEST_TOOLS` (gau, katana, waybackurls), a bounded ffuf per-page pass
+    over paths those tools already found, and the capture rows a live
+    crawl/replay session already recorded. `apex_dir` is accepted for parity
+    with this module's other evidence-writing stages (dispatch_service_scan_
+    stages, dispatch_screenshot_stages) -- this stage writes no evidence file
+    of its own today.
+
+    Every URL passes the scope gate before it can become a record: the
+    archive-tool pass is gated at dispatch (same as every other stage here)
+    AND again on parse via `_scope_lines`/`_ffuf_urls`; capture rows are
+    gated on the capture's own URL. A tool that fails or returns nothing is
+    skipped, never fatal -- `_dispatch_targets` already yields None for a
+    raising/overrunning call, and a per-record `from_url`/`from_capture`
+    failure is a refused record, never an aborted batch (see corpus.py)."""
+    pairs = _harvest_archive_pairs(hosts, gate=gate)
+    records: list[RequestRecord | None] = []
+    # Per-host dedup list of URLs the archive pass found -- what the bounded
+    # ffuf pass below is seeded from (never a blind root brute).
+    urls_by_host: dict[str, list[str]] = {}
+    for pair, res in _dispatch_targets(pairs, runner_fn=runner_fn):
+        if res is None:
+            continue
+        stage, _dispatch_target = pair
+        tool = stage["tool"]
+        h = stage["host"]
+        stdout = getattr(res, "stdout", "") or ""
+        for u in _scope_lines(stdout, gate.allows):
+            records.append(from_url(u, source=tool))
+            seen_for_host = urls_by_host.setdefault(h, [])
+            if u not in seen_for_host:
+                seen_for_host.append(u)
+
+    # Bounded ffuf per-page discovery: only on paths the harvest already
+    # found, capped at FFUF_PAGE_CAP per host -- a dense host can't turn one
+    # harvest pass into an unbounded number of active-fuzz tool calls.
+    for h, urls in urls_by_host.items():
+        for u in urls[:FFUF_PAGE_CAP]:
+            try:
+                res = runner_fn("ffuf", u)
+            except Exception:
+                continue
+            stdout = getattr(res, "stdout", "") or ""
+            for found in _ffuf_urls(u, stdout, gate.allows):
+                records.append(from_url(found, source="ffuf"))
+
+    for cap in capture_rows or []:
+        rec = from_capture(cap, source="crawl")
+        if rec is not None and gate.allows(rec.url):
+            records.append(rec)
+
+    return merge(records)
