@@ -240,14 +240,73 @@ def test_finding_count_mixed_candidates_and_one_confirmed():
 
 
 def test_running_with_no_events_is_not_reported_as_stalled():
-    """Finding 4: a run just spawned (live pidfile, zero events yet) must
-    not render the cockpit's loudest alarm. Without a spawn anchor, `None`
-    unconditionally made `compute_status` read `stalled`/"sem sinal"."""
+    """Finding 4 (round-1 behavior, round-2 anchor): a run just spawned
+    (live pidfile, zero events yet) with a REAL, recent spawn anchor --
+    the shape `brief_for_target` actually threads from the pidfile's mtime
+    -- must not render the cockpit's loudest alarm. This must NOT pass by
+    fabricating `now` as the anchor (that anchor can never age, so
+    `liveness.STARTING_CEILING_S` could never bite); it passes because a
+    5s-old real anchor is still within the starting grace."""
     row = _row(phase="recon")
+    now = 1_793_000_000.0
     b = B.build_brief(row, state={"phase": "recon"}, events=None,
-                       running=True, now=1_793_000_000.0)
+                       running=True, now=now, spawned_ts=now - 5.0)
     assert b.status != "stalled"
     assert not any("travad" in blk for blk in b.blockers)
+
+
+def test_running_with_no_events_and_old_anchor_reads_stalled():
+    """The regression the round-1 `now`-fallback made impossible to catch:
+    a RUNNING apex with zero events whose real spawn anchor is older than
+    `liveness.STARTING_CEILING_S` must read `stalled` -- the orchestrator
+    wrote its pidfile and then wedged (egress bring-up, a browser login, a
+    stuck LLM call). If anyone reintroduces a `now`-anchored fallback in
+    `build_brief`, the anchor's age can never advance and this test goes
+    green for the wrong reason by regressing back to `status != "stalled"`."""
+    row = _row(phase="recon")
+    now = 1_793_000_000.0
+    old_anchor = now - (liveness.STARTING_CEILING_S + 30)
+    b = B.build_brief(row, state={"phase": "recon"}, events=None,
+                       running=True, now=now, spawned_ts=old_anchor)
+    assert b.status == "stalled"
+
+
+def test_running_with_no_spawn_anchor_at_all_reads_stalled():
+    """A caller with no real anchor at all (`spawned_ts=None`, the state
+    `brief_for_target` cannot produce for a running apex) gets the honest
+    `compute_status` reading, never a fabricated healthy one -- zero
+    evidence of life, by `EntityState`'s own documented precondition."""
+    row = _row(phase="recon")
+    b = B.build_brief(row, state={"phase": "recon"}, events=None,
+                       running=True, now=1_793_000_000.0, spawned_ts=None)
+    assert b.status == "stalled"
+
+
+def test_absent_subdomains_key_is_not_fabricated_as_zero_hosts():
+    """An absent (or non-list) `subdomains` key in `state.json` means
+    recon never wrote one -- "no measurement taken" -- distinct from a
+    present-but-empty list, which IS a real measured zero. Collapsing
+    both via `or []` would render an unscanned target identically to one
+    scanned and found empty."""
+    row = _row(phase="recon", subdomain_count=None)
+    state = {"phase": "recon"}  # no "subdomains" key at all
+    b = B.build_brief(row, state=state, events=None, running=True,
+                       now=1_793_000_000.0, spawned_ts=1_793_000_000.0 - 5.0)
+    assert "0 hosts mapeados" not in b.headline
+    assert "sem medição de hosts" in b.headline
+
+
+def test_event_line_missing_ts_key_degrades_instead_of_raising():
+    """A well-formed dict event line that simply lacks a `ts` key (a
+    legacy schema, a hand-edited line, a torn O_APPEND write) must degrade
+    -- per `_parse_ts`'s own docstring contract ("never raises") -- not
+    raise a `KeyError` out of `build_brief`. A `safe_events[-1]["ts"]`
+    subscript would raise here; `.get("ts")` must not."""
+    row = _row(phase="hunt")
+    events = [{"type": "phase_start"}]  # no "ts" key
+    b = B.build_brief(row, state={"phase": "hunt"}, events=events,
+                       running=True, now=1_793_000_000.0)
+    assert b is not None
 
 
 def test_brief_for_target_survives_bad_utf8_state_and_non_dict_event_line(tmp_path):

@@ -102,7 +102,15 @@ def _subdomain_counts(state: dict | None) -> tuple[int, int] | None:
     importing a private helper from another module."""
     if not isinstance(state, dict):
         return None
-    rows = [s for s in (state.get("subdomains") or []) if isinstance(s, dict)]
+    subs = state.get("subdomains")
+    # An absent (or non-list) `subdomains` key means recon never wrote one --
+    # "no measurement taken" -- distinct from a present-but-empty list, which
+    # IS a real measured zero. Collapsing both to `(0, 0)` via `or []` was
+    # the exact "sem medição de hosts" vs "0 hosts mapped" conflation this
+    # module's own comment at the call site forbids.
+    if not isinstance(subs, list):
+        return None
+    rows = [s for s in subs if isinstance(s, dict)]
     live = sum(1 for s in rows if s.get("live"))
     return len(rows), live
 
@@ -147,24 +155,32 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
         safe_events = None
 
     # -- liveness: reuse compute_status, never re-derive the stall logic ----
-    last_ts = _parse_ts(safe_events[-1]["ts"]) if safe_events else None
-    event_spawned_ts = _parse_ts(safe_events[0]["ts"]) if safe_events else None
+    # `.get("ts")`, not a subscript: `_parse_ts`'s own contract is "never
+    # raises -- a bad timestamp must not abort the brief" (its docstring),
+    # and a well-formed dict event line that simply lacks a `ts` key (a
+    # legacy schema, a hand-edited line, or a torn O_APPEND write) is a real
+    # input this module must degrade on, not crash on.
+    last_ts = _parse_ts(safe_events[-1].get("ts")) if safe_events else None
+    event_spawned_ts = _parse_ts(safe_events[0].get("ts")) if safe_events else None
     last_type = safe_events[-1].get("type") if safe_events else None
 
     # Anchor preference: a real first event beats the injected spawn-time
-    # anchor beats nothing. When the run is confirmed RUNNING (a live
-    # pidfile) and there is not one event yet, that liveness check is
-    # itself stronger evidence than `liveness.py` has by construction --
-    # this module knows the process exists, so it is not yet "zero evidence
-    # of life", only "no event has reached disk yet". Without this, every
-    # run between `runlock.write` and its first event reads as the
-    # cockpit's loudest alarm (`stalled`/"sem sinal") on a healthy run
-    # seconds old.
+    # anchor beats nothing. Deliberately NOT falling back to `now` when the
+    # run is RUNNING with zero events -- that anchor is recomputed on every
+    # render, so its age can never advance and `liveness.STARTING_CEILING_S`
+    # (the deliberate "a no-event entity gets no benefit of the doubt, read
+    # `stalled` past 60s of total silence" rule) could never bite: a hung
+    # orchestrator that wrote its pidfile and then wedged (egress bringup,
+    # browser login, a stuck LLM call) would render as a healthy young run
+    # forever. A real anchor (the pidfile's mtime) must come from the
+    # caller via `spawned_ts` -- `brief_for_target` already threads it; a
+    # caller with no real anchor gets the honest `compute_status` reading
+    # (which, for a no-event entity with `spawned_ts=None`, is `stalled` --
+    # zero evidence of life, by `EntityState`'s own documented precondition)
+    # rather than a fabricated one.
     effective_spawned_ts = event_spawned_ts
     if effective_spawned_ts is None:
         effective_spawned_ts = spawned_ts
-    if effective_spawned_ts is None and running and not safe_events:
-        effective_spawned_ts = now
 
     entity = liveness.EntityState(
         kind="host", id=apex,
