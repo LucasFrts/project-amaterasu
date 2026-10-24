@@ -336,6 +336,172 @@ non-goal of this plan) or deleting a registry entry. **Ruling: out of scope here
 for a separate decision.** The branch must not add the patterns on its own initiative.
 
 
+## Task 7 — `.mcp.json` stays TRACKED and token-rooted (controller ruling, supersedes Task 5)
+
+**The controller's Task 5 ruling was wrong, and this task reverses it.** Task 5 said
+"`git rm --cached .mcp.json` — the tracked copy is a stale pre-fix dump, so nothing of
+value leaves the index". The first half was true only for the five python `-m` servers.
+The second half was false, and the review proved it by simulating the merge: cloning the
+parent checkout and merging this branch removes `.mcp.json` from the index **and the
+working tree**, and nothing regenerates it (only `install.sh` and `plugin/assemble.py`
+ever write it). The interactive hunt path then drops from **2 working servers to 0**.
+
+Those two were load-bearing:
+- `cve` (`-m cve_mcp.server`, resolved from site-packages — it never needed rooting) is
+  the CVE-context lookup behind the `cve_analyst` phase, this project's #2 impact tier.
+- `chrome` is the **only** DOM/XSS-confirmation and auth-capture oracle on that path, and
+  its entry carries the `--proxyServer` / WebRTC-off flags that exist because of a
+  CRITICAL IP-leak fix. Dropping the entry drops the leak protection with it.
+
+So a reflected XSS the hunter would have rendered and confirmed has no oracle, and a
+context-CVE chain has no lookup. As the review put it: the hunter is not stopped at
+detection, it is stopped *before* detection, silently — the only alarm being a
+`pytest.fail` that fires when a human runs `plugin/tests`, which no hunt does.
+
+Three further findings all trace to the one behavior Task 5 introduced — `assemble()`
+writing the **real repo root** — so this task removes that behavior rather than patching
+around it:
+
+- **The temp file escapes every control.** `assemble()` writes a fixed-name
+  `root/.mcp.json.tmp` then renames it. Any failure between the two lines leaves it
+  behind; the reviewer triggered it deterministically by making `root/.mcp.json` a
+  directory, and the leftover contained
+  `"PYTHONPATH": "/home/<user>/projects/bug-bounty/amaterasu/.claude/worktrees/mcproot"`.
+  `.gitignore`'s `/.mcp.json` does **not** match `.mcp.json.tmp` (`git check-ignore`
+  exits 1; `git status` shows it untracked), and the guard in
+  `agent/tests/test_mcp_registry_rooting.py:140` enumerates `git ls-files -z "*.json"`,
+  which can never match a `.tmp` suffix — the reviewer ran the guard with the artifact
+  sitting at the repo root and got 8 passed. So the exact absolute-path artifact this
+  work exists to keep out of the index can be committed with every test green. The fixed
+  name also defeats the atomicity claim: under two concurrent `assemble()` runs
+  (`install.sh` plus an xdist worker — the very race round 1 cited) process A's
+  `replace()` can publish process B's half-written bytes.
+- **The freshness test reddens every clean checkout.**
+  `plugin/tests/test_assemble_mcp_rooting.py:186` asserts the presence and content of a
+  gitignored, per-checkout artifact. Reproduced: a fresh `git archive` export + `git
+  init`, then `pytest plugin/tests/test_assemble_mcp_rooting.py -q` → `1 failed, 11
+  passed`. Every CI clone and every `.claude/worktrees/<plan>/amaterasu` this project's
+  own ship workflow creates therefore starts red for a reason unrelated to the change
+  under test, and the "baseline to beat" convention silently becomes machine-state
+  dependent. `test_is_real_git_checkout_true_for_this_repo:155` compounds it: run from a
+  non-git export — the exact case `_is_real_git_checkout`'s skip branch exists to
+  tolerate — it fails outright, so the suite contradicts its own documented escape hatch.
+
+> **Ruled:**
+> 1. **Revert the un-tracking.** `.mcp.json` returns to the index; remove `/.mcp.json`
+>    from `.gitignore`. The file must always be present, in every clone, with no install
+>    step standing between a pull and a working interactive session.
+> 2. **Fix the staleness at the source, not by deletion.** Regenerate the tracked
+>    `.mcp.json` **in this branch** into the rooted shape, written with the literal
+>    `${AMATERASU_IMPORT_ROOT}` token — never an absolute path. Acceptance criterion 3
+>    then holds *by construction* instead of by a guard racing an artifact. This
+>    mechanism is already proven in this very file: it ships `${BURP_MCP_PROXY_JAR}`,
+>    `${BURP_MCP_URL:-http://localhost:9876}` and `${NVD_API_KEY:-}` today, so the
+>    interactive path demonstrably expands `${VAR}` and `${VAR:-default}`.
+> 3. **`assemble()` must not write the repo root at all.** Delete that behavior, its temp
+>    file, and the freshness test. `assemble()` goes back to materializing only the
+>    plugin layout. This single removal closes the temp-file leak, the
+>    absolute-path-in-tracked-source hazard, the concurrency race and the clean-clone
+>    redness together.
+> 4. **The absolute value lives in untracked machine-local config.**
+>    `.claude/settings.local.json`'s `env` block is the right home — untracked,
+>    per-machine — and `install.sh` should write or update it. The implementer must
+>    **prove** the variable actually reaches the spawned MCP child in a real session; if
+>    it does not, document the one-line shell export as the operator step instead and say
+>    so plainly. Do not guess, and do not claim the live result from a passing test.
+
+**Files:**
+- Modify: `.gitignore`, `.mcp.json` (restore to the index, rooted with the token), `plugin/assemble.py`, `install.sh`
+- Test: `plugin/tests/test_assemble_mcp_rooting.py`, `plugin/tests/test_assemble.py`, `agent/tests/test_mcp_registry_rooting.py`
+
+**Interfaces: Consumes** `agent/mcp/amaterasu-mcp.json` (the tracked registry, rooted by
+Task 3). **needs: []** (Tasks 1-4 landed; this supersedes Task 5's commits `2f840b1`,
+`f349ef2`, `835ad34` — revert their `.mcp.json`/`.gitignore`/`assemble()`-real-root parts,
+keeping any genuinely hermetic test improvement they made)
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first — all of them must be hermetic.** None may
+  require git, an `install.sh` run, or any file outside the repo's tracked content:
+  - **Drift guard:** `.mcp.json`'s `mcpServers` equals `agent/mcp/amaterasu-mcp.json`'s
+    with **no substitution at all** (both carry the token). This pins the two copies
+    together so they cannot diverge again, and it is green on a bare export. Red today.
+  - **Content-keyed absolute-path guard:** replace the `*.json` pathspec with an
+    enumeration of **every** tracked file (`git ls-files -z`), attempting `json.loads` on
+    each and scanning those with a top-level `mcpServers` key for `str(import_root())`.
+    Keying the control on content rather than on a filename suffix is what stops an
+    artifact from stepping outside it. (Skip cleanly, do not fail, when git is absent.)
+  - **Every python server entry carries the token, and none carries an absolute path.**
+  - **`cve` and `chrome` are still present** in the tracked `.mcp.json`, and `chrome`
+    still carries its `--proxyServer` and WebRTC-off flags. This is the regression test
+    for the finding that caused this task: name that breakage in the docstring.
+  - Delete `test_existing_repo_root_mcp_json_matches_the_tracked_registry_if_present` and
+    `test_is_real_git_checkout_true_for_this_repo`; the first asserts machine state, the
+    second contradicts its own skip branch.
+- [ ] **Step 2: Run them; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement the four ruled points.**
+- [ ] **Step 4: Prove the clean-checkout case, which is the one that was broken** —
+  `git archive HEAD | tar -x` into a scratch dir outside the repo, then run
+  `python3 -m pytest plugin/tests agent/tests/test_mcp_registry_rooting.py -q` there with
+  `PYTEST_XDIST_AUTO_NUM_WORKERS=4`. Zero failures, no `install.sh` run. Paste the count.
+- [ ] **Step 5: Prove the merge case** — clone the parent checkout into the scratchpad,
+  merge this branch, and show `.mcp.json` still present with `cve` and `chrome` intact.
+- [ ] **Step 6: Run the branch suite** —
+  `python3 -m pytest agent/battery/tests agent/tests plugin/tests -q` (baseline 2537).
+- [ ] **Step 7: Commit** by explicit path — never `git add -A`.
+
+---
+
+## Task 8 — classify every critical `human_needed` reason at the emit site (controller ruling)
+
+**Why this task exists.** All four lenses independently returned the same single finding,
+and it is a repeat: Task 6's round-2 fix introduced a new critical `human_needed` reason
+`mcp_bridge_unavailable` and did not add it to `NOT_CREDENTIALS_REASONS`
+(`agent/tui/widgets/credentials.py:69`), so a critical alarm whose actual remedy is
+"check `mcp_config`" **auto-opens the username/password modal** and renders a "press `c`
+to respond" hint. That is precisely the defect round 1 had just fixed for
+`arsenal_mcp_required_but_absent`. Telling the operator to press a key that does
+something unrelated to the stated problem is mistraining, and this is the second
+occurrence in one task.
+
+The reason it recurred is structural, and all four lenses said so: the denylist lives in
+`agent/tui/widgets/credentials.py` while the emitters live in
+`agent/deepseek/{mcp_bridge,provider}.py`, with nothing linking them — so every future
+non-credentials critical reason silently **defaults to credentials-answerable**.
+
+> **Ruled:** fix the instance and close the seam, in that order.
+> 1. Add `mcp_bridge_unavailable` to `NOT_CREDENTIALS_REASONS` and parameterize the
+>    existing regression tests over both reasons.
+> 2. Have the **emitter** declare answerability in the record — `detail["remedy"] =
+>    "credentials" | "operator"` — and have `app.py`/`health.py` gate the modal and the
+>    `c` hint on that field, keeping the denylist only as the back-compat default for
+>    records that lack it. An emitter knows what would answer its own alarm; a UI
+>    denylist in another package has to be told, and will keep being told late.
+> 3. Pin it: a test that enumerates every `human_needed` emit site in `agent/**.py`
+>    carrying `severity == "critical"` and asserts each is explicitly classified — either
+>    credentials-answerable or in the denylist. A third occurrence is otherwise
+>    guaranteed. Derive the set by scanning the source, not from a hand-written list that
+>    is itself the thing that goes stale.
+
+**Files:**
+- Modify: `agent/tui/widgets/credentials.py`, `agent/deepseek/mcp_bridge.py`, `agent/deepseek/provider.py`, `agent/tui/views/health.py`, `agent/tui/app.py`
+- Test: `agent/tui/tests/test_view_health.py`, `agent/tui/tests/test_e2e_render.py`, `agent/tests/test_mcp_bridge_skip_events.py`
+
+**Interfaces: Consumes** the `human_needed` record shape and the skip-reason vocabulary
+Tasks 2 and 6 introduced. **needs: []** (Task 6's commits `9022f12`, `c1707c8`, `7bcb35a`
+have landed; build on them, do not revert them)
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first** — the parameterized no-modal/no-`c`-hint
+  assertion over both reasons, and the source-scanning classification pin. Both red today.
+- [ ] **Step 2: Run them; confirm they fail for the stated reason.**
+- [ ] **Step 3: Implement the three ruled points.** Keep `test_e2e_render.py` additions
+  cheap — it already flakes against its 15s timeout under xdist, so do not grow its
+  render work; assert through `health.py`'s builder where you can.
+- [ ] **Step 4: Run** `python3 -m pytest agent/battery/tests agent/tests plugin/tests agent/tui/tests -q`.
+- [ ] **Step 5: Commit** by explicit path — never `git add -A`.
+
+---
+
 ## Acceptance for the whole branch
 
 1. From INSIDE the repo (the cwd that breaks today), each server imports:
