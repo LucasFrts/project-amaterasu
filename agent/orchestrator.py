@@ -1332,7 +1332,8 @@ def _battery_endpoints(sd, base_url: str) -> list[dict]:
     return eps
 
 
-def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn, cap: int = 24) -> dict:
+def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
+                  budget: int | None = None) -> dict:
     """Seed-only (zero-LLM) deterministic battery for one host; writes + returns the brief."""
     from amaterasu.agent.battery.assemble import assemble
     from amaterasu.agent.battery.executor import run as battery_run
@@ -1340,7 +1341,8 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn, cap: int = 
     suspected = [s.get("vuln_class") for s in sd.state.get("suspected", []) if s.get("vuln_class")]
     endpoints = _battery_endpoints(sd, base_url)
     scenarios = assemble(host=base_url, fingerprint=fp, endpoints=endpoints,
-                         suspected=suspected, in_scope=in_scope, forge_ctx=None, cap=cap)
+                         suspected=suspected, in_scope=in_scope, forge_ctx=None,
+                         budget=budget)
     results = battery_run(scenarios, send_fn=send_fn, in_scope=in_scope)
     brief = _battery_brief(results)
     # Authz surface: id-bearing endpoints become authz candidates the hunt-entry
@@ -1357,7 +1359,8 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn, cap: int = 
     return brief
 
 
-def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None, cap: int = 24) -> int:
+def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
+                    budget: int | None = None) -> int:
     """Run the battery on every subdomain (idempotent: skips an already-battered host)."""
     ran = 0
     for sub in apex.state.get("subdomains", []):
@@ -1366,7 +1369,8 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None, cap: int = 
             continue  # resume / re-entry: keep the prior brief, no duplicates
         base_url = _host_seed_url(sub["host"])
         try:
-            brief = _run_battery(sd, base_url=base_url, in_scope=in_scope, send_fn=send_fn, cap=cap)
+            brief = _run_battery(sd, base_url=base_url, in_scope=in_scope, send_fn=send_fn,
+                                  budget=budget)
         except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
             if elog:
                 elog.emit("battery_error", host=sub["host"], phase="battery",

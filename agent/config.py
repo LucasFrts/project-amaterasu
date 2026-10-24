@@ -143,6 +143,16 @@ OPTIONAL_PHASES: list[str] = []
 PARAM_DISCOVERY_ENDPOINT_CAP = 20   # max endpoints arjun probes per host per run
 PARAM_DISCOVERY_HOST_CAP = 25       # max hosts param-discovery runs on per run
 
+# --- Battery scenario budget (per host, 2026-10-23 corpus-absorption task) --
+# 400 is the per-host seed-only budget: large enough that a real corpus (hundreds
+# of endpoints) stays meaningful after rank_scenarios' round-robin-by-url sampling,
+# while still bounding request volume under the run's rate ceiling. The forge path
+# keeps the OLD 24 cap: every forged scenario costs LLM budget (payload_smith), not
+# just send-traffic budget, so it stays tight regardless of how big the seed-only
+# budget grows.
+BATTERY_SCENARIO_BUDGET = 400
+BATTERY_SCENARIO_BUDGET_FORGE = 24
+
 
 def scanner_drive_budget(live_hosts: int) -> int:
     """Fix A: deterministic XSS-scanner (dalfox/xsstrike) drives allowed per run.

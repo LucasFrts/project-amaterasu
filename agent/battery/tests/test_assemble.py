@@ -114,3 +114,35 @@ def test_scenario_key_separates_param_and_inject_at():
     c = _scn(url="https://h/a", param="id", inject_at="header")
     keys = {scenario_key(s, host="https://h", tech_sig="x") for s in (a, b, c)}
     assert len(keys) == 3
+
+
+def _many_eps(n):
+    # n-1 "weak" endpoints (no id-prone/sqli-matching param — only the
+    # param-less host-header template matches) followed by 1 endpoint carrying
+    # an "id" param, which additionally matches the strong-tier sqli templates.
+    eps = [{"method": "GET", "path": f"/w{i}", "params": ["foo"],
+            "url": f"http://h/w{i}?foo=1"} for i in range(n - 1)]
+    eps.append({"method": "GET", "path": "/strong", "params": ["id"],
+                "url": "http://h/strong?id=1"})
+    return eps
+
+
+def test_budget_truncates_by_rank_not_insertion_order():
+    # 200 weak scenarios then 1 strong-tier one, budget 10 -> strong survives
+    out = asm.assemble(host="https://h", fingerprint={}, endpoints=_many_eps(200),
+                       suspected=["sqli"], in_scope=["h"], forge_ctx=None, budget=10)
+    assert len(out) == 10
+    assert any(s.tier == "strong" for s in out)
+
+
+def test_low_signal_tail_is_sampled_not_erased():
+    out = asm.assemble(host="https://h", fingerprint={}, endpoints=_many_eps(200),
+                       suspected=["sqli"], in_scope=["h"], forge_ctx=None, budget=40)
+    assert len({s.url for s in out}) > 1  # not all budget spent on one endpoint
+
+
+def test_budget_default_comes_from_config():
+    from amaterasu.agent import config
+    out = asm.assemble(host="https://h", fingerprint={}, endpoints=_many_eps(5000),
+                       suspected=["sqli"], in_scope=["h"], forge_ctx=None)
+    assert len(out) <= config.BATTERY_SCENARIO_BUDGET
