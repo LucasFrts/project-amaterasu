@@ -5,8 +5,6 @@ import json
 import shutil
 from pathlib import Path
 
-from amaterasu.agent.mcp.rooting import import_root
-
 # (name, description, body) for the generated slash commands. Bodies are PROMPTS
 # (Claude runs the engine via Bash with the user's args), not shell scripts.
 _COMMANDS = [
@@ -138,10 +136,21 @@ def assemble(root: Path, *, link: bool = True) -> dict:
     # that var first — so this is the one place an absolute path belongs.
     # Substitute only that one placeholder; ${BURP_MCP_PROXY_JAR} and
     # friends are left for the runtime to resolve.
+    #
+    # The substituted value is `root.parent` — the import root of THE
+    # CHECKOUT BEING ASSEMBLED (`root` is the `amaterasu` package dir) —
+    # never the module-global `import_root()`, which resolves relative to
+    # THIS file's own location and would silently bake in the wrong root
+    # for any `root` other than the checkout running this code (e.g. a
+    # fixture in a test, or a future multi-checkout install).
+    #
+    # The written `.mcp.json` is a GENERATED, gitignored artifact (Task 5)
+    # — never tracked source — exactly like `skills/`, `agents/` and
+    # `commands/` above.
     n_mcp_servers = 0
     mcp_src = root / "agent" / "mcp" / "amaterasu-mcp.json"
     if mcp_src.exists():
-        text = mcp_src.read_text().replace("${AMATERASU_IMPORT_ROOT}", str(import_root()))
+        text = mcp_src.read_text().replace("${AMATERASU_IMPORT_ROOT}", str(root.parent))
         (root / ".mcp.json").write_text(text, encoding="utf-8")
         n_mcp_servers = len(json.loads(text)["mcpServers"])
 

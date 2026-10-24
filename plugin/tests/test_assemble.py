@@ -19,7 +19,8 @@ def _fake_root(tmp_path):
         "---\nname: amaterasu-hunt\n---\nhunt", encoding="utf-8")
     (tmp_path / "agent" / "mcp").mkdir(parents=True)
     (tmp_path / "agent" / "mcp" / "amaterasu-mcp.json").write_text(
-        '{"mcpServers": {"rag": {"command": "python3", "args": ["-m", "x"]}}}',
+        '{"mcpServers": {"rag": {"command": "python3", "args": ["-m", "x"],'
+        ' "env": {"PYTHONPATH": "${AMATERASU_IMPORT_ROOT}"}}}}',
         encoding="utf-8")
     return tmp_path
 
@@ -57,8 +58,13 @@ def test_assemble_writes_root_level_mcp_json(tmp_path):
     assert counts["mcp_servers"] == 1
     dst = root / ".mcp.json"
     assert dst.exists()
-    assert json.loads(dst.read_text()) == json.loads(
-        (root / "agent" / "mcp" / "amaterasu-mcp.json").read_text())
+    # The generated copy is the source registry with ONLY the
+    # ${AMATERASU_IMPORT_ROOT} token substituted (root.parent) — not a
+    # byte-identical copy, so this assertion must go red on a plain
+    # `shutil.copy` revert that stops substituting the token at all.
+    source_text = (root / "agent" / "mcp" / "amaterasu-mcp.json").read_text()
+    expected = json.loads(source_text.replace("${AMATERASU_IMPORT_ROOT}", str(root.parent)))
+    assert json.loads(dst.read_text()) == expected
 
 
 def test_assemble_mcp_json_idempotent(tmp_path):

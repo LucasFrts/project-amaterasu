@@ -45,6 +45,7 @@ dependencies/audit-sources/
 /skills/
 /agents/
 /commands/
+/.mcp.json
 
 # git worktrees (subagent-driven dev isolation)
 .worktrees/

@@ -4,6 +4,7 @@ ClaudeCodeProvider actually exports that root to the `claude` child it
 spawns (the child is what launches the python MCP servers; it can only
 inherit what its own env carries)."""
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -61,6 +62,47 @@ def test_registry_file_contains_no_absolute_filesystem_path():
             for token in stripped.split('"'):
                 if token.startswith("/") and len(token) > 1:
                     pytest.fail(f"absolute path literal found in registry: {token!r} (line: {line!r})")
+
+
+def test_no_tracked_file_in_the_repo_contains_the_real_import_root():
+    """Task 5 acceptance criterion, repo-wide: the single-file spot check
+    above (`test_registry_file_contains_no_absolute_filesystem_path`) could
+    not catch Task 4's actual bug — a SECOND tracked copy of the MCP
+    registry (the repo-root `.mcp.json`) getting the absolute import root
+    baked into it by `install.sh`/`assemble()`. Iterate every tracked file
+    (`git ls-files -z`, run from the repo root, which `import_root()`'s own
+    child directory is) and assert none of them contain the real machine's
+    import root as a literal string. Binary files are skipped (they cannot
+    contain the path as a text literal in any way this check cares about)."""
+    root = import_root()
+    repo_root = root / "amaterasu"
+    needle = str(root)
+
+    out = subprocess.run(
+        ["git", "ls-files", "-z"], cwd=repo_root, capture_output=True, check=True,
+    ).stdout
+    paths = [p for p in out.decode().split("\0") if p]
+    assert paths, "git ls-files returned nothing -- is this actually a git checkout?"
+
+    offenders = []
+    for rel in paths:
+        path = repo_root / rel
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue  # binary/non-utf8 file -- not a path-literal risk here
+        if needle in text:
+            offenders.append(rel)
+
+    assert not offenders, (
+        f"tracked file(s) contain the real import root {needle!r} as a "
+        f"literal string -- these must be generated/gitignored, not "
+        f"committed source: {offenders!r}"
+    )
 
 
 class _CP:
