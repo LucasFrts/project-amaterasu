@@ -141,6 +141,28 @@ def test_low_signal_tail_is_sampled_not_erased():
     assert len({s.url for s in out}) > 1  # not all budget spent on one endpoint
 
 
+def _many_id_eps(n):
+    # n distinct endpoints all carrying an "id" param -> each matches all 3
+    # strong-tier sqli templates (x encoding variants), so this corpus comfortably
+    # clears both 24 and the config default of 400 candidates, which is what lets
+    # this test tell "cap=24 honored" apart from "cap=24 silently replaced by the
+    # 400 default".
+    return [{"method": "GET", "path": f"/e{i}", "params": ["id"],
+            "url": f"http://h/e{i}?id=1"} for i in range(n)]
+
+
+def test_explicit_cap_24_is_honored_not_treated_as_default():
+    # Regression pin for the fix-round-1 finding: cap's "not passed" sentinel
+    # must be None, not a magic literal 24 — an explicit cap=24 has to be
+    # honored as 24, not silently replaced by the (larger) config default.
+    # (With this corpus there are >24 and <400 total candidate scenarios, so
+    # the old `cap != 24` sentinel bug — which would fall through to the 400
+    # config default here — and the fixed `cap is not None` check disagree.)
+    out = asm.assemble(host="https://h", fingerprint={}, endpoints=_many_id_eps(30),
+                       suspected=["sqli"], in_scope=["h"], forge_ctx=None, cap=24)
+    assert len(out) == 24
+
+
 def test_budget_default_comes_from_config():
     from amaterasu.agent import config
     out = asm.assemble(host="https://h", fingerprint={}, endpoints=_many_eps(5000),

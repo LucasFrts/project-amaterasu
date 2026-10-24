@@ -115,6 +115,8 @@ def rank_scenarios(scenarios: list[Scenario], *, host_tech: dict | None = None) 
     templates could consume the whole budget before a lower-ranked endpoint
     ever gets a look.
     """
+    del host_tech  # intentionally unused today — see docstring above
+
     def key(s: Scenario) -> tuple:
         return (
             0 if s.tier == "strong" else 1,
@@ -138,20 +140,14 @@ def rank_scenarios(scenarios: list[Scenario], *, host_tech: dict | None = None) 
     return result
 
 
-# `cap`'s literal default (24) is indistinguishable from an explicit
-# `cap=24` call — accepted per the brief: no existing/orchestrator caller
-# passes that exact value on purpose, so treating it as "not passed" is safe.
-_CAP_NOT_PASSED = 24
-
-
-def _effective_budget(*, budget: int | None, cap: int, forge_ctx: ForgeCtx | None) -> int:
+def _effective_budget(*, budget: int | None, cap: int | None, forge_ctx: ForgeCtx | None) -> int:
     """budget wins when given; else cap when a caller passed it explicitly
-    (i.e. != the deprecated default); else the config per-host default
-    (the smaller forge variant when a forge_ctx is wired, since each forged
-    scenario costs LLM budget, not just send-traffic budget)."""
+    (cap is not None); else the config per-host default (the smaller forge
+    variant when a forge_ctx is wired, since each forged scenario costs LLM
+    budget, not just send-traffic budget)."""
     if budget is not None:
         return budget
-    if cap != _CAP_NOT_PASSED:
+    if cap is not None:
         return cap
     return (config.BATTERY_SCENARIO_BUDGET_FORGE if forge_ctx is not None
             else config.BATTERY_SCENARIO_BUDGET)
@@ -161,7 +157,7 @@ def assemble(*, host: str, fingerprint: dict, endpoints: list[dict],
              suspected: list[str], in_scope: list[str],
              forge_ctx: ForgeCtx | None = None,
              template_root: Path | None = None,
-             budget: int | None = None, cap: int = 24,
+             budget: int | None = None, cap: int | None = None,
              stats: dict | None = None) -> list[Scenario]:
     base_url = _base_url(host)
     ht = loader.host_tech(fingerprint)
