@@ -31,25 +31,29 @@ than discover them:**
   executado" for a target `scan_targets` already proved has a real
   `state.json`). Fine for the handful of local targets this screen lists;
   worth revisiting if that count grows large.
-- No animation is wired from `home.motion` here. The plan allows this
-  explicitly ("Animation is optional, never load-bearing") and no test in
-  this task's own list exercises a mid-animation frame on the Home screen
-  itself (only the dumb-terminal/no-color case, which this satisfies
-  vacuously by never animating at all). A staged `reveal_rows` tied to a
-  real timer was considered and rejected: with an injected, frozen `clock`
-  (the hermetic-test discipline every other module here uses), elapsed
-  time never advances, so a reveal gated on it would never leave 0 rows
-  shown -- exactly the "stale/blank" failure this plan's own tests forbid.
-  Wiring it safely needs a wall-clock-independent timer loop that no test
-  in this task asks for; left as a follow-up rather than guessed at.
+- `home.motion`'s staged `reveal_rows` is deliberately NOT wired here: with
+  an injected, frozen `clock` (the hermetic-test discipline every other
+  module here uses), elapsed time never advances, so a reveal gated on it
+  would never leave 0 rows shown -- exactly the "stale/blank" failure this
+  plan's own tests forbid -- and wiring it safely needs a wall-clock-
+  independent timer loop this task does not add. What IS wired is
+  `motion.spinner_frame`: every row whose `Brief.status` is live
+  (`_LIVE_STATUSES`) gets a trailing frame computed fresh on every render
+  from `self.clock()` and `self.env`, with no staged/mount-relative state
+  to go stale -- a `TERM=dumb`/`NO_COLOR`/`AMATERASU_TUI_REDUCED_MOTION`
+  environment always gets the static resting frame (see `render_list_text`),
+  a motion-enabled one varies with the clock. This is the "minimum honest"
+  level the injected `env`/`clock` dependencies exist for, without the
+  timer loop `reveal_rows` would need.
 
 Every operator key is handled by a single `on_key` -- there is no
 Textual-focusable input anywhere on this screen (no `OptionList`/`Input`),
 so nothing else can steal a keypress before this method sees it. A
 confirm card, once open, swallows every key itself (`enter` confirms,
-`escape` closes it, a digit toggles a phase while the `phases` card is
-open) -- this is the "one layer" `esc` closes per the plan; a second
-`esc` with no card open quits the app.
+`escape` closes it, a key from `_phase_key`'s vocabulary toggles a phase
+while the `phases` card is open, up/down cycles the highlighted row while
+the `tool` card is open) -- this is the "one layer" `esc` closes per the
+plan; a second `esc` with no card open quits the app.
 """
 from __future__ import annotations
 
@@ -68,21 +72,77 @@ from amaterasu.agent import config, runlock
 from amaterasu.agent.tui import liveness, picker, theme
 from amaterasu.agent.tui.home import brief as home_brief
 from amaterasu.agent.tui.home import launch as home_launch
+from amaterasu.agent.tui.home import motion
 from amaterasu.agent.tui.home.launch import LaunchPlan
 
-# Keys 1..9 select one of `home_launch.selectable_phases()` while the
-# `phases` card is open -- `config.PHASES` has fewer than 10 tokens today,
-# and a 10th would simply be unreachable by a digit key here (named on the
-# card itself, never silently dropped -- see `render_card_text`).
+# Keys that select one of `home_launch.selectable_phases()` while the
+# `phases` card is open: digits 1..9 for the first nine phases, then
+# lowercase letters a..z for any phase past the ninth. `config.PHASES` has
+# grown past 9 tokens (11 today) -- a purely-digit vocabulary left
+# `validate`/`report` named on the card but unreachable by any key
+# (see `test_every_selectable_phase_is_reachable_by_a_card_key`, which pins
+# this against `config.PHASES` growing further). `_phase_key`/
+# `_phase_index_for_key` are the single source of truth for this mapping so
+# the card text and the key handler can never drift apart again.
 _PHASE_DIGIT_KEYS = tuple(str(d) for d in range(1, 10))
+_PHASE_LETTER_KEYS = tuple(chr(ord("a") + i) for i in range(26))
 
 
-def render_list_text(rows: Sequence[dict], briefs: dict, selected_index: int) -> str:
+def _phase_key(index: int) -> str | None:
+    """The single keypress that toggles `selectable_phases()[index]`, or
+    `None` once both the digit and letter vocabularies are exhausted (not
+    expected at today's 11-phase scale, but this refuses to alias two
+    phases onto one key rather than silently doing so)."""
+    if index < 0:
+        return None
+    if index < len(_PHASE_DIGIT_KEYS):
+        return _PHASE_DIGIT_KEYS[index]
+    letter_index = index - len(_PHASE_DIGIT_KEYS)
+    if letter_index < len(_PHASE_LETTER_KEYS):
+        return _PHASE_LETTER_KEYS[letter_index]
+    return None
+
+
+def _phase_index_for_key(key: str) -> int | None:
+    """Inverse of `_phase_key`, bounded to however many phases actually
+    exist -- a letter past the real phase count must not resolve to a
+    phantom index."""
+    n = len(home_launch.selectable_phases())
+    if key in _PHASE_DIGIT_KEYS:
+        idx = _PHASE_DIGIT_KEYS.index(key)
+    elif key in _PHASE_LETTER_KEYS:
+        idx = len(_PHASE_DIGIT_KEYS) + _PHASE_LETTER_KEYS.index(key)
+    else:
+        return None
+    return idx if idx < n else None
+
+
+# Status values `liveness.compute_status` can return that mean "something
+# is actually happening right now" -- the only rows a spinner frame is
+# drawn next to. `stalled`/`inactive` never get a frame: a spinner on a
+# dead run is exactly the kind of lie `liveness.py` exists to prevent.
+_LIVE_STATUSES = frozenset({"active", "thinking", "starting"})
+
+
+def render_list_text(
+    rows: Sequence[dict], briefs: dict, selected_index: int,
+    *, now: float = 0.0, env: Mapping[str, str] | None = None,
+) -> str:
     """Pure: one line per row -- glyph + apex + phase + liveness badge
     (`liveness.STATUS_LABELS`), the selected row marked with a leading
     `>`. A row with no cached `Brief` yet (should not happen post-rescan,
     but never raises if it does) shows `?` rather than crashing the
-    render."""
+    render.
+
+    A row whose status is "live" (`_LIVE_STATUSES`) also gets a trailing
+    `motion.spinner_frame(now, env=env)` -- the one piece of real motion
+    this screen wires in (see the module docstring for why a staged
+    `reveal_rows` animation is NOT wired: it needs a timer loop this task
+    does not add). The frame is a pure function of `now`/`env` read fresh
+    on every render, so it genuinely differs between a `TERM=dumb`/
+    `NO_COLOR` environment (always the static resting frame) and a
+    motion-enabled one (varies with the clock), with no staged/mount-
+    relative state to go stale."""
     lines: list[str] = []
     for i, row in enumerate(rows):
         apex = str(row.get("apex", ""))
@@ -93,7 +153,10 @@ def render_list_text(rows: Sequence[dict], briefs: dict, selected_index: int) ->
         )
         phase = str(row.get("phase") or "?")
         marker = ">" if i == selected_index else " "
-        lines.append(f"{marker} {glyph} {apex}  fase:{phase}  {status_label}")
+        line = f"{marker} {glyph} {apex}  fase:{phase}  {status_label}"
+        if b is not None and b.status in _LIVE_STATUSES:
+            line += f"  {motion.spinner_frame(now, env=env)}"
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -112,15 +175,20 @@ def render_brief_text(brief: home_brief.Brief) -> str:
 
 
 def render_card_text(
-    plan: LaunchPlan, *, phase_selection: Sequence[str] = ()
+    plan: LaunchPlan, *, phase_selection: Sequence[str] = (),
+    tool_rows: Sequence[dict] = (), tool_index: int = 0,
 ) -> str:
     """Pure: the confirm card's whole body -- `plan.summary`, the EXACT
     argv (or the refusal reason, naming it, when `plan.refusal` is set),
     every warning, and, for a `phases` plan, the live phase picker (what
-    is selected so far and which digit key picks which phase -- derived
-    from `home_launch.selectable_phases()`, never a hand-typed list, so a
-    phase added to `config.PHASES` later cannot go silently missing from
-    this card)."""
+    is selected so far and which key picks which phase -- derived from
+    `home_launch.selectable_phases()` and `_phase_key`, never a hand-typed
+    range, so a phase added to `config.PHASES` later cannot go silently
+    missing OR advertise a key that does not exist); or, for a `tool`
+    plan, the tool catalog with the currently highlighted row marked (the
+    row `plan` was actually built from -- `argv:` above is always that
+    exact row's spawnable command, confirm flag included when it needs
+    one, never a different row than what this list highlights)."""
     lines = [f"[{plan.kind}] {plan.summary}"]
     if plan.refusal is not None:
         lines.append(f"recusado: {plan.refusal}")
@@ -130,8 +198,20 @@ def render_card_text(
         chosen = ", ".join(phase_selection) if phase_selection else "nenhuma fase selecionada"
         lines.append(f"fases selecionadas: {chosen}")
         phases = home_launch.selectable_phases()
-        catalog = ", ".join(f"{i + 1}={p}" for i, p in enumerate(phases))
-        lines.append(f"teclas 1-{len(phases)} alternam: {catalog}")
+        catalog = ", ".join(
+            f"{_phase_key(i) or '?'}={p}" for i, p in enumerate(phases)
+        )
+        lines.append(f"teclas alternam: {catalog}")
+    if plan.kind == "tool":
+        if tool_rows:
+            lines.append("ferramentas (↑↓ escolhe):")
+            for i, row in enumerate(tool_rows):
+                marker = ">" if i == tool_index else " "
+                name = str(row.get("name") or "?")
+                tag = " [confirma]" if row.get("needs_confirm") else ""
+                lines.append(f"{marker} {name}{tag}")
+        else:
+            lines.append("nenhuma ferramenta no catálogo")
     for warning in plan.warnings:
         lines.append(f"aviso: {warning}")
     lines.append("↵ confirma  —  esc cancela")
@@ -191,6 +271,8 @@ class HomeApp(App):
         self._card_kind: str | None = None
         self._card_plan: LaunchPlan | None = None
         self._phase_selection: list[str] = []
+        self._tool_rows: list[dict] = []
+        self._tool_index = 0
         self._tool_name: str | None = None
 
     # -- compose ---------------------------------------------------------
@@ -263,7 +345,10 @@ class HomeApp(App):
             widget = self.query_one("#target-list", Static)
         except NoMatches:
             return
-        text = render_list_text(self._rows, self._briefs, self._index)
+        text = render_list_text(
+            self._rows, self._briefs, self._index,
+            now=self.clock(), env=self.env,
+        )
         widget.update(_escape_markup(text))
 
     def _render_brief(self) -> None:
@@ -289,7 +374,10 @@ class HomeApp(App):
             return
         card.remove_class("hidden")
         card.update(
-            _escape_markup(render_card_text(self._card_plan, phase_selection=self._phase_selection))
+            _escape_markup(render_card_text(
+                self._card_plan, phase_selection=self._phase_selection,
+                tool_rows=self._tool_rows, tool_index=self._tool_index,
+            ))
         )
 
     # -- selection / navigation --------------------------------------------
@@ -316,8 +404,24 @@ class HomeApp(App):
     def _open_hunt_card(self) -> None:
         apex = self._selected_apex()
         if apex is None:
+            # No target to launch at all -- the empty-state text tells the
+            # operator to press `n`; this must name a real next step rather
+            # than silently doing nothing (a fresh checkout or a cleaned
+            # `targets/` must not dead-end the operator's very first
+            # keypress on this screen).
+            self._open_card(LaunchPlan(
+                kind="hunt", argv=(), summary="nenhum alvo ainda",
+                refusal=(
+                    f"nenhum alvo em {self.targets_dir} ainda — crie um com "
+                    "./scripts/new-program.sh <apex>, depois pressione n de novo"
+                ),
+            ))
             return
-        plan = home_launch.plan_hunt(apex, targets_dir=self.targets_dir)
+        apex_dir = Path(self.targets_dir) / apex
+        plan = home_launch.plan_hunt(
+            apex, targets_dir=self.targets_dir,
+            is_running=self.is_running_fn(apex_dir),
+        )
         self._open_card(plan)
 
     def _open_phase_card(self) -> None:
@@ -328,15 +432,18 @@ class HomeApp(App):
         # to this card must never silently carry over and spawn phases the
         # operator did not just choose.
         self._phase_selection = []
-        plan = home_launch.plan_phases(apex, self._phase_selection, targets_dir=self.targets_dir)
+        apex_dir = Path(self.targets_dir) / apex
+        plan = home_launch.plan_phases(
+            apex, self._phase_selection, targets_dir=self.targets_dir,
+            is_running=self.is_running_fn(apex_dir),
+        )
         self._open_card(plan)
 
-    def _toggle_phase(self, digit: str) -> None:
+    def _toggle_phase(self, index: int) -> None:
         phases = home_launch.selectable_phases()
-        idx = int(digit) - 1
-        if not (0 <= idx < len(phases)):
+        if not (0 <= index < len(phases)):
             return
-        name = phases[idx]
+        name = phases[index]
         if name in self._phase_selection:
             self._phase_selection = [p for p in self._phase_selection if p != name]
         else:
@@ -344,39 +451,69 @@ class HomeApp(App):
         apex = self._selected_apex()
         if apex is None:
             return
-        plan = home_launch.plan_phases(apex, self._phase_selection, targets_dir=self.targets_dir)
+        apex_dir = Path(self.targets_dir) / apex
+        plan = home_launch.plan_phases(
+            apex, self._phase_selection, targets_dir=self.targets_dir,
+            is_running=self.is_running_fn(apex_dir),
+        )
         self._open_card(plan)
+
+    def _default_tool_index(self, rows: Sequence[dict]) -> int:
+        """Never auto-highlight a `needs_confirm` row when a plain one
+        exists -- a `tool.yaml` reorder that puts an exploit/write tool at
+        index 0 must not become the operator's default `t`-then-`enter`
+        target."""
+        for i, row in enumerate(rows):
+            if not row.get("needs_confirm"):
+                return i
+        return 0
 
     def _open_tool_card(self) -> None:
         apex = self._selected_apex()
         if apex is None:
             return
-        tools = home_launch.launchable_tools(registry_fn=self.registry_fn)
-        name = str(tools[0].get("name")) if tools else ""
+        self._tool_rows = home_launch.launchable_tools(registry_fn=self.registry_fn)
+        self._tool_index = self._default_tool_index(self._tool_rows)
+        self._refresh_tool_plan(apex)
+
+    def _refresh_tool_plan(self, apex: str) -> None:
+        """Build (and open) the plan for whichever row `_tool_index`
+        currently highlights. The plan is ALWAYS built with `confirm=True`
+        -- `plan_tool` only appends `--confirm` when the row actually needs
+        it, so the argv this renders is byte-identical to the argv
+        `_confirm_card` spawns; there is no separate confirm-time rebuild
+        that could diverge from what the card showed."""
+        if not self._tool_rows:
+            self._tool_name = None
+            self._open_card(LaunchPlan(
+                kind="tool", argv=(), summary="nenhuma ferramenta no catálogo",
+                refusal="catálogo de ferramentas vazio",
+            ))
+            return
+        row = self._tool_rows[self._tool_index]
+        name = str(row.get("name") or "")
         self._tool_name = name or None
+        apex_dir = Path(self.targets_dir) / apex
         plan = home_launch.plan_tool(
             name, apex=apex, target=None, targets_dir=self.targets_dir,
-            registry_fn=self.registry_fn, confirm=False,
+            registry_fn=self.registry_fn, confirm=True,
+            is_running=self.is_running_fn(apex_dir),
         )
         self._open_card(plan)
+
+    def _cycle_tool(self, delta: int) -> None:
+        if not self._tool_rows:
+            return
+        apex = self._selected_apex()
+        if apex is None:
+            return
+        self._tool_index = (self._tool_index + delta) % len(self._tool_rows)
+        self._refresh_tool_plan(apex)
 
     def _confirm_card(self) -> None:
         plan = self._card_plan
         if plan is None:
             return
-        if plan.kind == "tool" and plan.needs_confirm_flag:
-            # The keypress that confirms THIS card is the operator's
-            # explicit confirmation CLAUDE.md requires before `--confirm`
-            # is ever appended -- never defaulted on, never implied by the
-            # card merely having been opened.
-            apex = self._selected_apex()
-            if apex is None:
-                return
-            plan = home_launch.plan_tool(
-                self._tool_name or "", apex=apex, target=None,
-                targets_dir=self.targets_dir, registry_fn=self.registry_fn,
-                confirm=True,
-            )
         if not home_launch.is_launchable(plan):
             # The card already names the refusal; nothing to spawn. Stays
             # open so the operator can see why (e.g. select a phase first).
@@ -411,8 +548,10 @@ class HomeApp(App):
                 self._confirm_card()
             elif key == "escape":
                 self._close_card()
-            elif self._card_kind == "phases" and key in _PHASE_DIGIT_KEYS:
-                self._toggle_phase(key)
+            elif self._card_kind == "phases" and _phase_index_for_key(key) is not None:
+                self._toggle_phase(_phase_index_for_key(key))
+            elif self._card_kind == "tool" and key in ("up", "down"):
+                self._cycle_tool(-1 if key == "up" else 1)
             return
 
         if key in ("up", "down"):

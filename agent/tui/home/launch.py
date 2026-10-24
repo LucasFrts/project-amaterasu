@@ -193,10 +193,19 @@ def selectable_phases() -> tuple[str, ...]:
     return tuple(config.PHASES)
 
 
-def plan_hunt(apex: str, *, targets_dir, extra: dict | None = None) -> LaunchPlan:
+def _running_refusal(apex: str) -> str:
+    return (f"'{apex}' already has a run in progress — refusing a second "
+            "concurrent orchestrator/tool against the same apex "
+            "(doubled attack traffic, interleaved state.json/events.jsonl)")
+
+
+def plan_hunt(apex: str, *, targets_dir, extra: dict | None = None,
+               is_running: bool = False) -> LaunchPlan:
     apex_dir, refusal = _apex_dir_and_refusal(apex, targets_dir)
     if refusal:
         return _refused("hunt", refusal)
+    if is_running:
+        return _refused("hunt", _running_refusal(apex))
     extra_refusal, egress_override, extra_flags = _extra_opts(apex, extra)
     if extra_refusal:
         return _refused("hunt", extra_refusal)
@@ -209,10 +218,12 @@ def plan_hunt(apex: str, *, targets_dir, extra: dict | None = None) -> LaunchPla
 
 
 def plan_phases(apex: str, phases: Sequence[str], *, targets_dir,
-                 extra: dict | None = None) -> LaunchPlan:
+                 extra: dict | None = None, is_running: bool = False) -> LaunchPlan:
     apex_dir, refusal = _apex_dir_and_refusal(apex, targets_dir)
     if refusal:
         return _refused("phases", refusal)
+    if is_running:
+        return _refused("phases", _running_refusal(apex))
     # Refuse a non-sequence (a bare str would otherwise iterate character by
     # character, and a dict would iterate its keys) before anything else —
     # "nothing raises on operator input" means a malformed shape refuses, it
@@ -284,10 +295,13 @@ def launchable_tools(registry_fn: Callable[[], list[dict]] | None = None) -> lis
 
 def plan_tool(tool: str, *, apex: str, target: str | None, targets_dir,
               registry_fn: Callable[[], list[dict]] | None = None,
-              egress: str | None = None, confirm: bool = False) -> LaunchPlan:
+              egress: str | None = None, confirm: bool = False,
+              is_running: bool = False) -> LaunchPlan:
     apex_dir, refusal = _apex_dir_and_refusal(apex, targets_dir)
     if refusal:
         return _refused("tool", refusal)
+    if is_running:
+        return _refused("tool", _running_refusal(apex))
 
     if not _is_safe_token(tool):
         return _refused("tool", f"'{tool}' is not a usable tool name (unsafe characters)")
