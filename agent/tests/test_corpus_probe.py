@@ -4,18 +4,27 @@
 Review focus #1 this task owns: an archive corpus that is mostly dead — the
 liveness pass must mark dead URLs without letting them reach an oracle, and
 must not spend a probe per duplicate.
+
+Round-1 fix-review tests (findings 1-15 on this file) are grouped below the
+original coverage, each named for the breakage it would catch if its fix were
+reverted.
 """
 from __future__ import annotations
 
-from amaterasu.agent.corpus import from_url
-from amaterasu.agent.corpus_probe import is_probe_worthy, probe_corpus
-from amaterasu.agent.scope_gate import ScopeGate
+from amaterasu.agent.corpus import RequestRecord, from_capture, from_url
+from amaterasu.agent.corpus_probe import (
+    _PROBE_MARKER,
+    is_probe_worthy,
+    probe_corpus,
+)
 
 
 def _recorder():
     """Fake send_fn; records every URL sent, in order (same shape as the
     replay.py/test_replay.py convention: send_fn(method, url, headers, body)
-    -> {status, headers, body})."""
+    -> {status, headers, body}). Echoes the probe marker back only when the
+    marker is present in the request URL (the way a reflecting endpoint
+    would), never the archived param value — the probe never sends that."""
     sent: list = []
 
     def send_fn(method, url, headers, body):
@@ -23,9 +32,8 @@ def _recorder():
         if url == "https://h/dead":
             return {"status": 404, "headers": {}, "body": "not found"}
         if url.startswith("https://h/a"):
-            # error page echoes the id param back only when it's present
-            if "id=1" in url:
-                return {"status": 200, "headers": {}, "body": "you asked for id 1"}
+            if _PROBE_MARKER in url:
+                return {"status": 200, "headers": {}, "body": f"you asked for {_PROBE_MARKER}"}
             return {"status": 200, "headers": {}, "body": "plain page"}
         return {"status": 200, "headers": {}, "body": "ok"}
     send_fn.sent = sent
@@ -49,11 +57,15 @@ class _OnlyHostGate:
 class _SpyPacer:
     def __init__(self):
         self.acquired = 0
+        self.hosts: list = []
 
     def acquire(self, host):
         self.acquired += 1
+        self.hosts.append(host)
         return 0.0
 
+
+# --- original coverage (updated for the marker-based probe value) ---------
 
 def test_dead_url_is_marked_not_live_and_sends_no_second_probe():
     rec_404 = from_url("https://h/dead", source="gau")
@@ -80,8 +92,8 @@ def test_param_echo_is_true_when_only_the_param_request_echoes():
 
 def test_param_echo_is_false_when_the_baseline_echoes_too():
     def send_fn(method, url, headers, body):
-        # error page echoes "id" whether or not the param is present -> no signal
-        return {"status": 200, "headers": {}, "body": "error: id required"}
+        # error page echoes the marker whether or not the param is present -> no signal
+        return {"status": 200, "headers": {}, "body": f"error: {_PROBE_MARKER} required"}
 
     rec_with_param = from_url("https://h/a?id=1", source="gau")
     rows = probe_corpus([rec_with_param], send_fn=send_fn, scope_gate=_AllowGate())
@@ -148,3 +160,294 @@ def test_a_refused_record_never_raises_and_yields_a_row():
     rows = probe_corpus([rec_evil], send_fn=_recorder(), scope_gate=_OnlyHostGate("h"))
     assert len(rows) == 1
     assert rows[0]["record"] is rec_evil
+
+
+# --- Finding 1 / 14: no-query record must not get a byte-identical second GET ---
+
+def test_no_query_record_sends_exactly_one_request_and_no_baseline():
+    rec_bare = from_url("https://h/static/app.js", source="gau")
+    recorder = _recorder()
+    rows = probe_corpus([rec_bare], send_fn=recorder, scope_gate=_AllowGate())
+    assert recorder.sent == ["https://h/static/app.js"]
+    assert rows[0]["live"] is True
+    assert rows[0]["baseline_status"] is None
+    assert rows[0]["param_echo"] is False
+
+
+def test_json_body_record_with_no_query_sends_exactly_one_request():
+    rec_body = from_capture(
+        {"method": "POST", "url": "https://h/api", "headers": {"Content-Type": "application/json"},
+         "body": '{"amount": 1}'},
+        source="replay",
+    )
+    recorder = _recorder()
+    probe_corpus([rec_body], send_fn=recorder, scope_gate=_AllowGate())
+    assert recorder.sent == ["https://h/api"]
+
+
+# --- Finding 2: an injected seam that raises must not lose earlier rows ---
+
+def test_scope_gate_raising_still_yields_a_row_per_record():
+    recs = [from_url("https://h/a?id=1", source="gau"), from_url("https://h/b?id=2", source="gau")]
+
+    class _RaisingGate:
+        def allows(self, url):
+            if url.endswith("/a"):
+                raise ValueError("boom")
+            return True
+
+    rows = probe_corpus(recs, send_fn=_recorder(), scope_gate=_RaisingGate())
+    assert len(rows) == 2
+    assert any(r["refused"] for r in rows)
+
+
+def test_pacer_raising_still_yields_a_row_per_record():
+    recs = [from_url("https://h/a?id=1", source="gau")]
+
+    class _RaisingPacer:
+        def acquire(self, host):
+            raise RuntimeError("pacer exploded")
+
+    rows = probe_corpus(recs, send_fn=_recorder(), scope_gate=_AllowGate(), pacer=_RaisingPacer())
+    assert len(rows) == 1
+    assert rows[0]["refused"]
+
+
+def test_send_fn_raising_still_yields_a_row_per_record_before_and_after():
+    good_before = from_url("https://h/ok1?id=1", source="gau")
+    good_after = from_url("https://h/ok2?id=2", source="gau")
+
+    def raising_send_fn(method, url, headers, body):
+        raise ConnectionError("refused")
+
+    rows = probe_corpus([good_before, good_after], send_fn=raising_send_fn, scope_gate=_AllowGate())
+    assert len(rows) == 2
+    assert all(r["live"] is False for r in rows)
+
+
+# --- Finding 3 / 9: 403-WAF / 429 / 5xx / non-int status must not be "live" ---
+
+def test_waf_block_body_is_not_live_even_on_a_200_or_403():
+    def send_fn(method, url, headers, body):
+        return {"status": 403, "headers": {}, "body": "Request blocked by Cloudflare"}
+
+    rec = from_url("https://h/x?id=1", source="gau")
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate())
+    assert rows[0]["live"] is False
+    assert rows[0]["refused"] == "waf-block"
+
+
+def test_plain_app_403_without_waf_signature_stays_live():
+    def send_fn(method, url, headers, body):
+        return {"status": 403, "headers": {}, "body": "Forbidden: insufficient role"}
+
+    rec = from_url("https://h/x?id=1", source="gau")
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate())
+    assert rows[0]["live"] is True
+
+
+def test_429_and_5xx_do_not_spend_a_baseline_request():
+    for status in (429, 500, 503):
+        def send_fn(method, url, headers, body, _status=status):
+            return {"status": _status, "headers": {}, "body": "whatever"}
+
+        rec = from_url("https://h/x?id=1", source="gau")
+        recorder_sent = []
+        def wrapped(method, url, headers, body, _s=send_fn):
+            recorder_sent.append(url)
+            return _s(method, url, headers, body)
+
+        rows = probe_corpus([rec], send_fn=wrapped, scope_gate=_AllowGate())
+        assert rows[0]["live"] is False, status
+        assert len(recorder_sent) == 1, status
+
+
+def test_non_int_status_is_treated_as_not_live():
+    def send_fn(method, url, headers, body):
+        return {"status": "404", "headers": {}, "body": "weird"}
+
+    rec = from_url("https://h/x?id=1", source="gau")
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate())
+    assert rows[0]["live"] is False
+
+
+# --- Finding 4 / 7: host authority variants must share one cap/pacer key ---
+
+def test_host_authority_variants_share_one_cap_bucket_and_pacer_key():
+    recs = [
+        from_url("https://h.test/a?id=1", source="gau"),
+        from_url("https://H.TEST/a?id=1", source="gau"),
+        from_url("https://h.test:443/a?id=1", source="gau"),
+        from_url("https://user@h.test/a?id=1", source="gau"),
+        from_url("https://h.test./a?id=1", source="gau"),
+    ]
+    recorder = _recorder()
+    spy_pacer = _SpyPacer()
+    rows = probe_corpus(recs, send_fn=recorder, scope_gate=_AllowGate(), pacer=spy_pacer, cap=1)
+    # All 5 variants are the same real host -> cap=1 must bound the TOTAL
+    # rows for that host, not allow each spelling its own budget.
+    assert len(rows) == 1
+    assert len(set(spy_pacer.hosts)) == 1
+
+
+# --- Finding 5 / 13: param_echo must not fire on incidental substrings ---
+
+def test_param_echo_does_not_fire_on_incidental_numeric_value_match():
+    def send_fn(method, url, headers, body):
+        if "?" in url:  # probe leg (marker in query, not archived "1")
+            return {"status": 200, "headers": {}, "body": "<html>results: 1 item</html>"}
+        return {"status": 200, "headers": {}, "body": "<html>no results</html>"}
+
+    rec = from_url("https://h/search?id=1", source="gau")
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate())
+    assert rows[0]["param_echo"] is False
+
+
+def test_param_echo_does_not_fire_on_param_name_as_html_attribute_substring():
+    def send_fn(method, url, headers, body):
+        if "?" in url:
+            return {"status": 200, "headers": {}, "body": "<div class='video hidden'>"}
+        return {"status": 200, "headers": {}, "body": "<div>"}
+
+    rec = from_url("https://h/search?id=zzz", source="gau")
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate())
+    assert rows[0]["param_echo"] is False
+
+
+# --- Finding 6 / 10: a transport/egress refusal must not read as dead or live ---
+
+def test_transport_exception_is_distinguished_from_a_dead_response():
+    def raising_send_fn(method, url, headers, body):
+        raise TimeoutError("no route to host")
+
+    rec = from_url("https://h/x?id=1", source="gau")
+    rows = probe_corpus([rec], send_fn=raising_send_fn, scope_gate=_AllowGate())
+    assert rows[0]["live"] is False
+    assert rows[0]["refused"] is not None
+    assert "transport" in rows[0]["refused"]
+
+
+def test_sender_refused_marker_is_not_phantom_live():
+    def send_fn(method, url, headers, body):
+        return {"status": 0, "headers": {}, "body": "", "refused": "egress-leak"}
+
+    rec = from_url("https://h/x?id=1", source="gau")
+    sent = []
+
+    def recording(method, url, headers, body, _s=send_fn):
+        sent.append(url)
+        return _s(method, url, headers, body)
+
+    rows = probe_corpus([rec], send_fn=recording, scope_gate=_AllowGate())
+    assert rows[0]["live"] is False
+    assert rows[0]["refused"] == "egress-leak"
+    assert len(sent) == 1               # no baseline fired for a phantom-live row
+
+
+# --- Finding 8: a non-str query-param name must not raise or lose later rows ---
+
+def test_non_str_query_param_name_does_not_raise_and_later_rows_still_come_back():
+    bad = RequestRecord(method="GET", url="https://h/bad", query_params={1: "x"}, source="gau")
+    good = from_url("https://h/good?id=1", source="gau")
+    rows = probe_corpus([bad, good], send_fn=_recorder(), scope_gate=_AllowGate())
+    assert len(rows) == 2
+    # Order isn't pinned (the per-host cap reordering may move either record
+    # first) — what matters is neither one was lost to the TypeError a non-str
+    # param name used to raise.
+    assert {id(r["record"]) for r in rows} == {id(bad), id(good)}
+
+
+# --- Finding 11: a non-GET / authed record must not be killed by an anon-GET 404 ---
+
+def test_post_json_body_record_survives_an_anonymous_get_404():
+    rec = from_capture(
+        {"method": "POST", "url": "https://h/api/transfer",
+         "headers": {"Content-Type": "application/json"},
+         "body": '{"amount": 1, "to": "x"}'},
+        source="replay",
+    )
+
+    def send_fn(method, url, headers, body):
+        return {"status": 404, "headers": {}, "body": "Cannot GET /api/transfer"}
+
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate())
+    assert rows[0]["live"] is True
+
+
+def test_authed_capture_record_survives_an_anonymous_get_404():
+    rec = from_capture(
+        {"method": "GET", "url": "https://h/account/settings", "auth_level": "authed"},
+        source="crawl",
+    )
+
+    def send_fn(method, url, headers, body):
+        return {"status": 404, "headers": {}, "body": "not found"}
+
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate())
+    assert rows[0]["live"] is True
+
+
+def test_anonymous_get_record_still_treats_404_as_dead():
+    rec = from_url("https://h/dead", source="gau")
+
+    def send_fn(method, url, headers, body):
+        return {"status": 404, "headers": {}, "body": "not found"}
+
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate())
+    assert rows[0]["live"] is False
+
+
+# --- Finding 12: the per-host cap must not be a value-blind harvest-order prefix ---
+
+def test_per_host_cap_keeps_a_matched_param_record_over_arbitrary_junk_prefix():
+    junk = [from_url(f"https://h/junk{i}?zzz={i}", source="gau") for i in range(50)]
+    interesting = from_url("https://h/sso?redirect_uri=https://evil.test", source="gau")
+    recs = junk + [interesting]
+    rows = probe_corpus(recs, send_fn=_recorder(), scope_gate=_AllowGate(), cap=5)
+    assert interesting in [r["record"] for r in rows]
+
+
+# --- Finding 15: the probe must never replay the archived (possibly malicious) value ---
+
+def test_probe_sends_the_synthetic_marker_not_the_archived_value():
+    rec = from_url(
+        "https://h/go?next=http://attacker.tld/x&q=<script>alert(1)</script>",
+        source="gau",
+    )
+    recorder = _recorder()
+    probe_corpus([rec], send_fn=recorder, scope_gate=_AllowGate())
+    probe_sent_url = recorder.sent[0]
+    assert "attacker.tld" not in probe_sent_url
+    assert "<script>" not in probe_sent_url
+    assert _PROBE_MARKER in probe_sent_url
+
+
+# --- Task 5 round-1 finding #12: header-only reflection (blind open-redirect
+# via Location) must count as param_echo too, not just body reflection ---
+
+def test_param_echo_is_true_on_location_header_reflection_alone():
+    def send_fn(method, url, headers, body):
+        if "baseline" in url:
+            return {"status": 302, "headers": {"Location": "/home"}, "body": ""}
+        # The marker lands in the redirect target, never in the body --
+        # a blind open-redirect's whole signal lives in Location.
+        return {"status": 302, "headers": {"Location": f"https://x/{_PROBE_MARKER}"}, "body": ""}
+
+    rec = from_url("https://h/go?next=1", source="gau")
+    # _probe_url only appends the drop_query marker param on the real probe,
+    # so route by presence of a query string to tell probe from baseline.
+    def routed_send_fn(method, url, headers, body):
+        return send_fn(method, "baseline" if "?" not in url else url, headers, body)
+
+    rows = probe_corpus([rec], send_fn=routed_send_fn, scope_gate=_AllowGate())
+    assert rows[0]["param_echo"] is True
+
+
+def test_param_echo_is_false_when_baseline_location_already_carries_the_marker():
+    def routed_send_fn(method, url, headers, body):
+        loc = f"https://x/{_PROBE_MARKER}"  # present on both -> no signal
+        return {"status": 302, "headers": {"Location": loc}, "body": ""}
+
+    rec = from_url("https://h/go?next=1", source="gau")
+    rows = probe_corpus([rec], send_fn=routed_send_fn, scope_gate=_AllowGate())
+    assert rows[0]["param_echo"] is False
