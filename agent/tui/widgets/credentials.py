@@ -24,6 +24,7 @@ operator-typed credential onto the screen outside its own input field.
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from rich.markup import escape as _escape_markup
@@ -83,6 +84,8 @@ NOT_CREDENTIALS_REASONS = frozenset({
     "mcp_bridge_unavailable",
 })
 
+_log = logging.getLogger(__name__)
+
 
 def is_credentials_actionable(detail: dict) -> bool:
     """Whether a critical `human_needed` record (the caller has already
@@ -96,12 +99,31 @@ def is_credentials_actionable(detail: dict) -> bool:
     only when the record carries no `remedy` at all, so every record
     emitted before this field existed keeps behaving exactly as it did.
     The single point `app.py` and `health.py` both call, so there is one
-    seam to fix instead of two to keep in sync."""
-    remedy = detail.get("remedy")
-    if remedy == "operator":
+    seam to fix instead of two to keep in sync.
+
+    Review round 1 finding 4: a declared `remedy` is normalized
+    (`str(remedy).strip().lower()`) and FAILS CLOSED -- any value that is
+    not exactly `"credentials"` once normalized (a case/whitespace/type/
+    vocabulary variant such as `"Operator"`, `"operator "`, `["operator"]`,
+    or an emitter's own made-up label) is treated as NOT
+    credentials-answerable, the same as an explicit `"operator"`. The
+    emitter is only given the auto-open form when it unambiguously asked
+    for it; an unrecognized value logs loudly so a typo surfaces instead of
+    silently defaulting to the credentials modal -- the exact mistraining
+    this field exists to end. `NOT_CREDENTIALS_REASONS` is consulted only
+    when the key is genuinely absent."""
+    if "remedy" in detail:
+        remedy = detail.get("remedy")
+        normalized = str(remedy).strip().lower() if remedy is not None else ""
+        if normalized == "credentials":
+            return True
+        if normalized != "operator":
+            _log.warning(
+                "credentials: unrecognized human_needed remedy %r (reason=%r) "
+                "-- treating as NOT credentials-answerable (fail closed) "
+                "instead of falling back to NOT_CREDENTIALS_REASONS",
+                remedy, detail.get("reason"))
         return False
-    if remedy == "credentials":
-        return True
     return detail.get("reason") not in NOT_CREDENTIALS_REASONS
 
 

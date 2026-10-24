@@ -68,8 +68,11 @@ def state_with_policy_deny(*, tool: str, category: str) -> RunState:
 
 
 def human_needed(*, reason: str, action: str, severity: str = "critical",
-                  host: str = "api.example.com") -> dict:
-    return {"reason": reason, "action": action, "severity": severity, "host": host}
+                  host: str = "api.example.com", remedy: str | None = None) -> dict:
+    d = {"reason": reason, "action": action, "severity": severity, "host": host}
+    if remedy is not None:
+        d["remedy"] = remedy
+    return d
 
 
 def state_with(detail: dict) -> RunState:
@@ -295,6 +298,55 @@ def test_critical_but_non_credentials_human_needed_has_no_action_key(reason, act
     assert s.action_key is None
     assert '"c"' not in s.text
     assert reason in s.text
+
+
+def test_remedy_operator_overrides_denylist_through_health_section_builder():
+    """Round-1 review findings 1/3/5: the emit-site `remedy` branches in
+    `is_credentials_actionable` have zero coverage through `health.py`'s
+    own builder (`_build_humano`) -- every existing case here resolves
+    through the pre-existing `NOT_CREDENTIALS_REASONS` fallback because
+    both real `remedy="operator"` reasons are ALSO in that denylist. Use a
+    reason that is in NEITHER set, carrying only `remedy="operator"`: this
+    must render as non-actionable. Fails red (action_key wrongly becomes
+    "c") if the `remedy == "operator"` branch is deleted and the call
+    falls through to the denylist check, which would return True (not in
+    denylist => actionable) for a reason it has never seen."""
+    s = section("humano", state_with(human_needed(
+        reason="brand_new_operator_thing", action="check something",
+        severity="critical", remedy="operator")))
+    assert s.action_key is None
+    assert '"c"' not in s.text
+
+
+def test_remedy_credentials_overrides_denylist_through_health_section_builder():
+    """Mirror case: a reason that IS in `NOT_CREDENTIALS_REASONS` (so the
+    denylist fallback alone would say non-actionable) but whose emitter
+    explicitly declares `remedy="credentials"` must still be actionable --
+    the emitter's own declaration wins. Fails red if the
+    `remedy == "credentials"` branch is deleted."""
+    s = section("humano", state_with(human_needed(
+        reason="arsenal_mcp_required_but_absent", action="type creds",
+        severity="critical", remedy="credentials")))
+    assert s.action_key == "c"
+
+
+@pytest.mark.parametrize("bad_remedy", ["Operator", "operator ", "OPERATOR",
+                                         "mcp_config", "", "   "])
+def test_unrecognized_remedy_value_fails_closed_not_actionable(bad_remedy):
+    """Round-1 review finding 4: a case/whitespace/vocabulary variant of
+    `remedy` (or any value that isn't exactly "credentials" once
+    normalized) must NOT silently fall through to the denylist check and
+    resolve actionable=True for a reason the denylist has never heard of.
+    Before the fix, `is_credentials_actionable` only matched the two exact
+    strings "operator"/"credentials", so e.g. `remedy="Operator"` fell
+    through to `reason not in NOT_CREDENTIALS_REASONS` -> True -> the
+    credentials modal auto-opened despite the emitter declaring an
+    operator remedy."""
+    s = section("humano", state_with(human_needed(
+        reason="brand_new_operator_thing", action="check something",
+        severity="critical", remedy=bad_remedy)))
+    assert s.action_key is None
+    assert '"c"' not in s.text
 
 
 def test_noncritical_human_needed_has_no_action_key():

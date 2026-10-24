@@ -415,78 +415,278 @@ def _resolve_name_in_function(func_node, name: str) -> list[str]:
     return []
 
 
-def _scan_critical_human_needed_reasons() -> dict[str, str]:
+def _resolve_name(tree, func_node, name: str) -> list[str]:
+    """`name = <expr>` resolved to literal string(s): first inside the
+    enclosing function (a local reassignment), then anywhere else in the
+    module (review round-1 finding 6, shape (b): a module-level constant
+    such as `SEV = "critical"` referenced by Name from inside a
+    function)."""
+    if func_node is not None:
+        lits = _resolve_name_in_function(func_node, name)
+        if lits:
+            return lits
+    for stmt in ast.walk(tree):
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            tgt = stmt.targets[0]
+            if isinstance(tgt, ast.Name) and tgt.id == name:
+                lits = _literal_strings(stmt.value)
+                if lits:
+                    return lits
+    return []
+
+
+class _DictLike:
+    """A minimal stand-in for `ast.Dict` (`.keys`/`.values` only) so
+    `dict(reason=..., severity=...)` calls can be fed through the same
+    key/value scan as a real dict literal (finding 6, shape (c))."""
+
+    def __init__(self, keys, values):
+        self.keys = keys
+        self.values = values
+
+
+def _resolve_dict_node(value_node, tree, func_node):
+    """Resolve `value_node` to something with `.keys`/`.values` like an
+    `ast.Dict`: itself if it already is one; `dict(k=v, ...)` unwrapped
+    into the same shape (shape (c)); or -- for `detail = {...}` then
+    `emit(..., detail)` -- the dict literal assigned to the Name it
+    references, searched in the enclosing function first, then the module
+    (shape (a)/(b)). Returns `None` when no dict literal can be found at
+    all, which the caller must treat as UNANALYZABLE, not "no critical
+    human_needed here" (finding 6's whole point)."""
+    if isinstance(value_node, ast.Dict):
+        return value_node
+    if (isinstance(value_node, ast.Call) and isinstance(value_node.func, ast.Name)
+            and value_node.func.id == "dict" and not value_node.args):
+        keys = [ast.Constant(value=kw.arg) for kw in value_node.keywords if kw.arg]
+        values = [kw.value for kw in value_node.keywords if kw.arg]
+        return _DictLike(keys, values)
+    if isinstance(value_node, ast.Name):
+        for scope in ([func_node] if func_node is not None else []) + [tree]:
+            for stmt in ast.walk(scope):
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                    tgt = stmt.targets[0]
+                    if isinstance(tgt, ast.Name) and tgt.id == value_node.id:
+                        resolved = _resolve_dict_node(stmt.value, tree, func_node)
+                        if resolved is not None:
+                            return resolved
+    return None
+
+
+def _scan_critical_human_needed_reasons(root: Path | None = None):
     """Every call anywhere under `agent/` (any method name -- `.emit(...)`,
-    `_record_or_emit(...)`, …) whose first positional argument is the
-    literal string `"human_needed"` and whose `detail` (second positional
-    arg, or a `detail=` keyword) is a dict literal carrying a literal
-    `"severity": "critical"` -- returns `{reason: "path:lineno"}` for every
-    reason string such a call could emit. Scans the SOURCE, not a
-    hand-written list of emit sites, so a new critical emit site is caught
-    the moment it lands (Task 8 step 3's ruling)."""
+    `_record_or_emit(...)`, …) whose `human_needed` marker is the literal
+    first positional arg OR a `type=`/`kind=` keyword (finding 6, shape
+    (e)), and whose `detail` resolves (directly, via a Name, or via a bare
+    `dict(...)` call) to a dict literal carrying a literal (or
+    Name-resolved) `"severity": "critical"`.
+
+    Returns `(found, remedied, unanalyzable)`:
+      - `found`: `{reason: "path:lineno"}` for every reason string such a
+        call could emit.
+      - `remedied`: the subset of those reasons whose OWN emit site
+        declares `detail["remedy"]` as `"operator"` or `"credentials"`
+        (Task 8 step 2's mechanism) -- classified by the emit site itself,
+        independent of either denylist (review round-1 finding 2).
+      - `unanalyzable`: locations the scanner found a `human_needed`-typed
+        call at but could NOT statically resolve far enough to know
+        whether it is a critical reason or not (an unresolvable detail
+        Name, a `**` spread, an unresolvable severity/reason value such as
+        an f-string) -- these must fail the pin LOUDLY instead of
+        silently vanishing from `found` (finding 6).
+
+    Takes an optional `root` so tests can point it at a scratch tree
+    instead of the real `agent/` package (review round-1 finding 2's own
+    repro); defaults to `_AGENT_DIR`."""
     found: dict[str, str] = {}
-    for path in sorted(_AGENT_DIR.rglob("*.py")):
-        rel_parts = path.relative_to(_AGENT_DIR).parts
+    remedied: set[str] = set()
+    unanalyzable: list[str] = []
+
+    def _resolve(value_node, tree, fn_node):
+        if value_node is None:
+            return []
+        lits = _literal_strings(value_node)
+        if lits:
+            return lits
+        if isinstance(value_node, ast.Name):
+            return _resolve_name(tree, fn_node, value_node.id)
+        return []
+
+    root = root or _AGENT_DIR
+    for path in sorted(root.rglob("*.py")):
+        rel_parts = path.relative_to(root).parts
         if "tests" in rel_parts or path.stem.startswith("test_"):
             continue
         try:
             tree = ast.parse(path.read_text(), filename=str(path))
         except SyntaxError:
             continue
-        rel = path.relative_to(_AGENT_DIR.parent)
+        try:
+            rel = path.relative_to(root.parent)
+        except ValueError:
+            rel = path
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not node.args:
+            if not isinstance(node, ast.Call):
                 continue
-            first = node.args[0]
-            if not (isinstance(first, ast.Constant) and first.value == "human_needed"):
+            kind_node = node.args[0] if node.args else None
+            if kind_node is None:
+                for kw in node.keywords:
+                    if kw.arg in ("type", "kind"):
+                        kind_node = kw.value
+            if not (isinstance(kind_node, ast.Constant) and kind_node.value == "human_needed"):
                 continue
+            loc = f"{rel}:{node.lineno}"
+            fn_node = None
+            for fn in ast.walk(tree):
+                if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fn_end = fn.end_lineno or fn.lineno
+                    if fn.lineno <= node.lineno <= fn_end:
+                        fn_node = fn
             detail_node = node.args[1] if len(node.args) >= 2 else None
             for kw in node.keywords:
                 if kw.arg == "detail":
                     detail_node = kw.value
-            if not isinstance(detail_node, ast.Dict):
+            if detail_node is None:
+                # No detail at all -> nothing to classify, not a hidden case.
                 continue
-            severity_literals: list[str] = []
-            reason_node = None
-            for k, v in zip(detail_node.keys, detail_node.values):
-                if isinstance(k, ast.Constant) and k.value == "severity":
-                    severity_literals = _literal_strings(v)
-                if isinstance(k, ast.Constant) and k.value == "reason":
-                    reason_node = v
+            resolved = _resolve_dict_node(detail_node, tree, fn_node)
+            if resolved is None:
+                unanalyzable.append(
+                    f"{loc} (detail could not be resolved to a dict literal)")
+                continue
+            if any(k is None for k in resolved.keys):
+                # `{**base, ...}` -- severity/reason could be hiding inside
+                # `base`, which this scanner cannot see into.
+                unanalyzable.append(
+                    f"{loc} (detail dict contains a ** spread; "
+                    f"severity/reason not statically provable)")
+                continue
+            items = [(k.value, v) for k, v in zip(resolved.keys, resolved.values)
+                     if isinstance(k, ast.Constant)]
+            severity_node = next((v for k, v in items if k == "severity"), None)
+            reason_node = next((v for k, v in items if k == "reason"), None)
+            remedy_node = next((v for k, v in items if k == "remedy"), None)
+
+            severity_literals = _resolve(severity_node, tree, fn_node)
             if "critical" not in severity_literals:
+                if severity_node is not None and not severity_literals:
+                    unanalyzable.append(
+                        f"{loc} (severity value not statically resolvable)")
                 continue
-            reasons = _literal_strings(reason_node) if reason_node is not None else []
-            if not reasons and isinstance(reason_node, ast.Name):
-                for fn in ast.walk(tree):
-                    if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        fn_end = fn.end_lineno or fn.lineno
-                        if fn.lineno <= node.lineno <= fn_end:
-                            reasons = _resolve_name_in_function(fn, reason_node.id)
+
+            remedy_literals = _resolve(remedy_node, tree, fn_node)
+            if remedy_node is not None and not remedy_literals:
+                unanalyzable.append(
+                    f"{loc} (remedy value not statically resolvable)")
+                continue
+
+            reasons = _resolve(reason_node, tree, fn_node)
+            if reason_node is not None and not reasons:
+                unanalyzable.append(
+                    f"{loc} (reason value not statically resolvable)")
+                continue
+            if not reasons:
+                # No `reason` key at all, but a declared remedy alone is
+                # still a classification signal worth recording.
+                reasons = [f"<no-reason:{loc}>"] if remedy_literals else []
+
             for r in reasons:
-                found.setdefault(r, f"{rel}:{node.lineno}")
-    return found
+                found.setdefault(r, loc)
+                if remedy_literals and remedy_literals[0] in ("operator", "credentials"):
+                    remedied.add(r)
+    return found, remedied, unanalyzable
 
 
 def test_every_critical_human_needed_reason_is_explicitly_classified():
     """Task 8 step 3 (controller ruling): every critical `human_needed`
     reason found by SCANNING `agent/**.py` must be explicitly classified --
-    either credentials-answerable (`_CREDENTIALS_ANSWERABLE_REASONS` above)
-    or in `credentials.NOT_CREDENTIALS_REASONS` (the operator-only
-    denylist). An unclassified reason here means a future critical alarm
-    will silently default to opening the credentials modal -- the exact
-    mistraining this task exists to end, for the second time."""
+    either credentials-answerable (`_CREDENTIALS_ANSWERABLE_REASONS` above),
+    in `credentials.NOT_CREDENTIALS_REASONS` (the operator-only denylist),
+    or carrying its own `remedy` declaration at the emit site (review
+    round-1 finding 2 -- the denylist is back-compat only, a new site does
+    not have to be told there twice). An unclassified reason here means a
+    future critical alarm will silently default to opening the credentials
+    modal -- the exact mistraining this task exists to end, for the second
+    time. A location the scanner could not statically resolve at all is a
+    separate failure (finding 6): it must be fixed loudly, not silently
+    dropped from `found`."""
     from amaterasu.agent.tui.widgets.credentials import NOT_CREDENTIALS_REASONS
 
-    found = _scan_critical_human_needed_reasons()
+    found, remedied, unanalyzable = _scan_critical_human_needed_reasons()
     assert found, ("scanner found zero critical human_needed emit sites -- "
                    "it no longer matches this repo's emit shape, check it "
                    "before trusting a green run of this test")
+    assert not unanalyzable, (
+        f"critical human_needed emit site(s) the scanner could not "
+        f"statically classify -- fix the shape (or teach the scanner to "
+        f"resolve it) rather than let it go unseen: {unanalyzable}")
     unclassified = {
         reason: loc for reason, loc in found.items()
         if reason not in NOT_CREDENTIALS_REASONS
         and reason not in _CREDENTIALS_ANSWERABLE_REASONS
+        and reason not in remedied
     }
     assert not unclassified, (
         f"critical human_needed reason(s) not explicitly classified "
-        f"(add to NOT_CREDENTIALS_REASONS or to this test's "
-        f"_CREDENTIALS_ANSWERABLE_REASONS): {unclassified}")
+        f"(add to NOT_CREDENTIALS_REASONS, to this test's "
+        f"_CREDENTIALS_ANSWERABLE_REASONS, or declare detail['remedy'] at "
+        f"the emit site): {unclassified}")
+
+
+def test_scanner_classifies_via_declared_remedy_without_denylist_entry(tmp_path):
+    """Review round-1 finding 2's own repro: a NEW emit site that declares
+    `remedy` at the emit site (the canonical shape Task 8 step 2
+    introduced) must be accepted as explicitly classified even though its
+    reason is in neither `NOT_CREDENTIALS_REASONS` nor this test file's
+    `_CREDENTIALS_ANSWERABLE_REASONS`. Fails red (reason shows up as
+    unclassified) if the scanner never reads `detail["remedy"]`."""
+    (tmp_path / "new_site.py").write_text(
+        "def f(elog):\n"
+        "    elog.emit('human_needed', detail={'reason': 'brand_new_operator_thing', "
+        "'severity': 'critical', 'remedy': 'operator'})\n"
+    )
+    found, remedied, unanalyzable = _scan_critical_human_needed_reasons(root=tmp_path)
+    assert unanalyzable == []
+    assert "brand_new_operator_thing" in found
+    assert "brand_new_operator_thing" in remedied
+
+
+def test_scanner_flags_unanalyzable_shapes_instead_of_silently_skipping(tmp_path):
+    """Review round-1 finding 6's own repro: six emit shapes the original
+    scanner silently skipped (so a critical reason hiding behind one of
+    them would never be caught by the pin). Each must now either resolve
+    correctly or land in `unanalyzable` -- never just vanish from `found`
+    with no trace."""
+    (tmp_path / "shapes.py").write_text(
+        "SEV_MODULE_CONST = 'critical'\n"
+        "def a(elog, unresolvable_detail):\n"
+        "    elog.emit('human_needed', detail=unresolvable_detail)\n"
+        "def b(elog):\n"
+        "    detail = {'reason': 'b_reason', 'severity': 'critical'}\n"
+        "    elog.emit('human_needed', detail)\n"
+        "def c(elog):\n"
+        "    elog.emit('human_needed', detail=dict(reason='c_reason', severity='critical'))\n"
+        "def d(elog, base):\n"
+        "    elog.emit('human_needed', detail={**base, 'reason': 'd_reason', 'severity': 'critical'})\n"
+        "def e(elog):\n"
+        "    elog.emit(type='human_needed', detail={'reason': 'e_reason', 'severity': 'critical'})\n"
+        "def f(elog, who):\n"
+        "    elog.emit('human_needed', detail={'reason': f'{who}_reason', 'severity': 'critical'})\n"
+        "def g(elog):\n"
+        "    elog.emit('human_needed', detail={'reason': 'g_reason', 'severity': SEV_MODULE_CONST})\n"
+    )
+    found, remedied, unanalyzable = _scan_critical_human_needed_reasons(root=tmp_path)
+    # (b) detail bound to a local Name whose dict IS findable, (c) a bare
+    # `dict(...)` call, (e) a `type=` keyword, and a Name severity resolved
+    # to a module-level constant: all four must resolve and land in `found`.
+    assert "b_reason" in found
+    assert "c_reason" in found
+    assert "e_reason" in found
+    assert "g_reason" in found
+    # (a) an unresolvable detail Name and (d) a `**` spread and (f) an
+    # f-string reason: none of these may be silently dropped -- each must
+    # surface in `unanalyzable` and none of their reasons may appear in
+    # `found` (which would mean the scanner guessed instead of failing loud).
+    assert "d_reason" not in found
+    assert "f_reason" not in found
+    assert len(unanalyzable) >= 3
