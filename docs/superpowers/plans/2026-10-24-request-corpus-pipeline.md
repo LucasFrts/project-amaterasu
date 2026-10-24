@@ -537,6 +537,214 @@ outside the loop.
 
 ---
 
+### Task 10: Fix the alarm's fidelity (controller ruling; amends Ruling 1)
+
+**Why this task exists.** Task 9 spent both fix loops (12 blocking on pass 1, 4 on
+pass 2) and left four, all verified live by the reviewers and re-read by the controller.
+**One of them is the controller's own error**, stated plainly below. Task 9's scope also
+sprawled — 61 minor findings — so this task is deliberately narrow: the four blocking
+findings plus the one minor that was raised independently by every lens because leaving
+it means the fix only half-lands. Everything else goes to Task 11. Do not widen this.
+
+**Amendment to Ruling 1 — the controller narrowed the alarm until it went blind.**
+Ruling 1 replaced the over-broad "any empty harvest is an error" with
+`dispatch_failed > 0 or (harvested > 0 and ranked == 0)`. That was wrong about
+`dispatch_failed`: `recon_dispatch.harvest_requests` counts a call as `dispatch_failed`
+**only when the wave yields `None`** (the call raised or overran). But `arsenal`'s
+`run_tool` *returns* a `ToolResult` — `exit_code` 125/126, `ran=False`, empty stdout —
+for a **down container, a missing or PATH-shadowed binary, an egress refusal, or a
+runner-side scope reject**. Every one of those is a documented, recurring state in this
+repo. Verified live: a `runner_fn` returning `ToolResult(exit_code=126, ran=False,
+stdout="")` for every `gau`/`katana`/`waybackurls` call emits
+`{harvested: 0, dispatch_failed: 0, gate_denied: 0, reason: "no_records"}` with **no
+`error`**, and `eval/health_report.grade()` returns `FIRED` — healthy.
+
+The consequence is the one that matters for the hunt: with the whole archive corpus
+absent, the battery's seed templates (SSRF, open-redirect, CORS, host-header, param-echo
+XSS) run only against the thin mined/LLM surface for every host. A parameterised archive
+endpoint like `/share?next=https://…` or `/img?url=…` is never probed, and the operator
+reads a green corpus row and concludes the target has no such surface. So Ruling 1
+removed the alarm for the one variant where it was **diagnostic** and kept it for the
+variant where it was **noise** — the inverse of its intent.
+
+> **Ruled:** in `harvest_requests`, count a returned-but-not-real run — `getattr(res,
+> "ran", True) is False or getattr(res, "exit_code", 0) != 0` — into a new `stats` key
+> `dispatch_refused`, and OR it into the orchestrator's error condition alongside
+> `dispatch_failed`. Render it in the corpus summary. Also correct `by_source`'s
+> docstring: its claim that zero means "ran and found nothing" is untrue today, because
+> zero equally means never ran — say so, or distinguish the two.
+
+**Ruling 6 — remove the `gate_denied > 0` error clause; it inverts its own control.**
+This clause was **not** in Ruling 1; the Task 9 implementer added it unasked, and it
+fails in both directions. Verified live with a *real* `ScopeGate(["example.com",
+"*.example.com"])` driving `_phase_battery`, with each archive tool's stdout being three
+ordinary third-party URLs (`cdn.jsdelivr.net`, `www.google-analytics.com`,
+`fonts.googleapis.com`) and no in-scope URLs — the single most common katana/gau output
+shape: the event came out `harvested=0, gate_denied=9, reason=no_records, error="…scope
+gate denied 9 url(s)"`, `grade()` → **ERROR**, `run_eval.py:153` printed
+`SUBSYSTEM ALARM` with **no defect present**. Conversely it can never fire for the
+mis-anchored/carve-out scope case it was meant to catch: `ScopeChecker.is_in_scope`
+matches on hostname only, so a scope file that denies a host's URLs also denies
+`gate.allows("https://" + host)` in `_harvest_archive_pairs`, and the host is dropped
+**pre-dispatch** — verified with a deny-all gate, the event reads `gate_denied=0` and
+grades `FIRED`, byte-identical to the sanctioned clean-empty case. The test pinning the
+clause, `test_gate_denying_every_harvested_url_is_distinguishable_from_no_history`, uses
+`allows(url) == (url == "https://example.com")` — a gate shape **no real `ScopeGate` can
+produce** (it even denies the `http://` form of the in-scope host), so it green-lights a
+branch whose only real-world trigger is the benign case.
+
+> **Ruled:** drop `or harvest_stats.get("gate_denied", 0) > 0` from the error condition
+> and the matching `_why` branch. Keep `gate_denied` as a counter and a `degraded` note
+> only, count it per **distinct URL** (it currently counts denied input *lines* while the
+> allowed side dedups, so it over-reports — 3 URLs × 3 tools read as `9`), and rename it
+> to what it measures: out-of-scope URLs seen. To make the mis-anchored-scope case
+> genuinely detectable, count the **pre-dispatch host drops** in
+> `recon_dispatch._harvest_archive_pairs` (gate-denied vs `_valid_host`-rejected) into
+> separate `hosts_gate_denied`/`hosts_invalid` stats and alarm when
+> `hosts_gate_denied == len(hosts)`. Replace the stub gate in that test with a real
+> `ScopeGate` so the asserted scenario is one that can actually occur.
+
+**Ruling 7 — the false alarm moved downstream instead of dying.** Verified live: corpus
+events `[{harvested:0, ranked:0, reason:"no_records", error:"corpus produced zero ranked
+items …"}, {harvested:500, ranked:120, live:80}]` make `analyze_run` yield
+`{harvested:500, ranked:120, reason:"no_records", error:"corpus produced zero ranked
+items …"}`, and `_format` prints the healthy second pass's numbers followed by the first
+pass's dead-corpus alarm. `cost_report.py:82`'s `cur[key] = val` branch only runs for
+keys **present** in the later event, so a key the later (clean) event omits is never
+cleared — the inline comment's claim that `reason`/`error`/`degraded` "keep the LAST
+event's value" does not describe the code: they keep the last event that happened to
+carry the key. A second battery pass is the very case this aggregation was added for, so
+this is the normal path.
+
+> **Ruled:** treat those three as last-event-wins **including absence** — on each corpus
+> event set `cur[k] = detail.get(k)` and drop the key when the newer event omits it. If a
+> prior pass's error is ever deliberately retained, it must be renamed
+> (`error_earlier_pass`) so the line cannot read as the run's current state.
+
+**Ruling 8 — the dict branch kept the crash class the scalar branch was hardened
+against.** `_merge_corpus_scalar` was written in the previous round specifically to
+remove a `TypeError` path; the `by_source`/`by_bucket` dict merge one line below it has
+no type guard. Verified live: two corpus events with `by_source={'gau': '<string>'}`
+then `{'gau': 2}` raise `TypeError` out of `analyze_run`, and `dict(cur.get(key) or {})`
+raises `ValueError` on a non-mapping. `analyze_run` is called with **no `try/except`** by
+`eval/scorecard.build_scorecard` and by `agent/tui/app.py`, so one malformed corpus event
+destroys the whole run's scorecard and the cockpit's Cost view. This is the fifth time in
+this effort that a fix round re-created, one layer away, the defect class it had just
+fixed.
+
+> **Ruled:** type-guard the dict branch exactly as the scalar branch is guarded — skip a
+> non-mapping value, skip a non-numeric member, never coerce. Then add one test per
+> crash path proving `analyze_run` returns instead of raising.
+
+**Folded in — the one minor every lens raised separately.**
+`eval/health_report.py:_corpus_summary` reads only the **last** corpus event and renders
+an absent counter as a measured `0`. Those are the two exact defects this effort fixed in
+`cost_report`, and `health_report` is the consumer that `grade()` and `run_eval` print
+from — so without it the honesty convention has one compliant reader and one that still
+lies, and the operator reads the lying one.
+
+> **Ruled:** bring `_corpus_summary` to the same contract — aggregate across corpus
+> events, render a missing counter as `?`, never `0`.
+
+**Files:**
+- Modify: `agent/recon_dispatch.py`, `agent/orchestrator.py`, `agent/cost_report.py`, `eval/health_report.py`
+- Test: `agent/tests/test_corpus_telemetry.py`, `eval/tests/test_health_report.py`
+
+**Interfaces: Consumes** `arsenal`'s `ToolResult` shape (`ran`, `exit_code`),
+`recon_dispatch.harvest_requests`'s `stats` contract, `agent/scope_gate.py:ScopeGate`.
+**needs: []** (Tasks 1-9 have landed)
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first, each with a REAL collaborator.** No stub
+  gate whose behavior a real `ScopeGate` cannot produce; no runner stub that drops the
+  `stats=` kwarg it is supposed to populate. Both shapes shipped a vacuous test here.
+  - `runner_fn` returning `ToolResult(exit_code=126, ran=False, stdout="")` for every
+    archive tool ⇒ the event carries `dispatch_refused > 0` **and** an `error`, and
+    `eval/health_report.grade()` reads ERROR. Red today.
+  - A real `ScopeGate(["example.com", "*.example.com"])` with only third-party URLs in
+    tool stdout ⇒ **no** `error`, `grade()` not ERROR, `gate_denied` counted per distinct
+    URL (3, not 9). Red today.
+  - A deny-all real `ScopeGate` ⇒ `hosts_gate_denied == len(hosts)` ⇒ an `error`. Red today.
+  - Two corpus events, the first carrying `reason`/`error` and the second clean ⇒
+    `analyze_run` reports neither. Red today.
+  - `by_source` type drift across two events (str then int; a non-mapping) ⇒
+    `analyze_run` returns, does not raise. Red today.
+  - `_corpus_summary` over two events aggregates, and renders an absent counter as `?`.
+- [ ] **Step 2: Run them; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement the four rulings and the folded minor. Add nothing else.**
+- [ ] **Step 4: Prove each fix by mutation** — revert each one in turn and show its test
+  goes red. Paste the counts. Required: two of Task 9's tests were shown to be vacuous.
+- [ ] **Step 5: State, for the amended alarm, exactly which real failures it detects and
+  which it does not**, and where the undetected ones are covered. This is the check whose
+  absence produced Ruling 1's blindness.
+- [ ] **Step 6: Run** `python3 -m pytest agent/battery/tests agent/tests arsenal/tests rag/tests plugin/tests eval/tests -q`
+  with `PYTEST_XDIST_AUTO_NUM_WORKERS=4`.
+- [ ] **Step 7: Commit** by explicit path — never `git add -A`.
+
+---
+
+### Task 11: Corpus telemetry cleanup (the deduped remainder of Task 9's 61 minors)
+
+**Why this task exists.** Task 9 drew 61 minor findings across four lenses, most of them
+the same handful seen four times. They are real but none blocks, and bundling them into
+Task 10 is what made Task 9 sprawl in the first place. Deduped, they are:
+
+- **Zero-budget blind spot** (raised 8×): `corpus_rank.rank_corpus` returns on
+  `budget <= 0` **before** `_expand` runs, so its `stats` out-param reports
+  `candidates=0, dropped_over_budget=0` for a call that discarded **everything** — a
+  false measured zero in the counter this effort added to stop exactly that.
+- **Dead import + stale docstring** (raised 8×): `from amaterasu.agent.corpus import
+  injection_points as _corpus_injection_points` in `_build_corpus_items_by_host` is
+  unused since the re-derivation was removed, and the docstring still documents that
+  removed computation and its "own try/except" nesting as live mechanism.
+- **`paced_waits_s` coerced at the wrong place** (raised 4×): the ruling said *emit
+  site*; only the renderer was hardened, so `events.jsonl` can still carry a
+  non-numeric value, and absent vs non-numeric both render `0.00` instead of `?`.
+- **Per-host stats consumption sits outside its own guard** (raised 3×): the guard added
+  to isolate a per-host fault wraps the computation but not the **consumption**, so a
+  malformed `stats` dict from `rank_corpus` still aborts the remaining per-host ranking —
+  Ruling 2's failure mode, one step over.
+- **Asymmetric honesty in one dict** (raised 3×): `by_bucket`/`generic_tail` fall back to
+  `{}`/`0` while `dropped_over_budget` goes to `"unknown"`; and in the formatted line
+  `by_source`/`by_bucket` use `c.get(key) or {}`, so an absent dict prints as
+  measured-empty `{}` in the same line where every scalar now prints `?`.
+- **Two vacuous tests**: `test_injection_points_fault_does_not_discard_the_already_ranked_corpus`
+  monkeypatches a symbol no longer on any call path; `test_rank_corpus_raising_on_second_host_leaves_ranked_matching_out`'s
+  stub drops `stats=`, so the asserted `"unknown"` comes from the stub, not the code.
+- **`degraded` is never escalated by `grade()`**, so a majority-host rank failure reads
+  FIRED.
+- **No pass count**: multi-event aggregation sums the counters without recording how many
+  passes produced them, so N passes over the same hosts are indistinguishable from one.
+- **Second aggregator has no `corpus` handler**: `agent/tui/aggregate.py` — the cockpit's
+  own incremental fold — never learned the new semantics, so they exist in one of the two
+  aggregators. Decide deliberately whether the cockpit needs the row; if not, say so.
+- **Prose drift**: `health_report`'s corpus note and the orchestrator's error-stamp
+  comment still describe the pre-Ruling-1 behavior ("a zero-ranked corpus reads ERROR",
+  "the scope gate denied everything is caught") which the narrowed condition no longer
+  does.
+- **Plan hygiene**: Task 9 touched four files its `Files:` block did not declare, and its
+  Step 5 offline proof did not exercise Ruling 1 at all — the `--mock` run exits with
+  `reason=no_hosts`, which was already exempt. Fix the plan's proof step to use a run that
+  reaches `no_records`.
+
+**Files:**
+- Modify: `agent/corpus_rank.py`, `agent/orchestrator.py`, `agent/cost_report.py`, `eval/health_report.py`, `agent/tui/aggregate.py`
+- Test: `agent/tests/test_corpus_telemetry.py`, `agent/tui/tests/test_aggregate.py`
+
+**Interfaces: Consumes** everything Tasks 1-10 produced. **needs: [10]**
+
+**Steps**
+- [ ] **Step 1: Write one failing test per bullet** that has observable behavior (the
+  zero-budget stats, the per-host guard placement, the `?`/`unknown` symmetry, the
+  `degraded` escalation, the pass count). Rewrite the two vacuous tests so they drive real
+  code. Dead imports and docstrings need no test — just remove/correct them.
+- [ ] **Step 2: Run; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `python3 -m pytest agent/battery/tests agent/tests arsenal/tests rag/tests plugin/tests agent/tui/tests eval/tests -q`.
+- [ ] **Step 5: Commit** by explicit path — never `git add -A`.
+
+---
+
 ## Not in this plan
 
 Deferred deliberately, so this one ships on its own:
