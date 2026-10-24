@@ -324,6 +324,13 @@ language before exposing it), and if it's human-only, add an
 `agent/playbooks/<tool>.md` so it's still discoverable by a hunt agent as a
 suggestion. `agent/tests/test_exposed_tools_safety_invariant.py` pins the
 current human-only set so an addition there needs an explicit, reviewed change.
+For a non-arsenal MCP tool (replay, memory, rag, hackerone, burp, chrome), the
+real gate is `agent/provider.py:DEFAULT_ALLOWED` — the DeepSeek/hybrid bridge
+(`agent/deepseek/mcp_bridge.py:_tool_allowed`) and the claude-code path both
+filter every call through it by exact fully-qualified name (no `mcp__<server>__*`
+wildcard for replay), so a tool registered on its MCP server but missing from
+this list is unreachable from the hunt loop even though it "exists" — this is
+exactly how `probe_many` shipped dead (see slice-0 fix wave).
 
 ## Layout Notes
 

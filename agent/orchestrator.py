@@ -258,7 +258,7 @@ def _hunt_body(item: dict, *, carry: str | None = None,
     escalation_line = ""
     if item.get("escalate"):
         _bev = item.get("battery_evidence") or {}
-        _otype = _bev.get("otype") or _bev.get("tier") or "confirmed"
+        _otype = _bev.get("otype") or "unspecified"
         _bev_detail = _bev.get("evidence")
         escalation_line = (
             f"BATTERY ESCALATION: {item.get('vuln_class')} at {item.get('url')} is "
@@ -328,7 +328,9 @@ def _hunt_body(item: dict, *, carry: str | None = None,
             + pull_line +
             "Send requests with whatever HTTP tool is available: mcp__burp if "
             "present, otherwise mcp__replay__replay (pass a raw-string body) or a "
-            "shell `curl -i` — and read the full response. "
+            "shell `curl -i` — and read the full response. To check many URLs, use "
+            "mcp__replay__probe_many in ONE call instead of one mcp__replay__replay "
+            "per URL. "
             "A 403/406 whose body or headers name a WAF/edge product (Cloudflare, "
             "Akamai, envoy, Incapsula, Imperva, Sucuri, AWS WAF, etc.) was blocked "
             "at the edge, not by the app — it is NOT evidence the endpoint exists "
@@ -609,7 +611,12 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                               "confidence": _v.get("confidence"),
                               "successes": _v.get("successes"),
                               "signal": _v.get("signal")})
-    battery_evidence = battery_evidence or cand.get("battery_evidence")
+    # NOTE: do not fall back to cand.get("battery_evidence") here — cand is the
+    # hunt agent's own candidate dict, so a self-authored "battery_evidence" key
+    # would render verbatim under "DETERMINISTIC BATTERY ORACLE (code-verified,
+    # not a guess)" in _validate_body, letting an LLM-authored claim masquerade
+    # as code-verified proof. Every production call site passes
+    # battery_evidence= explicitly from the real battery brief.
     vres = run_agent("validate",
                      _validate_body(cand, impact=impact, xss_evidence=xss_evidence,
                                     battery_evidence=battery_evidence,
@@ -1350,7 +1357,7 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
                   budget: int | None = None) -> dict:
     """Seed-only (zero-LLM) deterministic battery for one host; writes + returns the brief."""
     from amaterasu.agent.battery.assemble import assemble
-    from amaterasu.agent.battery.executor import run as battery_run
+    from amaterasu.agent.battery.executor import run as battery_run, DEFAULT_MAX_SCENARIOS
     fp = sd.state.get("fingerprint", {}) or {}
     suspected = [s.get("vuln_class") for s in sd.state.get("suspected", []) if s.get("vuln_class")]
     endpoints = _battery_endpoints(sd, base_url)
@@ -1361,7 +1368,18 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
     scenarios = assemble(host=base_url, fingerprint=fp, endpoints=endpoints,
                          suspected=suspected, in_scope=in_scope, forge_ctx=None,
                          budget=budget, stats=stats)
-    results = battery_run(scenarios, send_fn=send_fn, in_scope=in_scope)
+    # The assembly budget (up to config.BATTERY_SCENARIO_BUDGET=400) and the
+    # executor's own send cap (DEFAULT_MAX_SCENARIOS=100) were previously
+    # unrelated — assemble() could hand the executor 4x what it will ever send,
+    # with no visible relationship between the two numbers. Pass the lower of
+    # the two explicitly so today's effective bound is unchanged but the
+    # relationship is visible in code, not accidental. This does NOT raise the
+    # executor's cap — it is the only per-host pacing control that exists
+    # until the spec's §9 cross-cutting pacer is built.
+    eff_budget = stats.get("budget") or DEFAULT_MAX_SCENARIOS
+    max_scenarios = min(eff_budget, DEFAULT_MAX_SCENARIOS)
+    results = battery_run(scenarios, send_fn=send_fn, in_scope=in_scope,
+                          max_scenarios=max_scenarios)
     brief = _battery_brief(results)
     brief["scenario_stats"] = stats
     # Authz surface: id-bearing endpoints become authz candidates the hunt-entry
@@ -1418,13 +1436,25 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
                 if str((row.get("evidence") or {}).get("why", "")).startswith("not-judgeable:")
             )
             stats = brief.get("scenario_stats") or {}
+            # scenarios_executed is what the executor ACTUALLY sent (bounded by
+            # its own send cap, see _run_battery) — distinct from
+            # scenarios_assembled (bounded by the assembly budget). Without
+            # this split, a reader saw "scenarios_assembled=400, budget=400"
+            # and concluded 400 scenarios cleared the host when only a fraction
+            # ever sent. never_sent is the gap between the two: scenarios the
+            # assembly budget admitted but the executor's send cap never reached.
+            assembled_total = stats.get("assembled_total", 0)
+            scenarios_executed = len(brief.get("results", []))
+            scenarios_never_sent = max(0, assembled_total - scenarios_executed)
             elog.subsystem("battery", host=sub["host"], phase="battery",
                            confirmed=len(brief["confirmed_classes"]),
                            signals=len(brief["signals"]),
                            cleared=len(brief["cleared_classes"]),
                            staged=len(brief["staged_candidates"]),
-                           scenarios_assembled=stats.get("assembled_total", 0),
+                           scenarios_assembled=assembled_total,
                            scenarios_dropped_over_budget=stats.get("dropped_total", 0),
+                           scenarios_executed=scenarios_executed,
+                           scenarios_never_sent=scenarios_never_sent,
                            budget=stats.get("budget", 0),
                            not_judgeable=not_judgeable)
     return ran
