@@ -281,7 +281,13 @@ def compute_health_from(records: list[dict], *, now: datetime | None = None) -> 
 
     try:
         age = (now - _parse_ts(last["ts"])).total_seconds()
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, TypeError):
+        # KeyError: no "ts" key at all. ValueError: a str that doesn't match
+        # the expected format. TypeError: a present-but-non-str "ts" (None,
+        # a float/int, a list -- `strptime` only accepts str) -- a crashed
+        # process can tear a write mid-field just as easily as it can omit
+        # one, and this must degrade to "crashed" the same way, never raise
+        # out of this classifier.
         return "crashed"
 
     if age > HEARTBEAT_INTERVAL * CRASH_MULTIPLIER:

@@ -28,7 +28,7 @@ def test_mid_hunt_headline_names_phase_and_host_count():
     ts = "2026-10-24T10:00:00Z"
     events = [_ev(ts, "recon_done")]
     b = B.build_brief(row, state={"phase": "hunt"}, events=events,
-                       running=True, now=B._parse_ts(ts) + 30)
+                       running=True, now=B._parse_ts(ts) + 30, spawned_ts=None)
     assert "hunt" in b.headline
     assert "12" in b.headline
     assert b.status != "stalled"
@@ -43,7 +43,7 @@ def test_stalled_run_is_visible_without_attaching():
     events = [_ev(old_ts, "hunt_start")]
     row = _row(phase="hunt", subdomain_count=3, live_count=1)
     b = B.build_brief(row, state={"phase": "hunt"}, events=events,
-                       running=True, now=now)
+                       running=True, now=now, spawned_ts=None)
     assert b.status == "stalled"
     assert b.glyph == liveness.GLYPHS["stalled"]
     assert any("travad" in blk or "parado" in blk for blk in (b.blockers + (b.headline,)))
@@ -57,7 +57,7 @@ def test_limit_hit_and_human_needed_surface_verbatim_in_blockers():
     ]
     row = _row(phase="auth_hunt")
     b = B.build_brief(row, state={"phase": "auth_hunt"}, events=events,
-                       running=True, now=B._parse_ts("2026-10-24T10:05:30Z"))
+                       running=True, now=B._parse_ts("2026-10-24T10:05:30Z"), spawned_ts=None)
     joined = " ".join(b.blockers)
     assert "human_needed" in joined
     assert "no_auth_session_registered" in joined
@@ -65,10 +65,32 @@ def test_limit_hit_and_human_needed_surface_verbatim_in_blockers():
     assert "catastrófic" not in joined.lower()
 
 
+def test_human_needed_survives_five_newer_distinct_limit_hit_markers():
+    """Finding 5 (round 2): `_BLOCKER_SCAN_CAP` must bound RENDERING, not
+    decide which class of blocker the operator gets to see. A
+    `human_needed` at `auth_hunt` (the entire post-login surface never
+    hunted -- where IDOR/cross-account authz/business-logic bugs live)
+    followed by five distinct `limit_hit` rate-limit markers (an ordinary
+    long run; validate/report run after auth_hunt) must not be starved out
+    by a single newest-first cap over both types combined."""
+    events = [
+        _ev("2026-10-24T09:00:00Z", "human_needed",
+            reason="sessao expirada: todo o surface autenticado nao foi cacado"),
+    ] + [
+        _ev(f"2026-10-24T09:0{i}:00Z", "limit_hit", marker=f"rate-limit-{i}")
+        for i in range(5)
+    ]
+    row = _row(phase="report")
+    b = B.build_brief(row, state={"phase": "report"}, events=events,
+                       running=False, now=B._parse_ts("2026-10-24T09:10:00Z"),
+                       spawned_ts=None)
+    assert any("human_needed" in blk for blk in b.blockers)
+
+
 def test_state_present_no_events_says_sem_eventos_not_fabricated_zero():
     row = {"apex": "fresh.com"}
     b = B.build_brief(row, state={"phase": "recon"}, events=None,
-                       running=False, now=1_793_000_000.0)
+                       running=False, now=1_793_000_000.0, spawned_ts=None)
     assert "sem eventos" in b.facts
     assert not any(f.strip() == "0" for f in b.facts)
 
@@ -76,7 +98,7 @@ def test_state_present_no_events_says_sem_eventos_not_fabricated_zero():
 def test_empty_events_list_also_reads_as_sem_eventos():
     row = {"apex": "fresh.com"}
     b = B.build_brief(row, state={"phase": "recon"}, events=[],
-                       running=False, now=1_793_000_000.0)
+                       running=False, now=1_793_000_000.0, spawned_ts=None)
     assert "sem eventos" in b.facts
 
 
@@ -95,7 +117,7 @@ def test_facts_capped_at_four_and_well_formed():
         _ev("2026-10-24T10:01:00Z", "finding", vuln_class="xss"),
     ]
     b = B.build_brief(row, state={"phase": "weird_future_phase"}, events=events,
-                       running=True, now=B._parse_ts("2026-10-24T10:01:10Z"))
+                       running=True, now=B._parse_ts("2026-10-24T10:01:10Z"), spawned_ts=None)
     assert len(b.facts) <= 4
     for f in b.facts:
         assert f.strip() != ""
@@ -110,8 +132,8 @@ def test_build_brief_is_pure_and_does_not_mutate_inputs():
     state = {"phase": "hunt"}
     events = [_ev("2026-10-24T10:00:00Z", "recon_done")]
     row_copy, state_copy, events_copy = dict(row), dict(state), list(events)
-    b1 = B.build_brief(row, state=state, events=events, running=True, now=1_793_000_000.0)
-    b2 = B.build_brief(row, state=state, events=events, running=True, now=1_793_000_000.0)
+    b1 = B.build_brief(row, state=state, events=events, running=True, now=1_793_000_000.0, spawned_ts=None)
+    b2 = B.build_brief(row, state=state, events=events, running=True, now=1_793_000_000.0, spawned_ts=None)
     assert b1 == b2
     assert row == row_copy
     assert state == state_copy
@@ -122,7 +144,7 @@ def test_unknown_phase_in_state_renders_as_unknown_without_crashing():
     row = _row(phase="hunt")
     assert "not-a-real-phase" not in config.PHASES
     b = B.build_brief(row, state={"phase": "not-a-real-phase"}, events=None,
-                       running=True, now=1_793_000_000.0)
+                       running=True, now=1_793_000_000.0, spawned_ts=None)
     assert "not-a-real-phase" in b.headline or any(
         "not-a-real-phase" in f for f in b.facts)
 
@@ -166,7 +188,7 @@ def test_crashed_run_is_not_rendered_as_clean_finish():
     events = [_ev(old_ts, "hunt_start")]
     row = _row(apex="live.com", phase="hunt", subdomain_count=3, live_count=1)
     b = B.build_brief(row, state={"phase": "hunt"}, events=events,
-                       running=False, now=now)
+                       running=False, now=now, spawned_ts=None)
     assert "encerrada" not in b.headline
     assert "crash" in b.headline.lower()
     assert any("crash" in blk.lower() for blk in b.blockers)
@@ -183,13 +205,13 @@ def test_clean_finish_and_crash_render_different_headlines():
 
     crashed = B.build_brief(
         row, state={"phase": "hunt"}, events=[_ev(old_ts, "hunt_start")],
-        running=False, now=now,
+        running=False, now=now, spawned_ts=None
     )
     done = B.build_brief(
         row, state={"phase": "hunt"},
         events=[_ev(old_ts, "hunt_start"),
                 _ev(old_ts, "session_end", reason="done")],
-        running=False, now=now,
+        running=False, now=now, spawned_ts=None
     )
     assert crashed.headline != done.headline
     assert "encerrada" in done.headline
@@ -223,7 +245,7 @@ def test_finding_count_only_counts_confirmed_true():
     events = [_ev("2026-10-24T10:00:00Z", "finding", vuln_class="xss",
                    confirmed=False)]
     b = B.build_brief(row, state={"phase": "hunt"}, events=events,
-                       running=True, now=B._parse_ts("2026-10-24T10:00:10Z"))
+                       running=True, now=B._parse_ts("2026-10-24T10:00:10Z"), spawned_ts=None)
     assert any("nenhum achado confirmado" in f for f in b.facts)
     assert not any("1 achado(s) confirmado" in f for f in b.facts)
     assert any("candidato" in f for f in b.facts)
@@ -237,7 +259,7 @@ def test_finding_count_mixed_candidates_and_one_confirmed():
         _ev("2026-10-24T10:02:00Z", "finding", vuln_class="xss", confirmed=True),
     ]
     b = B.build_brief(row, state={"phase": "hunt"}, events=events,
-                       running=True, now=B._parse_ts("2026-10-24T10:02:10Z"))
+                       running=True, now=B._parse_ts("2026-10-24T10:02:10Z"), spawned_ts=None)
     assert any("1 achado(s) confirmado(s)" in f for f in b.facts)
     assert any("2 candidato(s) não validado(s)" in f for f in b.facts)
 
@@ -333,6 +355,39 @@ def test_present_empty_subdomains_list_is_a_real_measured_zero(tmp_path):
     assert any("nenhum subdomínio mapeado ainda" in f for f in b.facts)
 
 
+def test_bulk_path_distinguishes_unscanned_from_scanned_empty_via_real_scan_targets(tmp_path):
+    """Findings 2/3: the PRIMARY Home-screen path is `build_brief` called
+    directly per a real `picker.scan_targets` row (per this module's own
+    docstring), not `brief_for_target`. Before the fix, `scan_targets`
+    fabricated `subdomain_count=0` for a target with no `subdomains` key
+    at all, so this bulk path rendered an unscanned target IDENTICALLY to
+    one scanned and found empty -- both "... 0 hosts mapeados". This test
+    goes through `picker.scan_targets` for real (not a hand-built row), so
+    it would fail if that fabrication ever came back."""
+    from amaterasu.agent.tui import picker
+
+    (tmp_path / "unscanned.com").mkdir()
+    (tmp_path / "unscanned.com" / "state.json").write_text(
+        json.dumps({"phase": "recon"}), encoding="utf-8")
+    (tmp_path / "scanned-empty.com").mkdir()
+    (tmp_path / "scanned-empty.com" / "state.json").write_text(
+        json.dumps({"phase": "recon", "subdomains": []}), encoding="utf-8")
+
+    rows = {r["apex"]: r for r in picker.scan_targets(tmp_path)}
+
+    unscanned = B.build_brief(
+        rows["unscanned.com"], state={"phase": "recon"}, events=None,
+        running=False, now=1_793_000_000.0, spawned_ts=None)
+    scanned_empty = B.build_brief(
+        rows["scanned-empty.com"], state={"phase": "recon"}, events=None,
+        running=False, now=1_793_000_000.0, spawned_ts=None)
+
+    assert "0 hosts mapeados" not in unscanned.headline
+    assert "sem medição de hosts" in unscanned.headline
+    assert "0 hosts mapeados" in scanned_empty.headline
+    assert unscanned.headline != scanned_empty.headline
+
+
 def test_spawn_anchor_derives_from_pidfile_mtime(tmp_path):
     """Finding 1/5: the bulk Home-screen path (`build_brief` called
     directly per `picker.scan_targets` row, with no I/O of its own) must
@@ -364,18 +419,50 @@ def test_spawn_anchor_derives_from_pidfile_mtime(tmp_path):
     assert not any("travad" in blk for blk in b.blockers)
 
 
-def test_bulk_row_without_spawn_anchor_helper_would_regress_to_stalled():
-    """Pins the failure mode Finding 1/5 describes directly: a
-    `scan_targets`-shaped row carries no spawn anchor field, so a T4-style
-    caller that forgets `spawn_anchor(...)` and passes `spawned_ts=None`
-    (the `build_brief` default) gets the loud `stalled` alarm on a run
-    that may have started a second ago. This is the exact call shape a
-    bulk Home-screen caller would use if it skipped the helper."""
+def test_omitting_spawned_ts_outright_is_a_typeerror_not_a_silent_default():
+    """Finding 1 (round 2): the spawn-anchor obligation must be enforced
+    structurally, not by prose. `spawned_ts` carries no default any more,
+    so a T4-style caller that forgets it entirely (not even an explicit
+    `None`) gets a `TypeError` at the call site instead of silently
+    painting the loudest alarm on a run that may have started a second
+    ago. Without the fix (a `=None` default restored), this call would
+    succeed and return a `stalled` brief instead of raising."""
     row = {"apex": "just-launched.com", "phase": "recon",
            "subdomain_count": 0, "live_count": 0}
-    b = B.build_brief(row, state={"phase": "recon"}, events=None,
+    with pytest.raises(TypeError):
+        B.build_brief(row, state={"phase": "recon"}, events=None,
                        running=True, now=1_793_000_000.0)
-    assert b.status == "stalled"
+
+
+def test_scan_targets_row_carries_a_real_spawn_anchor_for_the_bulk_path(tmp_path):
+    """Finding 1 (round 2), the other half: a REAL `picker.scan_targets`
+    row (the shape the eventual T4 bulk caller actually iterates) must
+    carry a usable spawn anchor on `row["spawn_anchor"]`, so passing
+    `spawned_ts=row.get("spawn_anchor")` -- the ordinary, nothing-special
+    way to satisfy the now-required keyword -- reads a freshly launched,
+    event-less RUNNING target as healthy, not `stalled`. Without
+    `scan_targets` populating this field, this call would have to pass
+    `spawned_ts=None` (since there is nothing else on the row to use) and
+    regress to the false `stalled` alarm this finding is about."""
+    from amaterasu.agent import runlock
+    from amaterasu.agent.tui import picker
+
+    apex_dir = tmp_path / "just-launched.com"
+    apex_dir.mkdir()
+    (apex_dir / "state.json").write_text(
+        json.dumps({"phase": "recon"}), encoding="utf-8")
+    pid_path = runlock.path(apex_dir)
+    now = 1_793_000_000.0
+    pid_path.write_text("12345", encoding="utf-8")
+    os.utime(pid_path, (now - 5.0, now - 5.0))
+
+    row = picker.scan_targets(tmp_path)[0]
+    assert row["spawn_anchor"] == pytest.approx(now - 5.0, abs=5.0)
+
+    b = B.build_brief(row, state={"phase": "recon"}, events=None,
+                       running=True, now=now, spawned_ts=row.get("spawn_anchor"))
+    assert b.status != "stalled"
+    assert not any("travad" in blk for blk in b.blockers)
 
 
 def test_blocker_with_non_str_reason_does_not_crash(tmp_path):
@@ -388,7 +475,7 @@ def test_blocker_with_non_str_reason_does_not_crash(tmp_path):
                "detail": {"reason": {"k": 1}}}]
     row = _row(phase="hunt")
     b = B.build_brief(row, state={"phase": "hunt"}, events=events,
-                       running=True, now=1_793_000_000.0)
+                       running=True, now=1_793_000_000.0, spawned_ts=None)
     assert isinstance(b, B.Brief)
     assert any("limit_hit" in blk for blk in b.blockers)
 
@@ -420,7 +507,28 @@ def test_event_line_missing_ts_key_degrades_instead_of_raising():
     row = _row(phase="hunt")
     events = [{"type": "phase_start"}]  # no "ts" key
     b = B.build_brief(row, state={"phase": "hunt"}, events=events,
-                       running=True, now=1_793_000_000.0)
+                       running=True, now=1_793_000_000.0, spawned_ts=None)
+    assert b is not None
+
+
+@pytest.mark.parametrize("bad_ts", [None, 1_793_000_000.0, 1_793_000_000, ["a"]])
+def test_not_running_with_non_str_last_ts_degrades_instead_of_raising(bad_ts):
+    """Finding 4 (round 2): a last event line whose `ts` is PRESENT but not
+    a str (`None`, a float/int epoch, a list -- a hand-edited/torn
+    events.jsonl line; this repo has a documented corruption incident, see
+    `feedback_scrub_telemetry_corruption`) must degrade for a NOT-RUNNING
+    target, not raise. `_parse_ts` here returns `None` fine, but
+    `build_brief`'s not-running branch also calls
+    `telemetry.compute_health_from(safe_events, ...)`, which used to let a
+    bare `strptime()` `TypeError` escape its `except (KeyError, ValueError)`
+    -- unlike `test_event_line_missing_ts_key_degrades_instead_of_raising`
+    above (which passes `running=True` and so never reaches
+    `compute_health_from` at all), this drives the NOT-RUNNING branch,
+    which is the one that actually calls it."""
+    row = _row(phase="hunt")
+    events = [{"type": "phase_start", "ts": bad_ts}]
+    b = B.build_brief(row, state={"phase": "hunt"}, events=events,
+                       running=False, now=1_793_000_000.0, spawned_ts=None)
     assert b is not None
 
 
@@ -464,7 +572,7 @@ def test_build_brief_survives_non_dict_items_in_events_list():
     row = _row(phase="hunt")
     events = [{"ts": "2026-10-24T10:00:00Z", "type": "a"}, [], "pwn"]
     b = B.build_brief(row, state={"phase": "hunt"}, events=events,
-                       running=True, now=1_793_000_000.0)
+                       running=True, now=1_793_000_000.0, spawned_ts=None)
     assert isinstance(b, B.Brief)
 
 
@@ -473,13 +581,13 @@ def test_absent_state_vs_unreadable_state_have_distinct_wording():
     is corrupt" must not render the same claim -- neither is a measured
     zero host count."""
     never_run = B.build_brief({"apex": "n.com"}, state=None, events=None,
-                               running=False, now=1_793_000_000.0)
+                               running=False, now=1_793_000_000.0, spawned_ts=None)
     assert "nunca executado" in never_run.headline
     assert "sem medição de hosts" in never_run.headline
 
     unreadable = B.build_brief({"apex": "n.com"}, state=None, events=None,
                                 running=False, now=1_793_000_000.0,
-                                state_unreadable=True)
+                                state_unreadable=True, spawned_ts=None)
     assert "ilegível" in unreadable.headline
     assert "nunca executado" not in unreadable.headline
 
@@ -495,7 +603,7 @@ def test_budget_exhausted_unhunted_count_surfaces_as_fact_and_blocker():
             unhunted=9),
     ]
     b = B.build_brief(row, state={"phase": "hunt"}, events=events,
-                       running=False, now=B._parse_ts("2026-10-24T10:30:05Z"))
+                       running=False, now=B._parse_ts("2026-10-24T10:30:05Z"), spawned_ts=None)
     assert any("9" in f for f in b.facts)
     assert any("9" in blk for blk in b.blockers)
 
@@ -511,7 +619,7 @@ def test_blocker_buried_past_old_tail_window_still_surfaces():
     for i in range(6):
         events.append(_ev(f"2026-10-24T10:0{i+1}:00Z", "validate_dispatch"))
     b = B.build_brief(row, state={"phase": "validate"}, events=events,
-                       running=True, now=B._parse_ts("2026-10-24T10:10:00Z"))
+                       running=True, now=B._parse_ts("2026-10-24T10:10:00Z"), spawned_ts=None)
     joined = " ".join(b.blockers)
     assert "human_needed" in joined
     assert "no_auth_session_registered" in joined

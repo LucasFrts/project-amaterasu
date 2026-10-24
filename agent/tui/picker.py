@@ -15,6 +15,7 @@ from textual.app import App, ComposeResult
 from textual.widgets import DataTable, Footer, Header, Static
 
 from amaterasu.agent import config, telemetry
+from amaterasu.agent.tui.home import brief as home_brief
 
 _COLUMNS = ("apex", "mode", "phase", "subdomains", "findings", "last activity")
 
@@ -82,7 +83,19 @@ def scan_targets(targets_dir: Path) -> list[dict]:
         state = _read_state(d / "state.json")
         if state is None:
             continue
-        total, live, tiers = _subdomain_stats(state.get("subdomains") or [])
+        # An absent (or non-list) "subdomains" key means recon never wrote
+        # one -- "no measurement taken" -- distinct from a present-but-empty
+        # list, which IS a real measured zero. Collapsing both to (0, 0) via
+        # `or []` fabricated a counted zero for a target nobody has scanned
+        # yet; `subdomain_count`/`live_count` are `None` here so a consumer
+        # (`brief.build_brief`'s `isinstance(total, int)` check) can tell
+        # the two cases apart instead of rendering "0 hosts mapeados" for
+        # both (see brief.py's own "sem medição de hosts" branch).
+        subs = state.get("subdomains")
+        if isinstance(subs, list):
+            total, live, tiers = _subdomain_stats(subs)
+        else:
+            total, live, tiers = None, None, {}
         events = telemetry.parse_events(d / "events.jsonl")
         rows.append({
             "apex": apex,
@@ -92,6 +105,13 @@ def scan_targets(targets_dir: Path) -> list[dict]:
             "tier_counts": tiers,
             "finding_count": sum(1 for e in events if e.get("type") == "finding"),
             "last_activity": str(events[-1].get("ts") or "") if events else "",
+            # The spawn-time anchor for a RUNNING, event-less row -- carried
+            # on the row itself so a bulk Home-screen caller that renders
+            # straight from `scan_targets` (per brief.py's own docstring)
+            # gets a real anchor for free, without having to remember a
+            # separate `brief.spawn_anchor(apex_dir)` call per row. See
+            # `brief.build_brief`'s `spawned_ts` handling.
+            "spawn_anchor": home_brief.spawn_anchor(d),
         })
     return rows
 

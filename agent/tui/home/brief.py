@@ -20,14 +20,20 @@ half-ignored and a single-target brief does not re-scan (and re-parse every
 OTHER target's events.jsonl) the whole targets directory. The bulk Home
 screen path scans once and calls `build_brief` directly per already-scanned
 row instead of going through this wrapper at all -- and because `build_brief`
-touches no filesystem itself, that bulk caller MUST supply its own
-`spawned_ts=spawn_anchor(apex_dir)` per row (the module-level helper below,
+touches no filesystem itself, that bulk caller needs a real spawn-time
+anchor per row. `spawned_ts` carries NO default: a caller must pass either
+an explicit anchor (`spawn_anchor(apex_dir)`, the module-level helper below,
 the same pidfile-mtime-then-state.json-mtime derivation `brief_for_target`
-uses internally). Skipping it renders every RUNNING, event-less row --
-including every target the operator just launched from this very screen --
-as the honest-but-loud `stalled` reading (see
-`test_running_with_no_spawn_anchor_at_all_reads_stalled`), indistinguishable
-from a genuinely wedged run.
+uses internally) or an explicit `None` -- there is no silent fallback to
+omit by accident. `picker.scan_targets` itself now also computes and
+carries this anchor on every row it returns (`row["spawn_anchor"]`), so the
+ordinary bulk caller (`build_brief(row, ..., spawned_ts=row.get("spawn_anchor"))`)
+gets a real anchor for free from the SAME scan, with nothing extra to
+remember. Omitting `spawned_ts` outright (not even an explicit `None`)
+renders every RUNNING, event-less row -- including every target the
+operator just launched from this very screen -- as the honest-but-loud
+`stalled` reading (see `test_running_with_no_spawn_anchor_at_all_reads_stalled`),
+indistinguishable from a genuinely wedged run.
 
 Status and glyph are not recomputed here -- they come straight from
 `liveness.compute_status`/`GLYPHS`, the same module the cockpit itself uses,
@@ -135,7 +141,7 @@ def _subdomain_counts(state: dict | None) -> tuple[int, int] | None:
 
 
 def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
-                 running: bool, now: float, spawned_ts: float | None = None,
+                 running: bool, now: float, spawned_ts: float | None,
                  state_unreadable: bool = False) -> Brief:
     """Pure. `row` is a `picker.scan_targets`-shaped row (at least `apex`,
     optionally `subdomain_count`/`live_count`/...); `state`/`events` are the
@@ -143,9 +149,17 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
     absent/unreadable -- `state_unreadable=True` distinguishes "state.json
     exists but is not parseable JSON" from "never ran", which otherwise
     look identical once both have collapsed to `state is None`).
-    `spawned_ts` is an optional spawn-time anchor (epoch seconds, e.g. the
-    pidfile's mtime) used only when there is not one real event to anchor
-    liveness to. Never mutates any of its three dict/list inputs."""
+    `spawned_ts` is a spawn-time anchor (epoch seconds, e.g. the pidfile's
+    mtime) used only when there is not one real event to anchor liveness
+    to -- it carries NO default, by design: a caller must pass either a
+    real anchor (`spawn_anchor(apex_dir)`, or `row.get("spawn_anchor")` for
+    a row produced by `picker.scan_targets`, which now carries it) or an
+    explicit `None`. The old `=None` default let the spawn-anchor
+    obligation this module's own docstring describes be skipped silently
+    -- a bulk caller that simply forgot `spawned_ts=...` would paint the
+    cockpit's loudest alarm on every freshly launched target with no
+    signal anything was wrong at the call site. Never mutates any of its
+    three dict/list inputs."""
     apex = str(row.get("apex"))
 
     phase_raw = None
@@ -330,8 +344,19 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
             if isinstance(unhunted, int) and unhunted > 0:
                 blockers.append(f"budget esgotado: {unhunted} lead(s) não caçado(s)")
 
+        # Rank before capping: `human_needed` (the entire post-login
+        # surface never hunted) must survive even when several distinct
+        # `limit_hit` markers (one provider rate-limit marker is common on
+        # an ordinary long run -- provider.py/deepseek/provider.py each
+        # emit one per marker, and validate/report run after auth_hunt)
+        # appear more recently. A single cap over BOTH types, applied in
+        # newest-first scan order, let five distinct `limit_hit` markers
+        # starve `human_needed` out of the brief entirely -- the cap must
+        # bound how much is RENDERED, never decide which class of blocker
+        # the operator gets to see.
         seen: set[tuple[str, object]] = set()
-        scanned = 0
+        human_texts: list[str] = []
+        limit_texts: list[str] = []
         for ev in reversed(safe_events):
             found = _blocker_key_and_text(ev)
             if found is None:
@@ -340,10 +365,13 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
             if key in seen:
                 continue
             seen.add(key)
-            blockers.append(text)
-            scanned += 1
-            if scanned >= _BLOCKER_SCAN_CAP:
-                break
+            if key[0] == "human_needed":
+                human_texts.append(text)
+            else:
+                limit_texts.append(text)
+        blockers.extend(human_texts[:_BLOCKER_SCAN_CAP])
+        remaining = max(0, _BLOCKER_SCAN_CAP - len(human_texts))
+        blockers.extend(limit_texts[:remaining])
 
     # -- next move -------------------------------------------------------------
     if state is None:

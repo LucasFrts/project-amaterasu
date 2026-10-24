@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 
@@ -67,6 +68,49 @@ def test_scan_targets_ignores_malformed_subdomain_entries(tmp_path):
     _seed(tmp_path, "a.com", subdomains=["junk", None, {"host": "ok", "live": True}])
     a = P.scan_targets(tmp_path)[0]
     assert a["subdomain_count"] == 1 and a["live_count"] == 1
+
+
+def test_scan_targets_absent_subdomains_key_is_not_fabricated_as_zero(tmp_path):
+    """Findings 2/3: an absent `subdomains` key (recon never ran) must not
+    collapse to a measured `0` via the old `state.get("subdomains") or []`
+    -- that fabricated the exact "0 hosts mapeados" vs "sem medição de
+    hosts" conflation `brief.build_brief` exists to avoid, on the row this
+    module itself hands it. `_seed`'s own default (`subdomains or []`)
+    always writes a present `[]`, so this writes `state.json` directly to
+    exercise the truly-absent-key case `_seed` cannot produce."""
+    d = tmp_path / "unscanned.com"
+    d.mkdir()
+    (d / "state.json").write_text(
+        json.dumps({"name": "unscanned.com", "phase": "recon"}), encoding="utf-8")
+    row = P.scan_targets(tmp_path)[0]
+    assert row["subdomain_count"] is None
+    assert row["live_count"] is None
+
+
+def test_scan_targets_present_empty_subdomains_is_a_real_measured_zero(tmp_path):
+    """The flip side: a PRESENT but empty `subdomains` list (recon ran,
+    found nothing) is a real measurement and must stay `0`, not `None`."""
+    _seed(tmp_path, "scanned-empty.com", subdomains=[])
+    row = P.scan_targets(tmp_path)[0]
+    assert row["subdomain_count"] == 0
+    assert row["live_count"] == 0
+
+
+def test_scan_targets_row_carries_spawn_anchor(tmp_path):
+    """Finding 1: every row `scan_targets` returns must carry a usable
+    spawn-time anchor so a bulk Home-screen caller gets it for free from
+    the same scan, without a separate per-row `spawn_anchor(apex_dir)`
+    call to remember."""
+    from amaterasu.agent import runlock
+
+    d = _seed(tmp_path, "a.com", subdomains=[])
+    pid_path = runlock.path(d)
+    pid_path.write_text("12345", encoding="utf-8")
+    now = 1_793_000_000.0
+    os.utime(pid_path, (now - 5.0, now - 5.0))
+
+    row = P.scan_targets(tmp_path)[0]
+    assert row["spawn_anchor"] == pytest.approx(now - 5.0, abs=1.0)
 
 
 def test_format_row_is_a_tuple_with_a_styled_mode_badge():
