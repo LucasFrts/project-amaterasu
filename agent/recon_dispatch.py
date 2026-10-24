@@ -513,7 +513,8 @@ def dispatch_param_discovery_stages(stages: list[dict], *, gate, runner_fn) -> l
     return out
 
 
-def _harvest_archive_pairs(hosts: list[str], *, gate) -> list[tuple[dict, str]]:
+def _harvest_archive_pairs(hosts: list[str], *, gate,
+                            stats: dict | None = None) -> list[tuple[dict, str]]:
     """One (stage, dispatch_target) pair per (host, HARVEST_TOOLS tool) --
     same fail-closed target gate every dispatch function in this module uses,
     checked BEFORE dispatch, not just on the results after. waybackurls takes
@@ -522,15 +523,36 @@ def _harvest_archive_pairs(hosts: list[str], *, gate) -> list[tuple[dict, str]]:
     the frozenset directly -- frozenset iteration order is hash-randomized
     per interpreter, which previously made dispatch order, record order and
     (via `_richness`'s tiebreak) even which source "won" a merge collision
-    non-reproducible across runs (fix-round finding 4/15)."""
+    non-reproducible across runs (fix-round finding 4/15).
+
+    `stats`, when given, is filled with the two ways a HOST can be dropped
+    before any tool ever dispatches (request-corpus-pipeline plan Task 10,
+    Ruling 6): `hosts_gate_denied` (the host failed `_valid_host` and passed,
+    but the scope gate itself refused `https://<host>` -- the mis-anchored/
+    carve-out-scope shape this counter exists to catch, distinct from the
+    per-URL `gate_denied` counted later in `harvest_requests` once a tool's
+    stdout is actually parsed) and `hosts_invalid` (the host string itself
+    failed `_valid_host`, e.g. a bogus/policy-prose "host"). The caller
+    alarms when `hosts_gate_denied == len(hosts)` -- every host pre-dispatch-
+    denied is the one shape `gate_denied` (URL-level) can never detect, since
+    a gate that denies the host never reaches a single archive-tool line."""
     pairs: list[tuple[dict, str]] = []
+    hosts_gate_denied = 0
+    hosts_invalid = 0
     for host in hosts or []:
         h = (host or "").strip().lower()
-        if not h or not _valid_host(h) or not gate.allows("https://" + h):
+        if not h or not _valid_host(h):
+            hosts_invalid += 1
+            continue
+        if not gate.allows("https://" + h):
+            hosts_gate_denied += 1
             continue
         for tool in sorted(HARVEST_TOOLS):
             dispatch_target = h if tool == "waybackurls" else target_url(h)
             pairs.append(({"tool": tool, "host": h}, dispatch_target))
+    if stats is not None:
+        stats["hosts_gate_denied"] = hosts_gate_denied
+        stats["hosts_invalid"] = hosts_invalid
     return pairs
 
 
@@ -624,29 +646,70 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
     failure is a refused record, never an aborted batch (see corpus.py).
 
     `stats`, when given, is filled in place with `by_source` (per-tool raw
-    URL counts -- zero, not absent, for a tool that ran and found nothing),
-    `dispatch_failed` (archive-pass calls that raised/overran), `ffuf_calls`,
-    `harvested` (pre-dedup record count), `gate_denied` (candidate URLs the
-    scope gate itself dropped on parse, across both the archive and ffuf
-    passes -- Task 9 fix-round-2 finding 4: without this, a mis-anchored/
-    carve-out scope file that denies every archive hit reads identically to
-    a target with no archive history at all -- `harvested=0` either way) and
-    `merge` (the `corpus.merge` stats dict: `skipped`/`merged`) -- fix-round
-    finding 5, the one source of truth Task 8's telemetry needs."""
-    pairs = _harvest_archive_pairs(hosts, gate=gate)
+    URL counts -- zero, not absent, for a tool that ran and found nothing;
+    NOTE -- zero is ambiguous today between "ran and found nothing" and
+    "never really ran at all": a tool whose dispatch is counted into
+    `dispatch_refused` below still contributes 0 to its own `by_source`
+    entry, so a reader distinguishing the two must check `dispatch_refused`/
+    `dispatch_failed` alongside `by_source`, not read a 0 there as proof the
+    tool executed), `dispatch_failed` (archive-pass calls whose dispatch
+    itself raised/overran -- `_dispatch_targets` yields `None` for that
+    slot), `dispatch_refused` (archive-pass calls that returned a real
+    `ToolResult` but never actually ran it -- `ran is False` or a non-zero
+    `exit_code`: a down container, a missing/PATH-shadowed binary, an egress
+    refusal, or a runner-side scope reject. Task 10 Ruling 1 amendment: this
+    is NOT the same condition as `dispatch_failed` -- a refused call returns
+    a result object, it never raises, so it previously vanished into
+    `harvested=0` indistinguishable from a target with no archive history),
+    `ffuf_calls`, `harvested` (pre-dedup record count), `gate_denied`
+    (distinct candidate URLs the scope gate itself dropped on parse, across
+    both the archive and ffuf passes -- counted once per URL, not once per
+    denied line, so the same out-of-scope URL named by N different tools
+    reads as 1, not N; Task 9 fix-round-2 finding 4 / Task 10 Ruling 6:
+    without this, a mis-anchored/carve-out scope file that denies every
+    archive hit reads identically to a target with no archive history at
+    all -- `harvested=0` either way), `hosts_gate_denied`/`hosts_invalid`
+    (pre-dispatch HOST-level drops from `_harvest_archive_pairs` -- see its
+    own docstring; this is the counter that actually detects a mis-anchored
+    scope, since a host-level deny never produces a single denied URL line)
+    and `merge` (the `corpus.merge` stats dict: `skipped`/`merged`) --
+    fix-round finding 5, the one source of truth Task 8's telemetry needs."""
+    _archive_stats: dict = {}
+    pairs = _harvest_archive_pairs(hosts, gate=gate, stats=_archive_stats)
     records: list[RequestRecord | None] = []
     by_source: dict[str, int] = {tool: 0 for tool in sorted(HARVEST_TOOLS)}
     dispatch_failed = 0
+    dispatch_refused = 0
     all_urls: list[str] = []
-    gate_denied = [0]
+    # Tracks distinct denied URLs (never raw denied LINES) by wrapping
+    # `gate.allows` itself -- `_scope_lines`/`_ffuf_urls` call this once per
+    # candidate URL they parse, so a `set` collapses the same out-of-scope
+    # URL seen from 3 different tools into one entry (Task 10 Ruling 6).
+    denied_urls: set[str] = set()
+
+    def _tracking_allows(url: str) -> bool:
+        if gate.allows(url):
+            return True
+        denied_urls.add(url)
+        return False
+
     for pair, res in _dispatch_targets(pairs, runner_fn=runner_fn):
         stage, _dispatch_target = pair
         tool = stage["tool"]
         if res is None:
             dispatch_failed += 1
             continue
+        if getattr(res, "ran", True) is False or getattr(res, "exit_code", 0) != 0:
+            # Task 10 Ruling 1 amendment: a returned-but-not-real run (down
+            # container, missing/PATH-shadowed binary, egress refusal,
+            # runner-side scope reject) must count separately from a raised
+            # dispatch -- `stdout` on this kind of result is empty anyway,
+            # but parsing it would silently fold a tool outage into the
+            # ordinary "ran clean, found nothing" zero.
+            dispatch_refused += 1
+            continue
         stdout = getattr(res, "stdout", "") or ""
-        for u in _scope_lines(stdout, gate.allows, denied=gate_denied):
+        for u in _scope_lines(stdout, _tracking_allows):
             records.append(from_url(u, source=tool))
             by_source[tool] += 1
             all_urls.append(u)
@@ -676,7 +739,7 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
             _stage, base = pair
             ffuf_calls += 1
             stdout = getattr(res, "stdout", "") or ""
-            for found in _ffuf_urls(base, stdout, gate.allows, denied=gate_denied):
+            for found in _ffuf_urls(base, stdout, _tracking_allows):
                 records.append(from_url(found, source="ffuf"))
                 ffuf_found += 1
 
@@ -704,8 +767,11 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
     if stats is not None:
         stats["by_source"] = dict(by_source, ffuf=ffuf_found, crawl=capture_count)
         stats["dispatch_failed"] = dispatch_failed
+        stats["dispatch_refused"] = dispatch_refused
         stats["ffuf_calls"] = ffuf_calls
         stats["harvested"] = harvested
-        stats["gate_denied"] = gate_denied[0]
+        stats["gate_denied"] = len(denied_urls)
+        stats["hosts_gate_denied"] = _archive_stats.get("hosts_gate_denied", 0)
+        stats["hosts_invalid"] = _archive_stats.get("hosts_invalid", 0)
         stats["merge"] = merge_stats
     return out

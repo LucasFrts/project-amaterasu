@@ -131,12 +131,50 @@ def _corpus_summary(own: list[dict]) -> str:
     items (fix-round findings 3/9). The orchestrator (`_build_corpus_items_
     by_host`) is the one that stamps `error` onto a zero-ranked-but-should-
     have-run event; this function only renders whatever counters it finds,
-    it never reclassifies FIRED/ERROR itself."""
-    d = (own[-1].get("detail") or {}) if own else {}
-    bits = [f"harvested={d.get('harvested', 0)}", f"ranked={d.get('ranked', 0)}",
-            f"live={d.get('live', 0)}"]
-    if d.get("reason"):
-        bits.append(f"reason={d['reason']}")
+    it never reclassifies FIRED/ERROR itself.
+
+    Task 10 folded minor: this used to read only `own[-1]` -- the LAST
+    corpus event in the run -- and defaulted an absent counter to `0`. A
+    second battery pass (harvested 500 then 2) rendered only the second
+    pass's numbers, hiding the first pass's drops entirely, and an absent
+    counter read identically to a measured zero -- the exact two defects
+    `cost_report.analyze_run` was fixed for (Rulings 7/8); this is the OTHER
+    reader of the same `events.jsonl` corpus-event stream (the one `grade()`/
+    `run_eval.py` print from), so without this fix one reader is honest and
+    the other still lies. Every scalar counter now SUMS across every corpus
+    event the run emitted and renders `?` (never `0`) when NO event in the
+    run carried it at all -- the counter was genuinely never reported, not
+    measured as zero. `reason`/`degraded` stay last-event-wins INCLUDING
+    ABSENCE (mirroring `cost_report`'s Ruling 7 fix): a later, clean pass
+    that omits them must clear the earlier pass's dead state, not leave it
+    sitting there forever."""
+    agg: dict[str, int | str] = {}
+    reason = None
+    degraded = None
+    for ev in own or []:
+        d = ev.get("detail") or {}
+        for key in ("harvested", "ranked", "live", "gate_denied", "rank_failed_hosts"):
+            if key not in d:
+                continue
+            val = d[key]
+            prev = agg.get(key)
+            if prev is None:
+                agg[key] = val if isinstance(val, (int, float)) and not isinstance(val, bool) \
+                    else "unknown"
+            elif (isinstance(prev, (int, float)) and not isinstance(prev, bool)
+                  and isinstance(val, (int, float)) and not isinstance(val, bool)):
+                agg[key] = prev + val
+            else:
+                agg[key] = "unknown"
+        reason = d["reason"] if "reason" in d else None
+        degraded = d["degraded"] if "degraded" in d else None
+
+    def _c(key):
+        return "?" if key not in agg else agg[key]
+
+    bits = [f"harvested={_c('harvested')}", f"ranked={_c('ranked')}", f"live={_c('live')}"]
+    if reason:
+        bits.append(f"reason={reason}")
     # Task 9 fix-round-2 finding 4: a scope gate that denied every harvested
     # URL (mis-anchored/carve-out scope file) must be visible in the table
     # itself, not only in `detail.error`'s free-text -- `gate_denied` is the
@@ -144,12 +182,12 @@ def _corpus_summary(own: list[dict]) -> str:
     # history at all. `rank_failed_hosts` (findings 1/2/3) is the companion
     # counter for a per-host `rank_corpus` crash that still left the corpus
     # non-empty (so no `error`, only `degraded`).
-    if d.get("gate_denied", 0):
-        bits.append(f"gate_denied={d['gate_denied']}")
-    if d.get("rank_failed_hosts", 0):
-        bits.append(f"rank_failed_hosts={d['rank_failed_hosts']}")
-    if d.get("degraded"):
-        bits.append(f"degraded={d['degraded']}")
+    if agg.get("gate_denied"):
+        bits.append(f"gate_denied={agg['gate_denied']}")
+    if agg.get("rank_failed_hosts"):
+        bits.append(f"rank_failed_hosts={agg['rank_failed_hosts']}")
+    if degraded:
+        bits.append(f"degraded={degraded}")
     return ", ".join(bits)
 
 

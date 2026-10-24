@@ -34,6 +34,35 @@ def _merge_corpus_scalar(prev, val):
     return "unknown"
 
 
+def _merge_corpus_dict(prev, val):
+    """Merge one corpus-event sub-dict counter (`by_source`/`by_bucket`)
+    across multiple events, with the same type-guard discipline
+    `_merge_corpus_scalar` already applies to the scalar counters (Task 10
+    Ruling 8).
+
+    `_merge_corpus_scalar` was written specifically to stop a `TypeError`
+    from a sticky "unknown" sentinel; the dict-merge branch one line below
+    it had no equivalent guard, so the same crash class re-appeared one
+    layer over: a non-numeric member (`by_source={'gau': '<string>'}`) blew
+    up the `(... or 0) + (... or 0)` arithmetic, and a PREVIOUS value that
+    was not itself a mapping (corrupted by an earlier malformed event) blew
+    up `dict(cur.get(key) or {})` with a `ValueError`. Since `analyze_run`
+    is called with no `try/except` by `eval/scorecard.build_scorecard` and
+    `agent/tui/app.py`, either one took down the whole run's scorecard/cost
+    view over one bad event. A malformed value or member is skipped, never
+    coerced -- the previous value for that member is kept exactly as it
+    stood."""
+    if not isinstance(val, dict):
+        return prev if isinstance(prev, dict) else {}
+    merged = dict(prev) if isinstance(prev, dict) else {}
+    for sub_k, sub_v in val.items():
+        prev_v = merged.get(sub_k)
+        if _is_number(sub_v) and (prev_v is None or _is_number(prev_v)):
+            merged[sub_k] = (prev_v or 0) + sub_v
+        # else: malformed member -- skip it, keep whatever prev_v already was.
+    return merged
+
+
 def analyze_run(events: list[dict]) -> dict:
     cost_by_phase: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0, "cache_hit_tokens": 0})
     cost_by_host: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0, "cache_hit_tokens": 0})
@@ -96,21 +125,29 @@ def analyze_run(events: list[dict]) -> dict:
             # with harvested 500 then 2 printed only the 2). Scalars are
             # summed across every corpus event in the run; `by_source`/
             # `by_bucket` are unioned (summing shared keys); `reason`/
-            # `error` keep the LAST event's value (the most recent run state
-            # is the relevant one to flag).
+            # `error`/`degraded` are last-event-wins INCLUDING ABSENCE (Task
+            # 10 Ruling 7): a later, clean pass that omits one of these keys
+            # must CLEAR it, not inherit the previous pass's dead state --
+            # the pre-fix loop only ever touched a key the later event's own
+            # `detail` actually carried, so a clean second pass that simply
+            # had nothing to say about `error` left the first pass's error
+            # sitting there forever, which is the exact ambiguity this
+            # effort removes, now moved one layer downstream.
             cur = battery["corpus"]
             detail_no_name = {k: v for k, v in d.items() if k != "name"}
             if cur is None:
                 battery["corpus"] = dict(detail_no_name)
             else:
+                for k in ("reason", "error", "degraded"):
+                    if k in detail_no_name:
+                        cur[k] = detail_no_name[k]
+                    else:
+                        cur.pop(k, None)
                 for key, val in detail_no_name.items():
                     if key in ("reason", "error", "degraded"):
-                        cur[key] = val
+                        continue
                     elif isinstance(val, dict):
-                        merged = dict(cur.get(key) or {})
-                        for sub_k, sub_v in val.items():
-                            merged[sub_k] = (merged.get(sub_k) or 0) + (sub_v or 0)
-                        cur[key] = merged
+                        cur[key] = _merge_corpus_dict(cur.get(key), val)
                     else:
                         cur[key] = _merge_corpus_scalar(cur.get(key), val)
         # count_battery_escalations' own predicate (orchestrator.py), inlined

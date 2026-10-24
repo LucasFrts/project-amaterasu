@@ -1011,51 +1011,11 @@ def test_rank_corpus_raising_on_two_of_three_hosts_counts_both_failures(
     assert "2 host(s) failed to rank" in ev["degraded"]
 
 
-def test_gate_denying_every_harvested_url_is_distinguishable_from_no_history(
-        tmp_path, monkeypatch):
-    """Finding 4: a mis-anchored/carve-out scope file (the TikTok USDS and
-    bare-IP cases in this project's own memory) that denies every archive
-    URL `harvest_requests` found left `harvested == dispatch_failed == 0`,
-    reading byte-for-byte identically to a target with no archive history
-    at all -- no `error`, FIRED. This must now distinguish the two: with
-    `gate_denied > 0` and `harvested == 0`, `error` must be stamped and
-    must say the gate denied the URLs, not just 'zero ranked items'. Would
-    fail against the pre-fix code, where `gate_denied` was never counted
-    and the error condition never fired for this case at all."""
-    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
-    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
-
-    class _AnchorMismatchGate:
-        """Mimics a mis-anchored/carve-out scope file: the host-level probe
-        `_harvest_archive_pairs` runs before any dispatch (`allows("https://"
-        + host)`) passes, so the archive tools actually get dispatched -- but
-        every URL they come back with (a different, out-of-scope host or
-        path) is denied on parse by `_scope_lines`. A gate that denies
-        everything, including the host-level probe, never reaches
-        `_scope_lines` at all and so would not exercise this finding."""
-
-        def allows(self, url):
-            return url == "https://example.com"
-
-    apex, _sd = _apex(tmp_path)
-    elog = EventLog(tmp_path / "run")
-    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=elog)
-    rs.gate = _AnchorMismatchGate()
-    orch._phase_battery(rs)
-    ev = _corpus_events(tmp_path, elog)[0]
-
-    assert ev["harvested"] == 0
-    assert ev.get("gate_denied", 0) > 0
-    assert ev["ranked"] == 0
-    assert "error" in ev
-    assert "scope gate denied" in ev["error"]
-
-
 def test_gate_denying_nothing_does_not_stamp_the_gate_denied_error(tmp_path, monkeypatch):
     """Negative case for finding 4: the ordinary clean-empty-harvest path
     (every tool ran, found nothing, gate denied nothing) must keep reading
     as `reason == "no_records"` with no `error` -- `gate_denied == 0` must
-    never itself satisfy the new error condition."""
+    never itself satisfy the error condition."""
     monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
     monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
     apex, _sd = _apex(tmp_path)
@@ -1067,3 +1027,178 @@ def test_gate_denying_nothing_does_not_stamp_the_gate_denied_error(tmp_path, mon
     assert ev.get("gate_denied", 0) == 0
     assert ev["reason"] == "no_records"
     assert "error" not in ev
+
+
+# --- Task 10 (controller ruling, amends Ruling 1; 2026-10-24) --------------
+#
+# Ruling 1 (Task 9) replaced the over-broad "any empty harvest is an error"
+# with `dispatch_failed > 0 or (harvested > 0 and ranked == 0)`. That missed
+# the single most common real-world outage (a tool that RETURNS a
+# `ToolResult` with `ran=False`/a non-zero `exit_code` -- a down container, a
+# missing/PATH-shadowed binary, an egress refusal, a runner-side scope
+# reject -- none of which raise, so `dispatch_failed` never counts them) and
+# ALSO invented a false alarm of its own (the `gate_denied > 0` clause, which
+# fires on the single most common katana/gau output shape: third-party CDN/
+# analytics URLs mixed into otherwise-healthy stdout). Both are fixed here
+# with a REAL `ScopeGate` and a REAL `ToolResult` shape -- the stub gate in
+# the test this section replaces used a gate no real `ScopeGate` can produce
+# (it denied the in-scope host's own `http://` form), which green-lit a
+# branch whose only real-world trigger was the benign case.
+
+def test_dispatch_refused_tool_result_stamps_an_error_for_health_report(tmp_path, monkeypatch):
+    """Ruling 1 amendment: every archive-tool call returns (never raises) a
+    real `ToolResult` with `ran=False`/`exit_code=126` -- the down-container/
+    missing-binary/egress-refusal/scope-reject shape. `dispatch_failed` stays
+    0 (nothing raised), so the pre-amendment condition read this as the
+    sanctioned clean-empty case. This must now count `dispatch_refused > 0`
+    and stamp `error`, and `eval.health_report.grade()` must read ERROR for
+    it -- would fail against the pre-amendment code, which has no
+    `dispatch_refused` key at all."""
+    from amaterasu.arsenal.runner import ToolResult
+    from amaterasu.eval.health_report import grade
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    def _refused_runner(tool, target, **kwargs):
+        return ToolResult(tool=tool, target=target, command=tool,
+                           exit_code=126, ran=False, stdout="")
+
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_refused_runner, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    events = _events(tmp_path, elog)
+    ev = _corpus_events(tmp_path, elog)[0]
+
+    assert ev.get("dispatch_refused", 0) > 0
+    assert ev["harvested"] == 0
+    assert "error" in ev
+    g = grade(events + [{"type": "phase_change", "detail": {"new": "battery"}}])
+    assert g["corpus"]["status"] == "ERROR"
+
+
+def test_real_scope_gate_denying_only_third_party_urls_does_not_false_alarm(
+        tmp_path, monkeypatch):
+    """Ruling 6: a REAL `ScopeGate(["example.com", "*.example.com"])`, with
+    every archive tool's stdout holding only third-party URLs (the single
+    most common katana/gau output shape -- CDN/analytics beacons) and no
+    in-scope URL at all. `harvested=0`/`reason=no_records` is the correct,
+    honest account of this -- it must NOT stamp `error`, and `gate_denied`
+    must count DISTINCT urls (3), not once per denied line across 3 tools
+    (9). Would fail against the pre-amendment code's `gate_denied > 0`
+    error clause, and against the pre-fix per-line counter."""
+    from amaterasu.agent.scope_gate import ScopeGate
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    third_party = ("https://cdn.jsdelivr.net/npm/pkg\n"
+                   "https://www.google-analytics.com/collect\n"
+                   "https://fonts.googleapis.com/css\n")
+
+    def _third_party_runner(tool, target, **kwargs):
+        return _Res(stdout=third_party)
+
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_third_party_runner, send_fn=_send_fn, elog=elog)
+    rs.gate = ScopeGate(["example.com", "*.example.com"])
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+
+    assert ev["harvested"] == 0
+    assert ev["reason"] == "no_records"
+    assert ev.get("gate_denied", 0) == 3
+    assert "error" not in ev
+
+
+def test_real_deny_all_scope_gate_sets_hosts_gate_denied_and_stamps_error(
+        tmp_path, monkeypatch):
+    """Ruling 6: a REAL `ScopeGate` that denies the run's only host entirely
+    (`ScopeGate(["other.example.com"])` against a run whose only subdomain is
+    "example.com") -- the mis-anchored/carve-out-scope shape the removed
+    `gate_denied` clause could never actually detect, because a host-level
+    deny drops the host in `_harvest_archive_pairs` BEFORE a single URL is
+    ever dispatched or parsed (`gate_denied` stays 0). `hosts_gate_denied`
+    must equal the total host count and `error` must be stamped. Would fail
+    against code with no `hosts_gate_denied` counter at all."""
+    from amaterasu.agent.scope_gate import ScopeGate
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    apex, _sd = _apex(tmp_path)  # only subdomain: "example.com"
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=elog)
+    rs.gate = ScopeGate(["other.example.com"])
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+
+    assert ev.get("hosts_gate_denied", 0) == 1
+    assert ev.get("gate_denied", 0) == 0
+    assert "error" in ev
+
+
+def test_cost_report_clears_reason_and_error_when_a_later_event_omits_them():
+    """Ruling 7: `cur[k] = val` only ran for a key the LATER event actually
+    carried, so a clean second battery pass that genuinely omits `reason`/
+    `error`/`degraded` left the FIRST pass's dead-corpus state sitting there
+    forever -- the exact inline comment's own claim ("keep the LAST event's
+    value") was false; it kept the last event that happened to carry the
+    key. A second battery pass is the normal case this aggregation exists
+    for. Would fail against the pre-fix loop, which only overwrites keys
+    present in `detail_no_name`."""
+    from amaterasu.agent import cost_report
+
+    events = [
+        {"type": "subsystem", "detail": {
+            "name": "corpus", "harvested": 0, "ranked": 0, "reason": "no_records",
+            "error": "corpus produced zero ranked items (reason=no_records)",
+        }},
+        {"type": "subsystem", "detail": {
+            "name": "corpus", "harvested": 500, "ranked": 120, "live": 80,
+        }},
+    ]
+    report = cost_report.analyze_run(events)
+    c = report["battery"]["corpus"]
+    assert "reason" not in c
+    assert "error" not in c
+    assert c["harvested"] == 500
+    assert c["ranked"] == 120
+
+
+def test_cost_report_by_source_type_drift_str_then_int_does_not_raise():
+    """Ruling 8, crash path 1: `by_source={'gau': '<string>'}` stored by the
+    FIRST event (no arithmetic needed yet), then a second event with
+    `by_source={'gau': 2}` triggers the dict-merge arithmetic against that
+    stored non-numeric member -- the unguarded `(merged.get(sub_k) or 0) +
+    (sub_v or 0)` raised `TypeError: can only concatenate str (not "int")
+    to str`. Must not raise; the malformed member is skipped, not coerced."""
+    from amaterasu.agent import cost_report
+
+    events = [
+        {"type": "subsystem", "detail": {
+            "name": "corpus", "by_source": {"gau": "<string>"},
+        }},
+        {"type": "subsystem", "detail": {
+            "name": "corpus", "by_source": {"gau": 2},
+        }},
+    ]
+    report = cost_report.analyze_run(events)  # must not raise
+    cost_report._format(report)  # must not raise either
+
+
+def test_cost_report_by_source_non_mapping_previous_value_does_not_raise():
+    """Ruling 8, crash path 2: the PREVIOUS stored value for `by_source` is
+    not itself a mapping at all (a corrupted earlier event). The unguarded
+    `dict(cur.get(key) or {})` raised `ValueError` ("dictionary update
+    sequence element #0 has length 1; 2 is required") on a bare string.
+    `analyze_run` is called with no `try/except` by
+    `eval/scorecard.build_scorecard` and `agent/tui/app.py` -- one malformed
+    event must never take down either. Must not raise."""
+    from amaterasu.agent import cost_report
+
+    events = [
+        {"type": "subsystem", "detail": {"name": "corpus", "by_source": "oops"}},
+        {"type": "subsystem", "detail": {"name": "corpus", "by_source": {"gau": 2}}},
+    ]
+    report = cost_report.analyze_run(events)  # must not raise
+    assert isinstance(report["battery"]["corpus"]["by_source"], dict)

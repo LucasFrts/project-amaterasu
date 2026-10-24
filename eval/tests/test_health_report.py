@@ -104,6 +104,35 @@ def test_corpus_note_surfaces_gate_denied_and_rank_failed_hosts():
     assert "degraded=1 host(s) failed to rank" in g2["corpus"]["note"]
 
 
+def test_corpus_summary_aggregates_across_two_events_and_renders_absent_as_question_mark():
+    """Task 10 folded minor: `_corpus_summary` read only `own[-1]` -- the
+    LAST corpus event -- and rendered an absent counter as a measured `0`.
+    Those are the exact two defects `cost_report.analyze_run` was just fixed
+    for (Rulings 7/8); `_corpus_summary` is the OTHER reader of the same
+    event stream (the one `grade()`/`run_eval.py` print from), so without
+    this fix one corpus reader is honest and the other still lies, and an
+    operator reading the health table sees the lying one. A second battery
+    pass (harvested 500 then 2) must sum to 502, not report only the second
+    pass's 2; a counter NO event in the run carries must render as `?`, not
+    the measured-looking `0` the old `d.get(key, 0)` default produced."""
+    evs = [{"type": "phase_change", "detail": {"new": "battery"}},
+           _sub("corpus", harvested=500, ranked=40, live=30),
+           _sub("corpus", harvested=2, ranked=2, live=2)]
+    g = grade(evs)
+    note = g["corpus"]["note"]
+    assert "harvested=502" in note
+    assert "ranked=42" in note
+    assert "live=32" in note
+
+    # Sparse/malformed telemetry: this event never carries "live" at all --
+    # must render "live=?", never the old "live=0" (indistinguishable from a
+    # corpus that genuinely probed zero live endpoints).
+    evs2 = [{"type": "phase_change", "detail": {"new": "battery"}},
+            _sub("corpus", harvested=10, ranked=4)]
+    g2 = grade(evs2)
+    assert "live=?" in g2["corpus"]["note"]
+
+
 def test_corpus_no_hosts_without_error_still_reads_fired():
     """No subdomains enumerated yet is not corpus's own defect (upstream
     fingerprint/recon specs already alarm on the missing input), so this
