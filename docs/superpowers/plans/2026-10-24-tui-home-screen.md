@@ -251,6 +251,123 @@ Two review rounds disagreed, the two-loop cap is spent, so the controller rules:
 
 ---
 
+### Task 7: Close the Task 6 adjudication — degrade, don't raise; and don't let a clock bypass the ruling
+
+**Why this task exists.** Task 6 spent both fix loops (6 blocking on pass 1, 5 on pass 2)
+and converged to one survivor, which the controller re-read and confirmed in source. Four
+minors are folded in because each one defeats something this plan explicitly claims.
+
+**Ruling 1 — the brief dies on a non-dict `detail`.** `agent/telemetry.py:274` reads
+`detail = last.get("detail") or {}`, then calls `detail.get(...)`. A `detail` that is a
+string or a list therefore raises `AttributeError` — **two lines above** the
+`except (KeyError, ValueError, TypeError)` Task 6 widened, whose own new comment claims
+the classifier must "never raise". Verified with a literal input: an `events.jsonl`
+holding the single line
+`{"ts":"2026-10-24T10:00:00Z","type":"session_end","detail":"pwn"}` plus
+`state.json = {"phase":"hunt"}` makes `brief.brief_for_target(...)` propagate
+`AttributeError: 'str' object has no attribute 'get'`. `"detail":[1,2]` does the same.
+This is the not-running branch — the only live caller of `compute_health_from` today
+(`brief.py:239`) — and Task 6's own test docstring states the Home screen "has no caller
+yet to contain a crash from `brief_for_target`", so **the screen dies instead of rendering
+one degraded row**. `build_brief` already guards every `detail` read with
+`isinstance(..., dict)`; only the telemetry call escapes the module's
+degrade-don't-raise contract. A torn or hand-edited `events.jsonl` line is a real input
+here: round 2 accepted exactly this input class for the sibling `ts` field and left this
+one open.
+
+> **Ruled:** in `compute_health_from`, use the same shape `brief.py` uses —
+> `d = last.get("detail"); detail = d if isinstance(d, dict) else {}`. Test it
+> parametrized over `detail` in `("pwn", [1, 2], 7, None)` and drive it **through
+> `brief_for_target`**, not just `compute_health_from`, so the test covers the path that
+> actually crashes.
+
+**Ruling 2 — a clock skew re-disables the stall detection this branch exists to protect.**
+The anchor is a filesystem mtime compared against a caller-supplied clock. An mtime in the
+**future** (NFS skew, a touched file, a VM clock jump) makes `elapsed = now - spawned_ts`
+negative, so `liveness.compute_status`'s `if elapsed <= STARTING_CEILING_S` holds forever
+and the entity reads `starting` permanently. That is the exact failure the Task 6
+adjudication was written to prevent — a wedged orchestrator rendering as a healthy young
+run — reached through the clock instead of through a fabricated anchor.
+
+> **Ruled:** a future anchor is not evidence of life. Treat `spawned_ts > now` as **no
+> anchor** (`None`) at the point the anchor is read, so the no-anchor path's honest
+> `stalled` applies. Do not clamp silently to `now` — that reintroduces the fabricated
+> anchor by another name. Add a test with `spawned_ts = now + 3600`.
+
+**Ruling 3 — an unreadable event stream is reported as a clean finish.**
+`brief_for_target` sets `events=None` when `events.jsonl` is missing or unreadable;
+`build_brief` then calls `telemetry.compute_health_from([])`, which returns `idle` →
+`run_ended=True` → status `inactive`, headline "execução encerrada na fase hunt". So a
+**crashed** run whose events file cannot be read asserts a clean end **from an absence of
+evidence** — breaking this module's own stated invariant and the plan's "the brief may not
+synthesize" review rule. `state` already has a `state_unreadable` companion flag for
+exactly this; `events` has none.
+
+> **Ruled:** thread `events_unreadable: bool = False` from `brief_for_target` (set when the
+> read returned `None`), keep `run_ended` **False** in that case, and name the absence in
+> the headline — matching the Findings popup's "indisponível" convention. An absent
+> measurement is not a measured zero.
+
+**Ruling 4 — blocker text is unbounded, verbatim, and markup-live.** Verified:
+`detail={"reason": "RESP:" + "A"*500 + " [bold red]x[/]"}` yields a 531-character blocker
+carrying raw detail **and Rich markup** into the brief, uncapped and unescaped at the
+source. Event details can quote target-derived text, so a single event can both push the
+Home layout apart and surface response content on the entry screen. Separately,
+`detail.get("reason") or detail.get("marker")` is an `or` default on an evidence field:
+`{"reason":"","marker":"quota"}` renders `limit_hit: quota`, so the displayed "reason" is
+not always the `reason` that was recorded.
+
+> **Ruled:** truncate the sourced reason to a fixed width (120 chars + ellipsis) and
+> escape it at the source; fall through to `marker` only when the `reason` **key is
+> absent**, never when it is present-but-empty.
+
+**Ruling 5 — two tests are theatre; the reviewer proved it by mutation.**
+- `test_absent_subdomains_key_is_not_fabricated_as_zero_hosts` does not cover the change
+  it names. It passes `_row(phase="recon", subdomain_count=None)`, so
+  `host_count_known = isinstance(total, int)` is already `False` at `brief.py:140`
+  regardless of `_subdomain_counts`, and the `state` dict it builds is never consulted on
+  that path. Mutation check: restoring the pre-diff `(state.get("subdomains") or [])` body
+  gives **26 passed** — the conflation this plan forbids (an unscanned target rendering
+  identically to one scanned and found empty) would ship green.
+- `test_running_with_no_events_and_old_anchor_reads_stalled`'s docstring claims it catches
+  a reintroduced `now`-anchored fallback. It does not: the removed fallback was guarded by
+  `effective_spawned_ts is None`, and this test passes a real old anchor. Mutation check:
+  re-injecting the fallback gives **25 passed / 1 failed**, and the single failure is the
+  sibling `test_running_with_no_spawn_anchor_at_all_reads_stalled`. The guard exists but is
+  attributed to the wrong test — so a future reader who deletes the sibling as "redundant"
+  loses the protection while this test still claims to hold it.
+
+> **Ruled:** add a `brief_for_target` case whose `read_fn` returns `{"phase": "recon"}`
+> with **no** `subdomains` key and assert the no-measurement wording appears; rename the
+> existing test to say it covers the row-level absent-count branch. Move the
+> "this catches a `now`-anchored fallback" sentence into the sibling that actually catches
+> it, and reword the old-anchor test to what it pins: `STARTING_CEILING_S` is still
+> reachable once a real anchor ages past it.
+
+**Files:**
+- Modify: `agent/telemetry.py`, `agent/tui/home/brief.py`
+- Test: `agent/tui/tests/test_home_brief.py`, `agent/tests/test_telemetry.py`
+
+**Interfaces: Consumes** `agent/tui/liveness.py` (`compute_status`, `STARTING_CEILING_S`)
+and `agent/telemetry.py`'s `compute_health_from`. Produces no new module.
+**needs: []** (Tasks 1-4 and 6 have landed; build on them, do not revert them)
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first** — one per ruling, each red today, each
+  naming in its docstring what breaks if the behavior is removed. Drive the `detail` and
+  `events_unreadable` cases **through `brief_for_target`**, which is the path that crashes.
+- [ ] **Step 2: Run them; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement the five rulings.**
+- [ ] **Step 4: Prove rulings 1-4 by mutation** — revert each fix one at a time and show
+  the corresponding test goes red. Paste the five pass/fail counts. This is required
+  because Ruling 5 exists precisely because two tests claimed protection they did not have.
+- [ ] **Step 5: Run the full suite** — `python3 -m pytest {agent,arsenal,rag,plugin}/tests -q`
+  with `PYTEST_XDIST_AUTO_NUM_WORKERS=4`. Zero failures; at or above the recorded baseline.
+- [ ] **Step 6: Commit** `agent/telemetry.py`, `agent/tui/home/brief.py` and the two test
+  files by explicit path — never `git add -A`.
+
+---
+
 ## Acceptance for the whole branch
 
 1. `python3 -m pytest {agent,arsenal,rag,plugin}/tests -q` ≥ the recorded baseline, 0 failures.
