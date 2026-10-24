@@ -9,31 +9,49 @@ absence rather than inventing a zero for it (see `liveness.py`'s "sem
 sinal").
 
 `build_brief` is the pure core; `brief_for_target` is the thin I/O wrapper
-that reads `state.json` + `events.jsonl` through an injectable `read_fn` and
-asks `runlock.is_running` whether an orchestrator is still attached to this
-apex. Status and glyph are not recomputed here -- they come straight from
+that reads `state.json` + `events.jsonl` under `targets_dir/<apex>` through
+an injectable `read_fn`, asks `runlock.is_running` whether an orchestrator
+is still attached to this apex, and reads a spawn-time anchor off the
+pidfile's/`state.json`'s mtime through an injectable `mtime_fn`. It derives
+the picker-row fields (host/live counts) directly from the SAME parsed
+`state` dict `read_fn` already produced -- it never calls
+`picker.scan_targets` itself, so an injected `read_fn` is not silently
+half-ignored and a single-target brief does not re-scan (and re-parse every
+OTHER target's events.jsonl) the whole targets directory. The bulk Home
+screen path scans once and calls `build_brief` directly per already-scanned
+row instead of going through this wrapper at all.
+
+Status and glyph are not recomputed here -- they come straight from
 `liveness.compute_status`/`GLYPHS`, the same module the cockpit itself uses,
 so a target can be seen as `stalled` from the Home screen without attaching
-(the roster's G1 rule, applied at the entry point)."""
+(the roster's G1 rule, applied at the entry point). Whether a NOT-RUNNING
+target ended cleanly, crashed, or ran out of tokens is not re-derived from
+the pidfile alone (a dead pidfile means only "no process is attached now",
+never "it finished cleanly") -- it is read off
+`amaterasu.agent.telemetry.compute_health_from`, the same deterministic,
+already-tested classifier `picker.py`'s health column uses, so a crashed
+run cannot render identically to a `session_end{reason:done}` run."""
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from amaterasu.agent import config, runlock
-from amaterasu.agent.tui import liveness, picker
+from amaterasu.agent import config, runlock, telemetry
+from amaterasu.agent.tui import liveness
 
-# How many of the tail events are inspected for a blocker marker
-# (`limit_hit`/`human_needed`). Small on purpose -- this is "what is stopping
-# the operator from looking away right now", not a history.
-_BLOCKER_TAIL = 5
+# How many DISTINCT (type, reason) blockers are rendered. A blocker is a
+# property of the whole run, not of its last few events -- `human_needed`
+# at `auth_hunt` (meaning the entire post-login surface was never hunted)
+# must still surface even after dozens of later `validate`/`report` events,
+# so the whole event list is scanned (newest first), not a tail window.
+_BLOCKER_SCAN_CAP = 5
 
-# Event types that are a blocker when found in the tail, verbatim-sourced
-# (the raw `detail` field named, never paraphrased into an invented
-# severity word).
+# Event types that are a blocker when found, verbatim-sourced (the raw
+# `detail` field named, never paraphrased into an invented severity word).
 _BLOCKER_TYPES = ("limit_hit", "human_needed")
 
 
@@ -67,21 +85,40 @@ def _parse_ts(raw: object) -> float | None:
         return None
 
 
-def _blocker_text(ev: dict) -> str | None:
+def _blocker_key_and_text(ev: dict) -> tuple[tuple[str, object], str] | None:
     ev_type = ev.get("type")
     if ev_type not in _BLOCKER_TYPES:
         return None
     detail = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
     reason = detail.get("reason") or detail.get("marker")
-    return f"{ev_type}: {reason}" if reason else str(ev_type)
+    text = f"{ev_type}: {reason}" if reason else str(ev_type)
+    return (ev_type, reason), text
+
+
+def _subdomain_counts(state: dict | None) -> tuple[int, int] | None:
+    """(total, live) over well-formed entries of `state["subdomains"]`, or
+    `None` when `state` carries no measurement at all (absent/unreadable
+    state, never a fabricated 0). Mirrors `picker._subdomain_stats` without
+    importing a private helper from another module."""
+    if not isinstance(state, dict):
+        return None
+    rows = [s for s in (state.get("subdomains") or []) if isinstance(s, dict)]
+    live = sum(1 for s in rows if s.get("live"))
+    return len(rows), live
 
 
 def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
-                 running: bool, now: float) -> Brief:
-    """Pure. `row` is a `picker.scan_targets` row shape (at least `apex`,
+                 running: bool, now: float, spawned_ts: float | None = None,
+                 state_unreadable: bool = False) -> Brief:
+    """Pure. `row` is a `picker.scan_targets`-shaped row (at least `apex`,
     optionally `subdomain_count`/`live_count`/...); `state`/`events` are the
     raw parsed contents of `state.json`/`events.jsonl` (or `None` when
-    absent/unreadable). Never mutates any of its three dict/list inputs."""
+    absent/unreadable -- `state_unreadable=True` distinguishes "state.json
+    exists but is not parseable JSON" from "never ran", which otherwise
+    look identical once both have collapsed to `state is None`).
+    `spawned_ts` is an optional spawn-time anchor (epoch seconds, e.g. the
+    pidfile's mtime) used only when there is not one real event to anchor
+    liveness to. Never mutates any of its three dict/list inputs."""
     apex = str(row.get("apex"))
 
     phase_raw = None
@@ -93,28 +130,75 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
 
     total = row.get("subdomain_count")
     host_count_known = isinstance(total, int)
-    host_part = f"{total} hosts mapeados" if host_count_known else "nenhum host mapeado ainda"
+    # "sem medição de hosts" (no measurement taken) is NOT the same claim as
+    # "0 hosts mapped" -- the former is absence of data, the latter is a
+    # real measured zero. Conflating them renders a target nobody has
+    # scanned yet identically to one that was scanned and found empty.
+    host_part = f"{total} hosts mapeados" if host_count_known else "sem medição de hosts"
 
-    safe_events = events if isinstance(events, list) else None
+    # Every element is a dict from here on -- a JSON scalar/array line in
+    # events.jsonl (or a non-dict item in an externally-supplied `events`
+    # list) is dropped here, once, so every downstream read below can
+    # assume a dict without re-checking.
+    safe_events: list[dict] | None
+    if isinstance(events, list):
+        safe_events = [e for e in events if isinstance(e, dict)]
+    else:
+        safe_events = None
 
     # -- liveness: reuse compute_status, never re-derive the stall logic ----
-    last_ts = _parse_ts(safe_events[-1].get("ts")) if safe_events else None
-    spawned_ts = _parse_ts(safe_events[0].get("ts")) if safe_events else None
-    last_type = (
-        safe_events[-1].get("type")
-        if safe_events and isinstance(safe_events[-1], dict) else None
-    )
+    last_ts = _parse_ts(safe_events[-1]["ts"]) if safe_events else None
+    event_spawned_ts = _parse_ts(safe_events[0]["ts"]) if safe_events else None
+    last_type = safe_events[-1].get("type") if safe_events else None
+
+    # Anchor preference: a real first event beats the injected spawn-time
+    # anchor beats nothing. When the run is confirmed RUNNING (a live
+    # pidfile) and there is not one event yet, that liveness check is
+    # itself stronger evidence than `liveness.py` has by construction --
+    # this module knows the process exists, so it is not yet "zero evidence
+    # of life", only "no event has reached disk yet". Without this, every
+    # run between `runlock.write` and its first event reads as the
+    # cockpit's loudest alarm (`stalled`/"sem sinal") on a healthy run
+    # seconds old.
+    effective_spawned_ts = event_spawned_ts
+    if effective_spawned_ts is None:
+        effective_spawned_ts = spawned_ts
+    if effective_spawned_ts is None and running and not safe_events:
+        effective_spawned_ts = now
+
     entity = liveness.EntityState(
         kind="host", id=apex,
         phase=phase_raw if phase_known else None,
         last_event_ts=last_ts, last_event_type=last_type,
-        has_verdict=False, spawned_ts=spawned_ts,
+        has_verdict=False, spawned_ts=effective_spawned_ts,
     )
-    status, status_ctx = liveness.compute_status(entity, now, run_ended=not running)
+
+    # -- not-running: crashed / token-exhausted / done, never "pidfile says
+    # no" alone. A dead pidfile means only "no process is attached now" --
+    # it is NOT evidence the run ended cleanly. `compute_health_from` is
+    # the same deterministic, already-tested classifier `picker.py`'s
+    # health column uses; `run_ended` (the hard override into
+    # `compute_status`'s `inactive` branch) is true only for its "done"/
+    # "idle" readings, never for "crashed"/"token-exhausted" -- those fall
+    # through to `compute_status`'s ordinary silence-based stalled logic
+    # instead, so a crash still reads `stalled`/`■` with a blocker naming
+    # it, not a clean "execução encerrada".
+    health: str | None = None
+    if running:
+        run_ended = False
+    else:
+        health = telemetry.compute_health_from(
+            safe_events or [], now=datetime.fromtimestamp(now, tz=timezone.utc)
+        )
+        run_ended = health in ("done", "idle")
+
+    status, status_ctx = liveness.compute_status(entity, now, run_ended=run_ended)
     glyph = liveness.GLYPHS[status]
 
     # -- headline -------------------------------------------------------------
-    if state is None:
+    if state is None and state_unreadable:
+        headline = f"{apex}: state.json ilegível, {host_part}"
+    elif state is None:
         headline = f"{apex}: nunca executado, {host_part}"
     elif phase_raw is None:
         headline = f"{apex}: fase desconhecida, {host_part}"
@@ -122,6 +206,10 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
         headline = f"{apex}: fase não reconhecida no state.json ({phase_raw}), {host_part}"
     elif running:
         headline = f"{apex}: {phase_raw} em andamento, {host_part}"
+    elif health == "crashed":
+        headline = f"{apex}: execução interrompida (crash) na fase {phase_raw}, {host_part}"
+    elif health == "token-exhausted":
+        headline = f"{apex}: execução interrompida (tokens esgotados) na fase {phase_raw}, {host_part}"
     else:
         headline = f"{apex}: execução encerrada na fase {phase_raw}, {host_part}"
 
@@ -138,13 +226,43 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
     if not safe_events:
         facts.append("sem eventos")
     else:
-        finding_count = sum(
-            1 for e in safe_events if isinstance(e, dict) and e.get("type") == "finding"
-        )
-        if finding_count:
-            facts.append(f"{finding_count} achado(s) confirmado(s)")
+        # Only `detail.confirmed is True` is a confirmed finding -- the
+        # field the validate gate (7-Q gate) actually writes. The SAME
+        # event type fires for a raw, unvalidated hunt candidate with
+        # `confirmed: False` (orchestrator.py's hunt phase), so an absent
+        # or False flag is never counted as confirmation (`== True`, never
+        # `.get("confirmed", True)`). A promoted finding emits this event
+        # TWICE (candidate, then promote) -- counted as written, not
+        # de-duplicated to one logical finding, matching what the stream
+        # actually records.
+        confirmed_count = 0
+        unconfirmed_count = 0
+        for e in safe_events:
+            if e.get("type") != "finding":
+                continue
+            detail = e.get("detail") if isinstance(e.get("detail"), dict) else {}
+            if detail.get("confirmed") is True:
+                confirmed_count += 1
+            else:
+                unconfirmed_count += 1
+        if confirmed_count:
+            facts.append(f"{confirmed_count} achado(s) confirmado(s)")
         else:
             facts.append("nenhum achado confirmado até agora")
+        if unconfirmed_count:
+            facts.append(f"{unconfirmed_count} candidato(s) não validado(s)")
+
+        # A `session_end{reason:"budget_exhausted"}` names how many ranked
+        # leads were never hunted (`detail.unhunted`) -- the single most
+        # hunt-relevant number on the screen for that run; it must not be
+        # silently dropped just because it is carried on the terminal event
+        # rather than counted across the stream.
+        last_ev = safe_events[-1]
+        if last_ev.get("type") == "session_end":
+            end_detail = last_ev.get("detail") if isinstance(last_ev.get("detail"), dict) else {}
+            unhunted = end_detail.get("unhunted")
+            if isinstance(unhunted, int) and unhunted > 0:
+                facts.append(f"{unhunted} lead(s) ranqueado(s) nunca caçado(s) (budget esgotado)")
 
     if phase_raw and not phase_known:
         facts.append(f"fase não reconhecida no state.json: {phase_raw}")
@@ -161,13 +279,36 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
         # attaching. `status_ctx` is `liveness.compute_status`'s own context
         # string ("parado 17m") -- reused, not re-derived here.
         blockers.append(f"execução travada ({status_ctx})" if status_ctx else "execução travada")
+    if not running and health == "crashed":
+        blockers.append(
+            f"execução crashou na fase {phase_raw or 'desconhecida'} (sem session_end)"
+        )
+    elif not running and health == "token-exhausted":
+        blockers.append(
+            f"execução interrompida por limite de tokens na fase {phase_raw or 'desconhecida'}"
+        )
     if safe_events:
-        for ev in safe_events[-_BLOCKER_TAIL:]:
-            if not isinstance(ev, dict):
+        last_ev = safe_events[-1]
+        if last_ev.get("type") == "session_end":
+            end_detail = last_ev.get("detail") if isinstance(last_ev.get("detail"), dict) else {}
+            unhunted = end_detail.get("unhunted")
+            if isinstance(unhunted, int) and unhunted > 0:
+                blockers.append(f"budget esgotado: {unhunted} lead(s) não caçado(s)")
+
+        seen: set[tuple[str, object]] = set()
+        scanned = 0
+        for ev in reversed(safe_events):
+            found = _blocker_key_and_text(ev)
+            if found is None:
                 continue
-            text = _blocker_text(ev)
-            if text:
-                blockers.append(text)
+            key, text = found
+            if key in seen:
+                continue
+            seen.add(key)
+            blockers.append(text)
+            scanned += 1
+            if scanned >= _BLOCKER_SCAN_CAP:
+                break
 
     # -- next move -------------------------------------------------------------
     if state is None:
@@ -177,6 +318,10 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
             next_move = "anexar ao cockpit — a execução parece travada"
         else:
             next_move = "anexar ao cockpit para acompanhar a execução"
+    elif health == "crashed":
+        next_move = "retomar a hunt (execução interrompida) ou revisar o state.json"
+    elif health == "token-exhausted":
+        next_move = "retomar a hunt após repor o budget de tokens"
     else:
         next_move = "iniciar uma nova hunt ou revisar os achados já registrados"
 
@@ -189,6 +334,13 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
 def _default_read(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _default_mtime(path: Path) -> float | None:
+    try:
+        return path.stat().st_mtime
     except OSError:
         return None
 
@@ -211,35 +363,91 @@ def _parse_events(raw: str | None) -> list[dict] | None:
         line = line.strip()
         if line:
             try:
-                records.append(json.loads(line))
+                obj = json.loads(line)
             except json.JSONDecodeError:
-                pass
+                continue
+            if isinstance(obj, dict):
+                records.append(obj)
     return records
+
+
+def _is_safe_apex(apex: str) -> bool:
+    """A target name must be a single path component: no separator, no
+    `.`/`..`, not absolute, no control character (incl. a newline). Refuses
+    anything that would let `targets_dir / apex` escape the targets
+    directory or read an unrelated file."""
+    if not apex or apex in (".", ".."):
+        return False
+    if os.sep in apex or (os.altsep and os.altsep in apex):
+        return False
+    if any(ord(c) < 32 for c in apex):
+        return False
+    if Path(apex).is_absolute():
+        return False
+    return True
 
 
 def brief_for_target(
     apex: str, *, targets_dir: Path, now: float,
     read_fn: Callable[[Path], str | None] | None = None,
     is_running_fn: Callable[[Path], bool] | None = None,
+    mtime_fn: Callable[[Path], float | None] | None = None,
 ) -> Brief:
     """The thin I/O wrapper around `build_brief`. Reads `state.json` and
     `events.jsonl` under `targets_dir/<apex>` through `read_fn` (default:
     real file reads; injectable for hermetic tests). `is_running_fn`
-    defaults to `runlock.is_running` -- reused, never re-derived."""
+    defaults to `runlock.is_running` -- reused, never re-derived. `apex` is
+    validated as a single path component BEFORE any read, so a `..`, an
+    absolute path, or an embedded newline is refused rather than read."""
+    if not _is_safe_apex(apex):
+        return Brief(
+            apex=apex,
+            headline=f"{apex}: nome de alvo inválido, recusado",
+            facts=(),
+            next_move="verificar o nome do alvo",
+            blockers=("nome de alvo inválido",),
+            status="inactive",
+            glyph=liveness.GLYPHS["inactive"],
+        )
+
     targets_dir = Path(targets_dir)
     apex_dir = targets_dir / apex
     read = read_fn or _default_read
+    mtime = mtime_fn or _default_mtime
     is_running = is_running_fn or runlock.is_running
 
-    state = _parse_state(read(apex_dir / "state.json"))
+    state_raw = read(apex_dir / "state.json")
+    state = _parse_state(state_raw)
+    # `state_raw is not None` but `state is None` means state.json exists
+    # and was readable as text, but was not parseable JSON (or not a JSON
+    # object) -- distinct from "never ran" (no file at all), which must not
+    # claim "nunca executado" for a target that in fact ran and has
+    # hundreds of mapped hosts sitting behind corrupt-on-this-read JSON.
+    state_unreadable = state_raw is not None and state is None
     events = _parse_events(read(apex_dir / "events.jsonl"))
     running = is_running(apex_dir)
 
-    # Row shape comes from `picker.scan_targets` -- never re-derived here. A
-    # never-run target has no state.json, so scan_targets skips it; the
-    # fallback carries only `apex`, and `build_brief` treats `host_count_known`
-    # as False rather than inventing a 0 it never measured.
-    rows = {r["apex"]: r for r in picker.scan_targets(targets_dir)}
-    row = rows.get(apex) or {"apex": apex}
+    # Row fields come straight from the SAME parsed `state` this function
+    # just read through `read_fn` -- never a second, non-injectable
+    # `picker.scan_targets(targets_dir)` disk scan. That call used to
+    # silently ignore whatever `read_fn` supplied (host counts came only
+    # from its own real-filesystem read) and re-parsed every OTHER
+    # target's events.jsonl on every single-target brief.
+    counts = _subdomain_counts(state)
+    row: dict = {"apex": apex}
+    if counts is not None:
+        row["subdomain_count"], row["live_count"] = counts
 
-    return build_brief(row, state=state, events=events, running=running, now=now)
+    # Spawn-time anchor for a run with not one event yet: the pidfile's
+    # mtime (written at session_start) if present, else state.json's own
+    # mtime. Both are already on disk and deterministic -- this lets a
+    # just-launched run read `starting`, not the false "stalled"/"sem
+    # sinal" alarm that `None` unconditionally produced.
+    spawned_ts = mtime(runlock.path(apex_dir))
+    if spawned_ts is None:
+        spawned_ts = mtime(apex_dir / "state.json")
+
+    return build_brief(
+        row, state=state, events=events, running=running, now=now,
+        spawned_ts=spawned_ts, state_unreadable=state_unreadable,
+    )

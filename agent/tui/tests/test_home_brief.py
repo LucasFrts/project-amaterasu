@@ -149,3 +149,195 @@ def test_brief_for_target_reads_through_injected_read_fn(tmp_path):
     assert state_path in seen
     assert events_path in seen
     assert b.apex == "wired.com"
+
+
+# -- round-1 review fixes -------------------------------------------------------
+
+def test_crashed_run_is_not_rendered_as_clean_finish():
+    """Finding 1/9: a run that died mid-hunt (no session_end, stale pidfile ->
+    running=False) must not read identically to a run that finished cleanly.
+    Without the fix, `run_ended=not running` short-circuits `compute_status`
+    straight to `inactive`/"execução encerrada" for both."""
+    old_ts = "2026-10-24T09:00:00Z"
+    now = B._parse_ts(old_ts) + 10_000  # far past hunt's 240s stall threshold
+    events = [_ev(old_ts, "hunt_start")]
+    row = _row(apex="live.com", phase="hunt", subdomain_count=3, live_count=1)
+    b = B.build_brief(row, state={"phase": "hunt"}, events=events,
+                       running=False, now=now)
+    assert "encerrada" not in b.headline
+    assert "crash" in b.headline.lower()
+    assert any("crash" in blk.lower() for blk in b.blockers)
+    assert b.status == "stalled"
+
+
+def test_clean_finish_and_crash_render_different_headlines():
+    """Finding 5/12: `telemetry.compute_health_from` already distinguishes
+    `done` from `crashed`/`token-exhausted` -- the brief must branch on it
+    instead of collapsing both to "execução encerrada"."""
+    old_ts = "2026-10-24T09:00:00Z"
+    now = B._parse_ts(old_ts) + 10_000
+    row = _row(apex="x.com", phase="hunt")
+
+    crashed = B.build_brief(
+        row, state={"phase": "hunt"}, events=[_ev(old_ts, "hunt_start")],
+        running=False, now=now,
+    )
+    done = B.build_brief(
+        row, state={"phase": "hunt"},
+        events=[_ev(old_ts, "hunt_start"),
+                _ev(old_ts, "session_end", reason="done")],
+        running=False, now=now,
+    )
+    assert crashed.headline != done.headline
+    assert "encerrada" in done.headline
+    assert "crash" not in done.headline.lower()
+
+
+def test_brief_for_target_uses_injected_state_not_a_second_disk_scan(tmp_path):
+    """Finding 2: host counts must come from the SAME `state` dict `read_fn`
+    supplied, not from a non-injectable `picker.scan_targets(targets_dir)`
+    call against an (empty) real directory."""
+    def fake_read(path):
+        if path.name == "state.json":
+            return json.dumps({"phase": "hunt",
+                                "subdomains": [{"live": True}] * 7})
+        if path.name == "events.jsonl":
+            return json.dumps(_ev("2026-10-24T10:00:00Z", "finding",
+                                   confirmed=True)) + "\n"
+        return None
+
+    b = B.brief_for_target("ghost.com", targets_dir=tmp_path, now=1_793_000_000.0,
+                            read_fn=fake_read, is_running_fn=lambda d: True)
+    assert "7" in b.headline
+    assert any("7 subdomínios" in f for f in b.facts)
+
+
+def test_finding_count_only_counts_confirmed_true():
+    """Finding 3/11: an unvalidated hunt candidate (`detail.confirmed=False`)
+    must not be counted as a confirmed finding; it is reported separately
+    as an unvalidated candidate."""
+    row = _row(phase="hunt")
+    events = [_ev("2026-10-24T10:00:00Z", "finding", vuln_class="xss",
+                   confirmed=False)]
+    b = B.build_brief(row, state={"phase": "hunt"}, events=events,
+                       running=True, now=B._parse_ts("2026-10-24T10:00:10Z"))
+    assert any("nenhum achado confirmado" in f for f in b.facts)
+    assert not any("1 achado(s) confirmado" in f for f in b.facts)
+    assert any("candidato" in f for f in b.facts)
+
+
+def test_finding_count_mixed_candidates_and_one_confirmed():
+    row = _row(phase="hunt")
+    events = [
+        _ev("2026-10-24T10:00:00Z", "finding", vuln_class="xss", confirmed=False),
+        _ev("2026-10-24T10:01:00Z", "finding", vuln_class="idor", confirmed=False),
+        _ev("2026-10-24T10:02:00Z", "finding", vuln_class="xss", confirmed=True),
+    ]
+    b = B.build_brief(row, state={"phase": "hunt"}, events=events,
+                       running=True, now=B._parse_ts("2026-10-24T10:02:10Z"))
+    assert any("1 achado(s) confirmado(s)" in f for f in b.facts)
+    assert any("2 candidato(s) não validado(s)" in f for f in b.facts)
+
+
+def test_running_with_no_events_is_not_reported_as_stalled():
+    """Finding 4: a run just spawned (live pidfile, zero events yet) must
+    not render the cockpit's loudest alarm. Without a spawn anchor, `None`
+    unconditionally made `compute_status` read `stalled`/"sem sinal"."""
+    row = _row(phase="recon")
+    b = B.build_brief(row, state={"phase": "recon"}, events=None,
+                       running=True, now=1_793_000_000.0)
+    assert b.status != "stalled"
+    assert not any("travad" in blk for blk in b.blockers)
+
+
+def test_brief_for_target_survives_bad_utf8_state_and_non_dict_event_line(tmp_path):
+    """Finding 6: a non-UTF8 state.json and a valid-JSON-but-non-dict
+    events.jsonl line must not crash the brief at the Home screen's entry
+    point."""
+    apex_dir = tmp_path / "badutf.com"
+    apex_dir.mkdir()
+    (apex_dir / "state.json").write_bytes(b"\xff\xfe{bad")
+    (apex_dir / "events.jsonl").write_text(
+        '{"ts": "2026-10-24T10:00:00Z", "type": "x"}\n"oops"\n[]\n',
+        encoding="utf-8",
+    )
+    b = B.brief_for_target("badutf.com", targets_dir=tmp_path, now=1_793_000_000.0,
+                            is_running_fn=lambda d: False)
+    assert isinstance(b, B.Brief)
+    assert b.apex == "badutf.com"
+
+
+def test_brief_for_target_refuses_path_traversal_apex(tmp_path):
+    """Finding 7: an apex that is not a single path component must be
+    refused before any read, not joined onto `targets_dir` and read."""
+    calls: list = []
+
+    def rf(path):
+        calls.append(path)
+        return None
+
+    b = B.brief_for_target("../secret", targets_dir=tmp_path / "targets",
+                            now=1_793_000_000.0, read_fn=rf,
+                            is_running_fn=lambda d: False)
+    assert calls == []
+    assert "inválido" in b.headline
+
+
+def test_build_brief_survives_non_dict_items_in_events_list():
+    """Finding 8: a non-dict element anywhere in `events` (a JSON scalar or
+    array line that slipped through) must not crash the unguarded
+    `safe_events[-1]`/`[0]` accesses."""
+    row = _row(phase="hunt")
+    events = [{"ts": "2026-10-24T10:00:00Z", "type": "a"}, [], "pwn"]
+    b = B.build_brief(row, state={"phase": "hunt"}, events=events,
+                       running=True, now=1_793_000_000.0)
+    assert isinstance(b, B.Brief)
+
+
+def test_absent_state_vs_unreadable_state_have_distinct_wording():
+    """Finding 10: "never ran" (no state.json) and "state.json exists but
+    is corrupt" must not render the same claim -- neither is a measured
+    zero host count."""
+    never_run = B.build_brief({"apex": "n.com"}, state=None, events=None,
+                               running=False, now=1_793_000_000.0)
+    assert "nunca executado" in never_run.headline
+    assert "sem medição de hosts" in never_run.headline
+
+    unreadable = B.build_brief({"apex": "n.com"}, state=None, events=None,
+                                running=False, now=1_793_000_000.0,
+                                state_unreadable=True)
+    assert "ilegível" in unreadable.headline
+    assert "nunca executado" not in unreadable.headline
+
+
+def test_budget_exhausted_unhunted_count_surfaces_as_fact_and_blocker():
+    """Finding 12: `session_end.detail.unhunted` is the single most
+    hunt-relevant number on a budget-exhausted run and must not be
+    silently dropped."""
+    row = _row(phase="hunt")
+    events = [
+        _ev("2026-10-24T10:00:00Z", "hunt_start"),
+        _ev("2026-10-24T10:30:00Z", "session_end", reason="budget_exhausted",
+            unhunted=9),
+    ]
+    b = B.build_brief(row, state={"phase": "hunt"}, events=events,
+                       running=False, now=B._parse_ts("2026-10-24T10:30:05Z"))
+    assert any("9" in f for f in b.facts)
+    assert any("9" in blk for blk in b.blockers)
+
+
+def test_blocker_buried_past_old_tail_window_still_surfaces():
+    """Finding 13: a `human_needed` several events back (the whole
+    post-login surface never hunted) must still surface as a blocker even
+    after many later events -- it is a property of the run, not of its
+    last few lines."""
+    row = _row(phase="validate")
+    events = [_ev("2026-10-24T10:00:00Z", "human_needed",
+                   reason="no_auth_session_registered")]
+    for i in range(6):
+        events.append(_ev(f"2026-10-24T10:0{i+1}:00Z", "validate_dispatch"))
+    b = B.build_brief(row, state={"phase": "validate"}, events=events,
+                       running=True, now=B._parse_ts("2026-10-24T10:10:00Z"))
+    joined = " ".join(b.blockers)
+    assert "human_needed" in joined
+    assert "no_auth_session_registered" in joined
