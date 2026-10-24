@@ -110,10 +110,14 @@ def rank_scenarios(scenarios: list[Scenario], *, host_tech: dict | None = None) 
     scenario.
 
     The round-robin-by-url pass (grouping by url in rank order, then taking
-    one item per group per round) is what keeps the low-signal tail SAMPLED
-    rather than dropped: without it, a single endpoint with many matched
-    templates could consume the whole budget before a lower-ranked endpoint
-    ever gets a look.
+    one item per group per round) only helps WITHIN a url: without it, one
+    endpoint with many matched templates could spend its own whole share of
+    the budget on its weakest templates before trying every strong one. It
+    does NOT give the tail across urls real sampling — urls themselves are
+    still taken in rank order, so at a tight budget the low-ranked urls get
+    nothing at all (e.g. 1000 equal-ranked urls at budget 40 -> the first 40
+    by url-string get one scenario each, the other 960 get zero). Real
+    cross-url tail sampling is still owed to spec §1.5, not implemented here.
     """
     del host_tech  # intentionally unused today — see docstring above
 

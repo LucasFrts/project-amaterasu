@@ -165,6 +165,11 @@ def test_explicit_cap_24_is_honored_not_treated_as_default():
 
 def test_budget_default_comes_from_config():
     from amaterasu.agent import config
-    out = asm.assemble(host="https://h", fingerprint={}, endpoints=_many_eps(5000),
+    # _many_id_eps (not _many_eps): every endpoint carries an "id" param, so
+    # each matches all 3 strong-tier sqli templates x encoding variants —
+    # the candidate pool comfortably exceeds the 400 budget. _many_eps's weak
+    # "foo"-param endpoints mostly match nothing, so 5000 of them produced far
+    # fewer than 400 candidates and <= passed even with the budget ignored.
+    out = asm.assemble(host="https://h", fingerprint={}, endpoints=_many_id_eps(500),
                        suspected=["sqli"], in_scope=["h"], forge_ctx=None)
-    assert len(out) <= config.BATTERY_SCENARIO_BUDGET
+    assert len(out) == config.BATTERY_SCENARIO_BUDGET
