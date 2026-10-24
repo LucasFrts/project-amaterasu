@@ -79,9 +79,19 @@ class _SessionPool:
         # CPython (GIL). No separate lock: the queue is the sync primitive.
         self._members: list = []
         for _ in range(max(1, size)):
-            s = spawn(argv, timeout=timeout, env=self._env)
+            s = self._spawn_one()
             self._members.append(s)
             self._q.put(s)
+
+    def _spawn_one(self):
+        # Additive, not a breaking signature change: `env` is passed to the
+        # injected `spawn` callable only when the pool actually has one, so a
+        # pre-existing fake/spawn stub with no `env` parameter (every test
+        # built before this pool carried an env) keeps working unmodified.
+        kwargs = {"timeout": self._timeout}
+        if self._env is not None:
+            kwargs["env"] = self._env
+        return self._spawn(self._argv, **kwargs)
 
     def _checkout(self):
         try:
@@ -112,7 +122,7 @@ class _SessionPool:
         except ValueError:
             pass
         try:
-            fresh = self._spawn(self._argv, timeout=self._timeout, env=self._env)
+            fresh = self._spawn_one()
             self._members.append(fresh)
             self._q.put(fresh)
         except Exception as exc:
@@ -287,7 +297,14 @@ class McpBridge:
     def __init__(self, registry: dict, *, env: dict | None = None,
                  spawn: Callable[[list[str]], object] | None = None,
                  allowed_tools=None, event_log=None):
-        self._env = env if env is not None else dict(os.environ)
+        # Root the bridge's OWN resolution env (not just each spawned child's):
+        # the registry's ${AMATERASU_IMPORT_ROOT} tokens (argv and `env` blocks
+        # alike) must resolve here, or every python MCP server — rag, arsenal,
+        # replay, memory, capabilities, cve, hackerone — is skipped fail-closed
+        # before `_build`'s own per-server `ensure_import_root_env(spawn_env)`
+        # ever runs. `ensure_import_root_env` is idempotent (rooting.py), so
+        # rooting twice (here and again in `_build`) is safe belt-and-braces.
+        self._env = ensure_import_root_env(env if env is not None else os.environ)
         self._spawn = spawn or McpStdioSession
         self._allowed = allowed_tools
         self._event_log = event_log
@@ -307,6 +324,18 @@ class McpBridge:
                 _log.warning(f"mcp_bridge: skipping '{name}' (unresolved env/command)")
                 continue
             env_cfg = cfg.get("env", {}) or {}
+            # A malformed `env` block (not a dict, or a key/value that isn't a
+            # plain string — a JSON number/null/list, an easy hand-edit typo) is
+            # THIS server's problem, not the whole bridge's: skip just this
+            # server rather than let .items()/_resolve raise out of __init__ and
+            # take down every already-resolved sibling (cve.env.NVD_API_KEY=8080
+            # must not cost rag/arsenal/replay/memory/capabilities/hackerone too).
+            if not isinstance(env_cfg, dict) or any(
+                not isinstance(k, str) or not isinstance(v, str)
+                for k, v in env_cfg.items()
+            ):
+                _log.warning(f"mcp_bridge: skipping '{name}' (malformed env block)")
+                continue
             resolved_env = {k: _resolve(v, self._env) for k, v in env_cfg.items()}
             if any(v is None for v in resolved_env.values()):
                 _log.warning(f"mcp_bridge: skipping '{name}' (unresolved env var)")

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from amaterasu.agent import provider as prov
+from amaterasu.agent.deepseek.mcp_bridge import McpBridge
 from amaterasu.agent.mcp.rooting import import_root
 from amaterasu.agent.provider import ClaudeCodeProvider
 
@@ -102,3 +103,81 @@ def test_claude_provider_without_mcp_config_does_not_require_env(monkeypatch, tm
     monkeypatch.setattr(prov.subprocess, "run", fake_run)
     out = ClaudeCodeProvider().complete("p", model="m", max_turns=1, timeout=1, tools_on=False)
     assert out == "OUT"
+
+
+class _FakeSession:
+    """Spawn-seam stand-in: records the argv + env it was constructed with
+    (keyed into `_SPAWNED` by argv) and answers list_tools() so McpBridge can
+    index it into _schemas without touching a real subprocess."""
+    def __init__(self, argv, *, timeout, env=None):
+        self.argv = argv
+        self.timeout = timeout
+        self.env = env or {}
+        _FakeSession.SPAWNED.append(self)
+
+    def list_tools(self):
+        return [{"name": "noop", "description": "", "inputSchema": {}}]
+
+    def call_tool(self, tool, args):  # pragma: no cover - not exercised here
+        return "ok"
+
+    def close(self):
+        pass
+
+
+def test_real_registry_through_bridge_with_import_root_absent_from_env():
+    """Reproduces the registration-vs-reachability regression this task's
+    reviewers flagged: McpBridge built over the REAL tracked registry, with
+    AMATERASU_IMPORT_ROOT absent from the env it's given (the actual runtime
+    condition -- nothing exports that var into os.environ anywhere in the
+    tree). Every python3 server in the registry must still spawn, because
+    McpBridge.__init__ must root its OWN resolution env before _build()
+    resolves ${AMATERASU_IMPORT_ROOT} tokens against it -- not only root each
+    child's spawn env afterwards. Fails red if McpBridge.__init__ reverts to
+    `self._env = env if env is not None else dict(os.environ)` (the
+    pre-fix shape), because then every ${AMATERASU_IMPORT_ROOT} in the
+    registry's argv/env blocks resolves to None and _build skips the server
+    fail-closed."""
+    registry = _registry()
+    python_server_names = {name for name, cfg in registry["mcpServers"].items()
+                            if cfg.get("command") == "python3"}
+    assert python_server_names, "expected at least one python3 server in the registry"
+
+    bare_env = {k: v for k, v in dict(__import__("os").environ).items()
+                if k != "AMATERASU_IMPORT_ROOT"}
+
+    _FakeSession.SPAWNED = []
+    bridge = McpBridge(registry, env=bare_env, spawn=_FakeSession)
+
+    missing = python_server_names - set(bridge._sessions)
+    assert not missing, (
+        f"these python3 servers never spawned with AMATERASU_IMPORT_ROOT absent "
+        f"from the inherited env: {missing!r} -- the registry's "
+        f"${{AMATERASU_IMPORT_ROOT}} tokens were unresolvable, meaning "
+        f"McpBridge.__init__ is not rooting its own resolution env before "
+        f"_build()"
+    )
+
+    # hackerone's argv is resolved (not a leftover literal placeholder) --
+    # this is the one server whose script path itself (not just its `env`
+    # block) carries the token.
+    hackerone_spawns = [s for s in _FakeSession.SPAWNED
+                         if any("hackerone-mcp" in a for a in s.argv)]
+    assert hackerone_spawns, "hackerone server was never spawned"
+    assert not any("${" in a for a in hackerone_spawns[0].argv), (
+        f"hackerone argv still contains an unresolved ${{...}} token: "
+        f"{hackerone_spawns[0].argv!r}"
+    )
+
+    # every spawned python3 server's env carries PYTHONPATH rooted at the
+    # real import root (not the unresolved literal).
+    for name in python_server_names:
+        argv = ["python3"] + list(registry["mcpServers"][name]["args"])
+        matches = [s for s in _FakeSession.SPAWNED
+                   if s.argv[0] == "python3" and s.argv[-1] == argv[-1].replace(
+                       "${AMATERASU_IMPORT_ROOT}", str(import_root()))]
+        assert matches, f"could not find the spawn recorded for server {name!r}"
+        env = matches[0].env
+        assert env.get("PYTHONPATH", "").split(__import__("os").pathsep)[0] == str(import_root()), (
+            f"server {name!r} spawned without a rooted PYTHONPATH: {env.get('PYTHONPATH')!r}"
+        )
