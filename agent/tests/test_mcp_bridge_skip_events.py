@@ -445,6 +445,37 @@ class _DictLike:
         self.values = values
 
 
+class _Ambiguous:
+    """Sentinel returned by `_resolve_dict_node` when it found *something*
+    for a Name-bound `detail` but cannot safely collapse it to one dict
+    literal: either the Name is bound to more than one distinct dict
+    literal in the same scope (review round-2 finding 1, shape (b): two
+    `detail = {...}` assignments in one function -- walk order would
+    otherwise pick whichever comes first and silently drop the other), or
+    the Name is mutated via item assignment (`d["severity"] = ...`) after
+    its initial binding (round-2 finding 3, shape (a): `d = {}` then
+    `d["reason"] = ...`; the initial literal is correct but incomplete, so
+    trusting it would silently miss a critical severity/reason set later).
+    Callers MUST treat this the same as `unanalyzable`, never as "this
+    Name is not a dict" -- that would re-open the exact silent-drop this
+    sentinel exists to close."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+
+
+def _dict_signature(d):
+    """A comparable fingerprint for a resolved dict-like node, used only to
+    tell whether two Name-bound assignments are the SAME literal shape
+    (e.g. re-walked via nested scopes) or genuinely DIFFERENT literals."""
+    keys = tuple(
+        k.value if isinstance(k, ast.Constant) else (ast.dump(k) if k is not None else None)
+        for k in d.keys
+    )
+    values = tuple(ast.dump(v) for v in d.values)
+    return (keys, values)
+
+
 def _resolve_dict_node(value_node, tree, func_node):
     """Resolve `value_node` to something with `.keys`/`.values` like an
     `ast.Dict`: itself if it already is one; `dict(k=v, ...)` unwrapped
@@ -453,23 +484,45 @@ def _resolve_dict_node(value_node, tree, func_node):
     references, searched in the enclosing function first, then the module
     (shape (a)/(b)). Returns `None` when no dict literal can be found at
     all, which the caller must treat as UNANALYZABLE, not "no critical
-    human_needed here" (finding 6's whole point)."""
+    human_needed here" (finding 6's whole point). Returns an `_Ambiguous`
+    instance (also UNANALYZABLE) when the Name resolves to more than one
+    distinct dict literal, or was mutated via item assignment after
+    creation (review round-2 findings 1 and 3)."""
     if isinstance(value_node, ast.Dict):
         return value_node
     if (isinstance(value_node, ast.Call) and isinstance(value_node.func, ast.Name)
             and value_node.func.id == "dict" and not value_node.args):
-        keys = [ast.Constant(value=kw.arg) for kw in value_node.keywords if kw.arg]
-        values = [kw.value for kw in value_node.keywords if kw.arg]
+        keys = [ast.Constant(value=kw.arg) if kw.arg else None for kw in value_node.keywords]
+        values = [kw.value for kw in value_node.keywords]
         return _DictLike(keys, values)
     if isinstance(value_node, ast.Name):
         for scope in ([func_node] if func_node is not None else []) + [tree]:
+            matches = []
             for stmt in ast.walk(scope):
                 if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
                     tgt = stmt.targets[0]
                     if isinstance(tgt, ast.Name) and tgt.id == value_node.id:
                         resolved = _resolve_dict_node(stmt.value, tree, func_node)
-                        if resolved is not None:
-                            return resolved
+                        if resolved is not None and not isinstance(resolved, _Ambiguous):
+                            matches.append(resolved)
+            mutated = any(
+                isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Subscript)
+                and isinstance(stmt.targets[0].value, ast.Name)
+                and stmt.targets[0].value.id == value_node.id
+                for stmt in ast.walk(scope)
+            )
+            if mutated and matches:
+                return _Ambiguous(
+                    f"detail Name {value_node.id!r} mutated via item "
+                    f"assignment after creation")
+            if not matches:
+                continue
+            if len({_dict_signature(m) for m in matches}) > 1:
+                return _Ambiguous(
+                    f"detail Name {value_node.id!r} bound to "
+                    f"{len(matches)} different dict literals")
+            return matches[0]
     return None
 
 
@@ -518,13 +571,18 @@ def _scan_critical_human_needed_reasons(root: Path | None = None):
         if "tests" in rel_parts or path.stem.startswith("test_"):
             continue
         try:
-            tree = ast.parse(path.read_text(), filename=str(path))
-        except SyntaxError:
-            continue
-        try:
             rel = path.relative_to(root.parent)
         except ValueError:
             rel = path
+        try:
+            tree = ast.parse(path.read_text(), filename=str(path))
+        except SyntaxError:
+            # An unparseable file (e.g. live merge-conflict markers) is NOT
+            # "no human_needed here" -- it is unknown, and any critical
+            # emit site it holds must fail loud, not vanish (review round-2
+            # finding 2, leg (1)).
+            unanalyzable.append(f"{rel} (unparseable)")
+            continue
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -547,12 +605,23 @@ def _scan_critical_human_needed_reasons(root: Path | None = None):
                 if kw.arg == "detail":
                     detail_node = kw.value
             if detail_node is None:
-                # No detail at all -> nothing to classify, not a hidden case.
+                # A call-level `**kwargs` spread (`emit('human_needed',
+                # **payload)` or `emit(**{'detail': payload})`) can smuggle
+                # a `detail=` in without a literal keyword this scanner can
+                # see -- that is unknown, not "no detail at all" (review
+                # round-2 findings 2 leg (4) and 3 leg (b)).
+                if any(kw.arg is None for kw in node.keywords):
+                    unanalyzable.append(
+                        f"{loc} (call uses a ** kwargs spread with no "
+                        f"literal detail keyword visible)")
                 continue
             resolved = _resolve_dict_node(detail_node, tree, fn_node)
             if resolved is None:
                 unanalyzable.append(
                     f"{loc} (detail could not be resolved to a dict literal)")
+                continue
+            if isinstance(resolved, _Ambiguous):
+                unanalyzable.append(f"{loc} ({resolved.reason})")
                 continue
             if any(k is None for k in resolved.keys):
                 # `{**base, ...}` -- severity/reason could be hiding inside
@@ -586,9 +655,22 @@ def _scan_critical_human_needed_reasons(root: Path | None = None):
                     f"{loc} (reason value not statically resolvable)")
                 continue
             if not reasons:
-                # No `reason` key at all, but a declared remedy alone is
-                # still a classification signal worth recording.
-                reasons = [f"<no-reason:{loc}>"] if remedy_literals else []
+                if remedy_literals:
+                    # No `reason` key at all, but a declared remedy alone is
+                    # still a classification signal worth recording.
+                    reasons = [f"<no-reason:{loc}>"]
+                else:
+                    # A critical detail with neither a resolvable `reason`
+                    # nor a `remedy` is the defect itself (review round-2
+                    # findings 1 leg (a) and 2 leg (3)): at runtime
+                    # `is_credentials_actionable({"severity": "critical"})`
+                    # is True, so it would auto-open the credentials modal
+                    # for an alarm no credential can answer. Fail the pin
+                    # loudly instead of silently producing zero reasons.
+                    unanalyzable.append(
+                        f"{loc} (critical human_needed with no statically "
+                        f"resolvable reason and no remedy)")
+                    continue
 
             for r in reasons:
                 found.setdefault(r, loc)
@@ -690,3 +772,118 @@ def test_scanner_flags_unanalyzable_shapes_instead_of_silently_skipping(tmp_path
     assert "d_reason" not in found
     assert "f_reason" not in found
     assert len(unanalyzable) >= 3
+
+
+def test_scanner_flags_critical_detail_with_no_reason_and_no_remedy(tmp_path):
+    """Review round-2 finding 1 leg (a) / finding 2 leg (3): a critical
+    detail with neither a `reason` key nor a `remedy` key used to produce
+    `reasons = []` and silently contribute NOTHING to either `found` or
+    `unanalyzable` -- at runtime this exact shape is the defect itself
+    (`is_credentials_actionable({"severity": "critical"})` is True, so it
+    auto-opens the credentials modal for an alarm no credential can
+    answer). Fails red (reason is absent from both `found` and
+    `unanalyzable`, i.e. invisible) without the fix."""
+    (tmp_path / "reasonless.py").write_text(
+        "def f(elog):\n"
+        "    elog.emit('human_needed', {'severity': 'critical', "
+        "'action': 'fix the proxy'})\n"
+    )
+    found, remedied, unanalyzable = _scan_critical_human_needed_reasons(root=tmp_path)
+    assert found == {}
+    assert len(unanalyzable) == 1
+    assert "no statically resolvable reason and no remedy" in unanalyzable[0]
+
+
+def test_scanner_flags_name_bound_to_two_different_detail_dicts(tmp_path):
+    """Review round-2 finding 1 leg (b): one function with two distinct
+    `detail = {...}` assignments (one info, one critical) feeding two
+    different `emit()` calls used to have `_resolve_dict_node` walk-order
+    pick whichever assignment it hit first for BOTH call sites, so the
+    critical reason could vanish from `found` with nothing in
+    `unanalyzable` either. Fails red (the critical reason is silently
+    absent, no unanalyzable entry) without the fix."""
+    (tmp_path / "twodicts.py").write_text(
+        "def f(elog, cond):\n"
+        "    if cond:\n"
+        "        detail = {'reason': 'info_thing', 'severity': 'info'}\n"
+        "    else:\n"
+        "        detail = {'reason': 'critical_unclassified_thing', "
+        "'severity': 'critical'}\n"
+        "    elog.emit('human_needed', detail)\n"
+    )
+    found, remedied, unanalyzable = _scan_critical_human_needed_reasons(root=tmp_path)
+    assert "critical_unclassified_thing" not in found
+    assert any("different dict literals" in u for u in unanalyzable)
+
+
+def test_scanner_flags_unparseable_file_instead_of_skipping_it(tmp_path):
+    """Review round-2 finding 2 leg (1): a file with a syntax error (e.g.
+    live merge-conflict markers) used to be `continue`d with no trace at
+    all, so any critical `human_needed` site it holds contributes nothing
+    to `found` OR `unanalyzable`. Fails red (no unanalyzable entry for the
+    broken file) without the fix."""
+    (tmp_path / "broken.py").write_text(
+        "def f(elog):\n"
+        "<<<<<<< ours\n"
+        "    elog.emit('human_needed', detail={'severity': 'critical'})\n"
+        "=======\n"
+        "    pass\n"
+        ">>>>>>> theirs\n"
+    )
+    found, remedied, unanalyzable = _scan_critical_human_needed_reasons(root=tmp_path)
+    assert any("unparseable" in u for u in unanalyzable)
+
+
+def test_scanner_flags_dict_call_with_kwargs_spread(tmp_path):
+    """Review round-2 finding 1 leg (part of the suggested fix) / finding 2
+    leg (2): `detail=dict(**base, severity="critical")` -- the `dict(...)`
+    unwrapper used to filter `if kw.arg`, silently dropping the `**base`
+    keyword and treating the dict as fully resolved (no `reason`, no
+    `remedy`, severity critical) even though `base` could be hiding
+    anything. Fails red (no unanalyzable entry, nothing in found) without
+    the fix."""
+    (tmp_path / "dictspread.py").write_text(
+        "def f(elog, base):\n"
+        "    elog.emit('human_needed', detail=dict(**base, severity='critical'))\n"
+    )
+    found, remedied, unanalyzable = _scan_critical_human_needed_reasons(root=tmp_path)
+    assert found == {}
+    assert any("** spread" in u for u in unanalyzable)
+
+
+def test_scanner_flags_call_level_kwargs_spread_with_no_detail_keyword(tmp_path):
+    """Review round-2 finding 2 leg (4) / finding 3 leg (b):
+    `elog.emit('human_needed', **payload)` has no literal `detail=`
+    keyword at all, so `detail_node is None` used to `continue` silently
+    even though `payload` could carry a critical `detail`. Covers both the
+    plain `**payload` call-kwargs spread and the `**{'detail': payload}`
+    variant. Fails red (no unanalyzable entry) without the fix."""
+    (tmp_path / "callspread.py").write_text(
+        "def f(elog, payload):\n"
+        "    elog.emit('human_needed', **payload)\n"
+        "def g(elog, payload):\n"
+        "    elog.emit('human_needed', **{'detail': payload})\n"
+    )
+    found, remedied, unanalyzable = _scan_critical_human_needed_reasons(root=tmp_path)
+    assert found == {}
+    assert len(unanalyzable) == 2
+    assert all("kwargs spread" in u for u in unanalyzable)
+
+
+def test_scanner_flags_item_assigned_detail_name_as_unanalyzable(tmp_path):
+    """Review round-2 finding 3 leg (a): `d = {}` then `d["reason"] = ...;
+    d["severity"] = "critical"` then `emit(detail=d)` -- `_resolve_dict_node`
+    resolved the Name to the empty `{}` literal, found no `severity` key,
+    and the scanner silently `continue`d (no unanalyzable entry, nothing in
+    found) even though `d` plainly carries a critical reason by the time it
+    is emitted. Fails red (silently dropped) without the fix."""
+    (tmp_path / "itemassign.py").write_text(
+        "def oops1(elog):\n"
+        "    d = {}\n"
+        "    d['reason'] = 'sneaky_itemassign_critical'\n"
+        "    d['severity'] = 'critical'\n"
+        "    elog.emit('human_needed', detail=d)\n"
+    )
+    found, remedied, unanalyzable = _scan_critical_human_needed_reasons(root=tmp_path)
+    assert "sneaky_itemassign_critical" not in found
+    assert any("mutated via item assignment" in u for u in unanalyzable)
