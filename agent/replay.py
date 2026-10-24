@@ -76,24 +76,36 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -
     only (no bodies — a big fanout must never flood the hunt's context). Each
     entry is {"url", "method"?, "headers"?, "body"?}; method defaults to GET.
     Gated per-entry, fail-closed, never aborting the rest of the batch: a
-    non-read method is refused without sending, malformed headers (not a dict,
-    or a Host value that isn't a string) are refused as "malformed-headers" —
-    an entry whose headers can't be parsed is an entry whose destination can't
-    be audited, so it is refused outright rather than coerced-and-continued — a
+    request entry that isn't a dict (e.g. a bare string) is refused as
+    "malformed-entry"; a non-read method is refused without sending;
+    malformed headers (not a dict, a non-string key, or a Host value that
+    isn't a string — including a Host key present with value None) are
+    refused as "malformed-headers" — an entry whose headers can't be parsed
+    is an entry whose destination can't be audited, so it is refused outright
+    rather than coerced-and-continued; MORE THAN ONE header key that
+    case-insensitively names "Host" is refused outright as
+    "duplicate-host-header" (a duplicate Host header is itself a
+    request-smuggling/host-confusion shape with no legitimate use here, and
+    checking only the first match let a second, unchecked Host variant reach
+    send_fn — so every variant must be accounted for, not just audited); a
     verb-tampering override header (X-HTTP-Method-Override / X-Method-Override
     / X-HTTP-Method) is refused outright rather than stripped (a silent strip
-    would hide an agent's tampering attempt from the run record), and an
-    out-of-scope (or unparseable) url OR a Host: header naming an out-of-scope
-    destination is refused via the SAME scope_gate.allows() checks replay()
-    performs. Reuses the injected send_fn seam (the scope/egress-gated
-    transport burst() also sends through) — no new HTTP path. Sequential by
-    design, NOT a race/flood primitive — repeating one URL several times in a
-    call is a crude way to approximate a timing probe, not a substitute for
-    burst()/cross_burst()."""
+    would hide an agent's tampering attempt from the run record); and an
+    out-of-scope (or unparseable) url OR a single Host: header naming an
+    out-of-scope destination is refused via the SAME scope_gate.allows()
+    checks replay() performs. Reuses the injected send_fn seam (the
+    scope/egress-gated transport burst() also sends through) — no new HTTP
+    path. Sequential by design, NOT a race/flood primitive — repeating one
+    URL several times in a call is a crude way to approximate a timing probe,
+    not a substitute for burst()/cross_burst()."""
     import time
     cap = PROBE_MANY_MAX_REQUESTS if cap is None else cap
     out: list[dict] = []
     for entry in (requests or [])[:cap]:
+        if not isinstance(entry, dict):
+            out.append({"url": str(entry), "status": None, "len": None,
+                       "elapsed_ms": None, "refused": "malformed-entry"})
+            continue
         url = str(entry.get("url", "") or "")
         method = str(entry.get("method", "GET") or "GET").upper()
         headers = entry.get("headers") or {}
@@ -102,7 +114,7 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -
             row["refused"] = f"method-not-allowed:{method}"
             out.append(row)
             continue
-        if not isinstance(headers, dict):
+        if not isinstance(headers, dict) or not all(isinstance(k, str) for k in headers):
             row["refused"] = "malformed-headers"
             out.append(row)
             continue
@@ -115,15 +127,21 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -
             row["refused"] = "out-of-scope"
             out.append(row)
             continue
-        host_hdr = next((v for k, v in headers.items() if k.lower() == "host"), None)
-        if host_hdr is not None and not isinstance(host_hdr, str):
-            row["refused"] = "malformed-headers"
+        host_matches = [v for k, v in headers.items() if k.lower() == "host"]
+        if len(host_matches) > 1:
+            row["refused"] = "duplicate-host-header"
             out.append(row)
             continue
-        if host_hdr and not scope_gate.allows(host_hdr):
-            row["refused"] = "out-of-scope-host-header"
-            out.append(row)
-            continue
+        if len(host_matches) == 1:
+            host_hdr = host_matches[0]
+            if not isinstance(host_hdr, str):
+                row["refused"] = "malformed-headers"
+                out.append(row)
+                continue
+            if not scope_gate.allows(host_hdr):
+                row["refused"] = "out-of-scope-host-header"
+                out.append(row)
+                continue
         start = time.monotonic()
         resp = send_fn(method, url, headers, entry.get("body")) or {}
         row["elapsed_ms"] = round((time.monotonic() - start) * 1000, 1)

@@ -110,6 +110,18 @@ def _fake_send(method, url, headers, body):
     return {"status": 200, "headers": {}, "body": "x" * 7}
 
 
+def _sent_urls_recorder():
+    """Accumulates every URL send_fn is actually called with, as a list (NOT a
+    dict that a later call could overwrite) — so a stray send for an earlier,
+    supposedly-refused entry can't go invisible behind a later entry's call."""
+    sent: list = []
+
+    def send_fn(method, url, headers, body):
+        sent.append(url)
+        return {"status": 200, "headers": {}, "body": "ok"}
+    return send_fn, sent
+
+
 def test_probe_many_returns_one_row_per_request_without_bodies():
     rows = replay.probe_many([{"url": "https://x.test/a"}, {"url": "https://x.test/b"}],
                              scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send)
@@ -138,25 +150,25 @@ def test_probe_many_truncates_at_cap():
 
 
 def test_probe_many_refuses_out_of_scope_host_header_without_sending():
-    send_fn, seen = _recorder()
+    send_fn, sent = _sent_urls_recorder()
     rows = replay.probe_many(
         [{"url": "https://x.test/a", "headers": {"Host": "evil.test"}}],
         scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
     assert rows[0]["refused"] == "out-of-scope-host-header"
-    assert seen == {}
+    assert sent == []
 
 
 def test_probe_many_refuses_method_override_header_without_sending():
-    send_fn, seen = _recorder()
+    send_fn, sent = _sent_urls_recorder()
     rows = replay.probe_many(
         [{"url": "https://x.test/a", "headers": {"X-HTTP-Method-Override": "DELETE"}}],
         scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
     assert "method-override-header" in rows[0]["refused"]
-    assert seen == {}
+    assert sent == []
 
 
 def test_probe_many_refuses_list_headers_without_aborting_batch():
-    send_fn, seen = _recorder()
+    send_fn, sent = _sent_urls_recorder()
     rows = replay.probe_many(
         [{"url": "https://x.test/a", "headers": ["not", "a", "dict"]},
          {"url": "https://x.test/b"}],
@@ -165,10 +177,11 @@ def test_probe_many_refuses_list_headers_without_aborting_batch():
     assert len(rows) == 2
     assert rows[1]["refused"] is None
     assert rows[1]["status"] == 200
+    assert sent == ["https://x.test/b"]
 
 
 def test_probe_many_refuses_string_headers_without_aborting_batch():
-    send_fn, seen = _recorder()
+    send_fn, sent = _sent_urls_recorder()
     rows = replay.probe_many(
         [{"url": "https://x.test/a", "headers": "not-a-dict"},
          {"url": "https://x.test/b"}],
@@ -177,10 +190,11 @@ def test_probe_many_refuses_string_headers_without_aborting_batch():
     assert len(rows) == 2
     assert rows[1]["refused"] is None
     assert rows[1]["status"] == 200
+    assert sent == ["https://x.test/b"]
 
 
 def test_probe_many_refuses_non_string_host_header_without_aborting_batch():
-    send_fn, seen = _recorder()
+    send_fn, sent = _sent_urls_recorder()
     rows = replay.probe_many(
         [{"url": "https://x.test/a", "headers": {"Host": 123}},
          {"url": "https://x.test/b"}],
@@ -189,3 +203,67 @@ def test_probe_many_refuses_non_string_host_header_without_aborting_batch():
     assert len(rows) == 2
     assert rows[1]["refused"] is None
     assert rows[1]["status"] == 200
+    assert sent == ["https://x.test/b"]
+
+
+# ── Fix round 3: still-open + newly-found defects ────────────────────────────
+
+def test_probe_many_refuses_non_string_header_key_without_aborting_batch():
+    # headers={1: "x"}: the override-check and Host next() both call .lower()
+    # on keys -- a non-string key must be caught by the shape guard before
+    # either ever runs, or it raises and takes the whole batch down with it.
+    send_fn, sent = _sent_urls_recorder()
+    rows = replay.probe_many(
+        [{"url": "https://x.test/a", "headers": {1: "x"}},
+         {"url": "https://x.test/b"}],
+        scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
+    assert rows[0]["refused"] == "malformed-headers"
+    assert len(rows) == 2
+    assert rows[1]["refused"] is None
+    assert rows[1]["status"] == 200
+    assert sent == ["https://x.test/b"]
+
+
+def test_probe_many_refuses_duplicate_case_host_headers_without_sending():
+    # {"Host": "x.test", "HOST": "evil.com"}: a naive next()-based check only
+    # inspects the FIRST case-variant match and lets the second, unchecked
+    # Host value reach send_fn. Every variant must be accounted for.
+    send_fn, sent = _sent_urls_recorder()
+    rows = replay.probe_many(
+        [{"url": "https://x.test/a", "headers": {"Host": "x.test", "HOST": "evil.com"}},
+         {"url": "https://x.test/b"}],
+        scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
+    assert rows[0]["refused"] == "duplicate-host-header"
+    assert len(rows) == 2
+    assert rows[1]["refused"] is None
+    assert rows[1]["status"] == 200
+    assert sent == ["https://x.test/b"]          # NOTHING sent for entry 0
+
+
+def test_probe_many_refuses_bare_string_entry_without_aborting_batch():
+    # A bare-string list item (not a dict) raises AttributeError on entry.get
+    # -- same defect class, present since the original commit.
+    send_fn, sent = _sent_urls_recorder()
+    rows = replay.probe_many(
+        ["https://x.test/a", {"url": "https://x.test/b"}],
+        scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
+    assert rows[0]["refused"] == "malformed-entry"
+    assert len(rows) == 2
+    assert rows[1]["refused"] is None
+    assert rows[1]["status"] == 200
+    assert sent == ["https://x.test/b"]
+
+
+def test_probe_many_refuses_none_host_header_without_aborting_batch():
+    # {"Host": None}: None skips a naive truthiness guard and reaches send_fn
+    # as a literal "Host: None" -- more honest to treat it as malformed.
+    send_fn, sent = _sent_urls_recorder()
+    rows = replay.probe_many(
+        [{"url": "https://x.test/a", "headers": {"Host": None}},
+         {"url": "https://x.test/b"}],
+        scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
+    assert rows[0]["refused"] == "malformed-headers"
+    assert len(rows) == 2
+    assert rows[1]["refused"] is None
+    assert rows[1]["status"] == 200
+    assert sent == ["https://x.test/b"]
