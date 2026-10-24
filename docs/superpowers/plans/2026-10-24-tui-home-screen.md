@@ -205,6 +205,52 @@ Two tasks share a wave only if their write-sets are disjoint **and** neither nee
 
 ---
 
+### Task 6: Reconcile the stalled-anchor ruling (controller adjudication, 2026-10-24)
+
+**Why this task exists.** Task 1's round-1 review raised "Finding 4": a run with a
+live pidfile and zero events yet rendered the cockpit's loudest alarm
+(`stalled`/"sem sinal") on a healthy run seconds old. The fix landed as an
+unconditional `effective_spawned_ts = now` fallback in `build_brief`, plus
+`test_running_with_no_events_is_not_reported_as_stalled`. Task 1's round-2 review
+then rejected that fallback, correctly: `now` is recomputed on every render, so its
+age can never advance, `liveness.STARTING_CEILING_S` (60s — the deliberate "a
+no-event entity gets no benefit of the doubt past a minute of total silence" rule)
+can never bite, and an orchestrator that wrote its pidfile and then wedged (egress
+bring-up, a browser login, a stuck LLM call) renders as a healthy young run forever.
+That is the cockpit's single worst failure mode: the G1 roster rule says a stalled run
+must be visibly stalled.
+
+Two review rounds disagreed, the two-loop cap is spent, so the controller rules:
+
+> **The round-2 code change stands; the round-1 TEST is wrong and must be rewritten.**
+> The fallback is removed. A real anchor must come from the caller, and
+> `brief_for_target` already supplies one — `mtime(runlock.path(apex_dir))`, falling
+> back to `mtime(state.json)`. `compute_status` already grants a no-event entity a
+> `STARTING_CEILING_S` grace *when it has a `spawned_ts`*, so Finding 4's real
+> scenario (a healthy run seconds old) is covered by the live call path with no
+> fabricated anchor. Only the synthetic test — which passed `spawned_ts=None`, a state
+> `brief_for_target` cannot produce for a running apex — goes red, and it goes red
+> because it asserted the fabrication rather than the behavior.
+
+**Files:**
+- Modify: `agent/tui/home/brief.py` (currently holds this change UNCOMMITTED in the worktree — keep it, do not revert it)
+- Modify: `agent/tui/tests/test_home_brief.py`
+
+**Interfaces: Consumes** `agent/tui/liveness.py` (`compute_status`, `EntityState`, `STARTING_CEILING_S`) and `agent/runlock.py`. Produces nothing new. **needs: []** (T1–T4 have already landed)
+
+**Steps**
+- [ ] **Step 1: Read the uncommitted diff first** — `git -C . diff agent/tui/home/brief.py`. It carries THREE changes; all three stand:
+  1. an absent or non-list `subdomains` key returns `None` ("no measurement taken") instead of collapsing to `(0, 0)` ("a real measured zero");
+  2. `safe_events[-1].get("ts")` instead of a subscript, so a dict event line lacking a `ts` key degrades instead of raising (`_parse_ts`'s own docstring contract);
+  3. removal of the `effective_spawned_ts = now` fallback (the ruling above).
+- [ ] **Step 2: Rewrite the failing test.** `test_running_with_no_events_is_not_reported_as_stalled` must assert the behavior, not the fabrication: pass a **real, recent** `spawned_ts` (e.g. `now - 5.0`, the shape `brief_for_target` threads from the pidfile mtime) and assert `b.status != "stalled"` and no "travad" blocker. Run it; confirm it now passes for the right reason.
+- [ ] **Step 3: Add the test that the round-1 fix made impossible** — the regression this ruling exists to protect. A RUNNING apex with zero events and an **old** anchor (`spawned_ts = now - (liveness.STARTING_CEILING_S + 30)`) MUST read `stalled`. Derive the offset from `liveness.STARTING_CEILING_S`, never a literal `90`. This test fails if anyone reintroduces a `now`-anchored fallback — name that breakage in the test docstring.
+- [ ] **Step 4: Add the two tests for changes 1 and 2** if the uncommitted diff does not already carry them: an absent `subdomains` key must not render as "0 hosts mapped", and a dict event line with no `ts` key must not raise.
+- [ ] **Step 5: Run the full suite** — `python3 -m pytest {agent,arsenal,rag,plugin}/tests -q`. Zero failures; count at or above the recorded baseline.
+- [ ] **Step 6: Commit** `agent/tui/home/brief.py` and `agent/tui/tests/test_home_brief.py` by explicit path — never `git add -A`, this worktree holds unrelated untracked scratch.
+
+---
+
 ## Acceptance for the whole branch
 
 1. `python3 -m pytest {agent,arsenal,rag,plugin}/tests -q` ≥ the recorded baseline, 0 failures.
