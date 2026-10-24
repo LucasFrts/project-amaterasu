@@ -186,6 +186,156 @@ gitignored artifact of a specific checkout, not tracked source.
 
 ---
 
+## Task 5 — the repo-root `.mcp.json`: make it derived, ignored, and guarded
+
+**Why this task exists.** The whole-branch review found, with three independent lenses
+agreeing and all three verifying by execution, that this branch does not fix the bug it
+exists to fix, and that Task 4 shipped a new one:
+
+1. The path that was actually broken — an interactive Claude Code session rooted at the
+   repo — reads the **repo-root `.mcp.json`**, not `agent/mcp/amaterasu-mcp.json`. Task 3
+   rooted the latter. The former is still a stale pre-fix dump: `grep AMATERASU_IMPORT_ROOT
+   .mcp.json` finds nothing, its `rag`/`arsenal`/`replay`/`memory`/`capabilities` entries
+   carry no `env` block, and `hackerone` still points at the cwd-relative
+   `amaterasu/dependencies/mcp/hackerone-mcp/server.py`. Live corroboration: the review
+   session, cwd = the repo, reported `arsenal, burp, capabilities, hackerone, memory, rag,
+   replay` all `CONNECTION_CLOSED`, while `cve` (a site-packages `-m` form needing no
+   rooting) connected.
+2. Task 4's stated premise — "`.mcp.json` is a generated, gitignored artifact ... not
+   tracked source" — is false. `git ls-files .mcp.json` returns it (tracked since
+   `a94a1e8`); `git check-ignore .mcp.json` exits 1; `.gitignore` has no mcp entry. So the
+   documented install step `./install.sh` now rewrites **tracked source** with 8
+   machine-specific absolute paths (`"PYTHONPATH": "/home/<user>/projects/bug-bounty"`),
+   breaking this plan's own acceptance criterion 3 and CLAUDE.md's clone-anywhere rule. If
+   that ever gets committed — and this repo has a recorded history of implementer
+   subagents doing `git add -A` — every other clone pulls a PYTHONPATH pointing at a
+   directory that does not exist, and because the registry `env` block REPLACES PYTHONPATH
+   rather than appending, all seven python servers die again.
+
+Neither existing test can catch either one: `plugin/tests/test_assemble_mcp_rooting.py`
+only ever calls `assemble(tmp_path)`, and `agent/tests/test_mcp_registry_rooting.py`
+asserts no-absolute-path for `agent/mcp/amaterasu-mcp.json` alone, never the second
+tracked registry copy.
+
+**Files:**
+- Modify: `.gitignore`, `plugin/assemble.py`
+- Remove from the index (keep on disk as a generated artifact): `.mcp.json`
+- Test: `plugin/tests/test_assemble_mcp_rooting.py`, `plugin/tests/test_assemble.py`, `agent/tests/test_mcp_registry_rooting.py`
+
+**Interfaces: Consumes** `agent/mcp/rooting.py:import_root` (Task 1) and the registry at
+`agent/mcp/amaterasu-mcp.json` (Task 3). **needs: []** (Tasks 1-4 have already landed)
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first.**
+  - `assemble()` run against the **real repo root** (not a tmp fixture) produces a
+    `.mcp.json` whose path `git check-ignore` reports as ignored. Red today.
+  - No **tracked** file contains `str(import_root())`: iterate `git ls-files -z` and assert.
+    This replaces the single-file spot check with the acceptance criterion itself. Red today
+    if you first run `assemble()` against the real root.
+  - The generated `.mcp.json`'s `mcpServers` equals the tracked registry's with only
+    `${AMATERASU_IMPORT_ROOT}` substituted — so the two copies cannot drift silently again.
+    Point the fixture at the **real** registry, as `test_assemble_mcp_rooting.py` already
+    does, not at a synthetic one with no `${AMATERASU_IMPORT_ROOT}` token.
+  - `assemble(root)` honors its own `root` argument: the substituted value must be
+    `str(root.parent)` — the import root of the checkout being assembled — not the
+    module-global `import_root()`. Assert `root.parent`; red today, and the current test
+    cannot tell correct from cross-checkout-wrong because it asserts the same global.
+- [ ] **Step 2: Run them; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement.** Add `/.mcp.json` to `.gitignore`; `git rm --cached .mcp.json`
+  (the tracked copy is a stale pre-fix dump, so nothing of value leaves the index); make
+  `assemble()` the single generator of the repo-root `.mcp.json` and have it substitute
+  `str(root.parent)`. Rewrite `plugin/tests/test_assemble.py`'s stale `generated == source`
+  assertion to compare against the source registry **with** the token substituted, so it
+  goes red on a `shutil.copy` revert.
+- [ ] **Step 4: Run the tests, then** `python3 -m pytest agent/battery/tests agent/tests plugin/tests -q`
+  (baseline 2502; the branch stood at 2537 before this task — do not reduce it).
+- [ ] **Step 5: Re-prove acceptance 3 the hard way** — run `assemble()` against the real
+  repo root, then `git status --porcelain` must show no modified tracked file, and
+  `git ls-files -z | xargs -0 grep -l "$(python3 -c 'from amaterasu.agent.mcp.rooting import import_root; print(import_root())')"`
+  must find nothing.
+- [ ] **Step 6: Commit** by explicit path — never `git add -A`.
+
+---
+
+## Task 6 — thread the EventLog into `McpBridge`, and stop badging `filtered` as an alarm
+
+**Why this task exists.** The review verified by probe that every observability path this
+branch adds is dead on the production call path. `orchestrator.main()` ->
+`_make_provider(...)` (`agent/orchestrator.py:3897-3917`) constructs `DeepSeekProvider`
+with **no** `event_log`, which builds `McpBridge(..., event_log=None)`
+(`agent/deepseek/provider.py:77`). The orchestrator wires the log only later
+(`provider.event_log = elog`, `orchestrator.py:1623`) and that setter reaches
+`self._executor` alone (`agent/deepseek/provider.py:93-100`) — never
+`self._bridge._event_log`. Both `_emit_skip` and
+`_alarm_if_arsenal_required_but_absent` short-circuit on `self._event_log is None`. Probe
+result: wired after construction (production ordering) the emitted list is `[]`; passed at
+construction (the only shape the new tests use) it is
+`['mcp_server_skipped', 'mcp_server_skipped', 'human_needed']`. So in a real run the
+arsenal server can fail to spawn, every `mcp__arsenal__*` lead dies at `suspected`, and
+`events.jsonl`, `cost_report` and the cockpit Health view say nothing — precisely the
+silence this code was written to end. Note the ordering trap: the bridge is built inside
+the provider constructor, **before** `run()` creates the per-apex EventLog, so a
+propagating setter alone still loses the construction-time records.
+
+Four lenses independently flagged a second, smaller defect: `_emit_skip(name, "filtered")`
+fires for intentional `allowed_tools` exclusion and renders in the Health view with the
+same `phase_blocked` ⚠ badge as a genuine `spawn-failed`, so every normal run carries a
+standing warning. A signal present on every run trains the operator to ignore the one that
+matters.
+
+**Files:**
+- Modify: `agent/deepseek/mcp_bridge.py`, `agent/deepseek/provider.py`, `agent/tui/views/health.py`, `agent/mcp/amaterasu-mcp.json`
+- Test: `agent/tests/test_mcp_bridge_skip_events.py`, `agent/tui/tests/test_view_health.py`
+
+**Interfaces: Consumes** `agent/telemetry.py`'s `EventLog` and the skip-reason vocabulary
+Task 2 introduced. **needs: []** (Tasks 1-4 have already landed)
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first.**
+  - Build the provider exactly the way `_make_provider` does — **no** `event_log` kwarg —
+    then attach the log afterwards (`provider.event_log = elog`), and assert the
+    `mcp_server_skipped` records and the `human_needed` arsenal alarm appear. Red today;
+    this is the test whose absence let the capability ship dead.
+  - A skip with `reason == "filtered"` must NOT render with the alarm badge in
+    `health.py::_build_mcp`; the failure reasons
+    (`unresolved-command`/`malformed-env`/`unresolved-env`/`spawn-failed`) must.
+  - A malformed `command` (non-str) or `args` (a bare string, or a list with a non-str
+    member) must skip **that one server** with `_emit_skip(name, "malformed-argv")` and
+    leave the others spawnable — today `env` is hardened on that loop but `command`/`args`
+    are not, so `_resolve` raises out of `__init__` and kills every MCP hand at once, and a
+    string `args` is silently expanded character by character.
+  - Registry `env.PYTHONPATH` must **prepend** to an inherited `PYTHONPATH` rather than
+    replace it (os.pathsep join, dedup, registry value first), so an operator-set
+    PYTHONPATH survives for every python MCP child.
+- [ ] **Step 2: Run them; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement.** Buffer the skip/alarm records on the bridge when
+  `_event_log is None` and drain them when the log attaches — extend the existing
+  `event_log` setter in `agent/deepseek/provider.py:93-100` to also set
+  `self._bridge._event_log` and flush the buffer. Bound the buffer (one record per
+  registry server is the natural ceiling) so it cannot grow unbounded on a bridge that
+  never gets a log. Then the `filtered` badge split, the `command`/`args` hardening, and
+  the PYTHONPATH prepend. Also drop the newly-live `NVD_API_KEY: "${NVD_API_KEY:-}"` entry
+  from the registry, or export it only when the resolved value is non-empty: as written it
+  exports an empty string that **shadows** a dotenv-provided key.
+- [ ] **Step 4: Run the tests, then** `python3 -m pytest agent/battery/tests agent/tests plugin/tests agent/tui/tests -q`.
+- [ ] **Step 5: Prove it on the real path** — construct the provider as `_make_provider`
+  does, attach a real `EventLog` writing to a scratch dir, and show the records in the
+  resulting `events.jsonl`. Paste the lines in the report.
+- [ ] **Step 6: Commit** by explicit path — never `git add -A`.
+
+---
+
+### Parked by controller ruling (2026-10-24), not in this branch
+
+The red-team lens ran the standing reachability check and found the `capabilities` MCP
+server has **zero** `mcp__capabilities__*` patterns in `agent/provider.py:DEFAULT_ALLOWED`,
+so rooting it changes nothing — it is never spawned in a real run. That is a real dead
+capability, but closing it means either widening what the autonomous loop can reach
+(a safety decision belonging to the operator, and `DEFAULT_ALLOWED` is an explicit
+non-goal of this plan) or deleting a registry entry. **Ruling: out of scope here, recorded
+for a separate decision.** The branch must not add the patterns on its own initiative.
+
+
 ## Acceptance for the whole branch
 
 1. From INSIDE the repo (the cwd that breaks today), each server imports:
