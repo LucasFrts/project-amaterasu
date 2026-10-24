@@ -183,6 +183,11 @@ SPECS: tuple[Spec, ...] = (
     Spec("crawl", _named("crawl"),
          "deep/anon browser crawl + JS-mined seed surface",
          enabled=lambda cfg: bool(cfg.get("crawl", False))),
+    Spec("corpus", _named("corpus"),
+         "Task 8: harvest->probe->rank request-corpus pipeline feeding the battery "
+         "(emits on every exit, incl. no_hosts/no_records/error, never only the "
+         "all-succeeded path)",
+         enabled=_phase("battery"), requires_event=_entered_phase("battery")),
     Spec("memory_recall", _named("memory_recall"),
          "two-tier memory stores backing strategist/hunter recall",
          enabled=_phase("hunt"), requires_event=_entered_phase("hunt")),

@@ -204,13 +204,21 @@ def _format(report: dict, records: list[dict] | None = None) -> str:
             lines.append(f"  skipped ({reason}): {len(hosts)} host(s) — {', '.join(hosts)}")
     c = b.get("corpus")
     if c:
-        lines.append(f"== corpus: harvested {c.get('harvested', 0)} | deduped "
-                     f"{c.get('deduped', 0)} | probed {c.get('probed', 0)} | live "
-                     f"{c.get('live', 0)} | dead {c.get('dead', 0)} | ranked "
-                     f"{c.get('ranked', 0)} | generic_tail {c.get('generic_tail', 0)} "
-                     f"| dropped_over_budget {c.get('dropped_over_budget', 0)} | "
+        lines.append(f"== corpus: harvested {c.get('harvested', 0)} "
+                     f"(dispatch_failed {c.get('dispatch_failed', 0)}, ffuf_calls "
+                     f"{c.get('ffuf_calls', 0)}) | deduped {c.get('deduped', 0)} "
+                     f"(merge_skipped {c.get('merge_skipped', 0)}, merge_collapsed "
+                     f"{c.get('merge_collapsed', 0)}) | probed {c.get('probed', 0)} "
+                     f"(not_sent {c.get('not_sent', 0)}) | live {c.get('live', 0)} | "
+                     f"dead {c.get('dead', 0)} | ranked {c.get('ranked', 0)} | "
+                     f"generic_tail {c.get('generic_tail', 0)} | "
+                     f"dropped_over_budget {c.get('dropped_over_budget', 0)} | "
                      f"probe_refused {c.get('probe_refused', 0)} | paced_waits_s "
                      f"{c.get('paced_waits_s', 0.0):.2f} ==")
+        if c.get("reason"):
+            lines.append(f"   (reason: {c['reason']})")
+        if c.get("error"):
+            lines.append(f"   (error: {c['error']})")
     lines.append(f"== leads without verdict: {report['leads_without_verdict']} ==")
     lines.append(f"== capped mid-investigation: {len(report['capped_mid_investigation'])} ==")
     for lk in report["capped_mid_investigation"]:

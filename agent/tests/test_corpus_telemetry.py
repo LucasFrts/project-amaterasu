@@ -115,3 +115,185 @@ def test_dropped_over_budget_is_reported_when_the_corpus_exceeds_the_budget(tmp_
 def test_pacer_wait_time_is_reported(tmp_path, monkeypatch):
     ev = _corpus_event_detail(tmp_path, monkeypatch=monkeypatch)
     assert ev["paced_waits_s"] >= 0.0
+
+
+# --- Fix round 1 (findings 1/2/3/4/5/6/7/8/9/10) ---------------------------
+#
+# The predecessor only emitted the "corpus" subsystem event on the
+# all-succeeded happy path. Every test below drives the real
+# `orch._phase_battery(rs)` entry point (or `orch._build_corpus_items_by_host`
+# directly) through a non-happy exit and asserts the event still fires, with
+# the right counters -- each one would FAIL against the pre-fix code, which
+# returned `{}` before ever reaching the `elog.emit` call (or, for the
+# telemetry-fault case, swallowed the already-computed corpus).
+
+def _events(tmp_path, elog):
+    import json
+    return [json.loads(l) for l in
+            (tmp_path / "run" / "events.jsonl").read_text().splitlines()]
+
+
+def _corpus_events(tmp_path, elog):
+    return [e["detail"] for e in _events(tmp_path, elog)
+            if e.get("type") == "subsystem" and e.get("detail", {}).get("name") == "corpus"]
+
+
+def test_empty_harvest_still_emits_a_corpus_event(tmp_path, monkeypatch):
+    """Finding 1/4/6/9: every harvest tool returns empty stdout -- the
+    pre-fix `if not records: return {}` at the empty-harvest branch skipped
+    the emit entirely, so events.jsonl had zero corpus events. This must now
+    emit one event with harvested=0 and reason='no_records', not silence."""
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=lambda tool, target, **kw: _Res(stdout=""),
+                        send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    events = _corpus_events(tmp_path, elog)
+    assert len(events) == 1, events
+    assert events[0]["harvested"] == 0
+    assert events[0]["reason"] == "no_records"
+
+
+def test_all_tools_failing_reports_dispatch_failed_not_absent(tmp_path, monkeypatch):
+    """Finding 1/3/6/10: when every harvest tool raises (binary missing,
+    timed out), the pre-fix code emitted nothing (no_records early-return)
+    AND dropped `dispatch_failed` from the detail dict even on the happy
+    path. This must emit with dispatch_failed > 0, distinguishing "every
+    tool crashed" from "every tool ran clean and found nothing"."""
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    def _raising_runner(tool, target, **kwargs):
+        raise RuntimeError(f"{tool} binary missing / timed out")
+
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_raising_runner, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    events = _corpus_events(tmp_path, elog)
+    assert len(events) == 1, events
+    assert events[0]["dispatch_failed"] > 0
+    assert events[0]["reason"] == "no_records"
+
+
+def test_no_subdomains_emits_corpus_event_with_no_hosts_reason(tmp_path, monkeypatch):
+    """Finding 4: a run with zero enumerated subdomains hit the earliest
+    `if not hosts: return {}` with no emit at all. Must now emit one event
+    tagged reason='no_hosts' so it reads differently from a harvest that ran
+    and found nothing."""
+    from amaterasu.agent.blackboard import Apex
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+    apex = Apex(tmp_path / "apex")  # no add_subdomain call
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    events = _corpus_events(tmp_path, elog)
+    assert len(events) == 1, events
+    assert events[0]["reason"] == "no_hosts"
+    assert events[0]["harvested"] == 0
+
+
+def test_mid_pipeline_exception_emits_error_and_returns_empty(tmp_path, monkeypatch):
+    """Finding 2/4/5/6/8: a raise anywhere after the harvest (here,
+    `probe_corpus` itself) must still produce a corpus event -- carrying
+    `error=repr(exc)` -- and `_build_corpus_items_by_host` must still return
+    `{}` (fail-open for the battery), not propagate the exception."""
+    import amaterasu.agent.corpus_probe as corpus_probe_mod
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    def _boom(*a, **kw):
+        raise RuntimeError("probe exploded")
+
+    monkeypatch.setattr(corpus_probe_mod, "probe_corpus", _boom)
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=elog)
+    from amaterasu.agent.pacer import Pacer
+    pacer = Pacer(per_host_rps=10_000, per_apex_rps=10_000, sleep_fn=lambda s: None)
+    out = orch._build_corpus_items_by_host(rs, pacer=pacer, send_fn=_send_fn)
+    assert out == {}
+    events = _corpus_events(tmp_path, elog)
+    assert len(events) == 1, events
+    assert "probe exploded" in events[0]["error"]
+
+
+def test_telemetry_failure_never_discards_the_computed_corpus(tmp_path, monkeypatch):
+    """Finding 2/5/8: the event emit used to sit INSIDE the same fail-open
+    try/except that builds `out`, so a raising `elog.emit` discarded the
+    whole ranked corpus. A raising emit must now only fail to log, never
+    change what `_build_corpus_items_by_host` returns."""
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+    apex, _sd = _apex(tmp_path)
+
+    class _BoomLog:
+        def emit(self, *a, **kw):
+            raise RuntimeError("elog exploded")
+
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=_BoomLog())
+    from amaterasu.agent.pacer import Pacer
+    pacer = Pacer(per_host_rps=10_000, per_apex_rps=10_000, sleep_fn=lambda s: None)
+    out = orch._build_corpus_items_by_host(rs, pacer=pacer, send_fn=_send_fn)
+    assert out, "a raising elog.emit must not discard the already-ranked corpus"
+
+
+def test_merge_stats_are_surfaced_in_the_event(tmp_path, monkeypatch):
+    """Finding 1/10: `harvest_requests`' own `stats['merge']` (skipped/merged
+    from its internal `corpus.merge` call) and this function's cross-batch
+    merge must both land in the emitted detail as merge_skipped/
+    merge_collapsed, not be silently dropped."""
+    ev = _corpus_event_detail(tmp_path, monkeypatch=monkeypatch)
+    assert "merge_skipped" in ev and "merge_collapsed" in ev
+    assert ev["merge_skipped"] >= 0 and ev["merge_collapsed"] >= 0
+
+
+def test_dispatch_failed_and_ffuf_calls_in_event(tmp_path, monkeypatch):
+    """Finding 3/10: both counters are accumulated in `harvest_stats` but the
+    pre-fix emit dict omitted them entirely."""
+    ev = _corpus_event_detail(tmp_path, monkeypatch=monkeypatch)
+    assert "dispatch_failed" in ev
+    assert "ffuf_calls" in ev
+
+
+def test_pre_send_refusal_is_not_miscounted_as_dead_or_probed(tmp_path, monkeypatch):
+    """Finding 7: a row refused BEFORE any send (out-of-scope/malformed-url)
+    must not inflate `probed` (real request volume) nor collapse into `dead`
+    (a row that WAS sent and came back neither live nor refused). It must
+    land only in `not_sent`."""
+    import amaterasu.agent.corpus_probe as corpus_probe_mod
+    from amaterasu.agent.corpus import from_url
+
+    def _rec():
+        return from_url("http://example.com/a?id=1", source="gau")
+
+    live_row = {"record": _rec(), "live": True, "refused": None, "param_echo": False}
+    not_sent_row = {"record": _rec(), "live": False, "refused": "out-of-scope", "param_echo": False}
+    egress_dead_row = {"record": _rec(), "live": False, "refused": "egress-leak", "param_echo": False}
+    dead_row = {"record": _rec(), "live": False, "refused": None, "param_echo": False}
+
+    def _fake_probe(records, *, send_fn, scope_gate, pacer=None, cap=None):
+        return [live_row, not_sent_row, egress_dead_row, dead_row]
+
+    monkeypatch.setattr(corpus_probe_mod, "probe_corpus", _fake_probe)
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=elog)
+    from amaterasu.agent.pacer import Pacer
+    pacer = Pacer(per_host_rps=10_000, per_apex_rps=10_000, sleep_fn=lambda s: None)
+    orch._build_corpus_items_by_host(rs, pacer=pacer, send_fn=_send_fn)
+    ev = _corpus_events(tmp_path, elog)[0]
+    # 4 rows probed; 1 is a pre-send refusal (not_sent), so only 3 were
+    # actually sent.
+    assert ev["not_sent"] == 1
+    assert ev["probed"] == 3
+    # Of the 3 sent: 1 live, 1 post-send-refused (egress-leak, NOT dead),
+    # 1 truly dead (sent, answered, not live, not refused).
+    assert ev["live"] == 1
+    assert ev["dead"] == 1
+    assert ev["probe_refused"] == 1

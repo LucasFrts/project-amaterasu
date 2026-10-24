@@ -2175,22 +2175,60 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
     and the probe pass, so this stage's active traffic shares the same
     cross-cutting rate ceiling as the battery executor.
 
-    Fail-open: any stage raising returns `{}` (never a half-built mapping)
-    so a corpus-pipeline bug degrades to `_battery_endpoints`' existing
-    surface-only fallback, it never sinks the battery phase.
+    Fail-open: any stage raising leaves `out` at its already-computed value
+    (`{}` if the raise happened before any ranking) so a corpus-pipeline bug
+    degrades to `_battery_endpoints`' existing surface-only fallback, it
+    never sinks the battery phase.
 
     Task 8 (request-corpus-pipeline plan): also emits one "corpus" subsystem
-    event (`rs.elog`) carrying every stage's count -- harvested/by_source
+    event (`rs.elog`) on EVERY exit path -- the happy path, an empty-hosts or
+    empty-harvest early-out (`reason="no_hosts"`/`"no_records"`), and a
+    mid-pipeline exception (`error=repr(exc)`) -- so "every harvest tool
+    errored" or "the scope gate denied everything" is never indistinguishable
+    from "the corpus stage never ran" (fix-round findings 1/4/6/9: the
+    original only emitted on the all-succeeded path). The event carries
+    every stage's count -- harvested/by_source/dispatch_failed/ffuf_calls
     (straight from `harvest_requests`' own `stats=`, the one source of
-    truth), deduped (this function's own cross-batch `corpus.merge` call),
-    probed/live/dead/param_echo/probe_refused (`probe_corpus`'s own row
-    shape), ranked/by_bucket/generic_tail (`rank_corpus`'s own `vuln_class`
-    field on each selected item -- never recomputed), dropped_over_budget
-    (the same `corpus.injection_points` count `rank_corpus._expand` itself
-    expands minus what it actually selected), and paced_waits_s (the one
-    shared `Pacer.stats()`). So a stage that silently truncates or a tool
-    that silently contributed nothing stays visible, never indistinguishable
-    from "found nothing" (spec acceptance)."""
+    truth), merge_skipped/merge_collapsed (both per-batch `harvest_requests`
+    merges AND this function's own cross-batch `corpus.merge` call -- fix-
+    round findings 1/3/10), deduped, probed/not_sent/live/dead/param_echo/
+    probe_refused (`probe_corpus`'s own row shape -- `not_sent` is a row
+    refused BEFORE any send, e.g. out-of-scope/malformed-url, which must
+    never be counted as `probed` traffic or folded into `dead`; `dead` is
+    only a row that was actually sent and came back neither live nor
+    refused -- fix-round finding 7, `corpus_probe.py`'s own `_safe_send`
+    docstring), ranked/by_bucket/generic_tail (`rank_corpus`'s own
+    `vuln_class` field on each selected item -- never recomputed),
+    dropped_over_budget (the same `corpus.injection_points` count
+    `rank_corpus._expand` itself expands minus what it actually selected),
+    and paced_waits_s (the one shared `Pacer.stats()`). So a stage that
+    silently truncates or a tool that silently contributed nothing stays
+    visible, never indistinguishable from "found nothing" (spec acceptance).
+
+    The emit itself is wrapped in its own `try/except: pass`, OUTSIDE the
+    computation `try`, so a telemetry fault (a bad `elog.emit` stub, a
+    `_scrub_session` bug, a `pacer.stats()` shape drift) can never discard
+    the already-computed `out` -- fix-round findings 2/5/8, mirroring the
+    same discipline `EventLog.emit` already applies to its own notifier."""
+    harvest_stats: dict = {
+        "harvested": 0, "dispatch_failed": 0, "ffuf_calls": 0, "by_source": {},
+        "merge_skipped": 0, "merge_collapsed": 0,
+    }
+    out: dict[str, list[dict]] = {}
+    detail: dict = {}
+    reason: str | None = None
+    error: str | None = None
+
+    def _merge_harvest_stats(batch_stats: dict) -> None:
+        harvest_stats["harvested"] += batch_stats.get("harvested", 0)
+        harvest_stats["dispatch_failed"] += batch_stats.get("dispatch_failed", 0)
+        harvest_stats["ffuf_calls"] += batch_stats.get("ffuf_calls", 0)
+        for tool, n in (batch_stats.get("by_source") or {}).items():
+            harvest_stats["by_source"][tool] = harvest_stats["by_source"].get(tool, 0) + n
+        merge_stats = batch_stats.get("merge") or {}
+        harvest_stats["merge_skipped"] += merge_stats.get("skipped", 0)
+        harvest_stats["merge_collapsed"] += merge_stats.get("merged", 0)
+
     try:
         from amaterasu.agent import recon_dispatch as recon_dispatch_mod
         from amaterasu.agent.corpus import injection_points as _corpus_injection_points
@@ -2202,102 +2240,136 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
         subs = rs.apex.state.get("subdomains", [])
         hosts = [s["host"] for s in subs]
         if not hosts:
-            return {}
-        core_hosts = {s["host"] for s in subs if s.get("tier", "core") == "core"}
-        core_list = [h for h in hosts if h in core_hosts]
-        other_hosts = [h for h in hosts if h not in core_hosts]
+            reason = "no_hosts"
+        else:
+            core_hosts = {s["host"] for s in subs if s.get("tier", "core") == "core"}
+            core_list = [h for h in hosts if h in core_hosts]
+            other_hosts = [h for h in hosts if h not in core_hosts]
 
-        harvest_stats: dict = {"harvested": 0, "dispatch_failed": 0, "ffuf_calls": 0, "by_source": {}}
+            records = []
+            if core_list:
+                _batch_stats: dict = {}
+                records += recon_dispatch_mod.harvest_requests(
+                    core_list, apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn,
+                    fuzz_ok=True, pacer=pacer, stats=_batch_stats)
+                _merge_harvest_stats(_batch_stats)
+            if other_hosts:
+                _batch_stats = {}
+                records += recon_dispatch_mod.harvest_requests(
+                    other_hosts, apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn,
+                    fuzz_ok=False, pacer=pacer, stats=_batch_stats)
+                _merge_harvest_stats(_batch_stats)
 
-        def _merge_harvest_stats(batch_stats: dict) -> None:
-            harvest_stats["harvested"] += batch_stats.get("harvested", 0)
-            harvest_stats["dispatch_failed"] += batch_stats.get("dispatch_failed", 0)
-            harvest_stats["ffuf_calls"] += batch_stats.get("ffuf_calls", 0)
-            for tool, n in (batch_stats.get("by_source") or {}).items():
-                harvest_stats["by_source"][tool] = harvest_stats["by_source"].get(tool, 0) + n
+            if not records:
+                reason = "no_records"
+            else:
+                # Final cross-batch dedup, ahead of `probe_corpus` (which
+                # merges again internally -- idempotent on an already-deduped
+                # list), so this function has its own `deduped` count to
+                # report rather than estimating it from the two per-batch
+                # harvests. `stats=` surfaces this merge's own skipped/
+                # collapsed counts too (fix-round finding 10), not just the
+                # per-batch ones already folded in above.
+                _cross_merge_stats: dict = {}
+                deduped_records = _corpus_merge(records, stats=_cross_merge_stats)
+                harvest_stats["merge_skipped"] += _cross_merge_stats.get("skipped", 0)
+                harvest_stats["merge_collapsed"] += _cross_merge_stats.get("merged", 0)
 
-        records = []
-        if core_list:
-            _batch_stats: dict = {}
-            records += recon_dispatch_mod.harvest_requests(
-                core_list, apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn,
-                fuzz_ok=True, pacer=pacer, stats=_batch_stats)
-            _merge_harvest_stats(_batch_stats)
-        if other_hosts:
-            _batch_stats = {}
-            records += recon_dispatch_mod.harvest_requests(
-                other_hosts, apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn,
-                fuzz_ok=False, pacer=pacer, stats=_batch_stats)
-            _merge_harvest_stats(_batch_stats)
-        if not records:
-            return {}
+                rows = probe_corpus(deduped_records, send_fn=send_fn, scope_gate=rs.gate, pacer=pacer)
+                live_rows = [row for row in rows if row.get("live")]
+                # A row refused before any send (`malformed-url`/`out-of-
+                # scope` in `_probe_one`) never reached the wire: it must
+                # not inflate `probed` (actual request volume) nor collapse
+                # into `dead` (a row that WAS sent and came back neither
+                # live nor refused). Only a post-send refusal (transport/
+                # egress/WAF/no-response) belongs in `probe_refused` --
+                # fix-round finding 7.
+                _pre_send_refusals = {"malformed-url", "out-of-scope"}
+                not_sent = sum(1 for row in rows if row.get("refused") in _pre_send_refusals)
+                sent_rows = [row for row in rows if row.get("refused") not in _pre_send_refusals]
+                probe_refused = sum(1 for row in sent_rows if row.get("refused"))
+                dead = sum(1 for row in sent_rows if not row.get("live") and not row.get("refused"))
+                param_echo_count = sum(1 for row in rows if row.get("param_echo"))
 
-        # Final cross-batch dedup, ahead of `probe_corpus` (which merges
-        # again internally -- idempotent on an already-deduped list), so
-        # this function has its own `deduped` count to report rather than
-        # estimating it from the two per-batch harvests.
-        deduped_records = _corpus_merge(records)
+                by_host: dict[str, list[dict]] = {}
+                for row in rows:
+                    rec = row.get("record")
+                    url = getattr(rec, "url", None) if rec is not None else None
+                    if not url:
+                        continue
+                    by_host.setdefault(_corpus_host_of(url), []).append(row)
 
-        rows = probe_corpus(deduped_records, send_fn=send_fn, scope_gate=rs.gate, pacer=pacer)
-        live_rows = [row for row in rows if row.get("live")]
-        probe_refused = sum(1 for row in rows if row.get("refused"))
-        param_echo_count = sum(1 for row in rows if row.get("param_echo"))
+                by_bucket: dict[str, int] = {}
+                generic_tail = 0
+                ranked_total = 0
+                dropped_over_budget = 0
+                for host, host_rows in by_host.items():
+                    ranked = rank_corpus(host_rows, budget=CORPUS_BUDGET_PER_HOST)
+                    if ranked:
+                        out[host] = ranked
+                    ranked_total += len(ranked)
+                    candidate_points = 0
+                    for row in host_rows:
+                        if not row.get("live"):
+                            continue
+                        rec = row.get("record")
+                        if rec is None:
+                            continue
+                        candidate_points += len(_corpus_injection_points(rec))
+                    dropped_over_budget += max(0, candidate_points - len(ranked))
+                    for item in ranked:
+                        vuln_class = item.get("vuln_class")
+                        if vuln_class == "generic":
+                            generic_tail += 1
+                        else:
+                            by_bucket[vuln_class] = by_bucket.get(vuln_class, 0) + 1
 
-        by_host: dict[str, list[dict]] = {}
-        for row in rows:
-            rec = row.get("record")
-            url = getattr(rec, "url", None) if rec is not None else None
-            if not url:
-                continue
-            by_host.setdefault(_corpus_host_of(url), []).append(row)
+                detail = {
+                    "deduped": len(deduped_records),
+                    "probed": len(sent_rows),
+                    "not_sent": not_sent,
+                    "live": len(live_rows),
+                    "dead": dead,
+                    "param_echo": param_echo_count,
+                    "probe_refused": probe_refused,
+                    "ranked": ranked_total,
+                    "by_bucket": by_bucket,
+                    "generic_tail": generic_tail,
+                    "dropped_over_budget": dropped_over_budget,
+                }
+    except Exception as exc:  # noqa: BLE001 - a corpus bug must never sink the battery phase
+        out = {}
+        error = repr(exc)
 
-        by_bucket: dict[str, int] = {}
-        generic_tail = 0
-        ranked_total = 0
-        dropped_over_budget = 0
-        out: dict[str, list[dict]] = {}
-        for host, host_rows in by_host.items():
-            ranked = rank_corpus(host_rows, budget=CORPUS_BUDGET_PER_HOST)
-            if ranked:
-                out[host] = ranked
-            ranked_total += len(ranked)
-            candidate_points = 0
-            for row in host_rows:
-                if not row.get("live"):
-                    continue
-                rec = row.get("record")
-                if rec is None:
-                    continue
-                candidate_points += len(_corpus_injection_points(rec))
-            dropped_over_budget += max(0, candidate_points - len(ranked))
-            for item in ranked:
-                vuln_class = item.get("vuln_class")
-                if vuln_class == "generic":
-                    generic_tail += 1
-                else:
-                    by_bucket[vuln_class] = by_bucket.get(vuln_class, 0) + 1
+    if rs.elog is not None:
+        try:
+            paced_waits_s = pacer.stats().get("total_wait_s", 0.0) if pacer is not None else 0.0
+        except Exception:  # noqa: BLE001 - telemetry must never raise
+            paced_waits_s = 0.0
+        full_detail = {
+            "name": "corpus",
+            "harvested": harvest_stats["harvested"],
+            "by_source": harvest_stats["by_source"],
+            "dispatch_failed": harvest_stats["dispatch_failed"],
+            "ffuf_calls": harvest_stats["ffuf_calls"],
+            "merge_skipped": harvest_stats["merge_skipped"],
+            "merge_collapsed": harvest_stats["merge_collapsed"],
+            "deduped": 0, "probed": 0, "not_sent": 0, "live": 0, "dead": 0,
+            "param_echo": 0, "probe_refused": 0, "ranked": 0, "by_bucket": {},
+            "generic_tail": 0, "dropped_over_budget": 0,
+            "paced_waits_s": paced_waits_s,
+        }
+        full_detail.update(detail)
+        if reason is not None:
+            full_detail["reason"] = reason
+        if error is not None:
+            full_detail["error"] = error
+        try:
+            rs.elog.emit("subsystem", phase="battery", detail=full_detail)
+        except Exception:  # noqa: BLE001 - telemetry must never raise
+            pass
 
-        if rs.elog is not None:
-            rs.elog.emit("subsystem", phase="battery", detail={
-                "name": "corpus",
-                "harvested": harvest_stats["harvested"],
-                "by_source": harvest_stats["by_source"],
-                "deduped": len(deduped_records),
-                "probed": len(rows),
-                "live": len(live_rows),
-                "dead": len(rows) - len(live_rows),
-                "param_echo": param_echo_count,
-                "probe_refused": probe_refused,
-                "ranked": ranked_total,
-                "by_bucket": by_bucket,
-                "generic_tail": generic_tail,
-                "dropped_over_budget": dropped_over_budget,
-                "paced_waits_s": pacer.stats()["total_wait_s"] if pacer is not None else 0.0,
-            })
-
-        return out
-    except Exception:  # noqa: BLE001 - a corpus bug must never sink the battery phase
-        return {}
+    return out
 
 
 def _phase_battery(rs: RunState) -> None:
