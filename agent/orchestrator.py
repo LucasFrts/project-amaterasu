@@ -2222,11 +2222,18 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
     shared `Pacer.stats()`). So a stage that silently truncates or a tool
     that silently contributed nothing stays visible, never indistinguishable
     from "found nothing" (spec acceptance). Finally, when hosts genuinely
-    existed (`reason != "no_hosts"`) but the stage shipped zero ranked items,
-    an `error` is stamped on the event even outside the exception path, so
-    `eval/health_report.py`'s existing `detail.error` ERROR escalation
-    catches a dead-but-silent corpus instead of reading it as healthy
-    (fix-round findings 3/9, round 2).
+    existed (`reason != "no_hosts"`) AND the stage genuinely shipped zero
+    ranked items (`detail.get("ranked", 0) == 0`), an `error` is stamped on
+    the event so `eval/health_report.py`'s existing `detail.error` ERROR
+    escalation catches a dead-but-silent corpus instead of reading it as
+    healthy (fix-round findings 3/9, round 2). The stamp is gated on
+    `ranked == 0` itself, never on `dispatch_failed > 0` alone (Task 9
+    fix-round-2 findings 1/4/10): a single archive-tool dispatch failure
+    (one missing binary, one rate-limited lookup) is the common case on a
+    real target and must not re-create the false ERROR alarm ruling 1 set
+    out to remove when the corpus ranked fine regardless. A partial tool
+    failure on an otherwise-healthy corpus is surfaced instead as the
+    non-escalating `detail["degraded"]` field, never as `error`.
 
     The emit itself is wrapped in its own `try/except: pass`, OUTSIDE the
     computation `try`, so a telemetry fault (a bad `elog.emit` stub, a
@@ -2348,14 +2355,30 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
                 ranked_total = 0
                 dropped_over_budget = 0
                 dropped_over_budget_unknown = False
-                # Task 9 (controller ruling, ruling 2): every counter is
-                # accumulated into `detail` INSIDE this loop, immediately
-                # after `out[host]` is assigned -- never only after the loop
-                # closes. A raise from `rank_corpus` on host N (host N+1
-                # onward never reached) now still leaves `detail["ranked"]`
-                # etc. describing exactly the hosts that made it into `out`,
-                # instead of emitting `ranked=0` while `out` quietly holds a
-                # real ranked corpus for host 1..N-1.
+
+                # Task 9 fix-round-2 (findings 2/5/8/12): the four counters
+                # below are published through this one helper, called from
+                # BOTH the success tail of the loop AND the except branch
+                # before its `continue` -- never only from the success tail.
+                # The earlier shape set `dropped_over_budget_unknown = True`
+                # in the except branch and then `continue`d straight past the
+                # `detail[...] =` assignments, so the "unknown" marker only
+                # ever reached the emitted event if a LATER host succeeded
+                # and re-published it; a fault on the last host (or the only
+                # host) left `detail["dropped_over_budget"]` at whatever a
+                # prior host measured -- a hard, previously-measured number
+                # presented as current, which is exactly the "never a hard
+                # 0/number that reads as measured" case ruling 2 forbids.
+                # Calling this after every iteration, success or fault, means
+                # the published state always reflects the current
+                # `dropped_over_budget_unknown` flag.
+                def _publish_rank_detail() -> None:
+                    detail["ranked"] = ranked_total
+                    detail["by_bucket"] = dict(by_bucket)
+                    detail["generic_tail"] = generic_tail
+                    detail["dropped_over_budget"] = ("unknown" if dropped_over_budget_unknown
+                                                       else dropped_over_budget)
+
                 for host, host_rows in by_host.items():
                     # `rank_corpus`'s own `stats=` out-param is now the one
                     # source of truth for this host's selection counts --
@@ -2370,6 +2393,7 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
                                               stats=host_stats)
                     except Exception:  # noqa: BLE001 - one host's rank fault must not cost the rest
                         dropped_over_budget_unknown = True
+                        _publish_rank_detail()
                         continue
                     if ranked:
                         out[host] = ranked
@@ -2382,11 +2406,7 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
                         dropped_over_budget += host_dropped
                     else:
                         dropped_over_budget_unknown = True
-                    detail["ranked"] = ranked_total
-                    detail["by_bucket"] = dict(by_bucket)
-                    detail["generic_tail"] = generic_tail
-                    detail["dropped_over_budget"] = ("unknown" if dropped_over_budget_unknown
-                                                       else dropped_over_budget)
+                    _publish_rank_detail()
     except Exception as exc:  # noqa: BLE001 - a corpus bug must never sink the battery phase
         # Deliberately does NOT reset `out` to `{}` -- `out` only ever gains
         # entries from the per-host ranking loop above, so if the raise
@@ -2406,18 +2426,31 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
     # that shipped 1200 ranked items (fix-round findings 3/9). `reason ==
     # "no_hosts"` is excluded: no subdomains existed yet, which is not this
     # stage's own defect -- upstream recon/fingerprint specs already alarm on
-    # that absence of input.
-    if error is None and reason != "no_hosts" and (
-            harvest_stats["dispatch_failed"] > 0
-            or (harvest_stats["harvested"] > 0 and detail.get("ranked", 0) == 0)):
+    # that absence of input. `detail.get("ranked", 0) == 0` is ANDed in
+    # (never ORed with `dispatch_failed > 0` alone, Task 9 fix-round-2
+    # findings 1/4/10): a single archive-tool dispatch failure is the common
+    # real-target case and must never stamp `error` while the corpus still
+    # ranked something -- that re-creates the exact false ERROR alarm ruling
+    # 1 was written to kill, with a message ("zero ranked items") that
+    # directly contradicts the event's own `ranked` counter.
+    if error is None and reason != "no_hosts" and detail.get("ranked", 0) == 0 and (
+            harvest_stats["dispatch_failed"] > 0 or harvest_stats["harvested"] > 0):
         error = "corpus produced zero ranked items" + (f" (reason={reason})" if reason else "")
+    elif harvest_stats["dispatch_failed"] > 0 and detail.get("ranked", 0) > 0:
+        # Task 9 fix-round-2 (findings 1/4/10): a partial harvest-tool
+        # dispatch failure alongside a corpus that ranked fine is visible
+        # but non-escalating -- never stamped as `error` (that re-created
+        # the exact false ERROR alarm ruling 1 was written to kill: one
+        # missing/rate-limited archive tool is the common case on a real
+        # target, not a corner case).
+        detail["degraded"] = f"{harvest_stats['dispatch_failed']} harvest call(s) failed"
 
     if rs.elog is not None:
         try:
             paced_waits_s = pacer.stats().get("total_wait_s", 0.0) if pacer is not None else 0.0
         except Exception:  # noqa: BLE001 - telemetry must never raise
             paced_waits_s = 0.0
-        full_detail = {
+        _harvest_detail = {
             "name": "corpus",
             "harvested": harvest_stats["harvested"],
             "by_source": harvest_stats["by_source"],
@@ -2425,12 +2458,32 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
             "ffuf_calls": harvest_stats["ffuf_calls"],
             "merge_skipped": harvest_stats["merge_skipped"],
             "merge_collapsed": harvest_stats["merge_collapsed"],
-            "deduped": 0, "probed": 0, "requests_sent": 0, "not_sent": 0,
-            "live": 0, "dead": 0, "param_echo": 0, "probe_refused": 0,
-            "ranked": 0, "by_bucket": {}, "generic_tail": 0,
-            "dropped_over_budget": 0, "probe_cap_dropped": 0,
             "paced_waits_s": paced_waits_s,
         }
+        if reason is not None:
+            # `no_hosts`/`no_records`: a legitimate, fully-completed early
+            # exit -- the stage was entered and genuinely had no further
+            # work to do, so 0 is an honest account of every downstream
+            # counter, not a measured-zero masking a stage that never ran
+            # (that is the OTHER case, below).
+            full_detail = {
+                **_harvest_detail,
+                "deduped": 0, "probed": 0, "requests_sent": 0, "not_sent": 0,
+                "live": 0, "dead": 0, "param_echo": 0, "probe_refused": 0,
+                "ranked": 0, "by_bucket": {}, "generic_tail": 0,
+                "dropped_over_budget": 0, "probe_cap_dropped": 0,
+            }
+        else:
+            # Task 9 fix-round-2 (finding 7): no pre-seeded zeros here -- a
+            # counter whose stage never ran because of a mid-pipeline
+            # exception (e.g. `probe_corpus` raising before `detail["probed"]`
+            # etc. are ever assigned) stays ABSENT from the event, so
+            # `cost_report._format`'s `?` rendering fires instead of a
+            # measured-looking 0 that would understate real wire traffic
+            # already sent (e.g. `requests_sent: 0` after probes already hit
+            # the target). The pre-seed previously made every one of these
+            # keys always present, so that `?` branch had no live path.
+            full_detail = dict(_harvest_detail)
         full_detail.update(detail)
         if reason is not None:
             full_detail["reason"] = reason

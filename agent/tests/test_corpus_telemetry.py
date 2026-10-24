@@ -427,6 +427,114 @@ def test_no_hosts_does_not_stamp_an_error(tmp_path, monkeypatch):
     assert "error" not in ev
 
 
+def test_one_dispatch_failure_with_healthy_ranked_corpus_does_not_stamp_error(tmp_path, monkeypatch):
+    """Fix-round-2 findings 1/4/10: a single archive-tool dispatch failure
+    (gau succeeds, waybackurls raises -- the common real-target case: a
+    missing binary, a rate-limited or timed-out archive lookup) must NOT
+    stamp `error` when the corpus still ranked fine. The round-1 condition
+    (`dispatch_failed > 0` ORed in on its own) re-created ruling 1's exact
+    false alarm, just restricted to the dispatch-failure path instead of
+    the "no_records" path. Would fail against that condition: it stamps
+    `error="corpus produced zero ranked items"` here even though `ranked`
+    is 4, contradicting its own counter."""
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    def _one_tool_raises(tool, target, **kwargs):
+        if tool == "waybackurls":
+            raise RuntimeError("waybackurls binary missing")
+        return _runner_fn(tool, target, **kwargs)
+
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_one_tool_raises, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+    assert ev["ranked"] > 0
+    assert ev["dispatch_failed"] > 0
+    assert "error" not in ev
+    assert "degraded" in ev
+
+
+def test_one_dispatch_failure_with_healthy_ranked_corpus_grades_fired(tmp_path, monkeypatch):
+    """Same scenario, asserted through the real consumer
+    `eval/health_report.py`: must grade FIRED, never ERROR, or the one
+    alarm meant to flag a genuinely dead corpus trains the operator to
+    ignore it on every real engagement (dispatch_failed > 0 is the common
+    state on a real target, not a corner case)."""
+    import json
+    from amaterasu.eval import health_report
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    def _one_tool_raises(tool, target, **kwargs):
+        if tool == "waybackurls":
+            raise RuntimeError("waybackurls binary missing")
+        return _runner_fn(tool, target, **kwargs)
+
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_one_tool_raises, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    events = [json.loads(l) for l in
+              (tmp_path / "run" / "events.jsonl").read_text().splitlines()]
+    graded = health_report.grade(events)
+    assert graded["corpus"]["status"] == health_report.FIRED
+
+
+def test_mid_pipeline_exception_leaves_uncomputed_counters_absent_not_zero(tmp_path, monkeypatch):
+    """Fix-round-2 finding 7: `full_detail` used to pre-seed every
+    downstream counter (deduped/probed/requests_sent/live/dead/ranked/
+    by_bucket/generic_tail/dropped_over_budget/...) to a literal 0, so no
+    orchestrator-emitted event could ever omit one -- even for a stage that
+    never ran, which would understate real wire traffic already generated
+    against the target as a measured zero (e.g. `requests_sent: 0` after
+    probes already hit it). `probe_corpus` runs to completion here (so
+    `probed`/`requests_sent`/`live`/`dead` ARE computed and must survive),
+    then `_host_of` (used only to bucket rows by host for the per-host rank
+    loop) raises -- the rank loop never runs, so `ranked`/`by_bucket`/
+    `generic_tail`/`dropped_over_budget` must be ABSENT, not 0."""
+    import amaterasu.agent.corpus_probe as corpus_probe_mod
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    # `orchestrator._build_corpus_items_by_host` binds its own
+    # `_corpus_host_of` EARLY (`from corpus_probe import _host_of as
+    # _corpus_host_of`, at the top of its try block, before `probe_corpus`
+    # is ever called) while `probe_corpus`'s OWN internal `_host_of` usage
+    # (cap bucketing, per-record pacer host) is a late, unqualified lookup
+    # at call time. So: make `_host_of` raise now (the orchestrator's early
+    # import captures the raising function); the `probe_corpus` wrapper
+    # restores the real one right as it starts, so its own internal usage
+    # -- and the real probed rows this test still needs -- is unaffected.
+    # Only the orchestrator's own by_host-bucketing loop, which runs AFTER
+    # `probe_corpus` returns, ends up calling the still-raising function it
+    # bound early.
+    real_host_of = corpus_probe_mod._host_of
+    real_probe_corpus = corpus_probe_mod.probe_corpus
+
+    def _host_of_raises(url):
+        raise RuntimeError("_host_of exploded mid-pipeline")
+
+    def _probe_corpus_wrapper(records, **kwargs):
+        monkeypatch.setattr(corpus_probe_mod, "_host_of", real_host_of)
+        return real_probe_corpus(records, **kwargs)
+
+    monkeypatch.setattr(corpus_probe_mod, "_host_of", _host_of_raises)
+    monkeypatch.setattr(corpus_probe_mod, "probe_corpus", _probe_corpus_wrapper)
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+    for key in ("probed", "requests_sent", "live", "dead", "not_sent",
+                "probe_refused", "deduped"):
+        assert key in ev, f"{key} ran before the raise and must survive"
+    for key in ("ranked", "by_bucket", "generic_tail", "dropped_over_budget"):
+        assert key not in ev, f"{key} never ran and must be absent, not a measured 0"
+    assert "error" in ev
+
+
 # --- Task 9 (controller ruling, 2026-10-24): close the two Task 8 survivors --
 #
 # Ruling 1: the dead-corpus alarm fired on the normal case (`reason ==
@@ -547,7 +655,16 @@ def test_rank_corpus_raising_on_second_host_leaves_ranked_matching_out(tmp_path,
         calls["n"] += 1
         if calls["n"] == 2:
             raise ValueError("rank_corpus exploded on host 2")
-        return real_rank_corpus(rows, budget=budget)
+        # Forward **kwargs (including `stats=`, what the orchestrator
+        # actually passes) so host 1 gets REAL stats -- fix-round finding 3:
+        # the old stub dropped `stats=` here, which left host 1's
+        # `host_stats` empty and flipped `dropped_over_budget_unknown` via
+        # the UNRELATED "host_stats missing dropped_over_budget" branch,
+        # not via host 2's fault. That made the "unknown" assertion below
+        # theatre -- it passed even with the orchestrator's except-branch
+        # fix deleted. Forwarding `stats=` means the assertion is driven
+        # only by the fault path.
+        return real_rank_corpus(rows, budget=budget, **kwargs)
 
     monkeypatch.setattr(corpus_rank_mod, "rank_corpus", _raise_on_second)
 
@@ -564,6 +681,32 @@ def test_rank_corpus_raising_on_second_host_leaves_ranked_matching_out(tmp_path,
 
     ev = _corpus_events(tmp_path, elog)[0]
     assert ev["ranked"] == actual_ranked
+    assert ev["dropped_over_budget"] == "unknown"
+
+
+def test_rank_corpus_raising_on_only_host_emits_unknown_not_hard_zero(tmp_path, monkeypatch):
+    """Fix-round-2 findings 5/8/12, the harder case: `rank_corpus` raises
+    on the ONLY host (or, equivalently, the LAST host with no successful
+    host after it to re-publish the flag). Before this fix, the except
+    branch set `dropped_over_budget_unknown = True` and then `continue`d
+    straight past the `detail[...] =` assignments, so with no later
+    successful host nothing ever translated that flag into the emitted
+    event -- `full_detail`'s hard-coded 0 default won, and the event read
+    `dropped_over_budget: 0` / `ranked: 0` / `by_bucket: {}` as measured
+    zeros for a host whose ranking never ran at all. Would fail without the
+    `_publish_rank_detail()` call in the except branch."""
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    def _always_raise(rows, *, budget, **kwargs):
+        raise ValueError("rank_corpus exploded on the only host")
+
+    monkeypatch.setattr(corpus_rank_mod, "rank_corpus", _always_raise)
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
     assert ev["dropped_over_budget"] == "unknown"
 
 
@@ -669,6 +812,41 @@ def test_cost_report_aggregates_two_corpus_events_instead_of_keeping_only_the_la
     assert c["ranked"] == 42
     assert c["by_bucket"] == {"idor": 21}
     assert c["paced_waits_s"] == 1.6
+
+
+def test_cost_report_aggregates_unknown_dropped_over_budget_without_crashing():
+    """Fix-round-2 findings 6/9/11: the old scalar merge was
+    `(cur.get(key) or 0) + val`, which only guards a FALSY previous value.
+    `orchestrator.py` emits the string "unknown" for `dropped_over_budget`
+    when a host's `rank_corpus` call faults (exactly the two-corpus-events
+    scenario `test_cost_report_aggregates_two_corpus_events...` above
+    already treats as real), and "unknown" is truthy -- so a numeric event
+    merged after it raised `TypeError: can only concatenate str (not "int")
+    to str`, taking down `analyze_run` and, with it,
+    `eval/scorecard.build_scorecard` (called with no try/except in
+    `eval/run_eval.py`). Must not raise, and the merged value must stay the
+    sticky sentinel "unknown" rather than silently becoming a number."""
+    from amaterasu.agent import cost_report
+
+    events = [
+        {"type": "subsystem", "detail": {
+            "name": "corpus", "harvested": 5, "dropped_over_budget": "unknown",
+        }},
+        {"type": "subsystem", "detail": {
+            "name": "corpus", "harvested": 2, "dropped_over_budget": 10,
+        }},
+    ]
+    report = cost_report.analyze_run(events)  # must not raise
+    c = report["battery"]["corpus"]
+    assert c["harvested"] == 7
+    assert c["dropped_over_budget"] == "unknown"
+
+    # Reverse order must land on the same sticky sentinel, not silently
+    # overwrite the measured sum with the string (fix-round finding 11).
+    report_rev = cost_report.analyze_run(list(reversed(events)))
+    assert report_rev["battery"]["corpus"]["dropped_over_budget"] == "unknown"
+
+    cost_report._format(report)  # must not raise either
 
 
 def test_cost_report_format_renders_missing_counter_as_question_mark():

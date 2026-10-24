@@ -8,6 +8,32 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 
+def _is_number(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _merge_corpus_scalar(prev, val):
+    """Merge one corpus-event scalar counter across multiple events in a run.
+
+    Task 9 fix-round-2 (findings 6/9/11): `orchestrator.py` emits the string
+    `"unknown"` for `dropped_over_budget` when a host's `rank_corpus` call
+    faulted. The old merge did `(cur.get(key) or 0) + val`, which only
+    guards a FALSY previous value -- "unknown" is truthy, so a numeric
+    event merged after an "unknown" one raised
+    `TypeError: can only concatenate str (not "int") to str` and took down
+    `analyze_run` (and with it `eval/scorecard.build_scorecard`, which
+    `eval/run_eval.py` calls with no try/except) for the whole run. The
+    moment either side is non-numeric, the merged value becomes the sticky
+    sentinel "unknown" rather than attempting arithmetic across types or
+    silently keeping only one side's number as if it were the real total.
+    """
+    if prev is None:
+        return val
+    if _is_number(prev) and _is_number(val):
+        return prev + val
+    return "unknown"
+
+
 def analyze_run(events: list[dict]) -> dict:
     cost_by_phase: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0, "cache_hit_tokens": 0})
     cost_by_host: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0, "cache_hit_tokens": 0})
@@ -78,17 +104,15 @@ def analyze_run(events: list[dict]) -> dict:
                 battery["corpus"] = dict(detail_no_name)
             else:
                 for key, val in detail_no_name.items():
-                    if key in ("reason", "error"):
+                    if key in ("reason", "error", "degraded"):
                         cur[key] = val
                     elif isinstance(val, dict):
                         merged = dict(cur.get(key) or {})
                         for sub_k, sub_v in val.items():
                             merged[sub_k] = (merged.get(sub_k) or 0) + (sub_v or 0)
                         cur[key] = merged
-                    elif isinstance(val, (int, float)) and not isinstance(val, bool):
-                        cur[key] = (cur.get(key) or 0) + val
                     else:
-                        cur[key] = val
+                        cur[key] = _merge_corpus_scalar(cur.get(key), val)
         # count_battery_escalations' own predicate (orchestrator.py), inlined
         # here rather than imported so this module stays a pure one-pass
         # aggregator over `events` — this was previously a number that only
@@ -261,6 +285,8 @@ def _format(report: dict, records: list[dict] | None = None) -> str:
             lines.append(f"   (reason: {c['reason']})")
         if c.get("error"):
             lines.append(f"   (error: {c['error']})")
+        if c.get("degraded"):
+            lines.append(f"   (degraded: {c['degraded']})")
     lines.append(f"== leads without verdict: {report['leads_without_verdict']} ==")
     lines.append(f"== capped mid-investigation: {len(report['capped_mid_investigation'])} ==")
     for lk in report["capped_mid_investigation"]:
