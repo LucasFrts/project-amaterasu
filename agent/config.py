@@ -164,6 +164,15 @@ PARAM_DISCOVERY_HOST_CAP = 25       # max hosts param-discovery runs on per run
 BATTERY_SCENARIO_BUDGET = 100
 BATTERY_SCENARIO_BUDGET_FORGE = 24
 
+# --- Cross-cutting rate ceiling (agent/pacer.py, 2026-10-24 corpus task) ---
+# Spec §9's ban anti-goal: send_fn, arsenal/runner.py and nuclei's own -rl
+# today pace independently, and the corpus pipeline multiplies request
+# volume on top of that. These are the single shared defaults every stage
+# that sends traffic (probe_corpus, the battery executor, harvest tooling)
+# should pass into one Pacer instance per run.
+RATE_PER_HOST_RPS: float = 2.0
+RATE_PER_APEX_RPS: float = 8.0
+
 
 def scanner_drive_budget(live_hosts: int) -> int:
     """Fix A: deterministic XSS-scanner (dalfox/xsstrike) drives allowed per run.
