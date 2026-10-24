@@ -143,3 +143,48 @@ def test_soft_404_body_signature_is_not_judgeable():
     r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<title>Page not found</title>"},
                  responses=[resp], marker="MARK123")
     assert r.hit is False
+
+
+# --- fix round 1 regressions: the gate must not erase a real, live finding ---
+
+
+def test_json_body_containing_404_substring_still_scores():
+    # "404" appearing as ordinary JSON content (not a soft-404 title/heading)
+    # must not be mistaken for a dead/error page.
+    resp = {"status": 200,
+            "body": '{"id": 404, "name": "Widget", "note": "<script>var a=\'MARK123\'</script>"}'}
+    baseline = {"status": 200, "body": '{"id": 404, "name": "Widget"}'}
+    r = evaluate(OracleSpec(type="reflection"), baseline=baseline, responses=[resp], marker="MARK123")
+    assert r.hit is True
+
+
+def test_ordinary_copy_containing_not_found_phrase_still_scores():
+    # "not found" in ordinary prose (not a soft-404 title/heading) must not be
+    # mistaken for a dead/error page.
+    resp = {"status": 200,
+            "body": "Your session has not found a match <script>var a='MARK123'</script>"}
+    baseline = {"status": 200, "body": "Your session has not found a match"}
+    r = evaluate(OracleSpec(type="reflection"), baseline=baseline, responses=[resp], marker="MARK123")
+    assert r.hit is True
+
+
+def test_waf_signature_word_in_live_200_body_still_scores():
+    # A live 200 page whose branding/footer happens to mention a WAF vendor
+    # name must not be refused — is_waf_block_response is status-gated to the
+    # blocked-status range, so a 200 response reaches its oracle.
+    resp = {"status": 200,
+            "body": "Protected by Cloudflare. <script>var a='MARK123'</script>"}
+    baseline = {"status": 200, "body": "Protected by Cloudflare."}
+    r = evaluate(OracleSpec(type="reflection"), baseline=baseline, responses=[resp], marker="MARK123")
+    assert r.hit is True
+
+
+def test_time_oracle_scores_even_when_status_is_blocked():
+    # Pins the time-oracle exemption against an actually-blocked status (not
+    # just the default status=200 every other time test uses) — a blocked
+    # response still carries real latency.
+    base = {"status": 200, "body": "", "elapsed_ms": 40}
+    slow = {"status": 403, "body": "Forbidden", "elapsed_ms": 5200}
+    spec = OracleSpec(type="time", expect="5000")
+    r = evaluate(spec, baseline=base, responses=[slow, slow], marker=None)
+    assert r.hit and r.tier == "strong"

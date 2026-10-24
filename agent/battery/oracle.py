@@ -69,11 +69,16 @@ _SQL_ERRORS = re.compile(
 
 _DANGEROUS = ("<", ">", '"', "'", "/")
 
-# Soft-404 / generic-block body signatures, case-insensitive. A dead archive URL
-# (web-archive corpus is mostly these) returns 200 with a human-readable "not
-# found"/"access denied" page that still echoes whatever marker we injected in
-# the request path/query — this catches that even when the status itself is 200
-# and so doesn't trip the hard-404 check in response_is_judgeable().
+# Soft-404 / generic-block TITLE-OR-HEADING signatures, case-insensitive. A dead
+# archive URL (web-archive corpus is mostly these) returns 200 with a
+# human-readable "not found"/"access denied" page that still echoes whatever
+# marker we injected in the request path/query. This is anchored to <title>/<h1>
+# text only (via `_heading_text` below), never a bare whole-body substring
+# search — "404" or "not found" is common, legitimate copy on a live page
+# (a JSON `{"id": 404}`, a "your session has not found a match" message), and
+# an unanchored search over the whole body silently erases those real hits.
+# Soft-404 pages announce themselves in the page title/heading, which is why
+# the brief's own fixtures all wrap the signature in <title>/<h1>.
 _SOFT_404 = re.compile(
     r"(page\s+not\s+found|not\s+found|\b404\b|access\s+denied)",
     re.IGNORECASE,
@@ -89,12 +94,33 @@ _SOFT_404 = re.compile(
 _MIN_APP_CONTENT_CHARS = 30
 
 
+def _heading_text(body: str) -> str:
+    """Text inside <title>/<h1> tags only, concatenated — the title/heading
+    anchor a soft-404 signature must land in. Narrower than a whole-body
+    search on purpose: a live page can legitimately contain "404" or "not
+    found" in ordinary copy without being a dead/error page."""
+    out = []
+    for pat in (r"<title\b[^>]*>(.*?)</title>", r"<h1\b[^>]*>(.*?)</h1>"):
+        out.extend(m.group(1) for m in re.finditer(pat, body, re.IGNORECASE | re.DOTALL))
+    return " ".join(out)
+
+
 def response_is_judgeable(resp: dict | None) -> tuple[bool, str]:
     """True + "" when `resp` is real application surface an oracle may score on;
     False + a reason when it is a dead/blocked response (404/410, a WAF/edge
-    block page, a soft-404 body signature, or a near-empty blocked-status page)
-    whose body, if it echoes our marker, is doing so by accident — never a real
-    reflection/signature/error finding."""
+    block page, a soft-404 title/heading signature, or a near-empty
+    blocked-status page) whose body, if it echoes our marker, is doing so by
+    accident — never a real reflection/signature/error finding.
+
+    Both the WAF-block check and the soft-404 check are status-gated (not
+    applied to an arbitrary status) so a genuinely live 200 response is never
+    refused just because the word "404"/"not found" appears in ordinary copy,
+    or because `is_waf_block_response`'s substring list (e.g. "cloudflare",
+    "blocked by") happens to appear in real page branding/footer text. The
+    accepted trade: a true soft-404/WAF page outside these status ranges gets
+    judged instead of refused — a false positive the 7-Q gate still has to
+    kill, which is strictly cheaper than silently dropping a real finding.
+    """
     if not resp:
         return True, ""
     try:
@@ -104,14 +130,18 @@ def response_is_judgeable(resp: dict | None) -> tuple[bool, str]:
     body = resp.get("body") or ""
     if status in (404, 410):
         return False, "404"
-    if evidence.is_waf_block_response(body):
-        return False, "waf-block"
-    if _SOFT_404.search(body):
-        return False, "soft-404"
     if status in (401, 403, 405, 429) or status >= 500:
+        if evidence.is_waf_block_response(body):
+            return False, "waf-block"
         stripped = re.sub(r"<[^>]+>", "", body).strip()
         if len(stripped) < _MIN_APP_CONTENT_CHARS:
             return False, "blocked-status"
+    elif 200 <= status < 300:
+        # "Soft" 404 means the status itself claims success — that's the
+        # whole point of the term — so this check only makes sense gated to
+        # a successful-looking status, anchored to the title/heading.
+        if _SOFT_404.search(_heading_text(body)):
+            return False, "soft-404"
     return True, ""
 
 
