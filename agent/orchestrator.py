@@ -1367,7 +1367,7 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
     for sub in apex.state.get("subdomains", []):
         sd = apex.subdomain(sub["host"])
         if sd.state.get("battery") and not refresh:
-            continue  # resume / re-entry: keep the prior brief, no duplicates
+            continue  # default: keep the prior brief (resume/re-entry); refresh=True re-runs it
         base_url = _host_seed_url(sub["host"])
         try:
             brief = _run_battery(sd, base_url=base_url, in_scope=in_scope, send_fn=send_fn,
