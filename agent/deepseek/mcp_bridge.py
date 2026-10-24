@@ -31,6 +31,27 @@ _log = logging.getLogger(__name__)
 _UNRESOLVED = re.compile(r"\$\{[^}]+\}")
 
 
+def _merge_env(base: dict, overlay: dict) -> dict:
+    """`overlay` (the registry's resolved `env` block) wins over `base` (the
+    inherited process/caller env) for every key EXCEPT `PYTHONPATH`, which is
+    PREPENDED rather than replaced: the registry value's entries come first
+    (dedup-preserving their own order), then whatever `base` already had,
+    minus duplicates. Before this, `{**base, **overlay}` let a registry
+    PYTHONPATH entry (nearly always just `${AMATERASU_IMPORT_ROOT}`) silently
+    REPLACE an operator-set PYTHONPATH outright for every python MCP child."""
+    merged = {**base, **overlay}
+    if "PYTHONPATH" in overlay:
+        seen: set[str] = set()
+        parts: list[str] = []
+        for pp in (overlay["PYTHONPATH"], base.get("PYTHONPATH", "")):
+            for p in pp.split(os.pathsep):
+                if p and p not in seen:
+                    seen.add(p)
+                    parts.append(p)
+        merged["PYTHONPATH"] = os.pathsep.join(parts)
+    return merged
+
+
 def _resolve(token: str, env: dict) -> str | None:
     """Substitute ${VAR} / ${VAR:-default}. Return None if any var is unresolved."""
     has_unresolved = False
@@ -330,29 +351,72 @@ class McpBridge:
         self._sessions: dict[str, object] = {}       # server -> session
         self._index: dict[str, tuple[str, str]] = {}  # fq name -> (server, tool)
         self._schemas: list[dict] = []
+        # Buffers (kind, detail) records emitted during __init__/_build when
+        # `self._event_log is None` -- the PRODUCTION ordering
+        # (`orchestrator.py::_make_provider` builds the bridge with no
+        # `event_log`; `provider.event_log = elog` wires one in only AFTER
+        # construction, `orchestrator.py:1623`). Without this buffer every
+        # skip/alarm recorded during construction is lost forever the moment
+        # a real EventLog attaches, because `_emit_skip`/
+        # `_alarm_if_arsenal_required_but_absent` short-circuited on
+        # `self._event_log is None` and never looked back. Bounded at one
+        # record per registry server (+1 for the single arsenal alarm) --
+        # the natural ceiling, since each server produces at most one skip.
+        self._pending_events: list[tuple[str, dict]] = []
+        self._pending_cap = len(registry.get("mcpServers", {})) + 1
         self._build(registry.get("mcpServers", {}))
         self._alarm_if_arsenal_required_but_absent()
+
+    def attach_event_log(self, event_log) -> None:
+        """Wire a real EventLog in after construction and drain any
+        skip/alarm records buffered while `self._event_log was None` -- the
+        counterpart to `_record_or_emit` below. This is the method
+        `DeepSeekProvider.event_log`'s setter calls (`agent/deepseek/
+        provider.py`) so the real orchestrator wiring order
+        (`provider.event_log = elog` happening after the provider, and
+        therefore this bridge, is constructed) does not silently drop every
+        construction-time record. Also propagates the log to every already
+        -spawned `_SessionPool` so a later `mcp_pool_drain` (ongoing retry
+        telemetry, not a construction-time event) reaches the real log too."""
+        self._event_log = event_log
+        for session in self._sessions.values():
+            if hasattr(session, "_event_log"):
+                session._event_log = event_log
+        if event_log is None:
+            return
+        pending, self._pending_events = self._pending_events, []
+        for kind, detail in pending:
+            try:
+                event_log.emit(kind, detail=detail)
+            except Exception:
+                pass
+
+    def _record_or_emit(self, kind: str, detail: dict) -> None:
+        """Emit immediately when a real log is attached; otherwise buffer
+        (bounded) for `attach_event_log` to drain later. Never allowed to
+        raise: called from inside `__init__`/`_build`, and a broken
+        event_log must not take the whole bridge down with it."""
+        if self._event_log is not None:
+            try:
+                self._event_log.emit(kind, detail=detail)
+            except Exception:
+                pass
+            return
+        if len(self._pending_events) < self._pending_cap:
+            self._pending_events.append((kind, detail))
 
     def _emit_skip(self, name: str, reason: str, *, extra: dict | None = None) -> None:
         """Best-effort `mcp_server_skipped` event alongside the existing
         `_log.warning`/`_log.info` at each skip site in `_build`. Without this, a
         skipped server (filtered / unresolved-command / malformed-env /
-        unresolved-env / spawn-failed) leaves no trace anywhere in events.jsonl,
-        cost_report or the TUI health view -- the only signal was a stdlib
-        logger the repo configures no handler for, which goes to Python's
-        last-resort stderr handler and is invisible under the TUI. Folded into
-        the health view's existing `mcp` section via `_h_mcp_event`
-        (`agent/tui/aggregate.py`'s `_HANDLERS`) -- no new plumbing there.
-        Never allowed to raise: this runs inside `__init__`/`_build`, and a
-        broken event_log must not take the whole bridge down with it."""
-        if self._event_log is None:
-            return
-        try:
-            self._event_log.emit("mcp_server_skipped",
-                                 detail={"server": name, "reason": reason,
-                                         **(extra or {})})
-        except Exception:
-            pass
+        unresolved-env / malformed-argv / spawn-failed) leaves no trace anywhere
+        in events.jsonl, cost_report or the TUI health view -- the only signal
+        was a stdlib logger the repo configures no handler for, which goes to
+        Python's last-resort stderr handler and is invisible under the TUI.
+        Folded into the health view's existing `mcp` section via `_h_mcp_event`
+        (`agent/tui/aggregate.py`'s `_HANDLERS`) -- no new plumbing there."""
+        self._record_or_emit("mcp_server_skipped",
+                             {"server": name, "reason": reason, **(extra or {})})
 
     def _alarm_if_arsenal_required_but_absent(self) -> None:
         """Arsenal absent from `self._sessions` while `allowed_tools` itself
@@ -372,19 +436,14 @@ class McpBridge:
                    "arsenal MCP session was built -- every lead needing "
                    "arsenal (OOB oracle, response-differ, h1-idor-scanner, …) "
                    "will silently die at suspected")
-        if self._event_log is None:
-            return
-        try:
-            self._event_log.emit(
-                "human_needed",
-                detail={"reason": "arsenal_mcp_required_but_absent",
-                        "severity": "critical",
-                        "action": "check arsenal MCP server spawn (command/env "
-                                  "resolution, container health) -- "
-                                  "allowed_tools lists mcp__arsenal__* but no "
-                                  "arsenal session was built"})
-        except Exception:
-            pass
+        self._record_or_emit(
+            "human_needed",
+            {"reason": "arsenal_mcp_required_but_absent",
+             "severity": "critical",
+             "action": "check arsenal MCP server spawn (command/env "
+                       "resolution, container health) -- "
+                       "allowed_tools lists mcp__arsenal__* but no "
+                       "arsenal session was built"})
 
     def _build(self, servers: dict) -> None:
         for name, cfg in servers.items():
@@ -392,7 +451,22 @@ class McpBridge:
                 _log.info(f"mcp_bridge: skipping '{name}' (filtered out by allowed_tools)")
                 self._emit_skip(name, "filtered")
                 continue
-            argv = [cfg.get("command", "")] + list(cfg.get("args", []))
+            cmd = cfg.get("command", "")
+            args_val = cfg.get("args", [])
+            # Hardening belt-and-braces with `env` below: a malformed
+            # `command`/`args` (non-str command, a bare string `args` --
+            # silently expanded CHARACTER BY CHARACTER by `list("...")` --
+            # or a list with a non-str member) is THIS server's problem, not
+            # the whole bridge's. Before this check, `_resolve` raised a bare
+            # TypeError straight out of `_build`/`__init__`, killing every
+            # already-resolved sibling server (one hand-edit typo took down
+            # rag/arsenal/replay/memory/capabilities/hackerone/cve too).
+            if (not isinstance(cmd, str) or not isinstance(args_val, list)
+                    or any(not isinstance(a, str) for a in args_val)):
+                _log.warning(f"mcp_bridge: skipping '{name}' (malformed command/args)")
+                self._emit_skip(name, "malformed-argv")
+                continue
+            argv = [cmd] + args_val
             resolved = [_resolve(t, self._env) for t in argv]
             if any(r is None for r in resolved) or not resolved[0]:
                 _log.warning(f"mcp_bridge: skipping '{name}' (unresolved env/command)")
@@ -430,9 +504,9 @@ class McpBridge:
             # (every test) stays frozen/deterministic, matching prior behavior.
             if self._env_is_live:
                 def _env_fn(_overlay=resolved_env):
-                    return ensure_import_root_env({**os.environ, **_overlay})
+                    return ensure_import_root_env(_merge_env(os.environ, _overlay))
             else:
-                _frozen = ensure_import_root_env({**self._env, **resolved_env})
+                _frozen = ensure_import_root_env(_merge_env(self._env, resolved_env))
 
                 def _env_fn(_frozen=_frozen):
                     return _frozen

@@ -93,11 +93,19 @@ class DeepSeekProvider:
     @event_log.setter
     def event_log(self, value):
         # The orchestrator wires the EventLog in after construction
-        # (`provider.event_log = elog`). Propagate it to the executor so
-        # mid-hunt tool_call telemetry actually fires in the real path.
+        # (`provider.event_log = elog`, orchestrator.py:1623). Propagate it to
+        # the executor so mid-hunt tool_call telemetry actually fires in the
+        # real path, AND to the MCP bridge (`attach_event_log`) so the
+        # `mcp_server_skipped`/`human_needed` records buffered during the
+        # bridge's own __init__ -- which always runs BEFORE this setter is
+        # ever called on the production path -- are drained instead of lost
+        # (Task 6: a bridge built with no event_log kwarg used to emit
+        # nothing, ever, no matter when a log attached afterwards).
         self._event_log = value
         if getattr(self, "_executor", None) is not None:
             self._executor._event_log = value
+        if getattr(self, "_bridge", None) is not None:
+            self._bridge.attach_event_log(value)
 
     def _emit_limit(self, marker: str, *, fatal: bool = False, reason: str = "") -> None:
         if self._event_log is None:

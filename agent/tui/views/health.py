@@ -324,13 +324,18 @@ def _build_mcp(state, **_) -> Section:
                          f"restante(s), motivo: {reason}")
             badge_keys.append("mcp_pool_drain")
         elif etype == "mcp_server_skipped":
-            # Whole-server loss (filtered/unresolved-command/malformed-env/
-            # unresolved-env/spawn-failed) is a bigger deal than one call's
-            # transient retry -- every tool that server exposed is gone for the
-            # rest of the run -- so it gets the same alarm style as a permanent
-            # pool drain, not the softer `mcp` retry style.
+            # Whole-server loss (unresolved-command/malformed-env/
+            # unresolved-env/malformed-argv/spawn-failed) is a bigger deal
+            # than one call's transient retry -- every tool that server
+            # exposed is gone for the rest of the run -- so it gets the same
+            # alarm style as a permanent pool drain, not the softer `mcp`
+            # retry style. `filtered` is the ONE exception: it fires for
+            # ordinary, intentional `allowed_tools` exclusion (e.g. `--burp
+            # off`), so every normal run would otherwise carry a standing
+            # ⚠ that trains the operator to ignore the one that matters --
+            # it stays unbadged (plain text), not alarm-styled.
             lines.append(f"{server}: {label} (motivo: {reason})")
-            badge_keys.append("mcp_server_skipped")
+            badge_keys.append(None if reason == "filtered" else "mcp_server_skipped")
         else:
             tool = d.get("tool", "?")
             lines.append(f"{server}: {label} de {tool} (tentativa {d.get('attempt', '?')}, "

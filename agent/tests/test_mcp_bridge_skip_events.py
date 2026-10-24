@@ -10,6 +10,8 @@ Every test here fails red against the pre-fix `McpBridge` (no `_emit_skip`,
 no `_alarm_if_arsenal_required_but_absent`)."""
 from __future__ import annotations
 
+import os
+
 from amaterasu.agent.deepseek.mcp_bridge import McpBridge
 
 
@@ -170,3 +172,143 @@ def test_arsenal_present_raises_no_alarm_even_when_required():
               allowed_tools=["mcp__arsenal__sqlmap"], event_log=elog)
     alarms = [kind for kind, kw in elog.events if kind == "human_needed"]
     assert alarms == []
+
+
+# -- Task 6: thread the EventLog into McpBridge, the production (post-hoc) way --
+
+class _EnvCapturingSession:
+    """Spawns fine, records the `env` kwarg it was given -- exercises the
+    PYTHONPATH-prepend path without touching a real process."""
+    def __init__(self, argv, *, timeout, env=None):
+        self.env = env or {}
+
+    def list_tools(self):
+        return [{"name": "noop", "description": "", "inputSchema": {}}]
+
+    def call_tool(self, tool, args):
+        return "ok"
+
+    def close(self):
+        pass
+
+
+def test_deepseek_provider_built_like_make_provider_then_wired_still_surfaces_events(tmp_path):
+    """The real production ordering, end to end: `orchestrator.py::_make_provider`
+    builds `DeepSeekProvider(in_scope, mcp_config=mcp_config, allowed_tools=...)`
+    with NO `event_log` kwarg; `orchestrator.py:1623` only sets
+    `provider.event_log = elog` afterwards. Probe result (plan): wired this way
+    the emitted list was `[]`; passed at construction it was
+    `['mcp_server_skipped', 'mcp_server_skipped', 'human_needed']`. This test
+    builds the provider exactly the first way and must see the second result."""
+    import json as _json
+
+    from amaterasu.agent.deepseek.provider import DeepSeekProvider
+
+    mcp_config = tmp_path / "mcp.json"
+    mcp_config.write_text(_json.dumps({"mcpServers": {
+        "rag": {"command": "python3", "args": ["-m", "x"]},
+    }}))
+    provider = DeepSeekProvider(["api.t.com"], mcp_config=str(mcp_config),
+                                allowed_tools=["mcp__arsenal__sqlmap"])
+    elog = _FakeEventLog()
+    provider.event_log = elog           # the real wiring order: after construction
+    skipped = _skipped(elog, "rag")
+    assert len(skipped) == 1
+    assert skipped[0]["reason"] == "filtered"
+    alarms = [kw.get("detail", {}) for kind, kw in elog.events if kind == "human_needed"]
+    assert len(alarms) == 1
+    assert alarms[0]["reason"] == "arsenal_mcp_required_but_absent"
+
+
+def test_bridge_built_without_event_log_then_attached_still_surfaces_skip_and_alarm():
+    """Mirrors the REAL production ordering (`orchestrator.py::_make_provider`
+    builds the bridge with no `event_log`; `provider.event_log = elog` wires it
+    in only after construction, `orchestrator.py:1623`). A bridge built this way
+    must still surface both the `mcp_server_skipped` records from `_build` and
+    the `human_needed` arsenal-required-but-absent alarm once the log attaches --
+    today both are buffered during `__init__` (when `_event_log is None`) and
+    must be drained by `attach_event_log`, not silently dropped on the floor."""
+    registry = {"mcpServers": {
+        "rag": {"command": "python3", "args": ["-m", "x"]},
+    }}
+    bridge = McpBridge(registry=registry, env={}, spawn=_FakeSession,
+                       allowed_tools=["mcp__arsenal__sqlmap"], event_log=None)
+    elog = _FakeEventLog()
+    bridge.attach_event_log(elog)
+    skipped = _skipped(elog, "rag")
+    assert len(skipped) == 1
+    assert skipped[0]["reason"] == "filtered"
+    alarms = [kw.get("detail", {}) for kind, kw in elog.events if kind == "human_needed"]
+    assert len(alarms) == 1
+    assert alarms[0]["reason"] == "arsenal_mcp_required_but_absent"
+
+
+def test_malformed_command_type_skips_only_that_server():
+    """A non-str `command` must not raise out of `__init__` and kill every
+    sibling server -- today `_resolve` runs a regex `.sub` against it and
+    TypeErrors, which propagates straight out of `_build`."""
+    elog = _FakeEventLog()
+    registry = {"mcpServers": {
+        "bad": {"command": 123, "args": ["-m", "x"]},
+        "healthy": {"command": "python3", "args": ["-m", "x"]},
+    }}
+    bridge = McpBridge(registry=registry, env={}, spawn=_FakeSession, event_log=elog)
+    assert "healthy" in bridge._sessions
+    assert "bad" not in bridge._sessions
+    hits = _skipped(elog, "bad")
+    assert len(hits) == 1
+    assert hits[0]["reason"] == "malformed-argv"
+
+
+def test_bare_string_args_skips_only_that_server():
+    """A bare string `args` (instead of a list) is silently expanded character
+    by character via `list(cfg.get("args", []))` today -- must instead skip
+    just this server with reason 'malformed-argv'."""
+    elog = _FakeEventLog()
+    registry = {"mcpServers": {
+        "bad": {"command": "python3", "args": "-m amaterasu.x"},
+        "healthy": {"command": "python3", "args": ["-m", "x"]},
+    }}
+    bridge = McpBridge(registry=registry, env={}, spawn=_FakeSession, event_log=elog)
+    assert "healthy" in bridge._sessions
+    assert "bad" not in bridge._sessions
+    hits = _skipped(elog, "bad")
+    assert len(hits) == 1
+    assert hits[0]["reason"] == "malformed-argv"
+
+
+def test_args_list_with_non_str_member_skips_only_that_server():
+    elog = _FakeEventLog()
+    registry = {"mcpServers": {
+        "bad": {"command": "python3", "args": ["-m", 7]},
+        "healthy": {"command": "python3", "args": ["-m", "x"]},
+    }}
+    bridge = McpBridge(registry=registry, env={}, spawn=_FakeSession, event_log=elog)
+    assert "healthy" in bridge._sessions
+    assert "bad" not in bridge._sessions
+    hits = _skipped(elog, "bad")
+    assert len(hits) == 1
+    assert hits[0]["reason"] == "malformed-argv"
+
+
+def test_registry_pythonpath_prepends_to_inherited_pythonpath():
+    """Registry `env.PYTHONPATH` must PREPEND to the inherited value, not
+    replace it -- an operator-set PYTHONPATH must survive for every python
+    MCP child. `env_is_live=False` path (explicit `env=` kwarg, as every test
+    here passes) is the one under direct control: self._env already carries
+    the caller's PYTHONPATH (plus the import root, prepended by
+    `ensure_import_root_env` in `McpBridge.__init__`), and the registry's own
+    `${AMATERASU_IMPORT_ROOT}` PYTHONPATH entry must end up IN FRONT of it,
+    not instead of it."""
+    registry = {"mcpServers": {
+        "rag": {"command": "python3", "args": ["-m", "x"],
+                "env": {"PYTHONPATH": "${AMATERASU_IMPORT_ROOT}"}},
+    }}
+    bridge = McpBridge(registry=registry, env={"PYTHONPATH": "/opt/custom"},
+                       spawn=_EnvCapturingSession)
+    session = bridge._sessions["rag"]._members[0]
+    pp = session.env.get("PYTHONPATH", "")
+    parts = pp.split(os.pathsep)
+    assert "/opt/custom" in parts
+    assert parts.index("/opt/custom") > 0        # import root stays first
+    assert len(parts) == len(set(parts))          # no duplicate entries

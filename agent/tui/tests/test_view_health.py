@@ -228,6 +228,30 @@ def test_mcp_section_shows_server_skipped():
     assert "spawn-failed" in s.text
 
 
+def test_mcp_server_skipped_filtered_reason_does_not_get_the_alarm_badge():
+    """Task 6: `_emit_skip(name, "filtered")` fires for ordinary, intentional
+    `allowed_tools` exclusion -- every normal run carries one of these for
+    every server the run's own CLI flags disabled on purpose (e.g. `--burp
+    off`). Badging it the same `phase_blocked` ⚠ as a genuine spawn failure
+    trains the operator to ignore the one alarm that matters. The failure
+    reasons (unresolved-command/malformed-env/unresolved-env/spawn-failed/
+    malformed-argv) must still carry the alarm badge."""
+    from amaterasu.agent.tui.views.health import SECTION_BADGE
+
+    state = RunState(health=HealthState(mcp_events=[
+        {"type": "mcp_server_skipped", "server": "burp",
+         "reason": "filtered", "host": None},
+        {"type": "mcp_server_skipped", "server": "arsenal",
+         "reason": "spawn-failed", "host": None},
+    ]))
+    s = section("mcp", state)
+    filtered_key, failed_key = s.badge_keys[0], s.badge_keys[1]
+    assert filtered_key != "mcp_server_skipped"
+    assert filtered_key is None or SECTION_BADGE.get(filtered_key) is None or \
+        SECTION_BADGE.get(filtered_key) != SECTION_BADGE["mcp_server_skipped"]
+    assert failed_key == "mcp_server_skipped"
+
+
 # -- orcamento: budget alloc/reclaim/abandoned/capped -------------------------
 
 def test_orcamento_shows_abandoned_host_and_reason():
