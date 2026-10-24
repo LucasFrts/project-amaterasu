@@ -90,3 +90,42 @@ def test_preflight_require_unreachable_message(monkeypatch):
         preflight(burp_mode="require", burp_url="http://x:9876",
                   interactive=False, probe=lambda u: False)
     assert "unreachable" in str(e.value).lower()     # cause-specific: endpoint down
+
+
+from amaterasu.agent.preflight import import_root_env_set, warn_if_import_root_unset
+
+
+def test_import_root_env_set_reflects_the_var(monkeypatch):
+    monkeypatch.delenv("AMATERASU_IMPORT_ROOT", raising=False)
+    assert import_root_env_set() is False
+    monkeypatch.setenv("AMATERASU_IMPORT_ROOT", "/some/root")
+    assert import_root_env_set() is True
+
+
+def test_warn_if_import_root_unset_warns_exactly_when_unset(monkeypatch):
+    """Finding 5 (Task 7 round 1): nothing anywhere warned an operator that an
+    interactive /amaterasu-hunt session needs AMATERASU_IMPORT_ROOT exported.
+    Fails red without `warn_if_import_root_unset` actually checking the env
+    (e.g. a version that always warns, or never warns)."""
+    monkeypatch.delenv("AMATERASU_IMPORT_ROOT", raising=False)
+    calls = []
+    warn_if_import_root_unset(log_fn=lambda *a: calls.append(a))
+    assert len(calls) == 1
+    assert "AMATERASU_IMPORT_ROOT" in calls[0][0]
+
+    calls.clear()
+    monkeypatch.setenv("AMATERASU_IMPORT_ROOT", "/some/root")
+    warn_if_import_root_unset(log_fn=lambda *a: calls.append(a))
+    assert calls == []
+
+
+def test_preflight_emits_the_import_root_warning_when_unset(monkeypatch):
+    """Without `preflight()` calling `warn_if_import_root_unset`, this would
+    stay silent -- the exact complies-but-silent gap finding 5 flagged."""
+    monkeypatch.delenv("AMATERASU_IMPORT_ROOT", raising=False)
+    monkeypatch.setenv("BURP_MCP_PROXY_JAR", "/x/burp.jar")
+    logged = []
+    out = preflight(burp_mode="auto", burp_url="http://x:9876", interactive=False,
+                     probe=lambda u, timeout=1.0: True, log_fn=lambda *a: logged.append(a))
+    assert out == {"burp": "on"}
+    assert any("AMATERASU_IMPORT_ROOT" in msg for (msg,) in logged)

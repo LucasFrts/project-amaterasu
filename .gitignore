@@ -48,6 +48,14 @@ dependencies/audit-sources/
 /agents/
 /commands/
 
+# Per-machine Claude Code settings (permissions allowlist, enabledMcpjsonServers,
+# any local env block). Never tracked source -- unlike .mcp.json/.gitignore
+# itself, there is no reason this belongs in a clone, and an un-ignored copy
+# at the repo root is exactly the per-machine-absolute-path hazard Task 7
+# exists to remove. Ignored by the repo's own .gitignore, not by an
+# operator's personal global git ignore (Task 7 round 1, finding 2).
+/.claude/settings.local.json
+
 # git worktrees (subagent-driven dev isolation)
 .worktrees/
 

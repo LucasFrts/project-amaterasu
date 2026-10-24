@@ -16,6 +16,50 @@ def _jar_set() -> bool:
     return bool(os.environ.get("BURP_MCP_PROXY_JAR") or os.environ.get("BURP_MCP_JAR"))
 
 
+def import_root_env_set() -> bool:
+    """AMATERASU_IMPORT_ROOT present in this process's own environment.
+
+    Shaped like `_jar_set()` above (Task 7 round 1, finding 5): an interactive
+    Claude Code session spawns every python MCP server (rag/arsenal/replay/
+    memory/capabilities/cve/hackerone) directly from the tracked `.mcp.json`
+    at session start, before any amaterasu code runs -- so by the time this
+    check (or any of our code) executes, that spawn has already succeeded or
+    failed. This cannot preflight-block an interactive session; it exists for
+    the paths that DO run this module (the autonomous CLI's own preflight)
+    and so the warning text is discoverable/testable in one place rather than
+    only living in a comment. The actual mitigation for the interactive path
+    is documentation at the point of use -- see the Step 0 export
+    prerequisite in plugin/assemble.py's `amaterasu-hunt` command body."""
+    return bool(os.environ.get("AMATERASU_IMPORT_ROOT"))
+
+
+def warn_if_import_root_unset(*, log_fn=print) -> None:
+    """Print a loud, non-fatal warning when AMATERASU_IMPORT_ROOT is unset.
+
+    Non-fatal because the autonomous CLI path that calls `preflight()` does
+    not actually need the export itself (ClaudeCodeProvider roots its own
+    child's env in `complete_ex`; McpBridge roots its own resolution env in
+    `__init__` -- see agent/tests/test_mcp_registry_rooting.py). The var only
+    matters for a *separately launched*, fully-interactive `claude` session
+    (the `/amaterasu-hunt` plugin flow), which this module is never imported
+    by. Still worth surfacing here: without it, nothing in the whole
+    amaterasu tree ever points an operator at the gap before they are mid-run
+    with every MCP tool CONNECTION_CLOSED and no failure obviously tied to
+    this cause (the complies-but-silent gap finding 5 flagged)."""
+    if import_root_env_set():
+        return
+    log_fn(
+        "WARNING: AMATERASU_IMPORT_ROOT is not set in this process's "
+        "environment. This run does not need it (the orchestrator roots its "
+        "own child processes), but a SEPARATE interactive `claude` session "
+        "using the /amaterasu-hunt plugin command DOES need it exported in "
+        "the shell that launches `claude`, or every python MCP server "
+        "(rag/arsenal/replay/memory/capabilities/cve/hackerone) will be "
+        "CONNECTION_CLOSED with no further warning. "
+        "export AMATERASU_IMPORT_ROOT=\"$(cd .. && pwd)\" before launching "
+        "Claude Code from this checkout.")
+
+
 class PreflightAbort(Exception):
     """Raised when the run must not proceed (Burp required/declined)."""
 
@@ -50,6 +94,7 @@ def burp_status(jar_set: bool, endpoint_up: bool) -> str:
 def preflight(*, burp_mode: str, burp_url: str, interactive: bool,
               probe=probe_burp, input_fn=input, log_fn=print) -> dict:
     """Decide whether to run with Burp. Returns {"burp": "on"|"off"} or aborts."""
+    warn_if_import_root_unset(log_fn=log_fn)
     if burp_mode == "off":
         return {"burp": "off"}
 

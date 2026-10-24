@@ -1,4 +1,4 @@
-from amaterasu.plugin.assemble import render_command, assemble
+from amaterasu.plugin.assemble import render_command, assemble, _COMMANDS
 
 
 def test_render_command_frontmatter_and_body():
@@ -75,3 +75,15 @@ def test_assemble_leaves_an_existing_mcp_json_untouched(tmp_path):
     assemble(root, link=False)
 
     assert existing.read_text() == before
+
+
+def test_amaterasu_hunt_command_documents_the_import_root_export():
+    """Finding 5 (Task 7 round 1): an interactive session's MCP servers spawn
+    straight from the tracked .mcp.json before any amaterasu code runs, so
+    the only reachable mitigation is documentation at the point of use.
+    Fails red if the export prerequisite is ever dropped from the command
+    body again."""
+    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
+    assert "AMATERASU_IMPORT_ROOT" in body
+    assert "export AMATERASU_IMPORT_ROOT" in body
+    assert "CONNECTION_CLOSED" in body
