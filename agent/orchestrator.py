@@ -2176,9 +2176,15 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
     cross-cutting rate ceiling as the battery executor.
 
     Fail-open: any stage raising leaves `out` at its already-computed value
-    (`{}` if the raise happened before any ranking) so a corpus-pipeline bug
-    degrades to `_battery_endpoints`' existing surface-only fallback, it
-    never sinks the battery phase.
+    (`{}` if the raise happened before any host was ranked -- `out` is never
+    reset on exception, only ever populated forward by the per-host ranking
+    loop) so a corpus-pipeline bug degrades to `_battery_endpoints`' existing
+    surface-only fallback, it never sinks the battery phase. The per-host
+    telemetry-only computation (`dropped_over_budget`'s `injection_points`
+    expansion) is isolated in its OWN try/except, nested inside the ranking
+    loop, so a fault there can never discard a host's `out[host]` that was
+    already assigned moments earlier (fix-round finding 1, round 2) -- it
+    only degrades that one counter to the string `"unknown"`.
 
     Task 8 (request-corpus-pipeline plan): also emits one "corpus" subsystem
     event (`rs.elog`) on EVERY exit path -- the happy path, an empty-hosts or
@@ -2186,24 +2192,41 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
     mid-pipeline exception (`error=repr(exc)`) -- so "every harvest tool
     errored" or "the scope gate denied everything" is never indistinguishable
     from "the corpus stage never ran" (fix-round findings 1/4/6/9: the
-    original only emitted on the all-succeeded path). The event carries
-    every stage's count -- harvested/by_source/dispatch_failed/ffuf_calls
-    (straight from `harvest_requests`' own `stats=`, the one source of
-    truth), merge_skipped/merge_collapsed (both per-batch `harvest_requests`
-    merges AND this function's own cross-batch `corpus.merge` call -- fix-
-    round findings 1/3/10), deduped, probed/not_sent/live/dead/param_echo/
-    probe_refused (`probe_corpus`'s own row shape -- `not_sent` is a row
-    refused BEFORE any send, e.g. out-of-scope/malformed-url, which must
-    never be counted as `probed` traffic or folded into `dead`; `dead` is
-    only a row that was actually sent and came back neither live nor
-    refused -- fix-round finding 7, `corpus_probe.py`'s own `_safe_send`
-    docstring), ranked/by_bucket/generic_tail (`rank_corpus`'s own
-    `vuln_class` field on each selected item -- never recomputed),
-    dropped_over_budget (the same `corpus.injection_points` count
-    `rank_corpus._expand` itself expands minus what it actually selected),
-    and paced_waits_s (the one shared `Pacer.stats()`). So a stage that
-    silently truncates or a tool that silently contributed nothing stays
-    visible, never indistinguishable from "found nothing" (spec acceptance).
+    original only emitted on the all-succeeded path). `detail` is now built
+    INCREMENTALLY -- each stage's keys are assigned into it the moment that
+    stage completes, not assembled into one dict literal only on the
+    all-succeeded path -- so an exception partway through still emits
+    whatever actually ran instead of all-zero counts (fix-round finding 1,
+    round 2). The event carries every stage's count -- harvested/by_source/
+    dispatch_failed/ffuf_calls (straight from `harvest_requests`' own
+    `stats=`, the one source of truth), merge_skipped/merge_collapsed (both
+    per-batch `harvest_requests` merges AND this function's own cross-batch
+    `corpus.merge` call -- fix-round findings 1/3/10), deduped,
+    probed/requests_sent/not_sent/live/dead/param_echo/probe_refused
+    (`probe_corpus`'s own row shape, keyed off its explicit `sent`/
+    `baseline_sent` booleans rather than a `refused`-string classification
+    that drifted from `corpus_probe`'s own vocabulary -- fix-round findings
+    2/5/6/7, round 2: `probed` is ROWS sent, not wire requests -- a live row
+    with query params costs a second baseline GET -- `requests_sent` is the
+    real wire volume, counted where the sends happen, never estimated here;
+    `not_sent` is a row that never reached the wire at all; `dead` is only a
+    row that WAS sent and came back neither live nor refused),
+    probe_cap_dropped (`probe_corpus`'s own per-host cap truncation count,
+    filled via its injected `stats=` -- fix-round findings 4/8, round 2: never
+    subtracted here, which would be unattributable against its own internal
+    merge), ranked/by_bucket/generic_tail (`rank_corpus`'s own `vuln_class`
+    field on each selected item -- never recomputed), dropped_over_budget
+    (the same `corpus.injection_points` count `rank_corpus._expand` itself
+    expands minus what it actually selected, or the string `"unknown"` if
+    that telemetry-only computation faulted), and paced_waits_s (the one
+    shared `Pacer.stats()`). So a stage that silently truncates or a tool
+    that silently contributed nothing stays visible, never indistinguishable
+    from "found nothing" (spec acceptance). Finally, when hosts genuinely
+    existed (`reason != "no_hosts"`) but the stage shipped zero ranked items,
+    an `error` is stamped on the event even outside the exception path, so
+    `eval/health_report.py`'s existing `detail.error` ERROR escalation
+    catches a dead-but-silent corpus instead of reading it as healthy
+    (fix-round findings 3/9, round 2).
 
     The emit itself is wrapped in its own `try/except: pass`, OUTSIDE the
     computation `try`, so a telemetry fault (a bad `elog.emit` stub, a
@@ -2275,21 +2298,42 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
                 harvest_stats["merge_skipped"] += _cross_merge_stats.get("skipped", 0)
                 harvest_stats["merge_collapsed"] += _cross_merge_stats.get("merged", 0)
 
-                rows = probe_corpus(deduped_records, send_fn=send_fn, scope_gate=rs.gate, pacer=pacer)
+                _probe_stats: dict = {}
+                rows = probe_corpus(deduped_records, send_fn=send_fn, scope_gate=rs.gate,
+                                      pacer=pacer, stats=_probe_stats)
+                detail["deduped"] = len(deduped_records)
+                detail["probe_cap_dropped"] = _probe_stats.get("cap_dropped", 0)
+
                 live_rows = [row for row in rows if row.get("live")]
-                # A row refused before any send (`malformed-url`/`out-of-
-                # scope` in `_probe_one`) never reached the wire: it must
-                # not inflate `probed` (actual request volume) nor collapse
-                # into `dead` (a row that WAS sent and came back neither
-                # live nor refused). Only a post-send refusal (transport/
-                # egress/WAF/no-response) belongs in `probe_refused` --
-                # fix-round finding 7.
-                _pre_send_refusals = {"malformed-url", "out-of-scope"}
-                not_sent = sum(1 for row in rows if row.get("refused") in _pre_send_refusals)
-                sent_rows = [row for row in rows if row.get("refused") not in _pre_send_refusals]
+                # `row["sent"]`/`row["baseline_sent"]` are set by
+                # `corpus_probe._probe_one` itself at the one place each leg's
+                # real wire send is attempted -- this consumer never has to
+                # re-derive "was this sent" by classifying a `refused` string
+                # (fix-round findings 2/6: a pre-send refusal set duplicated
+                # here used to drift from corpus_probe's own vocabulary, and
+                # a `probe-error:*` raised by a pre-send seam -- pacer.
+                # acquire, scope_gate.allows -- was miscounted as sent
+                # traffic).
+                not_sent = sum(1 for row in rows if not row.get("sent"))
+                sent_rows = [row for row in rows if row.get("sent")]
                 probe_refused = sum(1 for row in sent_rows if row.get("refused"))
                 dead = sum(1 for row in sent_rows if not row.get("live") and not row.get("refused"))
                 param_echo_count = sum(1 for row in rows if row.get("param_echo"))
+                # `probed` counts ROWS that were sent, not wire requests -- a
+                # live row with query params costs a second (baseline) GET.
+                # `requests_sent` is the real wire volume, counted where the
+                # sends happen (`_probe_one`'s own `sent`/`baseline_sent`
+                # flags), never estimated here -- fix-round findings 5/7.
+                requests_sent = (sum(1 for row in rows if row.get("sent"))
+                                  + sum(1 for row in rows if row.get("baseline_sent")))
+
+                detail["probed"] = len(sent_rows)
+                detail["requests_sent"] = requests_sent
+                detail["not_sent"] = not_sent
+                detail["live"] = len(live_rows)
+                detail["dead"] = dead
+                detail["param_echo"] = param_echo_count
+                detail["probe_refused"] = probe_refused
 
                 by_host: dict[str, list[dict]] = {}
                 for row in rows:
@@ -2303,43 +2347,66 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
                 generic_tail = 0
                 ranked_total = 0
                 dropped_over_budget = 0
+                dropped_over_budget_unknown = False
                 for host, host_rows in by_host.items():
                     ranked = rank_corpus(host_rows, budget=CORPUS_BUDGET_PER_HOST)
                     if ranked:
                         out[host] = ranked
                     ranked_total += len(ranked)
-                    candidate_points = 0
-                    for row in host_rows:
-                        if not row.get("live"):
-                            continue
-                        rec = row.get("record")
-                        if rec is None:
-                            continue
-                        candidate_points += len(_corpus_injection_points(rec))
-                    dropped_over_budget += max(0, candidate_points - len(ranked))
                     for item in ranked:
                         vuln_class = item.get("vuln_class")
                         if vuln_class == "generic":
                             generic_tail += 1
                         else:
                             by_bucket[vuln_class] = by_bucket.get(vuln_class, 0) + 1
+                    # Telemetry-only: how many of this host's live injection
+                    # points were cut by the rank budget. Isolated in its own
+                    # try/except so a bug in THIS computation alone (e.g. a
+                    # bad `_corpus_injection_points` call) can never discard
+                    # the `out[host]` ranked corpus already assigned above --
+                    # fix-round finding 1. On a fault this host's
+                    # contribution to `dropped_over_budget` is simply unknown
+                    # (flagged below), never a reason to wipe the corpus.
+                    try:
+                        candidate_points = 0
+                        for row in host_rows:
+                            if not row.get("live"):
+                                continue
+                            rec = row.get("record")
+                            if rec is None:
+                                continue
+                            candidate_points += len(_corpus_injection_points(rec))
+                        dropped_over_budget += max(0, candidate_points - len(ranked))
+                    except Exception:  # noqa: BLE001 - telemetry must never cost the corpus
+                        dropped_over_budget_unknown = True
 
-                detail = {
-                    "deduped": len(deduped_records),
-                    "probed": len(sent_rows),
-                    "not_sent": not_sent,
-                    "live": len(live_rows),
-                    "dead": dead,
-                    "param_echo": param_echo_count,
-                    "probe_refused": probe_refused,
-                    "ranked": ranked_total,
-                    "by_bucket": by_bucket,
-                    "generic_tail": generic_tail,
-                    "dropped_over_budget": dropped_over_budget,
-                }
+                detail["ranked"] = ranked_total
+                detail["by_bucket"] = by_bucket
+                detail["generic_tail"] = generic_tail
+                detail["dropped_over_budget"] = ("unknown" if dropped_over_budget_unknown
+                                                   else dropped_over_budget)
     except Exception as exc:  # noqa: BLE001 - a corpus bug must never sink the battery phase
-        out = {}
+        # Deliberately does NOT reset `out` to `{}` -- `out` only ever gains
+        # entries from the per-host ranking loop above, so if the raise
+        # happened before that loop ran it is already `{}`, and if it
+        # happened partway through (e.g. the now-isolated telemetry-only
+        # except above no longer reaches here at all) the hosts already
+        # ranked must survive, matching this function's own docstring
+        # ("leaves `out` at its already-computed value") instead of
+        # contradicting it.
         error = repr(exc)
+
+    # The stage genuinely ran (hosts existed) but shipped nothing rankable --
+    # every harvest tool failed, the scope gate denied everything, or every
+    # probed record came back dead. Stamp an `error` so eval/health_report.py's
+    # existing ERROR escalation (which only ever looks at `detail.error`)
+    # catches this instead of reading FIRED/healthy identically to a corpus
+    # that shipped 1200 ranked items (fix-round findings 3/9). `reason ==
+    # "no_hosts"` is excluded: no subdomains existed yet, which is not this
+    # stage's own defect -- upstream recon/fingerprint specs already alarm on
+    # that absence of input.
+    if error is None and reason != "no_hosts" and detail.get("ranked", 0) == 0:
+        error = "corpus produced zero ranked items" + (f" (reason={reason})" if reason else "")
 
     if rs.elog is not None:
         try:
@@ -2354,9 +2421,10 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
             "ffuf_calls": harvest_stats["ffuf_calls"],
             "merge_skipped": harvest_stats["merge_skipped"],
             "merge_collapsed": harvest_stats["merge_collapsed"],
-            "deduped": 0, "probed": 0, "not_sent": 0, "live": 0, "dead": 0,
-            "param_echo": 0, "probe_refused": 0, "ranked": 0, "by_bucket": {},
-            "generic_tail": 0, "dropped_over_budget": 0,
+            "deduped": 0, "probed": 0, "requests_sent": 0, "not_sent": 0,
+            "live": 0, "dead": 0, "param_echo": 0, "probe_refused": 0,
+            "ranked": 0, "by_bucket": {}, "generic_tail": 0,
+            "dropped_over_budget": 0, "probe_cap_dropped": 0,
             "paced_waits_s": paced_waits_s,
         }
         full_detail.update(detail)

@@ -260,23 +260,66 @@ def test_dispatch_failed_and_ffuf_calls_in_event(tmp_path, monkeypatch):
 
 
 def test_pre_send_refusal_is_not_miscounted_as_dead_or_probed(tmp_path, monkeypatch):
-    """Finding 7: a row refused BEFORE any send (out-of-scope/malformed-url)
-    must not inflate `probed` (real request volume) nor collapse into `dead`
-    (a row that WAS sent and came back neither live nor refused). It must
-    land only in `not_sent`."""
+    """Finding 7 (round 1) / finding 6 (round 2): a row refused BEFORE any
+    send (out-of-scope/malformed-url) must not inflate `probed` (real
+    request volume) nor collapse into `dead` (a row that WAS sent and came
+    back neither live nor refused). It must land only in `not_sent`.
+
+    Round-1 fix hand-built fake rows with the same `refused` string literals
+    the orchestrator classified against, so the test passed even though the
+    orchestrator and `corpus_probe._probe_one` held the refusal vocabulary
+    independently -- a rename in either place would have silently drifted
+    and nothing here would have gone red. This now drives the REAL
+    `corpus_probe._probe_one` for the two pre-send cases, and the real
+    `_build_corpus_items_by_host` reads `row["sent"]` (set by `_probe_one`
+    itself, not re-derived from a `refused` string) rather than any
+    orchestrator-side classification at all."""
     import amaterasu.agent.corpus_probe as corpus_probe_mod
-    from amaterasu.agent.corpus import from_url
+    from amaterasu.agent.corpus import RequestRecord, from_url
+
+    class _DenyGate:
+        def allows(self, url):
+            return False
+
+    class _AllowGate:
+        def allows(self, url):
+            return True
+
+    def _ok_send(method, url, headers, body):
+        return {"status": 200, "headers": {}, "body": "ok"}
+
+    malformed = RequestRecord(method="GET", url="not-a-url", query_params={"id": "1"})
+    out_of_scope = from_url("http://out.example.com/a?id=1", source="gau")
+
+    malformed_row = corpus_probe_mod._probe_one(
+        malformed, send_fn=_ok_send, scope_gate=_AllowGate(), pacer=None)
+    oos_row = corpus_probe_mod._probe_one(
+        out_of_scope, send_fn=_ok_send, scope_gate=_DenyGate(), pacer=None)
+    assert malformed_row["refused"] == "malformed-url"
+    assert malformed_row["sent"] is False
+    assert oos_row["refused"] == "out-of-scope"
+    assert oos_row["sent"] is False
 
     def _rec():
         return from_url("http://example.com/a?id=1", source="gau")
 
-    live_row = {"record": _rec(), "live": True, "refused": None, "param_echo": False}
-    not_sent_row = {"record": _rec(), "live": False, "refused": "out-of-scope", "param_echo": False}
-    egress_dead_row = {"record": _rec(), "live": False, "refused": "egress-leak", "param_echo": False}
-    dead_row = {"record": _rec(), "live": False, "refused": None, "param_echo": False}
+    live_row = {"record": _rec(), "live": True, "refused": None, "param_echo": False,
+                "sent": True, "baseline_sent": True}
+    # A `probe-error:*` raised by a PRE-send seam (`probe_corpus`'s own
+    # except around pacer.acquire/scope_gate.allows) -- fix-round finding 2:
+    # this must land in `not_sent`, not `probed`+`probe_refused`, exactly
+    # because `sent` is False, never because its `refused` string happens to
+    # be absent from some hardcoded set.
+    probe_error_row = {"record": _rec(), "live": False,
+                        "refused": "probe-error:RuntimeError", "param_echo": False,
+                        "sent": False, "baseline_sent": False}
+    egress_dead_row = {"record": _rec(), "live": False, "refused": "egress-leak",
+                        "param_echo": False, "sent": True, "baseline_sent": False}
+    dead_row = {"record": _rec(), "live": False, "refused": None, "param_echo": False,
+                "sent": True, "baseline_sent": False}
 
-    def _fake_probe(records, *, send_fn, scope_gate, pacer=None, cap=None):
-        return [live_row, not_sent_row, egress_dead_row, dead_row]
+    def _fake_probe(records, *, send_fn, scope_gate, pacer=None, cap=None, stats=None):
+        return [live_row, malformed_row, oos_row, probe_error_row, egress_dead_row, dead_row]
 
     monkeypatch.setattr(corpus_probe_mod, "probe_corpus", _fake_probe)
     monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
@@ -288,12 +331,109 @@ def test_pre_send_refusal_is_not_miscounted_as_dead_or_probed(tmp_path, monkeypa
     pacer = Pacer(per_host_rps=10_000, per_apex_rps=10_000, sleep_fn=lambda s: None)
     orch._build_corpus_items_by_host(rs, pacer=pacer, send_fn=_send_fn)
     ev = _corpus_events(tmp_path, elog)[0]
-    # 4 rows probed; 1 is a pre-send refusal (not_sent), so only 3 were
-    # actually sent.
-    assert ev["not_sent"] == 1
+    # 6 rows total; 3 never sent (malformed, out-of-scope, probe-error), so
+    # only 3 were actually sent.
+    assert ev["not_sent"] == 3
     assert ev["probed"] == 3
-    # Of the 3 sent: 1 live, 1 post-send-refused (egress-leak, NOT dead),
-    # 1 truly dead (sent, answered, not live, not refused).
+    # Of the 3 sent: 1 live (+1 baseline leg -> requests_sent counts both),
+    # 1 post-send-refused (egress-leak, NOT dead), 1 truly dead (sent,
+    # answered, not live, not refused).
     assert ev["live"] == 1
     assert ev["dead"] == 1
     assert ev["probe_refused"] == 1
+    assert ev["requests_sent"] == 4
+
+
+# --- Fix round 2 (findings 1/2/3/4/5/6/7/8/9) --------------------------------
+#
+# Round 1 fixed the easy half of each finding (move the emit outside the
+# fail-open try, add the counters) but left the harder half unfixed. Every
+# test below would FAIL against the round-1 code.
+
+def test_injection_points_fault_does_not_discard_the_already_ranked_corpus(tmp_path, monkeypatch):
+    """Finding 1 (round 2): the `dropped_over_budget` telemetry computation
+    (`corpus.injection_points` over each live row) used to run INSIDE the
+    same try/except that builds `out`, so a bug there raised past the
+    per-host loop and the outer handler reset `out` -- discarding a corpus
+    that had already been probed and ranked -- while `detail` was still `{}`,
+    so the emitted event read harvested=1/probed=0/live=0/ranked=0 despite
+    real probe traffic having been sent. The fault must now be isolated:
+    `out` keeps its ranked hosts, `detail` carries the real stage counts, and
+    only `dropped_over_budget` degrades (to the string "unknown")."""
+    import amaterasu.agent.corpus as corpus_mod
+
+    def _boom(rec):
+        raise ValueError("injection_points exploded")
+
+    monkeypatch.setattr(corpus_mod, "injection_points", _boom)
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=elog)
+    from amaterasu.agent.pacer import Pacer
+    pacer = Pacer(per_host_rps=10_000, per_apex_rps=10_000, sleep_fn=lambda s: None)
+    out = orch._build_corpus_items_by_host(rs, pacer=pacer, send_fn=_send_fn)
+    assert out, "a telemetry-only fault must not discard the already-ranked corpus"
+
+    ev = _corpus_events(tmp_path, elog)[0]
+    assert ev["harvested"] > 0
+    assert ev["deduped"] > 0
+    assert ev["probed"] > 0
+    assert ev["live"] > 0
+    assert ev["ranked"] > 0
+    assert ev["dropped_over_budget"] == "unknown"
+    assert "error" not in ev
+
+
+def test_no_records_with_dispatch_failed_stamps_an_error_for_health_report(tmp_path, monkeypatch):
+    """Finding 3/9 (round 2): eval/health_report.py's Spec("corpus") only
+    escalates to ERROR when `detail.error` is set, and FIRED whenever any
+    matching event exists -- so a harvest where every tool failed (binaries
+    missing) graded FIRED/healthy identically to a corpus that shipped 1200
+    ranked items. The orchestrator must stamp an `error` whenever hosts
+    genuinely existed but ranked==0, so health_report's existing ERROR
+    branch catches it without the grader having to special-case corpus."""
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    def _raising_runner(tool, target, **kwargs):
+        raise RuntimeError(f"{tool} binary missing")
+
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_raising_runner, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+    assert ev["reason"] == "no_records"
+    assert ev["ranked"] == 0
+    assert "error" in ev and "ranked" in ev["error"]
+
+
+def test_no_hosts_does_not_stamp_an_error(tmp_path, monkeypatch):
+    """Finding 3/9 (round 2), negative case: zero enumerated subdomains means
+    corpus had no input of its own to act on -- that is not corpus's own
+    defect (upstream recon/fingerprint already alarm on it), so this must
+    stay FIRED, not ERROR."""
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+    apex = Apex(tmp_path / "apex")
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+    assert ev["reason"] == "no_hosts"
+    assert "error" not in ev
+
+
+def test_per_host_probe_cap_truncation_is_counted_not_silent(tmp_path, monkeypatch):
+    """Finding 4/8 (round 2): the per-host probe cap (`PROBE_CAP_PER_HOST`)
+    used to truncate the corpus with no counter anywhere -- `deduped -
+    probed - not_sent` was the only way to recover the drop, and that
+    subtraction is not attributable against `probe_corpus`'s own internal
+    merge. `probe_cap_dropped` must now report it directly, counted inside
+    `probe_corpus` where the truncation happens."""
+    import amaterasu.agent.corpus_probe as corpus_probe_mod
+    monkeypatch.setattr(corpus_probe_mod, "PROBE_CAP_PER_HOST", 1)
+    ev = _corpus_event_detail(tmp_path, monkeypatch=monkeypatch)
+    assert ev["probe_cap_dropped"] > 0

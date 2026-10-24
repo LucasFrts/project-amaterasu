@@ -241,6 +241,16 @@ def _probe_one(record: RequestRecord, *, send_fn, scope_gate, pacer) -> dict:
         "record": record, "live": False, "status": None, "len": None,
         "baseline_status": None, "baseline_len": None, "param_echo": False,
         "refused": None,
+        # `sent`/`baseline_sent`: set True at the ONE place each leg's real
+        # wire send is attempted, never inferred afterward from a `refused`
+        # string. A consumer (orchestrator telemetry) that classified
+        # `refused in {"malformed-url", "out-of-scope"}` to guess "was this
+        # sent" drifted the moment a new pre-send refusal string was added
+        # here, and a `probe-error:*` raised by a pre-send seam (pacer.
+        # acquire, scope_gate.allows, in `probe_corpus`'s own except) was
+        # miscounted as sent traffic -- fix-round findings 2/6. These two
+        # booleans make that classification unnecessary.
+        "sent": False, "baseline_sent": False,
     }
     if not is_probe_worthy(record):
         row["refused"] = "malformed-url"
@@ -253,6 +263,7 @@ def _probe_one(record: RequestRecord, *, send_fn, scope_gate, pacer) -> dict:
     probe_url = _probe_url(record)
     if pacer is not None:
         pacer.acquire(host)
+    row["sent"] = True
     resp = _safe_send(send_fn, probe_url)
     refused = resp.get("refused")
     status = resp.get("status")
@@ -290,6 +301,7 @@ def _probe_one(record: RequestRecord, *, send_fn, scope_gate, pacer) -> dict:
     baseline_url = _probe_url(record, drop_query=True)
     if pacer is not None:
         pacer.acquire(host)
+    row["baseline_sent"] = True
     baseline_resp = _safe_send(send_fn, baseline_url)
     baseline_refused = baseline_resp.get("refused")
     baseline_body = baseline_resp.get("body")
@@ -302,7 +314,8 @@ def _probe_one(record: RequestRecord, *, send_fn, scope_gate, pacer) -> dict:
     return row
 
 
-def probe_corpus(records, *, send_fn, scope_gate, pacer=None, cap=None) -> list[dict]:
+def probe_corpus(records, *, send_fn, scope_gate, pacer=None, cap=None,
+                   stats: dict | None = None) -> list[dict]:
     """Dedup `records` by shape (`corpus.merge`), probe each once for
     liveness, and — only for a live record that carries query params — once
     more with its query params stripped (the baseline). Truncates per
@@ -312,10 +325,21 @@ def probe_corpus(records, *, send_fn, scope_gate, pacer=None, cap=None) -> list[
     harvest-order prefix. Every send is routed through `pacer.acquire` (by
     normalized host) when a pacer is given.
 
+    `stats`, when given, is filled in place with `cap_dropped` — the count of
+    records the per-host cap truncated, counted HERE where the truncation
+    happens rather than subtracted by a caller from `deduped - probed -
+    not_sent` (fix-round findings 4/8: that subtraction is not attributable,
+    because this function's own internal `merge()` can also collapse records,
+    and the two causes are otherwise indistinguishable from outside).
+
     Never raises: a record whose own processing throws (a scope_gate or pacer
     seam that raises, not just send_fn) is caught per-record and still yields
     exactly one row, so one bad record can never cost the rows already
-    computed for every record before it."""
+    computed for every record before it. Such a row's `sent`/`baseline_sent`
+    are left False — the exception is from a pre-send seam (scope_gate/pacer),
+    never from a send itself (`_safe_send` already folds a transport
+    exception into a `refused` row, not a raise), so counting it as sent
+    traffic would be wrong (fix-round finding 2)."""
     cap = PROBE_CAP_PER_HOST if cap is None else cap
     deduped = merge(records or [])
 
@@ -329,6 +353,8 @@ def probe_corpus(records, *, send_fn, scope_gate, pacer=None, cap=None) -> list[
             ordered = _order_for_cap(recs)
         except Exception:
             ordered = recs
+        if stats is not None:
+            stats["cap_dropped"] = stats.get("cap_dropped", 0) + max(0, len(ordered) - cap)
         for r in ordered[:cap]:
             try:
                 rows.append(_probe_one(r, send_fn=send_fn, scope_gate=scope_gate, pacer=pacer))
@@ -337,5 +363,6 @@ def probe_corpus(records, *, send_fn, scope_gate, pacer=None, cap=None) -> list[
                     "record": r, "live": False, "status": None, "len": None,
                     "baseline_status": None, "baseline_len": None,
                     "param_echo": False, "refused": f"probe-error:{type(exc).__name__}",
+                    "sent": False, "baseline_sent": False,
                 })
     return rows

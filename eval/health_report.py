@@ -123,6 +123,23 @@ def _hybrid_summary(own: list[dict]) -> str:
             f"fallback reasons: {', '.join(reasons) or 'none'}")
 
 
+def _corpus_summary(own: list[dict]) -> str:
+    """harvested/deduped/live/ranked (+reason when present) so a corpus event
+    that reads FIRED or ERROR still tells the operator whether the stage
+    actually produced anything, not just that it ran once -- `ranked=0` must
+    never look identical in the table to a corpus that shipped 1200 ranked
+    items (fix-round findings 3/9). The orchestrator (`_build_corpus_items_
+    by_host`) is the one that stamps `error` onto a zero-ranked-but-should-
+    have-run event; this function only renders whatever counters it finds,
+    it never reclassifies FIRED/ERROR itself."""
+    d = (own[-1].get("detail") or {}) if own else {}
+    bits = [f"harvested={d.get('harvested', 0)}", f"ranked={d.get('ranked', 0)}",
+            f"live={d.get('live', 0)}"]
+    if d.get("reason"):
+        bits.append(f"reason={d['reason']}")
+    return ", ".join(bits)
+
+
 def _phase(p: str) -> Callable[[dict], bool]:
     """Phase-gated subsystem. A run with no session_start record is itself broken,
     so an unknown config counts as ENABLED — masking every subsystem as SKIPPED
@@ -186,8 +203,11 @@ SPECS: tuple[Spec, ...] = (
     Spec("corpus", _named("corpus"),
          "Task 8: harvest->probe->rank request-corpus pipeline feeding the battery "
          "(emits on every exit, incl. no_hosts/no_records/error, never only the "
-         "all-succeeded path)",
-         enabled=_phase("battery"), requires_event=_entered_phase("battery")),
+         "all-succeeded path; the orchestrator itself stamps `error` when hosts "
+         "existed but zero items got ranked, so a dead-but-silent corpus reads "
+         "ERROR here rather than a false-healthy FIRED -- fix-round findings 3/9)",
+         enabled=_phase("battery"), requires_event=_entered_phase("battery"),
+         summarize=_corpus_summary),
     Spec("memory_recall", _named("memory_recall"),
          "two-tier memory stores backing strategist/hunter recall",
          enabled=_phase("hunt"), requires_event=_entered_phase("hunt")),
