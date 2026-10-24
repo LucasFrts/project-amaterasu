@@ -303,7 +303,8 @@ def _oob(spec, baseline, responses, marker, collaborator) -> OracleResult:
 
 
 _DISPATCH = {
-    "reflection": _reflection,
+    # "reflection" is NOT here — evaluate() intercepts and dispatches it to
+    # _reflection directly (it needs the `payload` kwarg this table can't carry).
     "sql-error": _sql_error,
     "time": _time,
     "diff": _diff,
@@ -328,11 +329,19 @@ def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
     # time is exempt from the not-judgeable gate: a blocked/404/WAF response
     # still carries real latency, so a timing signal is meaningful even when
     # the body itself is dead-end boilerplate we'd otherwise refuse to score.
-    if otype != "time":
-        for r in responses:
-            judgeable, reason = response_is_judgeable(r)
-            if not judgeable:
-                return OracleResult(False, "none", otype, {"why": f"not-judgeable:{reason}"})
+    # oob is exempt too: the proof lives in the collaborator callback, not the
+    # in-band response — a blind SSRF to a metadata URL very often comes back
+    # 403/404/500 in-band even when the OOB side-channel fired clean.
+    # Only responses[0] (the primary send) is gated, and only once: every
+    # single-response oracle (_reflection/_sql_error/_signature/_header) reads
+    # responses[0] exclusively, and _diff reads secondaries itself to compute
+    # its differential — a dead CONFIRM send (e.g. a false-branch 404 that is
+    # itself the positive boolean-SQLi/SSTI differential) must not discard a
+    # live primary finding or get gated out of its own differential.
+    if otype not in ("time", "oob") and responses:
+        judgeable, reason = response_is_judgeable(responses[0])
+        if not judgeable:
+            return OracleResult(False, "none", otype, {"why": f"not-judgeable:{reason}"})
     if otype == "oob":
         return _oob(spec, baseline, responses, marker, collaborator)
     if otype == "reflection":

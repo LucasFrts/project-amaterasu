@@ -212,3 +212,47 @@ def test_executable_context_still_strong_without_payload_arg():
     r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<script></script>"},
                  responses=[{"status": 200, "body": body}], marker="MARK123")
     assert r.tier == "strong"
+
+
+# --- I1: oob is exempt from the not-judgeable gate — proof lives in the
+# collaborator callback, not the in-band response. A blind SSRF to a metadata
+# URL very often comes back 403/404/500 in-band even when the callback fired.
+
+
+class _AlwaysPolledCollaborator:
+    def new_token(self):
+        return ("tok123", "collab.example")
+
+    def polled(self, token):
+        return True
+
+
+def test_oob_strong_behind_a_404_in_band_response():
+    resp = {"status": 404, "body": "<h1>Not Found</h1>"}
+    r = evaluate(OracleSpec(type="oob"), baseline=None, responses=[resp],
+                 marker="tok123", collaborator=_AlwaysPolledCollaborator())
+    assert r.hit is True and r.tier == "strong"
+    assert r.otype == "oob"
+
+
+# --- I2: the gate reads responses[0] only; a dead CONFIRM send (responses[1+])
+# must not discard a live primary finding or blind a diff secondary that IS
+# the positive differential.
+
+
+def test_live_primary_reflection_survives_a_dead_confirm_response():
+    live = {"status": 200, "body": "<script>var a='MARK123'</script>"}
+    dead_confirm = {"status": 404, "body": "<h1>Not Found</h1>"}
+    r = evaluate(OracleSpec(type="reflection"),
+                 baseline={"status": 200, "body": "<script></script>"},
+                 responses=[live, dead_confirm], marker="MARK123")
+    assert r.hit is True and r.tier == "strong"
+
+
+def test_boolean_sqli_len_differs_scores_when_false_branch_is_a_404():
+    true_branch = {"status": 200, "body": "<html>" + ("row " * 50) + "</html>"}
+    false_branch = {"status": 404, "body": "<h1>Not Found</h1>"}
+    spec = OracleSpec(type="diff", expect="len-differs")
+    r = evaluate(spec, baseline=None, responses=[true_branch, false_branch], marker=None)
+    assert r.hit is True and r.tier == "strong"
+    assert r.evidence["mode"] == "bool-len"
