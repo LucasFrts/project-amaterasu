@@ -10,7 +10,13 @@ Fail-closed, same spirit as `agent/scope_gate.py`: a target with no readable
 `program.txt` is refused, not assumed in-scope. The egress rule mirrors
 `agent/config.py`'s "host has no VPN" invariant — `--egress off` is only ever
 emitted for a sandbox apex (`picker.is_sandbox_apex`); for a live apex it is a
-refusal, never a silently-dropped flag."""
+refusal, never a silently-dropped flag.
+
+`--scope` ALWAYS comes from the same `targets_dir` the fail-closed preflight
+(`_apex_dir_and_refusal`) validated — threaded into `picker.launch_argv_for`
+rather than that function re-deriving it from `config.TARGETS_DIR` on its own.
+Validating one directory and spawning against another is exactly the
+scope-divergence bug this module exists to prevent."""
 from __future__ import annotations
 
 import re
@@ -28,6 +34,40 @@ from amaterasu.arsenal.registry import index_by_name, load_registry
 # '..' (path traversal) even though '.' itself is allowed (real apexes are
 # dotted hostnames).
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+
+# The only egress tiers the runner/orchestrator understand. Validated as an
+# exact, case-sensitive member of this set — never normalized (lowercased/
+# stripped) into one, so a near-miss like "OFF", " off", or "off " is a
+# refusal, not a silent coercion into a tier the operator didn't ask for.
+_VALID_EGRESS = frozenset({"proxy", "direct", "off"})
+
+# The only `--burp` modes the orchestrator CLI accepts.
+_VALID_BURP = frozenset({"auto", "require", "off"})
+
+# `extra`'s allowlisted keys for plan_hunt/plan_phases. Anything outside this
+# set is a refusal, never a silently-dropped flag (same discipline as egress).
+_EXTRA_ALLOWED_KEYS = frozenset({"crawl", "max_hunts", "burp", "egress"})
+
+# Tools CLAUDE.md's Safety section pins as human-run-only — a real write
+# (file-upload, multipart) or a flood/fuzz (concurrent-burst race, high-volume
+# fuzzing) or full arbitrary-exploit execution. Mirrors
+# `agent/tests/test_exposed_tools_safety_invariant.py`'s HUMAN_RUN_ONLY_TOOLS;
+# keep both in sync. That test pins these out of the autonomous EXPOSED
+# allowlist; this module must label them on a human-facing confirm card too,
+# independent of the catalog's own `requires_confirmation`/`safety` flags —
+# CLAUDE.md is explicit that the catalog flag answers "does the runner need
+# --confirm", not "is this safe to fire unsupervised", and conflating the two
+# hides a writes/DoS hole the ROE forbids.
+_HUMAN_RUN_ONLY_TOOLS = frozenset({
+    "h1-race", "fuxploider", "multipart-mutator", "zero-day-fuzzer", "msfconsole",
+})
+
+# Catalog language that flags a tool as unsafe for unsupervised use (CLAUDE.md:
+# "writes", "state change", "flood", or "DoS" language), scanned over the
+# tool's own `what_for`/`avoid_when` text — a secondary, best-effort net for a
+# tool not already in `_HUMAN_RUN_ONLY_TOOLS` whose catalog entry happens to
+# say so anyway.
+_DANGER_KEYWORDS = ("writes ", "write files", "state change", "flood", "irreversible")
 
 
 def _is_safe_token(value: str) -> bool:
@@ -82,6 +122,73 @@ def _egress_refusal(apex: str, egress: str | None) -> str | None:
     return None
 
 
+def _valid_egress_or_refusal(egress) -> tuple[str | None, str | None]:
+    """Strict membership check — never normalized into a valid tier. Returns
+    (egress, None) when `egress` is None or an exact, case-sensitive member of
+    `_VALID_EGRESS`; otherwise (None, refusal-text). A non-str `egress` (an
+    int, a list, ...) is refused here rather than landing inside argv, where a
+    spawn would raise instead of the plan refusing."""
+    if egress is None:
+        return None, None
+    if not isinstance(egress, str) or egress not in _VALID_EGRESS:
+        return None, (f"{egress!r} is not a usable egress mode "
+                       f"(expected one of {sorted(_VALID_EGRESS)})")
+    return egress, None
+
+
+def _extra_opts(apex: str, extra: dict | None) -> tuple[str | None, str | None, list[str]]:
+    """Validate operator-chosen `extra` options for plan_hunt/plan_phases.
+    Returns (refusal, egress_override, trailing_flags). An unsupported key, or
+    a malformed value for a supported one, is a named refusal — `extra` is
+    never silently dropped (CLAUDE.md-style fail-closed discipline, same as
+    the egress rule above)."""
+    if not extra:
+        return None, None, []
+    if not isinstance(extra, dict):
+        return "'extra' must be a dict of options", None, []
+    unknown = sorted(str(k) for k in extra if k not in _EXTRA_ALLOWED_KEYS)
+    if unknown:
+        return (f"unsupported option(s): {', '.join(unknown)} "
+                f"(expected a subset of {sorted(_EXTRA_ALLOWED_KEYS)})"), None, []
+
+    egress_override = None
+    if "egress" in extra:
+        egress, egress_err = _valid_egress_or_refusal(extra["egress"])
+        if egress_err:
+            return egress_err, None, []
+        refusal = _egress_refusal(apex, egress)
+        if refusal:
+            return refusal, None, []
+        egress_override = egress
+
+    flags: list[str] = []
+    if "burp" in extra:
+        burp = extra["burp"]
+        if not isinstance(burp, str) or burp not in _VALID_BURP:
+            return (f"{burp!r} is not a usable --burp mode "
+                    f"(expected one of {sorted(_VALID_BURP)})", None, [])
+        flags += ["--burp", burp]
+    if "crawl" in extra:
+        if extra["crawl"] is not True:
+            return "'crawl' only supports True (there is no flag for 'off')", None, []
+        flags.append("--crawl")
+    if "max_hunts" in extra:
+        max_hunts = extra["max_hunts"]
+        if isinstance(max_hunts, bool) or not isinstance(max_hunts, int) or max_hunts <= 0:
+            return f"{max_hunts!r} is not a usable max_hunts value (a positive int)", None, []
+        flags += ["--max-hunts", str(max_hunts)]
+    return None, egress_override, flags
+
+
+def _egress_clause(apex: str, egress_override: str | None) -> str:
+    """The egress tier actually in effect for a summary line — named
+    explicitly so the confirm card never hides the one decision that governs
+    IP cover (proxy vs direct vs bare)."""
+    if egress_override is not None:
+        return egress_override
+    return "off (sandbox)" if picker.is_sandbox_apex(apex) else "proxy (orchestrator default)"
+
+
 def selectable_phases() -> tuple[str, ...]:
     return tuple(config.PHASES)
 
@@ -90,12 +197,14 @@ def plan_hunt(apex: str, *, targets_dir, extra: dict | None = None) -> LaunchPla
     apex_dir, refusal = _apex_dir_and_refusal(apex, targets_dir)
     if refusal:
         return _refused("hunt", refusal)
-    # No second source of truth for the base invocation: picker.launch_argv_for
-    # already carries the sandbox --egress off rule.
-    argv = tuple(picker.launch_argv_for(apex))
-    summary = f"full hunt on {apex} — scope {apex_dir}"
-    if "--egress" in argv:
-        summary += " (--egress off, sandbox)"
+    extra_refusal, egress_override, extra_flags = _extra_opts(apex, extra)
+    if extra_refusal:
+        return _refused("hunt", extra_refusal)
+    # --scope comes from the SAME targets_dir just validated above, threaded
+    # through rather than picker re-deriving it from config.TARGETS_DIR.
+    argv = tuple(picker.launch_argv_for(apex, targets_dir=targets_dir, egress=egress_override))
+    argv += tuple(extra_flags)
+    summary = f"full hunt on {apex} — scope {apex_dir} — egress {_egress_clause(apex, egress_override)}"
     return LaunchPlan(kind="hunt", argv=argv, summary=summary)
 
 
@@ -104,16 +213,60 @@ def plan_phases(apex: str, phases: Sequence[str], *, targets_dir,
     apex_dir, refusal = _apex_dir_and_refusal(apex, targets_dir)
     if refusal:
         return _refused("phases", refusal)
+    # Refuse a non-sequence (a bare str would otherwise iterate character by
+    # character, and a dict would iterate its keys) before anything else —
+    # "nothing raises on operator input" means a malformed shape refuses, it
+    # never reaches `', '.join(...)` or a membership test that could explode.
+    if isinstance(phases, str) or not isinstance(phases, (list, tuple, set, frozenset)):
+        return _refused("phases", f"phases must be a list of phase names, "
+                                   f"got {type(phases).__name__}")
     if not phases:
         return _refused("phases", "no phases selected")
-    unknown = [p for p in phases if p not in config.PHASES]
+    non_str = [p for p in phases if not isinstance(p, str)]
+    if non_str:
+        shown = ", ".join(repr(p) for p in non_str[:5])
+        return _refused("phases", f"phase list contains non-string entries: {shown}")
+    extra_refusal, egress_override, extra_flags = _extra_opts(apex, extra)
+    if extra_refusal:
+        return _refused("phases", extra_refusal)
+    unknown = sorted(p for p in phases if p not in config.PHASES)
     if unknown:
         return _refused("phases", f"unknown phase(s): {', '.join(unknown)}")
     requested = set(phases)
     canonical = [p for p in config.PHASES if p in requested]
-    argv = tuple(picker.launch_argv_for(apex)) + ("--phases", ",".join(canonical))
-    summary = f"{','.join(canonical)} on {apex} — scope {apex_dir}"
+    argv = tuple(picker.launch_argv_for(apex, targets_dir=targets_dir, egress=egress_override))
+    argv += ("--phases", ",".join(canonical)) + tuple(extra_flags)
+    summary = (f"{','.join(canonical)} on {apex} — scope {apex_dir} — "
+               f"egress {_egress_clause(apex, egress_override)}")
     return LaunchPlan(kind="phases", argv=argv, summary=summary)
+
+
+def _needs_confirm_and_warning(row: dict) -> tuple[bool, str | None]:
+    """The single predicate BOTH `launchable_tools` and `plan_tool` use to
+    decide confirm-gating and the confirm card's warning text. Never trusts
+    only `requires_confirmation`/`safety == "exploit"` — CLAUDE.md's Safety
+    section: that catalog flag answers "does the runner need --confirm", not
+    "is this safe to let an autonomous agent (or an operator clicking through
+    a card) fire unsupervised", and conflating the two hides a writes/DoS hole.
+    A tool in `_HUMAN_RUN_ONLY_TOOLS`, or whose own `what_for`/`avoid_when`
+    text uses CLAUDE.md's danger language, is flagged regardless of what its
+    `requires_confirmation`/`safety` fields say."""
+    name = str(row.get("name") or "")
+    safety = row.get("safety")
+    text = f"{row.get('what_for') or ''} {row.get('avoid_when') or ''}".lower()
+    danger_text = any(kw in text for kw in _DANGER_KEYWORDS)
+    needs_confirm = (bool(row.get("requires_confirmation"))
+                      or safety == "exploit"
+                      or name in _HUMAN_RUN_ONLY_TOOLS
+                      or danger_text)
+    if not needs_confirm:
+        return False, None
+    what_for = str(row.get("what_for") or "").strip()
+    avoid_when = str(row.get("avoid_when") or "").strip()
+    human_only = " — HUMAN-RUN ONLY" if name in _HUMAN_RUN_ONLY_TOOLS else ""
+    pieces = [p for p in (f"({safety})" if safety else None, what_for, avoid_when) if p]
+    body = " — ".join(pieces) if pieces else "requires confirmation"
+    return True, f"{name}{human_only}: {body}"
 
 
 def launchable_tools(registry_fn: Callable[[], list[dict]] | None = None) -> list[dict]:
@@ -124,7 +277,7 @@ def launchable_tools(registry_fn: Callable[[], list[dict]] | None = None) -> lis
     tools = (registry_fn or (lambda: load_registry()))()
     rows = []
     for t in tools:
-        needs_confirm = bool(t.get("requires_confirmation")) or t.get("safety") == "exploit"
+        needs_confirm, _ = _needs_confirm_and_warning(t)
         rows.append({**t, "needs_confirm": needs_confirm})
     return rows
 
@@ -148,26 +301,34 @@ def plan_tool(tool: str, *, apex: str, target: str | None, targets_dir,
     if target is not None and not _is_safe_token(target):
         return _refused("tool", f"'{target}' is not a usable target (unsafe characters)")
 
+    egress, egress_err = _valid_egress_or_refusal(egress)
+    if egress_err:
+        return _refused("tool", egress_err)
+    if egress is None:
+        # Default to a RUNNABLE tier rather than emitting no flag at all: the
+        # runner (arsenal/runner.py:resolve_egress) back-compat-defaults a
+        # missing --egress to 'off' and then refuses a non-loopback target
+        # outright ("would leak the BARE real IP") — so "no flag" was a
+        # silent no-op for every live apex. A sandbox apex still defaults to
+        # off (no real IP to protect); a live apex defaults to proxy.
+        egress = "off" if picker.is_sandbox_apex(apex) else "proxy"
+
     egress_refusal = _egress_refusal(apex, egress)
     if egress_refusal:
         return _refused("tool", egress_refusal)
 
-    needs_confirm_flag = bool(row.get("requires_confirmation")) or row.get("safety") == "exploit"
+    needs_confirm_flag, warning = _needs_confirm_and_warning(row)
 
     argv = ["python3", "-m", "amaterasu.arsenal.runner", "run", tool,
             "--target", target or apex,
-            "--scope", str(apex_dir)]
-    if egress is not None:
-        argv += ["--egress", egress]
+            "--scope", str(apex_dir),
+            "--egress", egress]
     if needs_confirm_flag and confirm:
         argv.append("--confirm")
 
-    warnings: tuple[str, ...] = ()
-    if needs_confirm_flag:
-        what_for = str(row.get("what_for") or "").strip()
-        warnings = (f"{tool} ({row.get('safety')}): {what_for}" if what_for
-                     else f"{tool} requires confirmation ({row.get('safety')})",)
+    warnings: tuple[str, ...] = (warning,) if warning else ()
 
-    summary = f"{tool} against {target or apex} — scope {apex_dir}"
+    summary = (f"{tool} ({row.get('safety')}) against {target or apex} — "
+               f"scope {apex_dir} — egress {egress}")
     return LaunchPlan(kind="tool", argv=tuple(argv), summary=summary,
                        warnings=warnings, needs_confirm_flag=needs_confirm_flag)

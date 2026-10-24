@@ -18,14 +18,40 @@ from amaterasu.agent import config, telemetry
 
 _COLUMNS = ("apex", "mode", "phase", "subdomains", "findings", "last activity")
 
-# Apex name fragments that mark a target as a local sandbox/benchmark (no real
-# egress cover needed — it's not a live program). Substring match, case-insensitive.
-SANDBOX_APEX_MARKERS = ("juiceshop", "juice-shop", "localhost", "127.0.0.1")
+# Apex name markers for a local sandbox/benchmark (no real egress cover
+# needed — it's not a live program). Anchored, not a bare substring match: a
+# naive "marker in name" check previously flagged real live apexes that merely
+# *contain* "localhost"/"127.0.0.1" as a sub-label of an unrelated domain
+# (e.g. "api.localhost.acme.com", "LOCALHOST.corp.net", "my-localhost-tools.com",
+# "127.0.0.1.nip.io") — which would silently hand them `--egress off` (BARE
+# real IP) as though they were the sandbox benchmark itself.
+#
+# - juiceshop/juice-shop: these are deliberately-chosen benchmark app names, so
+#   a leading-label match (the apex IS the marker, or starts with it followed
+#   by "." or "-", e.g. "juice-shop.local") is intentional and low-risk.
+# - localhost/127.0.0.1: these are real DNS/IP constructs that can legitimately
+#   appear as a SUB-label of a live domain the operator does not control, so
+#   they are matched only in the TLD/own-address position: the apex equals the
+#   marker outright, or (for "localhost") ends with ".localhost" — never as a
+#   prefix or a bare substring.
+_SANDBOX_PREFIX_MARKERS = ("juiceshop", "juice-shop")
+_SANDBOX_LOCALHOST_SUFFIX = "localhost"
+_SANDBOX_LOOPBACK_EXACT = "127.0.0.1"
+
+# Back-compat name some callers/tests may still reference.
+SANDBOX_APEX_MARKERS = _SANDBOX_PREFIX_MARKERS + (_SANDBOX_LOCALHOST_SUFFIX, _SANDBOX_LOOPBACK_EXACT)
 
 
 def is_sandbox_apex(apex: str) -> bool:
-    name = apex.lower()
-    return any(marker in name for marker in SANDBOX_APEX_MARKERS)
+    name = apex.lower().rstrip(".")
+    if name == _SANDBOX_LOOPBACK_EXACT:
+        return True
+    if name == _SANDBOX_LOCALHOST_SUFFIX or name.endswith("." + _SANDBOX_LOCALHOST_SUFFIX):
+        return True
+    for marker in _SANDBOX_PREFIX_MARKERS:
+        if name == marker or name.startswith(marker + ".") or name.startswith(marker + "-"):
+            return True
+    return False
 
 
 def _read_state(state_path: Path) -> dict | None:
@@ -97,14 +123,25 @@ def format_row(row: dict) -> tuple:
             str(row.get("finding_count", 0)), str(row.get("last_activity", "")))
 
 
-def launch_argv_for(apex: str) -> list[str]:
+def launch_argv_for(apex: str, *, targets_dir=None, egress: str | None = None) -> list[str]:
     """The orchestrator invocation for a target (scope = its own target dir, which
-    carries program.txt). Sandbox apexes (SANDBOX_APEX_MARKERS) launch with
-    --egress off: a local benchmark target has no real-world IP cover to protect."""
+    carries program.txt). `targets_dir` is the SAME directory a caller already
+    validated the apex/program.txt against (defaults to `config.TARGETS_DIR`,
+    the module default) — this is the single source of truth for `--scope`, so
+    a caller that validates one directory and this function that emits another
+    is exactly the scope-divergence bug this keyword closes.
+
+    `egress`, when given, overrides the default tier outright (used by a caller
+    honoring an explicit operator choice). Left `None`, a sandbox apex
+    (`is_sandbox_apex`) still gets `--egress off` (a local benchmark target has
+    no real-world IP cover to protect) and a live apex gets no flag at all,
+    inheriting the orchestrator CLI's own `--egress proxy` default."""
+    base = Path(targets_dir) if targets_dir is not None else config.TARGETS_DIR
     argv = ["python3", "-m", "amaterasu.agent.orchestrator", apex,
-            "--scope", str(config.TARGETS_DIR / apex)]
-    if is_sandbox_apex(apex):
-        argv += ["--egress", "off"]
+            "--scope", str(base / apex)]
+    eff_egress = egress if egress is not None else ("off" if is_sandbox_apex(apex) else None)
+    if eff_egress is not None:
+        argv += ["--egress", eff_egress]
     return argv
 
 

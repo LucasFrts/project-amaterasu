@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from amaterasu.agent.tui import picker as P
 
 
@@ -120,3 +122,40 @@ def test_launch_argv_for_sandbox_apex_forces_egress_off():
     argv = P.launch_argv_for("juiceshop")
     assert argv[argv.index("--egress") + 1] == "off"
     assert "--scope" in argv
+
+
+# ---------------------------------------------------------------------------
+# is_sandbox_apex must be anchored, not a bare substring match (Finding 8):
+# a live apex that merely CONTAINS "localhost"/"127.0.0.1" as a sub-label of
+# an unrelated domain must never be treated as the sandbox benchmark itself —
+# that would silently hand it `--egress off` (BARE real IP) against a live
+# third-party target. Fails on the old `marker in name` substring check.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("live_apex", [
+    "api.localhost.acme.com",
+    "LOCALHOST.corp.net",
+    "my-localhost-tools.com",
+    "127.0.0.1.nip.io",
+])
+def test_is_sandbox_apex_rejects_localhost_substring_on_live_domains(live_apex):
+    assert not P.is_sandbox_apex(live_apex)
+
+
+def test_is_sandbox_apex_matches_localhost_suffix_form():
+    assert P.is_sandbox_apex("localhost")
+    assert P.is_sandbox_apex("foo.localhost")
+    assert P.is_sandbox_apex("127.0.0.1")
+
+
+def test_launch_argv_for_targets_dir_override(tmp_path):
+    """The injected `targets_dir` must be the one `--scope` is built from —
+    not a second, silent read of `config.TARGETS_DIR`."""
+    argv = P.launch_argv_for("a.com", targets_dir=tmp_path)
+    i = argv.index("--scope")
+    assert argv[i + 1] == str(tmp_path / "a.com")
+
+
+def test_launch_argv_for_egress_override():
+    argv = P.launch_argv_for("acme.com", egress="direct")
+    assert argv[argv.index("--egress") + 1] == "direct"

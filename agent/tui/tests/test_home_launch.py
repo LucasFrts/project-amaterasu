@@ -207,8 +207,14 @@ def test_plan_tool_argv_scope_and_never_allow_or_leaks(tmp_path, monkeypatch):
 
 
 def test_launchable_tools_includes_catalog_only_tools_labelled(tmp_path):
+    # requires_confirmation=False here matches the REAL catalog shape for
+    # fuxploider (safety=active, requires_confirmation=False) — it must still
+    # come out needs_confirm=True, via the human-run-only/danger-text path,
+    # not via a fabricated requires_confirmation=True that would mask the gap
+    # Finding 2/10/13 describe.
     reg = _registry([_tool_row("subfinder"),
-                      _tool_row("fuxploider", safety="active", requires_confirmation=True)])
+                      _tool_row("fuxploider", safety="active", requires_confirmation=False,
+                                what_for="a bypass that writes test files server-side")])
     rows = L.launchable_tools(registry_fn=reg)
     names = {r["name"] for r in rows}
     assert names == {"subfinder", "fuxploider"}
@@ -278,3 +284,181 @@ def test_is_launchable_true_when_not_refused(tmp_path, monkeypatch):
     _seed_target(tmp_path, "a.com")
     plan = L.plan_hunt("a.com", targets_dir=tmp_path)
     assert L.is_launchable(plan) is True
+
+
+# ---------------------------------------------------------------------------
+# Findings 1/4/7/12 — argv's --scope must come from the SAME targets_dir the
+# preflight validated, not from config.TARGETS_DIR, whether or not the two
+# happen to coincide. Deliberately does NOT monkeypatch config.TARGETS_DIR
+# (every other test does, which is exactly what hid this divergence): this
+# test fails on the old code, where argv's --scope was always
+# config.TARGETS_DIR/<apex> regardless of the targets_dir passed in.
+# ---------------------------------------------------------------------------
+
+def test_plan_hunt_scope_matches_injected_targets_dir_not_config_default(tmp_path):
+    _seed_target(tmp_path, "onlyhere.com")
+    plan = L.plan_hunt("onlyhere.com", targets_dir=tmp_path)
+    assert plan.refusal is None
+    i = plan.argv.index("--scope")
+    assert plan.argv[i + 1] == str(tmp_path / "onlyhere.com")
+    assert str(tmp_path / "onlyhere.com") in plan.summary
+
+
+def test_plan_phases_scope_matches_injected_targets_dir_not_config_default(tmp_path):
+    _seed_target(tmp_path, "onlyhere.com")
+    plan = L.plan_phases("onlyhere.com", ["recon"], targets_dir=tmp_path)
+    assert plan.refusal is None
+    i = plan.argv.index("--scope")
+    assert plan.argv[i + 1] == str(tmp_path / "onlyhere.com")
+
+
+# ---------------------------------------------------------------------------
+# Findings 2/5/10/13 — the human-run-only tier (real writes/floods, not just
+# requires_confirmation) must be labelled on the confirm card, sourced from
+# the REAL catalog (not a fabricated row that inverts the data under test).
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["fuxploider", "multipart-mutator", "h1-race",
+                                   "zero-day-fuzzer"])
+def test_human_run_only_tools_labelled_from_real_catalog(tmp_path, monkeypatch, name):
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "acme.com")
+    plan = L.plan_tool(name, apex="acme.com", target="https://acme.com", targets_dir=tmp_path)
+    assert plan.refusal is None
+    assert plan.needs_confirm_flag is True
+    assert plan.warnings, f"{name} must carry a non-empty warning on its confirm card"
+    assert name in plan.warnings[0]
+
+
+def test_launchable_tools_labels_real_human_only_tools():
+    rows = L.launchable_tools()
+    by_name = {r["name"]: r for r in rows}
+    for name in ("fuxploider", "multipart-mutator", "h1-race", "zero-day-fuzzer"):
+        assert by_name[name]["needs_confirm"] is True, (
+            f"{name} must be labelled needs_confirm from the real catalog")
+
+
+# ---------------------------------------------------------------------------
+# Findings 3/14 — egress tier always named in summary, and plan_tool's
+# default (no explicit egress) must produce a RUNNABLE argv: the runner
+# back-compat-defaults a missing --egress to 'off' and then refuses a
+# non-loopback target outright, so "no flag emitted" was a silent no-op.
+# ---------------------------------------------------------------------------
+
+def test_plan_tool_default_egress_is_proxy_for_live_apex_and_named_in_summary(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "livecorp.com")
+    reg = _registry([_tool_row("subfinder")])
+    plan = L.plan_tool("subfinder", apex="livecorp.com", target="https://livecorp.com",
+                        targets_dir=tmp_path, registry_fn=reg)
+    assert plan.refusal is None
+    i = plan.argv.index("--egress")
+    assert plan.argv[i + 1] == "proxy"
+    assert "proxy" in plan.summary
+
+
+def test_plan_tool_default_egress_is_off_for_sandbox_apex(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "juiceshop")
+    reg = _registry([_tool_row("subfinder")])
+    plan = L.plan_tool("subfinder", apex="juiceshop", target=None,
+                        targets_dir=tmp_path, registry_fn=reg)
+    assert plan.refusal is None
+    i = plan.argv.index("--egress")
+    assert plan.argv[i + 1] == "off"
+
+
+def test_plan_hunt_summary_names_egress_tier(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "livecorp.com")
+    plan = L.plan_hunt("livecorp.com", targets_dir=tmp_path)
+    assert "proxy" in plan.summary
+
+
+# ---------------------------------------------------------------------------
+# Finding 6/15 — `extra` must be honoured (validated + reflected into argv)
+# or refused by name; it may never be silently dropped.
+# ---------------------------------------------------------------------------
+
+def test_plan_hunt_extra_egress_off_on_live_apex_refuses(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "livecorp.com")
+    plan = L.plan_hunt("livecorp.com", targets_dir=tmp_path, extra={"egress": "off"})
+    assert plan.refusal is not None
+    assert "egress" in plan.refusal.lower()
+    assert plan.argv == ()
+
+
+def test_plan_hunt_extra_crawl_and_max_hunts_reflected_in_argv(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "juiceshop")
+    plan = L.plan_hunt("juiceshop", targets_dir=tmp_path,
+                        extra={"crawl": True, "max_hunts": 7})
+    assert plan.refusal is None
+    assert "--crawl" in plan.argv
+    i = plan.argv.index("--max-hunts")
+    assert plan.argv[i + 1] == "7"
+
+
+def test_plan_hunt_extra_unknown_key_refuses_by_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "juiceshop")
+    plan = L.plan_hunt("juiceshop", targets_dir=tmp_path, extra={"nope": 1})
+    assert plan.refusal is not None
+    assert "nope" in plan.refusal
+    assert plan.argv == ()
+
+
+def test_plan_phases_extra_unknown_key_refuses(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "a.com")
+    plan = L.plan_phases("a.com", ["recon"], targets_dir=tmp_path, extra={"bogus": True})
+    assert plan.refusal is not None
+    assert plan.argv == ()
+
+
+# ---------------------------------------------------------------------------
+# Finding 9 — egress must be a strict, exact member of {"proxy","direct","off"}
+# (never normalized into one) and a non-str value must refuse, not land in
+# argv and blow up the spawn with a TypeError downstream.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad_egress", ["OFF", " off", "off ", "0ff",
+                                          "proxy; id", "off --i-know-this-leaks"])
+def test_plan_tool_rejects_malformed_egress_strings(tmp_path, monkeypatch, bad_egress):
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "a.com")
+    reg = _registry([_tool_row("subfinder")])
+    plan = L.plan_tool("subfinder", apex="a.com", target=None,
+                        targets_dir=tmp_path, registry_fn=reg, egress=bad_egress)
+    assert plan.refusal is not None
+    assert plan.argv == ()
+
+
+@pytest.mark.parametrize("bad_egress", [1, ["off"], {"off": True}])
+def test_plan_tool_rejects_non_string_egress(tmp_path, monkeypatch, bad_egress):
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "a.com")
+    reg = _registry([_tool_row("subfinder")])
+    plan = L.plan_tool("subfinder", apex="a.com", target=None,
+                        targets_dir=tmp_path, registry_fn=reg, egress=bad_egress)
+    assert plan.refusal is not None
+    assert plan.argv == ()
+    for tok in plan.argv:
+        assert isinstance(tok, str)
+
+
+# ---------------------------------------------------------------------------
+# Finding 11 — plan_phases must never raise on a malformed `phases` shape; it
+# refuses instead, for every shape "nothing may raise" has to cover.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad_phases", [
+    ["recon", None], [1], [["recon"]], "recon", {"recon": 1}, 42,
+])
+def test_plan_phases_never_raises_on_malformed_shape(tmp_path, monkeypatch, bad_phases):
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "a.com")
+    plan = L.plan_phases("a.com", bad_phases, targets_dir=tmp_path)
+    assert plan.refusal is not None
+    assert plan.argv == ()
