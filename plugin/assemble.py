@@ -154,9 +154,43 @@ def assemble(root: Path, *, link: bool = True) -> dict:
     n_mcp_servers = 0
     mcp_src = root / "agent" / "mcp" / "amaterasu-mcp.json"
     if mcp_src.exists():
-        text = mcp_src.read_text().replace("${AMATERASU_IMPORT_ROOT}", str(root.parent))
-        (root / ".mcp.json").write_text(text, encoding="utf-8")
-        n_mcp_servers = len(json.loads(text)["mcpServers"])
+        # Round-2 review: a raw text.replace() splices `str(root.parent)`
+        # into the JSON *unescaped* -- a checkout path with a backslash
+        # (e.g. "...\back...") is then misread by json.loads as a JSON
+        # escape (`\b` -> backspace), silently baking a PYTHONPATH that
+        # does not exist (every python MCP server then dies with
+        # ModuleNotFoundError -- the exact bug this branch exists to
+        # close) while assemble() still reports success. A `"` or newline
+        # in the path corrupts the JSON outright, and the old code wrote
+        # that corrupt text to disk BEFORE validating it, leaving a broken
+        # `.mcp.json` behind on failure.
+        #
+        # Fix: parse the registry as JSON first, substitute the token only
+        # inside string VALUES of the parsed structure (so the replacement
+        # goes through json.dumps' own escaping, never raw text splicing),
+        # then serialize and validate by parsing again before the file is
+        # ever touched. Write via a temp file + atomic rename so a failure
+        # between "build the text" and "write it" can never leave a
+        # half-written or corrupt `.mcp.json` on disk.
+        data = json.loads(mcp_src.read_text(encoding="utf-8"))
+        root_parent = str(root.parent)
+
+        def _substitute(obj):
+            if isinstance(obj, str):
+                return obj.replace("${AMATERASU_IMPORT_ROOT}", root_parent)
+            if isinstance(obj, dict):
+                return {k: _substitute(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_substitute(v) for v in obj]
+            return obj
+
+        substituted = _substitute(data)
+        text = json.dumps(substituted, indent=2)
+        json.loads(text)  # validate before any write touches disk
+        tmp_path = root / ".mcp.json.tmp"
+        tmp_path.write_text(text, encoding="utf-8")
+        tmp_path.replace(root / ".mcp.json")  # atomic on the same filesystem
+        n_mcp_servers = len(substituted["mcpServers"])
 
     return {"skills": n_skills, "agents": n_agents, "commands": len(_COMMANDS),
             "mcp_servers": n_mcp_servers}

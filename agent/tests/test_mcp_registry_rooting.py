@@ -64,6 +64,53 @@ def test_registry_file_contains_no_absolute_filesystem_path():
                     pytest.fail(f"absolute path literal found in registry: {token!r} (line: {line!r})")
 
 
+def _mcp_server_absolute_path_offenders(servers: dict) -> list:
+    """Walk EVERY string value under an `mcpServers` dict -- `command`, each
+    `args` member, and every `env` value, not just `env.PYTHONPATH` -- and
+    return a list of (server_name, field, value) for anything that looks
+    like a baked-in absolute filesystem path (starts with `/`).
+
+    Round 2 review finding: the prior version of this check only looked at
+    `env.PYTHONPATH`, so a second tracked registry whose hackerone entry
+    hardcoded an absolute `args` script path (the exact drift Task 5 exists
+    to fix -- a tracked file pointing at a cwd-dependent checkout path, no
+    `env` block at all) passed silently. See
+    `test_offenders_catch_an_absolute_args_path_with_no_env_block` below for
+    the regression this closes."""
+    offenders = []
+    for name, cfg in (servers or {}).items():
+        if not isinstance(cfg, dict):
+            continue
+        command = cfg.get("command")
+        if isinstance(command, str) and command.startswith("/"):
+            offenders.append((name, "command", command))
+        for i, arg in enumerate(cfg.get("args") or []):
+            if isinstance(arg, str) and arg.startswith("/"):
+                offenders.append((name, f"args[{i}]", arg))
+        env = cfg.get("env") or {}
+        for key, value in env.items():
+            if isinstance(value, str) and value.startswith("/"):
+                offenders.append((name, f"env.{key}", value))
+    return offenders
+
+
+def test_offenders_catch_an_absolute_args_path_with_no_env_block():
+    """Proves the walk actually covers `args`, not just `env.PYTHONPATH` --
+    the shape of the real drift (a second tracked registry's hackerone
+    entry: absolute script path in `args`, no `env` block at all). Without
+    walking `args`, this hostile fixture produces zero offenders."""
+    hostile = {
+        "hackerone": {
+            "command": "python3",
+            "args": ["/home/lucas/projects/bug-bounty/amaterasu/dependencies/"
+                     "mcp/hackerone-mcp/server.py"],
+        }
+    }
+    offenders = _mcp_server_absolute_path_offenders(hostile)
+    assert offenders, "absolute args[] path must be flagged, not just env.PYTHONPATH"
+    assert offenders[0][0] == "hackerone" and offenders[0][1] == "args[0]"
+
+
 def test_mcp_json_registries_do_not_bake_an_absolute_pythonpath():
     """Task 5 acceptance criterion, repo-wide, but SCOPED to the thing that
     actually matters: round 1 of this fix replaced a repo-wide raw-path-
@@ -78,12 +125,15 @@ def test_mcp_json_registries_do_not_bake_an_absolute_pythonpath():
     registries. Worse, the needle flips with wherever an operator happened to
     clone, so the assertion is machine-dependent. This version instead walks
     every tracked `*.json` file, parses the ones shaped like an MCP registry
-    (top-level `mcpServers` dict), and asserts no server's `env.PYTHONPATH`
-    is an absolute path -- the literal condition Task 4's regression (the
-    repo-root `.mcp.json` getting the real import root baked in by
-    install.sh/assemble()) would trip. It also pins the complementary half of
-    that acceptance criterion: `.mcp.json` itself must be untracked AND
-    gitignored (assemble()'s generated artifact, never committed source)."""
+    (top-level `mcpServers` dict), and asserts no server's `command`, `args`
+    members or `env` values is an absolute path -- the literal condition
+    Task 4's regression (the repo-root `.mcp.json` getting the real import
+    root baked in by install.sh/assemble()) would trip, AND the round-2
+    regression (a second tracked registry's hackerone `args` carrying a
+    hardcoded checkout path with no `env` block). It also pins the
+    complementary half of that acceptance criterion: `.mcp.json` itself must
+    be untracked AND gitignored (assemble()'s generated artifact, never
+    committed source)."""
     repo_root = Path(__file__).resolve().parents[2]
 
     out = subprocess.run(
@@ -102,14 +152,11 @@ def test_mcp_json_registries_do_not_bake_an_absolute_pythonpath():
         servers = data.get("mcpServers") if isinstance(data, dict) else None
         if not isinstance(servers, dict):
             continue
-        for name, cfg in servers.items():
-            env = (cfg or {}).get("env") or {}
-            pythonpath = env.get("PYTHONPATH", "")
-            if isinstance(pythonpath, str) and pythonpath.startswith("/"):
-                offenders.append((rel, name, pythonpath))
+        for name, field, value in _mcp_server_absolute_path_offenders(servers):
+            offenders.append((rel, name, field, value))
 
     assert not offenders, (
-        f"tracked MCP registry file(s) bake an absolute PYTHONPATH -- these "
+        f"tracked MCP registry file(s) bake an absolute path -- these "
         f"must stay ${{AMATERASU_IMPORT_ROOT}}-relative, never a committed "
         f"absolute path: {offenders!r}"
     )
