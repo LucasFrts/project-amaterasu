@@ -1354,6 +1354,26 @@ def _battery_endpoints(sd, base_url: str) -> list[dict]:
     return eps
 
 
+# Never forwarded from a corpus record's headers into a battery send, even
+# though `agent/corpus.py`'s `RequestRecord` construction (`from_capture`)
+# already strips these at the source: this is a self-contained defense-in-
+# depth check at the battery seam itself (not a dependency on `corpus.py`'s
+# own policy module, which is under separate, concurrent change this wave),
+# so an arbitrary `RequestRecord`-shaped object (a differently-sourced
+# producer, a test double) can never leak a session credential or an
+# unaudited destination override into a probed request (review-focus item
+# 5/19 — threading headers through must never also reopen this).
+_CORPUS_DENY_HEADERS = frozenset({
+    "cookie", "set-cookie", "authorization", "x-csrf-token", "x-xsrf-token",
+    "x-auth-token", "x-api-key", "x-access-token", "host",
+})
+
+
+def _corpus_sanitize_headers(headers: dict | None) -> dict:
+    return {k: v for k, v in (headers or {}).items()
+            if str(k).lower() not in _CORPUS_DENY_HEADERS}
+
+
 def _corpus_endpoints(sd, base_url: str, *, corpus_items: list[dict]) -> list[dict]:
     """Endpoint dicts built directly from the ranked corpus (Task 5's
     `rank_corpus` row shape: `{"record": RequestRecord, "inject_at", "param",
@@ -1366,6 +1386,16 @@ def _corpus_endpoints(sd, base_url: str, *, corpus_items: list[dict]) -> list[di
     URL: collapsing it back through `url_to_endpoint` would lose the body,
     header and path injection points Task 1's `RequestRecord` carries — the
     exact loss review-focus item 3 calls out.
+
+    This endpoint dict's own `method` is the record's CAPTURED verb (may be
+    non-idempotent) — it is NOT what the battery ends up sending: once this
+    dict reaches `assemble()`/`loader.match_templates`, the method a matched
+    scenario actually uses is the TEMPLATE's own `send.method` (always a
+    safe read), never this one. `_run_battery`'s `_corpus_safe_endpoints`
+    still drops a non-idempotent-method endpoint before it reaches
+    `assemble()` at all, so it can never be misread as safe by some future
+    path-matching branch that (unlike today's param-profile matching) does
+    look at the endpoint's own method.
     """
     eps: list[dict] = []
     for item in corpus_items or []:
@@ -1373,7 +1403,8 @@ def _corpus_endpoints(sd, base_url: str, *, corpus_items: list[dict]) -> list[di
         url = (getattr(rec, "url", None) if rec is not None else None) or item.get("url") or base_url
         method = (getattr(rec, "method", None) if rec is not None else None) or item.get("method", "GET")
         content_type = getattr(rec, "content_type", None) if rec is not None else item.get("content_type")
-        headers = dict(getattr(rec, "headers", None) or {}) if rec is not None else {}
+        raw_headers = getattr(rec, "headers", None) if rec is not None else None
+        headers = _corpus_sanitize_headers(raw_headers)
         param = item.get("param") or ""
         eps.append({
             "method": str(method).upper(),
@@ -1389,39 +1420,27 @@ def _corpus_endpoints(sd, base_url: str, *, corpus_items: list[dict]) -> list[di
     return eps
 
 
-def _corpus_scenario(ep: dict, *, base_url: str):
-    """One `Scenario` per corpus-sourced endpoint dict (Task 7). The corpus
-    item IS the probe — there is no template to match against (a body/path/
-    header injection point has no library template today, see the plan's
-    review-focus item 3), so this builds the scenario directly rather than
-    going through `assemble()`/`loader.match_templates`.
+def _corpus_safe_endpoints(endpoints: list[dict]) -> tuple[list[dict], int]:
+    """Split corpus-sourced endpoint dicts into (safe-to-probe, refused-count).
 
-    `source="library"` (the executor's default) is deliberate, not a copy-
-    paste: it is what makes the executor run `payload_gate.filter_scenarios`
-    + `payload_forge.scope_filter` on this scenario before it ever sends —
-    the same gates a seed-template scenario gets. A corpus-sourced request
-    has NOT been through either gate yet, so skipping them (as a
-    `source="forge"` scenario correctly does, since forge output is
-    pre-gated) would be a scope/safety regression.
-    """
-    from amaterasu.agent.battery.executor import Scenario
-    from amaterasu.agent.battery.schema import OracleSpec
-    inject_at = ep.get("inject_at") or "param"
-    param = ep.get("param") or None
-    return Scenario(
-        template_id=f"corpus:{ep.get('vuln_class') or 'generic'}",
-        vuln_class=ep.get("vuln_class") or "generic",
-        tier="weak",
-        method=ep.get("method", "GET"),
-        url=ep.get("url") or base_url,
-        inject_at=inject_at,
-        oracle=OracleSpec(type="diff"),
-        param=param,
-        payload="",
-        content_type=ep.get("content_type"),
-        header_name=param if inject_at == "header" else None,
-        source="library",
-    )
+    A non-idempotent method (POST/PUT/DELETE/PATCH) captured verbatim from a
+    `RequestRecord` must never reach the battery sender unconfirmed: the
+    battery has no `confirm` flag threaded through it today, unlike
+    `agent/replay.py`'s `replay()`/`sweep()`, which refuse exactly these
+    methods (`config.NON_IDEMPOTENT_METHODS`) without `confirm=True` (ROE,
+    CLAUDE.md Safety layer 2: "no writes/deletes/spam/DoS"). Here a
+    write-method corpus endpoint is simply dropped from the sendable set —
+    counted, not silently discarded, so the brief's `scenario_stats` shows it
+    was refused rather than never seen (review-focus items 1/12)."""
+    from amaterasu.agent.config import NON_IDEMPOTENT_METHODS
+    safe: list[dict] = []
+    refused = 0
+    for ep in endpoints:
+        if str(ep.get("method", "GET")).upper() in NON_IDEMPOTENT_METHODS:
+            refused += 1
+            continue
+        safe.append(ep)
+    return safe, refused
 
 
 def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
@@ -1429,54 +1448,60 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
                   corpus_items: list[dict] | None = None) -> dict:
     """Seed-only (zero-LLM) deterministic battery for one host; writes + returns the brief.
 
-    `corpus_items` (Task 5's ranked corpus, when a run has one) replaces the
-    mined-surface endpoint path wholesale for this host: `_battery_endpoints`
-    stays the fallback, unchanged, for a host with no corpus. `pacer` (Task
-    2), when given, routes every send this call makes through the
-    cross-cutting rate ceiling — independent of which endpoint path ran.
+    `corpus_items` (Task 5's ranked corpus, when a run has one) is UNIONED
+    with the mined-surface endpoints (`_battery_endpoints`) and handed to the
+    SAME `assemble()` call, never a hand-built, template-bypassing scenario
+    list: every corpus endpoint goes through real `loader.match_templates`
+    binding, so a matched scenario carries a real payload and a judged
+    oracle (sql-error/reflection/time/...), bound via the template's OWN safe
+    method (`t.send.method`) rather than the corpus record's captured one.
+    This is the fix for review-focus items 2/7/8/13/16/17: a hand-built
+    `payload=""`/`oracle=diff(no expect)` scenario can never produce a
+    verdict (baseline == primary, `oracle._diff` short-circuits on no
+    `expect`) yet was displacing the WHOLE seed-template battery for any
+    host that had a corpus. A corpus endpoint `assemble()` genuinely cannot
+    match (most body/header injection points — no template's `param_profile`
+    names them) is simply never sent, which the plan's own review-focus text
+    calls "strictly better than no scenario" rather than sending an
+    unjudgeable empty-value probe.
+
+    `pacer` (Task 2), when given, routes every send through the ONE shared
+    `Pacer.wrap()` seam (destination-host aware, respects a `Host:` header
+    override) instead of a second, hand-rolled `urlparse(url).netloc` copy
+    (review-focus item 6).
     """
     from amaterasu.agent import config as config_mod
     from amaterasu.agent.battery.assemble import assemble
     from amaterasu.agent.battery.executor import run as battery_run, DEFAULT_MAX_SCENARIOS
     fp = sd.state.get("fingerprint", {}) or {}
     suspected = [s.get("vuln_class") for s in sd.state.get("suspected", []) if s.get("vuln_class")]
+    mined_endpoints = _battery_endpoints(sd, base_url)
+    corpus_refused = 0
+    if corpus_items:
+        corpus_endpoints = _corpus_endpoints(sd, base_url, corpus_items=corpus_items)
+        safe_corpus_endpoints, corpus_refused = _corpus_safe_endpoints(corpus_endpoints)
+        endpoints = mined_endpoints + safe_corpus_endpoints
+        # authz detection only classifies id-bearing endpoints, never sends —
+        # a write-method corpus endpoint still belongs there so it's visible
+        # as an authz-surface candidate for auth_hunt even though the
+        # battery itself will never probe it.
+        authz_endpoints = mined_endpoints + corpus_endpoints
+    else:
+        endpoints = mined_endpoints
+        authz_endpoints = mined_endpoints
     # stats is assemble()'s pure out-parameter (Task 2) — filled in place with
     # matched/forged/deduped/budget/assembled/dropped counts; threaded through
     # the brief so _battery_phase can emit it without re-deriving it. The
-    # corpus path fills the same keys by hand so downstream telemetry (Task
-    # 8) doesn't need to know which path produced them.
+    # corpus path's own refusal count is additive (its own key), never
+    # reusing matched_total/deduped_total's vocabulary for an unjudged probe
+    # (review-focus item 16).
     stats: dict = {}
-    if corpus_items:
-        endpoints = _corpus_endpoints(sd, base_url, corpus_items=corpus_items)
-        eff_budget = budget if budget is not None else config_mod.BATTERY_SCENARIO_BUDGET
-        all_scenarios = [_corpus_scenario(ep, base_url=base_url) for ep in endpoints]
-        scenarios = all_scenarios[:eff_budget]
-        stats["matched_total"] = 0
-        stats["forged_total"] = 0
-        stats["deduped_total"] = len(all_scenarios)
-        stats["budget"] = eff_budget
-        stats["assembled_total"] = len(scenarios)
-        stats["dropped_total"] = max(0, len(all_scenarios) - len(scenarios))
-    else:
-        endpoints = _battery_endpoints(sd, base_url)
-        # T3: the assembly budget (config.BATTERY_SCENARIO_BUDGET) now EQUALS the
-        # executor's own send cap (DEFAULT_MAX_SCENARIOS) — they used to be two
-        # unrelated numbers (400 vs 100), so assemble() could hand the executor
-        # 4x what it would ever send with no visible relationship between them.
-        # One number, passed straight through: `min()` is still applied as a
-        # belt-and-suspenders guard against a caller explicitly passing a larger
-        # `budget=`/`cap=` override, never as the normal path (if it ever
-        # actually clips something here, the two constants have drifted apart —
-        # see test_assembled_budget_equals_executor_send_cap).
-        scenarios = assemble(host=base_url, fingerprint=fp, endpoints=endpoints,
-                             suspected=suspected, in_scope=in_scope, forge_ctx=None,
-                             budget=budget, stats=stats)
+    scenarios = assemble(host=base_url, fingerprint=fp, endpoints=endpoints,
+                         suspected=suspected, in_scope=in_scope, forge_ctx=None,
+                         budget=budget, stats=stats)
+    stats["corpus_refused_destructive"] = corpus_refused
     if pacer is not None:
-        inner_send_fn = send_fn
-
-        def send_fn(method, url, headers, body):  # noqa: F811 - deliberate shadow, same seam probe_corpus uses
-            pacer.acquire(urlparse(url).netloc)
-            return inner_send_fn(method, url, headers, body)
+        send_fn = pacer.wrap(send_fn)
     # The assembly budget (up to config.BATTERY_SCENARIO_BUDGET=400) and the
     # executor's own send cap (DEFAULT_MAX_SCENARIOS=100) were previously
     # unrelated — assemble() could hand the executor 4x what it will ever send,
@@ -1498,7 +1523,7 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
     try:
         from amaterasu.agent.battery.authz_leads import detect as _authz_detect
         from amaterasu.agent.battery.loader import host_tech as _host_tech
-        brief["authz_candidates"] = _authz_detect(endpoints, host_tech=_host_tech(fp))
+        brief["authz_candidates"] = _authz_detect(authz_endpoints, host_tech=_host_tech(fp))
     except Exception:
         brief["authz_candidates"] = []
     sd.set_battery(brief)
@@ -1506,9 +1531,20 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
 
 
 def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
-                    budget: int | None = None, refresh: bool = False) -> int:
+                    budget: int | None = None, refresh: bool = False,
+                    pacer=None, corpus_items_by_host: dict | None = None) -> int:
     """Run the battery on every subdomain (idempotent: skips an already-battered
-    host, unless refresh=True re-runs it and replaces the prior brief wholesale)."""
+    host, unless refresh=True re-runs it and replaces the prior brief wholesale).
+
+    `pacer`, when given, is threaded into every host's `_run_battery` call
+    (one shared cross-cutting rate ceiling for the whole phase, not a
+    per-host instance). `corpus_items_by_host` (keyed by subdomain host),
+    when given, is this host's ranked corpus (Task 5's `rank_corpus` output);
+    a real production harvest -> probe -> rank pipeline (Task 6) does not
+    exist yet, so today's only caller passes neither of these and every host
+    runs the unchanged mined-surface path -- see
+    docs/superpowers/plans/2026-10-24-request-corpus-pipeline.md's Task 6
+    status note."""
     ran = 0
     for sub in apex.state.get("subdomains", []):
         sd = apex.subdomain(sub["host"])
@@ -1521,9 +1557,10 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
                           detail={"reason": "already-battered"})
             continue  # default: keep the prior brief (resume/re-entry); refresh=True re-runs it
         base_url = _host_seed_url(sub["host"])
+        host_corpus = (corpus_items_by_host or {}).get(sub["host"])
         try:
             brief = _run_battery(sd, base_url=base_url, in_scope=in_scope, send_fn=send_fn,
-                                  budget=budget)
+                                  budget=budget, pacer=pacer, corpus_items=host_corpus)
         except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
             if elog:
                 elog.emit("battery_error", host=sub["host"], phase="battery",
@@ -2121,11 +2158,23 @@ def _phase_fingerprint(rs: RunState) -> None:
 
 
 def _phase_battery(rs: RunState) -> None:
-    """battery: the deterministic pre-hunt exploit battery (seed-only, zero-LLM)."""
+    """battery: the deterministic pre-hunt exploit battery (seed-only, zero-LLM).
+
+    One `Pacer` per run (not per host) so the cross-cutting rate ceiling
+    (agent/pacer.py, spec §9) actually bounds total volume across every
+    subdomain this phase touches, using the repo-default rates
+    (config.RATE_PER_HOST_RPS/RATE_PER_APEX_RPS). `corpus_items_by_host` is
+    not threaded yet — the harvest -> probe -> rank pipeline that would
+    produce it (Task 6) is not implemented; see `_battery_phase`'s docstring.
+    """
     rs.set_phase("battery")
     bsend = rs.battery_send_fn or replay_mod.build_send_fn()
+    from amaterasu.agent import config as config_mod
+    from amaterasu.agent.pacer import Pacer
+    pacer = Pacer(per_host_rps=config_mod.RATE_PER_HOST_RPS,
+                  per_apex_rps=config_mod.RATE_PER_APEX_RPS)
     n_battery = _battery_phase(rs.apex, in_scope=rs.in_scope, send_fn=bsend, elog=rs.elog,
-                               refresh=rs.battery_refresh)
+                                refresh=rs.battery_refresh, pacer=pacer)
     print(f"battery: ran on {n_battery} host(s)")
 
 

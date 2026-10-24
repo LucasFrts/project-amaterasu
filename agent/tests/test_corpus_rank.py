@@ -82,13 +82,24 @@ def test_unbucketed_params_keep_a_share_of_the_budget_on_https_urls():
 
 
 def test_one_endpoint_cannot_consume_the_whole_budget():
-    query = "&".join(f"p{i}=1" for i in range(50))
-    record = from_url(f"https://h/many?{query}", source="gau")
-    rows_one_url_many_params = [_row(record)]
+    # Regression for findings #2/#6/#8/#13: the old assertion
+    # (`len({urls}) > 1 or len(out) <= budget`) is a tautology on a
+    # single-url input at budget=10 -- `len(out) <= 10` holds by construction
+    # of the budget alone, so deleting `_round_robin_select`'s entire fairness
+    # loop (`return pool[:n]`) still passed. Use several single-param urls
+    # alongside the many-param one, with no `or` escape clause: a correct
+    # round-robin must visit every url before giving the many-param one a
+    # second item.
+    many_query = "&".join(f"zzxx{i}=1" for i in range(50))
+    many_record = from_url(f"https://h/many?{many_query}", source="gau")
+    rows = [_row(many_record)]
+    for i in range(4):
+        single_record = from_url(f"https://h/single{i}?zzyy{i}=1", source="gau")
+        rows.append(_row(single_record))
 
-    out = rank_corpus(rows_one_url_many_params, budget=10)
+    out = rank_corpus(rows, budget=5)
 
-    assert len({item["record"].url for item in out}) > 1 or len(out) <= 10
+    assert len({item["record"].url for item in out}) == 5
 
 
 def test_ranking_is_deterministic_across_runs():
@@ -125,6 +136,50 @@ def test_sibling_param_name_does_not_relabel_an_unrelated_param_via_url():
     out = rank_corpus([_row(record)], budget=10)
     next_item = next(item for item in out if item["param"] == "next")
     assert next_item["vuln_class"] == "open-redirect"
+
+
+def test_tier_outranks_param_echo_across_different_classes():
+    # Regression for findings #3/#12: the priority tuple used to be
+    # (param_echo, rank_key, idx) with no `tier` component at all, so one
+    # echoed query param outranked a non-echoed param on a LOWER-tier (more
+    # senior, per BUCKETS order) bucket on a different record -- exactly
+    # finding #3's own example: an echoed idor hit (tier 6) outranking a
+    # plain ssrf hit (tier 2). `tier` must come first: the echo signal is
+    # only a tiebreak within the same bucket, never a way to jump buckets.
+    echoed_idor_record = from_url("https://h/order?user_id=1", source="gau")  # idor, tier 6
+    plain_ssrf_record = from_url("https://h/fetch?url=1", source="gau")       # ssrf, tier 2
+    rows = [
+        _row(echoed_idor_record, param_echo=True),
+        _row(plain_ssrf_record, param_echo=False),
+    ]
+
+    out = rank_corpus(rows, budget=10)
+
+    assert out[0]["vuln_class"] == "ssrf"
+    assert out[0]["record"] is plain_ssrf_record
+
+
+def test_tail_reservation_survives_downstream_truncation():
+    # Regression for finding #10: appending the generic tail AFTER every
+    # classified item means it lands past the battery executor's own
+    # DEFAULT_MAX_SCENARIOS=100 send cap whenever the classified pool is
+    # large -- spec sec 1.5's reservation ("sampled, never dropped
+    # wholesale") then never reaches any actual traffic, only the returned
+    # list. A generic item must appear within a further, smaller prefix of
+    # the output (simulating that downstream cap), not just somewhere in the
+    # full budget-sized list.
+    rows = []
+    for i in range(1200):
+        record = from_url(f"https://h/bucketed{i}?user_id=1", source="gau")
+        rows.append(_row(record))
+    for i in range(60):
+        record = from_url(f"https://h/widgets/{i}?zzxx{i}=1", source="gau")
+        rows.append(_row(record))
+
+    out = rank_corpus(rows, budget=1200, tail_fraction=0.15)
+
+    first_hundred = out[:100]
+    assert any(item["vuln_class"] == "generic" for item in first_hundred)
 
 
 def test_body_and_header_injection_points_survive_ranking():

@@ -41,6 +41,14 @@ class Scenario:
     header_name: str | None = None
     marker: str | None = None
     source: str = "library"
+    # Non-credential headers to send on every request this scenario makes
+    # (e.g. a corpus endpoint's captured X-Tenant/X-Forwarded-* — never a
+    # Cookie/Authorization, which `agent/corpus.py`'s RequestRecord never
+    # stores in the first place). `_inject` starts from a copy of this dict
+    # rather than `{}`, so a header the endpoint needed to be reachable
+    # survives into the battery's own request instead of being silently
+    # dropped (review-focus item 5/19).
+    base_headers: dict = field(default_factory=dict)
 
     @classmethod
     def from_forge(cls, d: dict, *, base_url: str) -> "Scenario":
@@ -93,6 +101,7 @@ def to_scenarios(matched: list[tuple[Template, dict]], *, base_url: str,
             spec_marker = None
         url = ep.get("url") or urljoin(base_url.rstrip("/") + "/", (ep.get("path") or "/").lstrip("/"))
         param = ep.get("bound_param") or (t.match.param_profile[0] if t.match.param_profile else None)
+        base_headers = dict(ep.get("headers") or {})
         spec = OracleSpec(type=oracle_mod.normalize_type(t.oracle.type),
                           expect=t.oracle.expect,
                           marker=spec_marker,
@@ -109,13 +118,13 @@ def to_scenarios(matched: list[tuple[Template, dict]], *, base_url: str,
                 method=t.send.method, url=url, inject_at=t.send.inject_at,
                 oracle=spec, param=param, payload=text, encodings=enc,
                 content_type=t.send.content_type, header_name=t.send.header_name,
-                marker=spec_marker, source="library",
+                marker=spec_marker, source="library", base_headers=base_headers,
             ))
     return out
 
 
 def _inject(sc: Scenario, payload: str | None) -> tuple[str, str, dict, str | None]:
-    method, url, headers, body = sc.method, sc.url, {}, None
+    method, url, headers, body = sc.method, sc.url, dict(sc.base_headers or {}), None
     p = "" if payload is None else payload
     if sc.inject_at == "param" and sc.param:
         sep = "&" if "?" in url else "?"
