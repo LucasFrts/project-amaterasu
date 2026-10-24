@@ -1354,30 +1354,137 @@ def _battery_endpoints(sd, base_url: str) -> list[dict]:
     return eps
 
 
+def _corpus_endpoints(sd, base_url: str, *, corpus_items: list[dict]) -> list[dict]:
+    """Endpoint dicts built directly from the ranked corpus (Task 5's
+    `rank_corpus` row shape: `{"record": RequestRecord, "inject_at", "param",
+    "vuln_class", "tier", "why"}`).
+
+    Unlike `_battery_endpoints` (which re-derives an endpoint from a bare URL
+    via `endpoint_matrix.url_to_endpoint` — method+path+query-params only),
+    each corpus item keeps its own `inject_at`/`param`/`content_type`/headers
+    as a dict of its own, one-to-one. A corpus item is a *request*, not a
+    URL: collapsing it back through `url_to_endpoint` would lose the body,
+    header and path injection points Task 1's `RequestRecord` carries — the
+    exact loss review-focus item 3 calls out.
+    """
+    eps: list[dict] = []
+    for item in corpus_items or []:
+        rec = item.get("record")
+        url = (getattr(rec, "url", None) if rec is not None else None) or item.get("url") or base_url
+        method = (getattr(rec, "method", None) if rec is not None else None) or item.get("method", "GET")
+        content_type = getattr(rec, "content_type", None) if rec is not None else item.get("content_type")
+        headers = dict(getattr(rec, "headers", None) or {}) if rec is not None else {}
+        param = item.get("param") or ""
+        eps.append({
+            "method": str(method).upper(),
+            "path": urlparse(url).path or "/",
+            "url": url,
+            "params": [param] if param else [],
+            "param": param,
+            "inject_at": item.get("inject_at") or "param",
+            "vuln_class": item.get("vuln_class") or "generic",
+            "content_type": content_type,
+            "headers": headers,
+        })
+    return eps
+
+
+def _corpus_scenario(ep: dict, *, base_url: str):
+    """One `Scenario` per corpus-sourced endpoint dict (Task 7). The corpus
+    item IS the probe — there is no template to match against (a body/path/
+    header injection point has no library template today, see the plan's
+    review-focus item 3), so this builds the scenario directly rather than
+    going through `assemble()`/`loader.match_templates`.
+
+    `source="library"` (the executor's default) is deliberate, not a copy-
+    paste: it is what makes the executor run `payload_gate.filter_scenarios`
+    + `payload_forge.scope_filter` on this scenario before it ever sends —
+    the same gates a seed-template scenario gets. A corpus-sourced request
+    has NOT been through either gate yet, so skipping them (as a
+    `source="forge"` scenario correctly does, since forge output is
+    pre-gated) would be a scope/safety regression.
+    """
+    from amaterasu.agent.battery.executor import Scenario
+    from amaterasu.agent.battery.schema import OracleSpec
+    inject_at = ep.get("inject_at") or "param"
+    param = ep.get("param") or None
+    return Scenario(
+        template_id=f"corpus:{ep.get('vuln_class') or 'generic'}",
+        vuln_class=ep.get("vuln_class") or "generic",
+        tier="weak",
+        method=ep.get("method", "GET"),
+        url=ep.get("url") or base_url,
+        inject_at=inject_at,
+        oracle=OracleSpec(type="diff"),
+        param=param,
+        payload="",
+        content_type=ep.get("content_type"),
+        header_name=param if inject_at == "header" else None,
+        source="library",
+    )
+
+
 def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
-                  budget: int | None = None) -> dict:
-    """Seed-only (zero-LLM) deterministic battery for one host; writes + returns the brief."""
+                  budget: int | None = None, pacer=None,
+                  corpus_items: list[dict] | None = None) -> dict:
+    """Seed-only (zero-LLM) deterministic battery for one host; writes + returns the brief.
+
+    `corpus_items` (Task 5's ranked corpus, when a run has one) replaces the
+    mined-surface endpoint path wholesale for this host: `_battery_endpoints`
+    stays the fallback, unchanged, for a host with no corpus. `pacer` (Task
+    2), when given, routes every send this call makes through the
+    cross-cutting rate ceiling — independent of which endpoint path ran.
+    """
+    from amaterasu.agent import config as config_mod
     from amaterasu.agent.battery.assemble import assemble
     from amaterasu.agent.battery.executor import run as battery_run, DEFAULT_MAX_SCENARIOS
     fp = sd.state.get("fingerprint", {}) or {}
     suspected = [s.get("vuln_class") for s in sd.state.get("suspected", []) if s.get("vuln_class")]
-    endpoints = _battery_endpoints(sd, base_url)
     # stats is assemble()'s pure out-parameter (Task 2) — filled in place with
     # matched/forged/deduped/budget/assembled/dropped counts; threaded through
-    # the brief so _battery_phase can emit it without re-deriving it.
+    # the brief so _battery_phase can emit it without re-deriving it. The
+    # corpus path fills the same keys by hand so downstream telemetry (Task
+    # 8) doesn't need to know which path produced them.
     stats: dict = {}
-    scenarios = assemble(host=base_url, fingerprint=fp, endpoints=endpoints,
-                         suspected=suspected, in_scope=in_scope, forge_ctx=None,
-                         budget=budget, stats=stats)
-    # T3: the assembly budget (config.BATTERY_SCENARIO_BUDGET) now EQUALS the
-    # executor's own send cap (DEFAULT_MAX_SCENARIOS) — they used to be two
-    # unrelated numbers (400 vs 100), so assemble() could hand the executor
-    # 4x what it would ever send with no visible relationship between them.
-    # One number, passed straight through: `min()` is still applied as a
-    # belt-and-suspenders guard against a caller explicitly passing a larger
-    # `budget=`/`cap=` override, never as the normal path (if it ever
-    # actually clips something here, the two constants have drifted apart —
-    # see test_assembled_budget_equals_executor_send_cap).
+    if corpus_items:
+        endpoints = _corpus_endpoints(sd, base_url, corpus_items=corpus_items)
+        eff_budget = budget if budget is not None else config_mod.BATTERY_SCENARIO_BUDGET
+        all_scenarios = [_corpus_scenario(ep, base_url=base_url) for ep in endpoints]
+        scenarios = all_scenarios[:eff_budget]
+        stats["matched_total"] = 0
+        stats["forged_total"] = 0
+        stats["deduped_total"] = len(all_scenarios)
+        stats["budget"] = eff_budget
+        stats["assembled_total"] = len(scenarios)
+        stats["dropped_total"] = max(0, len(all_scenarios) - len(scenarios))
+    else:
+        endpoints = _battery_endpoints(sd, base_url)
+        # T3: the assembly budget (config.BATTERY_SCENARIO_BUDGET) now EQUALS the
+        # executor's own send cap (DEFAULT_MAX_SCENARIOS) — they used to be two
+        # unrelated numbers (400 vs 100), so assemble() could hand the executor
+        # 4x what it would ever send with no visible relationship between them.
+        # One number, passed straight through: `min()` is still applied as a
+        # belt-and-suspenders guard against a caller explicitly passing a larger
+        # `budget=`/`cap=` override, never as the normal path (if it ever
+        # actually clips something here, the two constants have drifted apart —
+        # see test_assembled_budget_equals_executor_send_cap).
+        scenarios = assemble(host=base_url, fingerprint=fp, endpoints=endpoints,
+                             suspected=suspected, in_scope=in_scope, forge_ctx=None,
+                             budget=budget, stats=stats)
+    if pacer is not None:
+        inner_send_fn = send_fn
+
+        def send_fn(method, url, headers, body):  # noqa: F811 - deliberate shadow, same seam probe_corpus uses
+            pacer.acquire(urlparse(url).netloc)
+            return inner_send_fn(method, url, headers, body)
+    # The assembly budget (up to config.BATTERY_SCENARIO_BUDGET=400) and the
+    # executor's own send cap (DEFAULT_MAX_SCENARIOS=100) were previously
+    # unrelated — assemble() could hand the executor 4x what it will ever send,
+    # with no visible relationship between the two numbers. Pass the lower of
+    # the two explicitly so today's effective bound is unchanged but the
+    # relationship is visible in code, not accidental. This does NOT raise the
+    # executor's cap — it is the only per-host pacing control that exists
+    # until the spec's §9 cross-cutting pacer is built.
     eff_budget = stats.get("budget") or DEFAULT_MAX_SCENARIOS
     max_scenarios = min(eff_budget, DEFAULT_MAX_SCENARIOS)
     results = battery_run(scenarios, send_fn=send_fn, in_scope=in_scope,
