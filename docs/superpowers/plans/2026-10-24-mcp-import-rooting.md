@@ -502,6 +502,175 @@ have landed; build on them, do not revert them)
 
 ---
 
+## Task 9 — revert the `/amaterasu-hunt` Step 0 guidance; drop the `cve` env block; delete the dead detector
+
+**Why this task exists.** Task 7 spent both fix loops and left six findings. Three of
+them concern one addition the fix round made **unasked**, and it is the most serious
+defect found anywhere in this effort: agent-facing guidance that routes the hunt agent
+around the project's primary safety gate.
+
+**Ruling 9 — revert the Step 0 arsenal guidance in full. It is net-negative.**
+The round-2 fix added text to `/amaterasu-hunt` Step 0 (`plugin/assemble.py`'s
+`_COMMANDS` body, ~lines 33-40) instructing the hunt agent to "drive the arsenal via
+`arsenal/runner.py run <tool> …` over Bash instead of the
+`mcp__arsenal__*`/`mcp__replay__*` tools". Four lenses flagged it. In an interactive
+session **the model itself holds Bash**, so this is not documentation — it is an
+instruction the agent will follow:
+
+- CLAUDE.md states that `agent/mcp/arsenal_mcp_server.py`'s `EXPOSED` dict "is the real
+  gate on what the hunt agent can fire, not the `arsenal/tools.yaml` catalog's own
+  `requires_confirmation` flag", and that `fuxploider`, `multipart-mutator`, `h1-race`,
+  `zero-day-fuzzer` (and `msfconsole`) are "run by a human … **never self-dispatched**".
+  `arsenal/runner.py run <tool> --confirm` reaches **every one of them**. A hunter that
+  follows Step 0 literally on a file-upload or race lead self-dispatches a write/flood
+  tool at a third-party production target — the writes/DoS hole the ROE forbids — and
+  the project's own guidance is what authorized it.
+- `runner.py` fail-closes on a missing scope file, and the obvious unblocker is in its
+  own `--help`. Verified by the controller:
+  `scope_check_from_patterns(["*.com"])("https://example.com", None)` returns **True**.
+  So one agent-authored `--allow '*.com'` replaces **deterministic safety layer 1** (the
+  pre-dispatch scope gate) with LLM judgment, for every tool it then fires.
+- The recipe the same text offers **does not work**. Step 0 says to find the root with
+  `python3 -c "from amaterasu.agent.mcp.rooting import import_root; print(import_root())"`
+  run "from inside this checkout". Verified by the controller, from inside the worktree
+  with the env cleared: `ModuleNotFoundError: No module named 'amaterasu'` — the **exact
+  error this branch exists to fix**. It only works from the PARENT dir. Round 2 pinned
+  only `assert "$(cd .. && pwd)" not in body`, which cannot catch a replacement recipe
+  that does not run.
+- Net effect on the hunt, per the bug-hunter lens: Step 0 steers the hunter **away** from
+  `mcp__arsenal__*`/`mcp__replay__*` and toward a fallback that crashes, so cross-account
+  authz/IDOR confirmation and race conditions end this change with **no working
+  interactive path at all** — worse than before the branch.
+
+> **Ruled:** revert the Step 0 guidance paragraph entirely, in both `plugin/assemble.py`'s
+> `_COMMANDS` body and the `install.sh` copy. Replace it with **nothing but** the two
+> exports that are proven to work, and an import-free root recipe. The controller verified
+> this one from inside the checkout with the environment cleared:
+> `python3 -c "import pathlib; print(pathlib.Path.cwd().resolve().parent)"`.
+> Do **not** mention `arsenal/runner.py`, `--confirm` or `--allow` in any agent-facing
+> body. A correctly-constrained Bash fallback may be worth having, but it is a separate
+> change that needs its own review budget — it is not a side effect of a rooting fix.
+> Pin the revert with a test over the rendered body asserting it contains no
+> `arsenal/runner.py`, no `--allow`, and no `from amaterasu.` import recipe.
+
+**Ruling 10 — drop the `cve` `env` block; it reverts Task 6's explicit ruling.**
+Round 2 restored `"env": {"NVD_API_KEY": "${NVD_API_KEY:-}"}` on the `cve` entry. Task 6's
+ruling had ordered it dropped, or exported only when non-empty. Probed live by the
+reviewer: with `NVD_API_KEY` absent from the bridge env the `cve` child is spawned with
+`NVD_API_KEY=''`; the cve server's own config calls `load_dotenv()` (no override) then
+`os.getenv("NVD_API_KEY", "")`, so **a key supplied via `.env` is shadowed by the empty
+export** and the rate limit drops from 50/30 to the key-free 5/30. The exposed path is
+exactly the one this task is about — an interactive session, where Claude Code expands
+`${NVD_API_KEY:-}` from its own environment and amaterasu's `config.load_env()` never
+runs — so `cve_analyst`'s lookups are rate-limited for the whole session. Removing
+`PYTHONPATH` is what fixed the spawn regression; nothing else in that block was
+load-bearing.
+
+> **Ruled:** drop the `env` block from the `cve` entry in **both** `.mcp.json` and
+> `agent/mcp/amaterasu-mcp.json`, and extend the registry test to pin that `cve` carries
+> no empty-defaulted `NVD_API_KEY`.
+
+**Ruling 11 — delete the dead detector rather than wire it.**
+`agent/preflight.py`'s `import_root_env_status` / `warn_if_import_root_unset` /
+`import_root_env_set` have **zero callers** outside their own tests, and
+`agent/tests/test_preflight.py` additionally **pins that `preflight()` must not call
+them**. That is precisely the dead-capability shape CLAUDE.md's wiring checklist exists to
+prevent: feature-complete module, own tests, no path from any real entry point. The
+operator slip it was written for — a stale `AMATERASU_IMPORT_ROOT` exported from another
+checkout — is real, but a detector nothing runs does not mitigate it.
+
+> **Ruled:** delete the three functions and their tests. The honest mitigation for a
+> wrong-but-set variable is that the tracked `.mcp.json` carries the token with no
+> default, so a wrong value fails loudly at spawn with `ModuleNotFoundError` — which is a
+> legible failure, not a silent one. Do not keep tested code that nothing reaches; if the
+> detector is wanted later, wiring it is its own task with its own review.
+
+**Files:**
+- Modify: `plugin/assemble.py`, `install.sh`, `.mcp.json`, `agent/mcp/amaterasu-mcp.json`, `agent/preflight.py`
+- Test: `plugin/tests/test_assemble.py`, `agent/tests/test_mcp_registry_rooting.py`, `agent/tests/test_preflight.py`
+
+**Interfaces: Consumes** nothing new. **needs: []** (Tasks 1-4 and 7's `.mcp.json`
+tracking/token work have landed and are kept; this reverts only the Step 0 guidance, the
+`cve` env block and the dead detector)
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first.**
+  - The rendered `/amaterasu-hunt` body contains no `arsenal/runner.py`, no `--allow`, no
+    `--confirm`, and no `from amaterasu.` import recipe. Red today.
+  - Whatever root recipe the body does contain **executes successfully from inside the
+    checkout with `PYTHONPATH` and `AMATERASU_IMPORT_ROOT` unset**, and its stdout equals
+    `import_root()`. Run it as a subprocess in the test — do not assert on the string.
+    This is the check whose absence let a crashing recipe ship; red today.
+  - `cve` carries no `env` block in either registry file. Red today.
+- [ ] **Step 2: Run them; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement the three rulings.**
+- [ ] **Step 4: Run** `python3 -m pytest agent/battery/tests agent/tests plugin/tests -q`
+  with `PYTEST_XDIST_AUTO_NUM_WORKERS=4` (baseline 2537).
+- [ ] **Step 5: Commit** by explicit path — never `git add -A`.
+
+---
+
+## Task 10 — replace Task 8's AST pin with a declared remedy registry (controller ruling)
+
+**Why this task exists, and whose fault it is.** Task 8's ruling 3 — the controller's —
+said to pin the invariant with "a test that enumerates every `human_needed` emit site in
+`agent/**.py` carrying `severity == "critical"` … Derive the set by scanning the source".
+That was the wrong mechanism, and all six of Task 8's surviving blocking findings are the
+proof: every one of them is a defect in the **AST analyzer**, not in the product code.
+
+Round after round closed one static-analysis shape and left others:
+- a `detail` Name resolved across function boundaries, ignoring parameter shadowing, so a
+  site's detail resolves to an **unrelated function's** dict literal;
+- `severity`/`reason` Name resolution taking the first `Assign` in `ast.walk` order with
+  no ambiguity check, so a reassigned value silently drops the site from both `found` and
+  `unanalyzable` — the identical silent-drop round 2 had just closed for `detail`;
+- the post-creation mutation guard recognising only `ast.Subscript`, so a dict mutated by
+  `.update(...)`, `|= {...}` or `.setdefault(...)` resolves to the pre-mutation literal;
+- `remedied` tracked per **reason string** rather than per **emit site**, so a second site
+  of the same reason that omits the `remedy` line is classified by its sibling and never
+  fails — while at runtime that record falls through to the denylist and auto-opens the
+  credentials modal.
+
+Statically analysing arbitrary Python to recover a value is unbounded, and doing it inside
+a test file means every shape it misses is a **silent pass**. The invariant is right; the
+mechanism was wrong.
+
+> **Ruled:** make the invariant **structural instead of inferred**. Declare the reasons in
+> one place — a module-level mapping from reason to remedy (`"credentials" | "operator"`),
+> next to the `human_needed` emit helper — and have every emit site take its reason
+> **from that mapping**, so emitting an unclassified reason is impossible by construction
+> (a lookup failure at the call site, not a test that may or may not notice). The UI then
+> gates the modal and the `c` hint on the mapping's remedy, with the existing denylist kept
+> only as the back-compat default for records that predate it.
+>
+> Then the test is trivial and total: assert every key in the mapping has a valid remedy,
+> and that the `human_needed` helper refuses an unknown reason. **Delete the AST analyzer
+> and all of its helpers.** Keep the behavioural tests Task 8 produced (the
+> no-modal/no-`c`-hint assertions for `arsenal_mcp_required_but_absent` and
+> `mcp_bridge_unavailable`) — those test the product and are worth having.
+
+**Files:**
+- Modify: `agent/deepseek/mcp_bridge.py`, `agent/deepseek/provider.py`, `agent/tui/widgets/credentials.py`, `agent/tui/views/health.py`, `agent/tui/app.py`
+- Test: `agent/tests/test_mcp_bridge_skip_events.py` (delete the AST pin, keep the behavioural cases), `agent/tui/tests/test_view_health.py`
+
+**Interfaces: Consumes** the `human_needed` record shape. **Produces** the reason→remedy
+mapping as the single source of truth. **needs: []** (Tasks 6 and 8 have landed)
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first** — the helper refuses an unknown reason;
+  every mapping entry has a valid remedy; a record whose reason maps to `"operator"` opens
+  no modal and renders no `c` hint. Red today.
+- [ ] **Step 2: Run them; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement the mapping, route every emit site through it, gate the UI on
+  it, and delete the AST analyzer.** Grep for every `human_needed` emit in `agent/` and
+  move each one onto the mapping — if a reason has no obvious remedy, classify it
+  `"operator"` and say so in the report.
+- [ ] **Step 4: Run** `python3 -m pytest agent/battery/tests agent/tests plugin/tests agent/tui/tests -q`.
+  Keep `test_e2e_render.py` work cheap — it already flakes against its 15s timeout under xdist.
+- [ ] **Step 5: Commit** by explicit path — never `git add -A`.
+
+---
+
 ## Acceptance for the whole branch
 
 1. From INSIDE the repo (the cwd that breaks today), each server imports:
