@@ -15,6 +15,13 @@ from amaterasu.agent.config import (MAX_REPLAY_INSTANCES, NON_IDEMPOTENT_METHODS
                                      REPLAY_MAX_CONCURRENCY, SEQUENCE_MAX_STEPS)
 
 PROBE_MANY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})   # read-only by construction
+# Verb-tampering headers: a server that honors one of these processes the WIRE
+# method (GET/HEAD/OPTIONS) as whatever the header names instead — a documented
+# bypass (dependencies/zero_day_fuzzer.py, agent/playbooks/byp4xx.md) that would
+# otherwise defeat the method allowlist above. Refused outright (never stripped
+# silently) so an agent's attempt is visible in the run record.
+PROBE_MANY_OVERRIDE_HEADERS = frozenset({
+    "x-http-method-override", "x-method-override", "x-http-method"})
 
 
 def _inject_identity(headers: dict, identity) -> dict:
@@ -69,27 +76,44 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -
     only (no bodies — a big fanout must never flood the hunt's context). Each
     entry is {"url", "method"?, "headers"?, "body"?}; method defaults to GET.
     Gated per-entry, fail-closed, never aborting the rest of the batch: a
-    non-read method is refused without sending, and an out-of-scope (or
-    unparseable) url is refused via the SAME scope_gate.allows() check replay()
-    uses. Reuses the injected send_fn seam (the scope/egress-gated transport
-    burst() also sends through) — no new HTTP path."""
+    non-read method is refused without sending, a verb-tampering override
+    header (X-HTTP-Method-Override / X-Method-Override / X-HTTP-Method) is
+    refused outright rather than stripped (a silent strip would hide an agent's
+    tampering attempt from the run record), and an out-of-scope (or
+    unparseable) url OR a Host: header naming an out-of-scope destination is
+    refused via the SAME scope_gate.allows() checks replay() performs. Reuses
+    the injected send_fn seam (the scope/egress-gated transport burst() also
+    sends through) — no new HTTP path. Sequential by design, NOT a race/flood
+    primitive — repeating one URL several times in a call is a crude way to
+    approximate a timing probe, not a substitute for burst()/cross_burst()."""
     import time
     cap = PROBE_MANY_MAX_REQUESTS if cap is None else cap
     out: list[dict] = []
     for entry in (requests or [])[:cap]:
         url = str(entry.get("url", "") or "")
         method = str(entry.get("method", "GET") or "GET").upper()
+        headers = entry.get("headers") or {}
         row = {"url": url, "status": None, "len": None, "elapsed_ms": None, "refused": None}
         if method not in PROBE_MANY_METHODS:
             row["refused"] = f"method-not-allowed:{method}"
+            out.append(row)
+            continue
+        override = next((k for k in headers if k.lower() in PROBE_MANY_OVERRIDE_HEADERS), None)
+        if override is not None:
+            row["refused"] = f"method-override-header:{override}"
             out.append(row)
             continue
         if not scope_gate.allows(url):
             row["refused"] = "out-of-scope"
             out.append(row)
             continue
+        host_hdr = next((v for k, v in headers.items() if k.lower() == "host"), None)
+        if host_hdr and not scope_gate.allows(host_hdr):
+            row["refused"] = "out-of-scope-host-header"
+            out.append(row)
+            continue
         start = time.monotonic()
-        resp = send_fn(method, url, entry.get("headers") or {}, entry.get("body")) or {}
+        resp = send_fn(method, url, headers, entry.get("body")) or {}
         row["elapsed_ms"] = round((time.monotonic() - start) * 1000, 1)
         if resp.get("refused"):
             row["refused"] = str(resp["refused"])

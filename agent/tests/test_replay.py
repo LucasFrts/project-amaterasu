@@ -135,3 +135,21 @@ def test_probe_many_truncates_at_cap():
     rows = replay.probe_many([{"url": f"https://x.test/{i}"} for i in range(500)],
                              scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send)
     assert len(rows) == config.PROBE_MANY_MAX_REQUESTS
+
+
+def test_probe_many_refuses_out_of_scope_host_header_without_sending():
+    send_fn, seen = _recorder()
+    rows = replay.probe_many(
+        [{"url": "https://x.test/a", "headers": {"Host": "evil.test"}}],
+        scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
+    assert rows[0]["refused"] == "out-of-scope-host-header"
+    assert seen == {}
+
+
+def test_probe_many_refuses_method_override_header_without_sending():
+    send_fn, seen = _recorder()
+    rows = replay.probe_many(
+        [{"url": "https://x.test/a", "headers": {"X-HTTP-Method-Override": "DELETE"}}],
+        scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
+    assert "method-override-header" in rows[0]["refused"]
+    assert seen == {}
