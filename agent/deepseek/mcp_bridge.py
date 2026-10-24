@@ -363,8 +363,22 @@ class McpBridge:
         # record per registry server (+1 for the single arsenal alarm) --
         # the natural ceiling, since each server produces at most one skip.
         self._pending_events: list[tuple[str, dict]] = []
-        self._pending_cap = len(registry.get("mcpServers", {})) + 1
-        self._build(registry.get("mcpServers", {}))
+        # Shape-guard the CONTAINER itself (round 2 review): a registry whose
+        # `mcpServers` is not an object ({"mcpServers": null}/7/[...]/"x", a
+        # hand-edit or a partial/non-atomic write of a generated file -- see
+        # `materialize_chrome_bundle`'s amaterasu-mcp.loopback.json) used to
+        # blow up `len(...)` or `.items()` right here, raising OUT of
+        # `__init__` entirely. That is a worse failure than any one
+        # malformed server entry: it kills the WHOLE bridge before
+        # `_build`'s own per-entry guards (and the arsenal-absent alarm
+        # below) ever run. Degrade it to "no servers" instead, same as an
+        # empty registry -- `_build` then skips are a no-op and the arsenal
+        # alarm still fires normally if `allowed_tools` expected arsenal.
+        mcp_servers = registry.get("mcpServers", {})
+        if not isinstance(mcp_servers, dict):
+            mcp_servers = {}
+        self._pending_cap = len(mcp_servers) + 1
+        self._build(mcp_servers)
         self._alarm_if_arsenal_required_but_absent()
 
     def attach_event_log(self, event_log) -> None:

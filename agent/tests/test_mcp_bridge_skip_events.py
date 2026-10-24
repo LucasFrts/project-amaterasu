@@ -312,6 +312,36 @@ def test_non_dict_registry_entry_skips_only_that_server():
         assert hits[0]["reason"] == "malformed-argv"
 
 
+# -- Task 6 round 2: a wrong-shaped `mcpServers` CONTAINER must not raise --
+
+def test_mcp_servers_none_degrades_to_no_servers_and_still_alarms():
+    """Round-2 review finding 2/3: {"mcpServers": null} used to raise
+    straight out of `__init__` at `len(registry.get("mcpServers", {})) + 1`
+    (`len(None)` -> TypeError) BEFORE `_build` or the arsenal alarm ever ran
+    -- the caller (`DeepSeekProvider`) then saw the whole bridge construction
+    fail, losing every per-server skip AND the arsenal alarm that exists to
+    catch exactly this. Must degrade to zero servers instead, same as an
+    empty registry, so the alarm still fires."""
+    elog = _FakeEventLog()
+    registry = {"mcpServers": None}
+    bridge = McpBridge(registry=registry, env={}, spawn=_FakeSession,
+                       allowed_tools=["mcp__arsenal__sqlmap"], event_log=elog)
+    assert bridge._sessions == {}
+    alarms = [kw.get("detail", {}) for kind, kw in elog.events if kind == "human_needed"]
+    assert len(alarms) == 1
+    assert alarms[0]["reason"] == "arsenal_mcp_required_but_absent"
+
+
+def test_mcp_servers_wrong_type_container_does_not_raise():
+    """Same guard, probing the other wrong-shape containers the finding
+    names: an int and a list where an object (name -> server-config) was
+    expected. Must not raise out of __init__ for any of them."""
+    for bad_servers in (7, ["rag"], "python3"):
+        registry = {"mcpServers": bad_servers}
+        bridge = McpBridge(registry=registry, env={}, spawn=_FakeSession, event_log=None)
+        assert bridge._sessions == {}
+
+
 def test_registry_pythonpath_prepends_to_inherited_pythonpath():
     """Registry `env.PYTHONPATH` must PREPEND to the inherited value, not
     replace it -- an operator-set PYTHONPATH must survive for every python

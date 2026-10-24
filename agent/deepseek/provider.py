@@ -3,6 +3,7 @@ Maps any API limit/auth/timeout failure to empty-result (never leaks to a report
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 
@@ -16,6 +17,8 @@ from amaterasu.agent.scope_gate import ScopeGate
 
 _BASE_URL = "https://api.deepseek.com"
 _MAX_RETRIES = 3
+
+_log = logging.getLogger(__name__)
 
 
 class LimitHit(Exception):
@@ -70,6 +73,19 @@ class DeepSeekProvider:
         # a drained/unauthorized account won't self-heal mid-run, so re-probing would
         # just reintroduce the waste this prevents. A mid-run top-up takes a re-run.
         self._fatal: str | None = None
+        # Buffers (kind, detail) records emitted here when `event_log is None`
+        # at construction time -- the production ordering (`_make_provider`
+        # builds this provider before `provider.event_log = elog` wires a real
+        # log in, orchestrator.py:1623). Mirrors McpBridge._pending_events
+        # (agent/deepseek/mcp_bridge.py): without it, a bridge-construction
+        # failure (unparseable JSON, `mcpServers` not an object, a wrong-shaped
+        # entry McpBridge itself can't recover from) is swallowed into a bare
+        # print() below and NEVER reaches events.jsonl/cost_report/the TUI
+        # Health view, no matter when a real log attaches afterwards -- the
+        # loudest MCP failure (the bridge not existing at all) would be the
+        # only one with zero telemetry, while every per-server skip inside a
+        # successfully-built bridge already has one (McpBridge._emit_skip).
+        self._pending_events: list[tuple[str, dict]] = []
         if mcp_config is not None:
             try:
                 with open(mcp_config) as f:
@@ -77,7 +93,20 @@ class DeepSeekProvider:
                 self._bridge = McpBridge(registry, allowed_tools=allowed_tools,
                                          event_log=event_log)
             except Exception as exc:
-                print(f"deepseek: MCP bridge unavailable ({exc})")
+                detail_exc = str(exc)[:120]
+                _log.error(f"deepseek: MCP bridge unavailable ({exc})")
+                self._record_or_emit(
+                    "mcp_server_skipped",
+                    {"server": "*", "reason": "bridge-unavailable", "exc": detail_exc})
+                self._record_or_emit(
+                    "human_needed",
+                    {"reason": "mcp_bridge_unavailable",
+                     "severity": "critical",
+                     "action": "check mcp_config (valid JSON, 'mcpServers' an "
+                               "object) -- the whole MCP bridge failed to "
+                               "construct, so every mcp__* tool (arsenal, rag, "
+                               "replay, burp, …) is unreachable for this run",
+                     "exc": detail_exc})
         # Production default: run model-authored shell commands inside the arsenal
         # container (host-FS isolation). Tests inject a fake shell_exec; the host
         # default is never reached offline. Network egress stays gated in tools.py.
@@ -85,6 +114,20 @@ class DeepSeekProvider:
                                       allowed=allowed_tools,
                                       shell_exec=shell_exec or docker_shell_exec(),
                                       event_log=event_log)
+
+    def _record_or_emit(self, kind: str, detail: dict) -> None:
+        """Emit immediately when a real log is already attached; otherwise
+        buffer for the `event_log` setter to drain once one attaches. Never
+        raises -- called from inside `__init__`, and a broken event_log must
+        not take construction down with it. Mirrors
+        `McpBridge._record_or_emit`."""
+        if self._event_log is not None:
+            try:
+                self._event_log.emit(kind, detail=detail)
+            except Exception:
+                pass
+            return
+        self._pending_events.append((kind, detail))
 
     @property
     def event_log(self):
@@ -100,12 +143,23 @@ class DeepSeekProvider:
         # bridge's own __init__ -- which always runs BEFORE this setter is
         # ever called on the production path -- are drained instead of lost
         # (Task 6: a bridge built with no event_log kwarg used to emit
-        # nothing, ever, no matter when a log attached afterwards).
+        # nothing, ever, no matter when a log attached afterwards). Also
+        # drain THIS provider's own pending buffer (round 2): a failure
+        # constructing McpBridge itself -- not caught by the bridge's own
+        # buffering, since the bridge never finished building -- is recorded
+        # here via `_record_or_emit` and must reach the log the same way.
         self._event_log = value
         if getattr(self, "_executor", None) is not None:
             self._executor._event_log = value
         if getattr(self, "_bridge", None) is not None:
             self._bridge.attach_event_log(value)
+        if value is not None and getattr(self, "_pending_events", None):
+            pending, self._pending_events = self._pending_events, []
+            for kind, detail in pending:
+                try:
+                    value.emit(kind, detail=detail)
+                except Exception:
+                    pass
 
     def _emit_limit(self, marker: str, *, fatal: bool = False, reason: str = "") -> None:
         if self._event_log is None:
