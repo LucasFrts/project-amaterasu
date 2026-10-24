@@ -255,6 +255,20 @@ def _hunt_body(item: dict, *, carry: str | None = None,
     if carry:
         carry_line = (f"PRIOR PROGRESS (your own carry-forward from the last session) "
                       f"— continue from here, do not restart: {carry} ")
+    escalation_line = ""
+    if item.get("escalate"):
+        _bev = item.get("battery_evidence") or {}
+        _otype = _bev.get("otype") or _bev.get("tier") or "confirmed"
+        _bev_detail = _bev.get("evidence")
+        escalation_line = (
+            f"BATTERY ESCALATION: {item.get('vuln_class')} at {item.get('url')} is "
+            f"ALREADY deterministically confirmed on this host by the battery "
+            f"(oracle evidence: {_otype}"
+            + (f" — {_bev_detail!r}" if _bev_detail else "") +
+            "). Do NOT spend turns re-proving this fact. Your job here is to CHAIN "
+            "it to demonstrable impact (e.g. XSS -> session theft/account takeover, "
+            "open redirect -> OAuth token leak, info-disclosure -> credential -> "
+            "authed surface). ")
     continue_line = ""
     if allow_continue:
         continue_line = (
@@ -310,7 +324,7 @@ def _hunt_body(item: dict, *, carry: str | None = None,
             technique_block +
             (briefing + "\n" if briefing else "") +
             objective_line +
-            f"{app_line}{seed_line}{source_line}{carry_line}"
+            f"{app_line}{seed_line}{source_line}{carry_line}{escalation_line}"
             + pull_line +
             "Send requests with whatever HTTP tool is available: mcp__burp if "
             "present, otherwise mcp__replay__replay (pass a raw-string body) or a "
@@ -1417,11 +1431,30 @@ _BATTERY_AUTHZ_CLASSES = {"idor", "broken-access-control", "bola",
                           "access-control", "authorization"}
 
 
-def _battery_capped_skip(vuln_class: str, capped: set) -> bool:
-    """A lead whose class the battery already confirmed on this host is not worth a
-    fresh LLM hunt — skip it so the budget goes to unproven surface."""
+def _battery_escalation(lead_class: str, capped: set, brief: dict) -> dict | None:
+    """A lead whose class the battery already confirmed on this host is not an
+    unknown to re-prove — it's a demonstrated low-severity fact (a reflection, an
+    open redirect, an exposed file) that the LLM hunt is uniquely positioned to
+    CHAIN into real impact (XSS -> session theft/ATO, open redirect -> OAuth
+    token leak, info-disclosure -> credential -> authed surface). Returns the
+    battery's oracle evidence for this class to carry into the hunt prompt, or
+    None when the class was never confirmed on this host (nothing to escalate)."""
     from amaterasu.agent.vuln_catalog import normalize_vuln_class
-    return bool(capped) and normalize_vuln_class(vuln_class or "") in capped
+    if not capped:
+        return None
+    cls = normalize_vuln_class(lead_class or "")
+    if cls not in capped:
+        return None
+    for cand in (brief or {}).get("staged_candidates") or []:
+        if normalize_vuln_class(cand.get("vuln_class", "")) == cls:
+            ev = cand.get("battery_evidence")
+            if ev:
+                return ev
+    # Confirmed (the class is in `capped`) but no staged candidate carried
+    # matching evidence (e.g. an authz lead routed/validated outside
+    # staged_candidates) — still escalate, with a minimal evidence stub rather
+    # than inventing detail the battery never produced.
+    return {"tier": "strong", "otype": "battery-confirmed"}
 
 
 def _route_authz_leads(cands, *, theory, identities, scope_gate, send_fn,
@@ -3448,6 +3481,7 @@ def _phase_hunt(rs: RunState) -> None:
         # evidence) and confirmed classes are depth-capped so the LLM budget
         # goes to unproven surface instead of re-proving what code already proved.
         _battery_capped: set = set()
+        _battery_brief: dict = {}
         if rs.battery_enabled and sd.state.get("battery"):
             _bridge = _battery_bridge(
                 sd, validate_fn=_validate_candidate, identities=_iv_ids,
@@ -3455,6 +3489,7 @@ def _phase_hunt(rs: RunState) -> None:
                 pick=pick, think=think, elog=elog, strategist=rs.strategist,
                 replay_send_fn=_iv_send_fn)
             _battery_capped = set(_bridge["depth_capped_classes"])
+            _battery_brief = sd.state.get("battery") or {}
             elog.subsystem("battery_bridge", host=sub["host"], phase="hunt",
                            validated=_bridge["validated"], confirmed=_bridge["confirmed"],
                            depth_capped=len(_bridge["depth_capped_classes"]),
@@ -3532,12 +3567,19 @@ def _phase_hunt(rs: RunState) -> None:
                 key = worklist.key(lead)
                 if sd.is_tested(key) or "hunt" not in phases:
                     continue
-                if _battery_capped_skip(lead.vuln_class, _battery_capped):
+                _esc_evidence = _battery_escalation(lead.vuln_class, _battery_capped,
+                                                     _battery_brief)
+                if _esc_evidence is not None:
                     elog.emit("lead_skipped", host=sub["host"], phase="hunt",
-                              detail={"lead_key": key, "reason": "battery_confirmed",
+                              detail={"lead_key": key, "reason": "battery_escalation",
                                       "vuln_class": normalize_vuln_class(lead.vuln_class or "")})
-                    sd.mark_tested(key)
-                    continue
+                    item["escalate"] = True
+                    item["battery_evidence"] = _esc_evidence
+                    # Fall through into the hunt (NOT skipped, NOT mark_tested): the
+                    # battery already confirmed this class deterministically — the
+                    # LLM hunt's job now is to chain it to demonstrable impact, not
+                    # re-prove it. Identical re-proof is still prevented by the
+                    # sd.is_tested(key) check above.
                 # depth-ab arm B surface gate: a (host, class) whose hunts kept
                 # showing surface_reached=False is structurally dead on this target
                 # — stop spending breadth slots on it. No-op under arm A (the gate is

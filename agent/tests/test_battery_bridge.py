@@ -44,10 +44,35 @@ def test_bridge_empty_brief_noops(tmp_path):
                        "depth_capped_classes": [], "signals_promoted": 0}
 
 
-def test_capped_skip_decision():
-    assert orch._battery_capped_skip("xss", {"xss"})
-    assert not orch._battery_capped_skip("sqli", {"xss"})
-    assert not orch._battery_capped_skip("xss", set())
+def test_confirmed_class_lead_is_hunted_as_escalation_not_skipped():
+    brief = {"staged_candidates": [
+        {"vuln_class": "xss", "url": "http://h/s?q=1",
+         "battery_evidence": {"tier": "strong", "otype": "reflection"}}]}
+    ev = orch._battery_escalation("xss", {"xss"}, brief)
+    assert ev is not None and ev["otype"] == "reflection"
+
+
+def test_unconfirmed_class_gets_no_escalation_block():
+    brief = {"staged_candidates": [
+        {"vuln_class": "xss", "url": "http://h/s?q=1",
+         "battery_evidence": {"tier": "strong", "otype": "reflection"}}]}
+    assert orch._battery_escalation("sqli", {"xss"}, brief) is None
+
+
+def test_escalation_none_when_class_not_capped_even_with_empty_capped_set():
+    assert orch._battery_escalation("xss", set(), {}) is None
+
+
+def test_hunt_body_carries_escalation_instruction():
+    body = orch._hunt_body(item={"escalate": True,
+                                 "battery_evidence": {"otype": "reflection"},
+                                 "vuln_class": "xss", "url": "https://h/a"})
+    assert "escalat" in body.lower()
+
+
+def test_hunt_body_omits_escalation_block_when_not_escalating():
+    body = orch._hunt_body(item={"vuln_class": "xss", "url": "https://h/a"})
+    assert "battery escalation" not in body.lower()
 
 
 def test_bridge_skips_authz_without_identities(tmp_path):
