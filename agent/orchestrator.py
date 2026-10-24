@@ -1354,11 +1354,16 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
     fp = sd.state.get("fingerprint", {}) or {}
     suspected = [s.get("vuln_class") for s in sd.state.get("suspected", []) if s.get("vuln_class")]
     endpoints = _battery_endpoints(sd, base_url)
+    # stats is assemble()'s pure out-parameter (Task 2) — filled in place with
+    # matched/forged/deduped/budget/assembled/dropped counts; threaded through
+    # the brief so _battery_phase can emit it without re-deriving it.
+    stats: dict = {}
     scenarios = assemble(host=base_url, fingerprint=fp, endpoints=endpoints,
                          suspected=suspected, in_scope=in_scope, forge_ctx=None,
-                         budget=budget)
+                         budget=budget, stats=stats)
     results = battery_run(scenarios, send_fn=send_fn, in_scope=in_scope)
     brief = _battery_brief(results)
+    brief["scenario_stats"] = stats
     # Authz surface: id-bearing endpoints become authz candidates the hunt-entry
     # bridge routes to the EXISTING impact_validation replay (needs a session, so
     # detected pre-hunt, routed at the bridge). This is the missing lead source
@@ -1381,6 +1386,12 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
     for sub in apex.state.get("subdomains", []):
         sd = apex.subdomain(sub["host"])
         if sd.state.get("battery") and not refresh:
+            # Loud skip (not silent): without this, a host that never actually
+            # re-ran its battery is indistinguishable from one that did — the
+            # same class of gap that let arjun sit unfired with nobody noticing.
+            if elog:
+                elog.emit("battery_skipped", host=sub["host"], phase="battery",
+                          detail={"reason": "already-battered"})
             continue  # default: keep the prior brief (resume/re-entry); refresh=True re-runs it
         base_url = _host_seed_url(sub["host"])
         try:
@@ -1390,6 +1401,8 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
             if elog:
                 elog.emit("battery_error", host=sub["host"], phase="battery",
                           detail={"error": repr(exc)})
+                elog.emit("battery_skipped", host=sub["host"], phase="battery",
+                          detail={"reason": "error"})
             continue
         ran += 1
         if elog:
@@ -1398,11 +1411,22 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
                           detail={"vuln_class": row.get("vuln_class"), "tier": row.get("tier"),
                                   "otype": row.get("otype"), "url": row.get("url"),
                                   "refused": row.get("refused")})
+            # not-judgeable count (Task 3): derived from the oracle's own refusal
+            # string, never a counter bolted onto the oracle itself (it stays pure).
+            not_judgeable = sum(
+                1 for row in brief.get("results", [])
+                if str((row.get("evidence") or {}).get("why", "")).startswith("not-judgeable:")
+            )
+            stats = brief.get("scenario_stats") or {}
             elog.subsystem("battery", host=sub["host"], phase="battery",
                            confirmed=len(brief["confirmed_classes"]),
                            signals=len(brief["signals"]),
                            cleared=len(brief["cleared_classes"]),
-                           staged=len(brief["staged_candidates"]))
+                           staged=len(brief["staged_candidates"]),
+                           scenarios_assembled=stats.get("assembled_total", 0),
+                           scenarios_dropped_over_budget=stats.get("dropped_total", 0),
+                           budget=stats.get("budget", 0),
+                           not_judgeable=not_judgeable)
     return ran
 
 
@@ -1429,6 +1453,30 @@ def _battery_signals_to_surface(sd) -> list[dict]:
 
 _BATTERY_AUTHZ_CLASSES = {"idor", "broken-access-control", "bola",
                           "access-control", "authorization"}
+
+
+def count_battery_escalations(events: list[dict]) -> int:
+    """Count real battery escalations from an events.jsonl stream (Task 6).
+
+    `_battery_phase`'s own per-host `battery` subsystem event is emitted
+    BEFORE any hunt runs on that host, so it can never carry a true escalation
+    count — the escalation itself only happens later, inside the hunt loop,
+    when `_battery_escalation(...)` hands a confirmed class's evidence to a
+    matching lead. That already-shipped moment emits its own event
+    (`lead_escalated`, detail `reason="battery_escalation"`); this function is
+    the single, machine-readable predicate for counting it back out of
+    events.jsonl, so a reader never has to parse prose to tell whether the
+    escalation path fired. Keys off BOTH the event type AND the `reason`
+    field, never the type alone — `lead_escalated` also covers skip
+    accounting unrelated to the battery, and the type alone lied about what
+    happened before (see Task 6 note)."""
+    n = 0
+    for ev in events or []:
+        if ev.get("type") != "lead_escalated":
+            continue
+        if (ev.get("detail") or {}).get("reason") == "battery_escalation":
+            n += 1
+    return n
 
 
 def _battery_escalation(lead_class: str, capped: set, brief: dict) -> dict | None:
