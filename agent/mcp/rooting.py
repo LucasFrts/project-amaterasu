@@ -1,0 +1,48 @@
+"""Compute and export the amaterasu import root — relatively, never via cwd,
+an env var, or a hardcoded path.
+
+This repo IS the `amaterasu` package; its PARENT directory must be on
+`sys.path` for `import amaterasu` to resolve (CLAUDE.md "Package Rooting").
+Every python MCP server is spawned as `python3 -m amaterasu....` by a parent
+process whose cwd Claude Code (or the DeepSeek bridge) controls, not us — so
+the root is derived solely from this file's own location on disk.
+
+Kept dependency-free (stdlib only): this module is imported by spawn paths
+that run before anything else is wired.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+
+def import_root() -> Path:
+    """The directory that must be on `sys.path` for `import amaterasu` to work.
+
+    This file lives at `<root>/amaterasu/agent/mcp/rooting.py`, so `<root>` is
+    `parents[3]` of its resolved path. Derived only from `__file__` — no cwd,
+    no env, no hardcoded path.
+    """
+    return Path(__file__).resolve().parents[3]
+
+
+def ensure_import_root_env(environ) -> dict:
+    """Return a NEW dict: `environ` plus the import root wired onto
+    `AMATERASU_IMPORT_ROOT` and the front of `PYTHONPATH`.
+
+    Idempotent — applying it to its own output yields the same dict, and the
+    input mapping is never mutated.
+    """
+    root = str(import_root())
+    result = dict(environ)
+    result["AMATERASU_IMPORT_ROOT"] = root
+
+    existing = result.get("PYTHONPATH", "")
+    entries = existing.split(os.pathsep) if existing else []
+    if entries and entries[0] == root:
+        pass  # already first — idempotent, no duplicate
+    else:
+        entries = [root] + [e for e in entries if e != root]
+    result["PYTHONPATH"] = os.pathsep.join(entries)
+
+    return result
