@@ -76,16 +76,20 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -
     only (no bodies — a big fanout must never flood the hunt's context). Each
     entry is {"url", "method"?, "headers"?, "body"?}; method defaults to GET.
     Gated per-entry, fail-closed, never aborting the rest of the batch: a
-    non-read method is refused without sending, a verb-tampering override
-    header (X-HTTP-Method-Override / X-Method-Override / X-HTTP-Method) is
-    refused outright rather than stripped (a silent strip would hide an agent's
-    tampering attempt from the run record), and an out-of-scope (or
-    unparseable) url OR a Host: header naming an out-of-scope destination is
-    refused via the SAME scope_gate.allows() checks replay() performs. Reuses
-    the injected send_fn seam (the scope/egress-gated transport burst() also
-    sends through) — no new HTTP path. Sequential by design, NOT a race/flood
-    primitive — repeating one URL several times in a call is a crude way to
-    approximate a timing probe, not a substitute for burst()/cross_burst()."""
+    non-read method is refused without sending, malformed headers (not a dict,
+    or a Host value that isn't a string) are refused as "malformed-headers" —
+    an entry whose headers can't be parsed is an entry whose destination can't
+    be audited, so it is refused outright rather than coerced-and-continued — a
+    verb-tampering override header (X-HTTP-Method-Override / X-Method-Override
+    / X-HTTP-Method) is refused outright rather than stripped (a silent strip
+    would hide an agent's tampering attempt from the run record), and an
+    out-of-scope (or unparseable) url OR a Host: header naming an out-of-scope
+    destination is refused via the SAME scope_gate.allows() checks replay()
+    performs. Reuses the injected send_fn seam (the scope/egress-gated
+    transport burst() also sends through) — no new HTTP path. Sequential by
+    design, NOT a race/flood primitive — repeating one URL several times in a
+    call is a crude way to approximate a timing probe, not a substitute for
+    burst()/cross_burst()."""
     import time
     cap = PROBE_MANY_MAX_REQUESTS if cap is None else cap
     out: list[dict] = []
@@ -98,6 +102,10 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -
             row["refused"] = f"method-not-allowed:{method}"
             out.append(row)
             continue
+        if not isinstance(headers, dict):
+            row["refused"] = "malformed-headers"
+            out.append(row)
+            continue
         override = next((k for k in headers if k.lower() in PROBE_MANY_OVERRIDE_HEADERS), None)
         if override is not None:
             row["refused"] = f"method-override-header:{override}"
@@ -108,6 +116,10 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -
             out.append(row)
             continue
         host_hdr = next((v for k, v in headers.items() if k.lower() == "host"), None)
+        if host_hdr is not None and not isinstance(host_hdr, str):
+            row["refused"] = "malformed-headers"
+            out.append(row)
+            continue
         if host_hdr and not scope_gate.allows(host_hdr):
             row["refused"] = "out-of-scope-host-header"
             out.append(row)

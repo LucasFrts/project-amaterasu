@@ -153,3 +153,39 @@ def test_probe_many_refuses_method_override_header_without_sending():
         scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
     assert "method-override-header" in rows[0]["refused"]
     assert seen == {}
+
+
+def test_probe_many_refuses_list_headers_without_aborting_batch():
+    send_fn, seen = _recorder()
+    rows = replay.probe_many(
+        [{"url": "https://x.test/a", "headers": ["not", "a", "dict"]},
+         {"url": "https://x.test/b"}],
+        scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
+    assert rows[0]["refused"] == "malformed-headers"
+    assert len(rows) == 2
+    assert rows[1]["refused"] is None
+    assert rows[1]["status"] == 200
+
+
+def test_probe_many_refuses_string_headers_without_aborting_batch():
+    send_fn, seen = _recorder()
+    rows = replay.probe_many(
+        [{"url": "https://x.test/a", "headers": "not-a-dict"},
+         {"url": "https://x.test/b"}],
+        scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
+    assert rows[0]["refused"] == "malformed-headers"
+    assert len(rows) == 2
+    assert rows[1]["refused"] is None
+    assert rows[1]["status"] == 200
+
+
+def test_probe_many_refuses_non_string_host_header_without_aborting_batch():
+    send_fn, seen = _recorder()
+    rows = replay.probe_many(
+        [{"url": "https://x.test/a", "headers": {"Host": 123}},
+         {"url": "https://x.test/b"}],
+        scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
+    assert rows[0]["refused"] == "malformed-headers"
+    assert len(rows) == 2
+    assert rows[1]["refused"] is None
+    assert rows[1]["status"] == 200
