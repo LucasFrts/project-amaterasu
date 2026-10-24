@@ -36,8 +36,7 @@
     },
     "cve": {
       "command": "python3",
-      "args": ["-m", "cve_mcp.server"],
-      "env": { "NVD_API_KEY": "${NVD_API_KEY:-}" }
+      "args": ["-m", "cve_mcp.server"]
     },
     "chrome": {
       "command": "npx",

@@ -110,11 +110,20 @@ def test_install_sh_documents_the_scope_file_caveat():
     AMATERASU_IMPORT_ROOT export recipe (install.sh) must also say plainly
     that mcp__arsenal__*/mcp__replay__* stay scope-denied in an interactive
     session without AMATERASU_SCOPE_FILE/AMATERASU_APEX_DIR too, which the
-    installer never sets. Fails red if this caveat is ever dropped."""
+    installer never sets. Fails red if this caveat is ever dropped.
+
+    Task 9 (controller ruling): the `arsenal/runner.py` Bash-workaround
+    sentence that used to follow this caveat is reverted -- it routed the
+    hunt agent around the project's own scope gate (CLAUDE.md: the
+    `EXPOSED` dict, not the runner's `--confirm` flag, is the real gate; a
+    human-only tool like `h1-race`/`fuxploider` is reachable through
+    `runner.py run <tool> --confirm`)."""
     text = (_REPO_ROOT / "install.sh").read_text(encoding="utf-8")
     assert "AMATERASU_SCOPE_FILE" in text
     assert "AMATERASU_APEX_DIR" in text
-    assert "arsenal/runner.py" in text
+    assert "arsenal/runner.py" not in text
+    assert "--allow" not in text
+    assert "--confirm" not in text
 
 
 def test_amaterasu_hunt_command_documents_the_scope_file_caveat():
@@ -122,12 +131,70 @@ def test_amaterasu_hunt_command_documents_the_scope_file_caveat():
     not unlock `mcp__arsenal__*`/`mcp__replay__*` -- both additionally
     fail-closed on AMATERASU_SCOPE_FILE (arsenal_mcp_server.py) and
     AMATERASU_APEX_DIR (replay_mcp_server.py), which only the autonomous
-    orchestrator/dsh_bridge paths set. Without this documented, an
-    interactive hunter reads the Step 0 promise that the export "returns"
-    the arsenal, dispatches mcp__replay__ for a cross-account authz check,
-    gets scope-denied for every host, and the lead dies at `suspected` with
-    no PoC. Fails red if this caveat is ever dropped from the command body."""
+    orchestrator/dsh_bridge paths set. This stays documented as a plain
+    fact; Task 9 reverts the `arsenal/runner.py` workaround sentence that
+    used to follow it (see `test_amaterasu_hunt_command_never_recommends_the_runner_bash_workaround`)."""
     body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
     assert "AMATERASU_SCOPE_FILE" in body
     assert "AMATERASU_APEX_DIR" in body
-    assert "arsenal/runner.py" in body
+
+
+def test_amaterasu_hunt_command_never_recommends_the_runner_bash_workaround():
+    """Task 9, Ruling 9 (controller ruling): the round-2 fix added agent-
+    facing guidance telling the hunt agent to "drive the arsenal via
+    `arsenal/runner.py run <tool> ...` over Bash instead of the
+    `mcp__arsenal__*`/`mcp__replay__*` tools". In an interactive session the
+    model itself holds Bash, so this is not documentation -- it is an
+    instruction the agent will follow, and `runner.py run <tool> --confirm`
+    reaches every human-only tool in CLAUDE.md's human-only set
+    (fuxploider/multipart-mutator/h1-race/zero-day-fuzzer/msfconsole), and
+    `--allow '*.com'` replaces the deterministic pre-dispatch scope gate
+    with LLM judgment. Fails red if any of these reappear in the rendered
+    body."""
+    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
+    assert "arsenal/runner.py" not in body
+    assert "--allow" not in body
+    assert "--confirm" not in body
+    # Scoped to Step 0 only: Steps 1+ legitimately run `python3 -c "from
+    # amaterasu...."` recipes from the PARENT dir (the import root), which is
+    # correct there -- it is only Step 0's OWN root-finding recipe that must
+    # not import the package it exists to help root.
+    step0 = body.split("## Step 1", 1)[0]
+    assert "from amaterasu." not in step0
+
+
+def test_amaterasu_hunt_command_root_recipe_actually_runs(tmp_path):
+    """Task 9, Ruling 9: the broken recipe this reverts
+    (`from amaterasu.agent.mcp.rooting import import_root; print(import_root())`
+    run "from inside this checkout") raises `ModuleNotFoundError` when
+    actually executed from inside the checkout with `PYTHONPATH`/
+    `AMATERASU_IMPORT_ROOT` unset -- proven live by the controller. Extract
+    whatever `python3 -c "..."` root recipe the Step 0 section of the body
+    contains and run it FOR REAL as a subprocess (not a string assertion),
+    from inside this checkout, with both env vars cleared, and require it
+    to succeed with stdout equal to `str(import_root())`."""
+    import os
+    import re
+    import subprocess
+
+    from amaterasu.agent.mcp.rooting import import_root
+
+    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
+    step0 = body.split("## Step 1", 1)[0]
+    match = re.search(r'python3 -c "([^"]*)"', step0)
+    assert match, f"no `python3 -c \"...\"` root recipe found in Step 0: {step0!r}"
+    recipe = match.group(1)
+
+    env = {k: v for k, v in os.environ.items()
+            if k not in ("PYTHONPATH", "AMATERASU_IMPORT_ROOT")}
+    result = subprocess.run(
+        ["python3", "-c", recipe], cwd=str(_REPO_ROOT),
+        capture_output=True, text=True, env=env, timeout=10,
+    )
+    assert result.returncode == 0, (
+        f"root recipe failed (rc={result.returncode}): "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert result.stdout.strip() == str(import_root()), (
+        f"root recipe printed {result.stdout!r}, expected {str(import_root())!r}"
+    )

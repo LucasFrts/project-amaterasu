@@ -70,6 +70,22 @@ def test_cve_server_does_not_carry_an_unresolvable_pythonpath():
     )
 
 
+def test_cve_carries_no_env_block_in_the_registry_file():
+    """Task 9, Ruling 10 (controller ruling): round 2 restored
+    `"env": {"NVD_API_KEY": "${NVD_API_KEY:-}"}` on the `cve` entry, reverting
+    Task 6's explicit ruling to drop it. Probed live by the reviewer: with
+    `NVD_API_KEY` absent from the bridge env the child is spawned with
+    `NVD_API_KEY=''`, and `cve_mcp`'s own config calls `load_dotenv()` (no
+    override) then `os.getenv("NVD_API_KEY", "")`, so a key supplied via
+    `.env` is shadowed by the empty export and the rate limit drops from
+    50/30 to the key-free 5/30 for the whole session. Fails red if `cve`
+    regains an `env` block here."""
+    data = _registry()
+    assert "env" not in data["mcpServers"]["cve"], (
+        f"cve must not carry an env block: {data['mcpServers']['cve'].get('env')!r}"
+    )
+
+
 def test_hackerone_script_path_is_cwd_independent_and_resolves():
     data = _registry()
     args = data["mcpServers"]["hackerone"]["args"]
@@ -283,6 +299,17 @@ def test_root_mcp_json_cve_does_not_carry_an_unresolvable_pythonpath():
     cve_env = data["mcpServers"]["cve"].get("env") or {}
     assert "PYTHONPATH" not in cve_env, (
         f".mcp.json's cve entry must not carry env.PYTHONPATH: {cve_env!r}"
+    )
+
+
+def test_root_mcp_json_cve_carries_no_env_block():
+    """Same regression guard as `test_cve_carries_no_env_block_in_the_registry_file`,
+    pinned on the file Claude Code actually reads for an interactive session."""
+    repo_root = Path(__file__).resolve().parents[2]
+    data = json.loads((repo_root / ".mcp.json").read_text(encoding="utf-8"))
+    assert "env" not in data["mcpServers"]["cve"], (
+        f".mcp.json's cve entry must not carry an env block: "
+        f"{data['mcpServers']['cve'].get('env')!r}"
     )
 
 
