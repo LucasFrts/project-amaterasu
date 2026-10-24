@@ -111,3 +111,35 @@ def test_normalize_type_maps_forge_vocab():
     assert normalize_type("error") == "sql-error"
     assert normalize_type("callback") == "oob"
     assert normalize_type("diff") == "diff"
+
+
+# --- not-judgeable gate: dead/archive URLs must not score as a reflection ---
+
+
+def test_marker_echoed_by_404_is_not_a_reflection():
+    resp = {"status": 404, "body": "<h1>Not Found</h1> /x?q=MARK123"}
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 404, "body": "<h1>Not Found</h1>"},
+                 responses=[resp], marker="MARK123")
+    assert r.hit is False
+    assert "not-judgeable" in r.evidence["why"]
+
+
+def test_marker_echoed_by_waf_block_is_not_a_reflection():
+    resp = {"status": 403, "body": "Attention Required! Cloudflare Ray ID MARK123"}
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "ok"},
+                 responses=[resp], marker="MARK123")
+    assert r.hit is False
+
+
+def test_judgeable_200_still_scores():
+    resp = {"status": 200, "body": "<script>var a='MARK123'</script>"}
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<script></script>"},
+                 responses=[resp], marker="MARK123")
+    assert r.hit is True and r.tier == "strong"
+
+
+def test_soft_404_body_signature_is_not_judgeable():
+    resp = {"status": 200, "body": "<title>Page not found</title> MARK123"}
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<title>Page not found</title>"},
+                 responses=[resp], marker="MARK123")
+    assert r.hit is False

@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from .. import evidence
 from .schema import OracleSpec
 
 
@@ -67,6 +68,51 @@ _SQL_ERRORS = re.compile(
 )
 
 _DANGEROUS = ("<", ">", '"', "'", "/")
+
+# Soft-404 / generic-block body signatures, case-insensitive. A dead archive URL
+# (web-archive corpus is mostly these) returns 200 with a human-readable "not
+# found"/"access denied" page that still echoes whatever marker we injected in
+# the request path/query — this catches that even when the status itself is 200
+# and so doesn't trip the hard-404 check in response_is_judgeable().
+_SOFT_404 = re.compile(
+    r"(page\s+not\s+found|not\s+found|\b404\b|access\s+denied)",
+    re.IGNORECASE,
+)
+
+# Minimal boilerplate threshold (chars, tags stripped) for a blocked/error status
+# whose body is otherwise empty — e.g. a bare "403 Forbidden" page with no real
+# application content and no recognizable WAF/soft-404 signature text. Below
+# this, treat it the same as a signature match (brief step 3's "status in
+# {401,403,405,429} or >=500 AND no application content beyond a block/error
+# signature" clause). A genuine app-level error disclosure (e.g. an SQL error
+# message) is comfortably longer than this and still reaches its oracle.
+_MIN_APP_CONTENT_CHARS = 30
+
+
+def response_is_judgeable(resp: dict | None) -> tuple[bool, str]:
+    """True + "" when `resp` is real application surface an oracle may score on;
+    False + a reason when it is a dead/blocked response (404/410, a WAF/edge
+    block page, a soft-404 body signature, or a near-empty blocked-status page)
+    whose body, if it echoes our marker, is doing so by accident — never a real
+    reflection/signature/error finding."""
+    if not resp:
+        return True, ""
+    try:
+        status = int(resp.get("status") or 0)
+    except (TypeError, ValueError):
+        status = 0
+    body = resp.get("body") or ""
+    if status in (404, 410):
+        return False, "404"
+    if evidence.is_waf_block_response(body):
+        return False, "waf-block"
+    if _SOFT_404.search(body):
+        return False, "soft-404"
+    if status in (401, 403, 405, 429) or status >= 500:
+        stripped = re.sub(r"<[^>]+>", "", body).strip()
+        if len(stripped) < _MIN_APP_CONTENT_CHARS:
+            return False, "blocked-status"
+    return True, ""
 
 
 def normalize_type(forge_type: str) -> str:
@@ -233,6 +279,14 @@ def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
              marker: str | None, collaborator: OOBCollaborator | None = None) -> OracleResult:
     """Judge `responses` against `spec`. Pure; `responses` are send_fn-shape dicts."""
     otype = normalize_type(spec.type)
+    # time is exempt from the not-judgeable gate: a blocked/404/WAF response
+    # still carries real latency, so a timing signal is meaningful even when
+    # the body itself is dead-end boilerplate we'd otherwise refuse to score.
+    if otype != "time":
+        for r in responses:
+            judgeable, reason = response_is_judgeable(r)
+            if not judgeable:
+                return OracleResult(False, "none", otype, {"why": f"not-judgeable:{reason}"})
     if otype == "oob":
         return _oob(spec, baseline, responses, marker, collaborator)
     fn = _DISPATCH.get(otype)
