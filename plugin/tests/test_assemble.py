@@ -1,4 +1,8 @@
+from pathlib import Path
+
 from amaterasu.plugin.assemble import render_command, assemble, _COMMANDS
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_render_command_frontmatter_and_body():
@@ -87,3 +91,43 @@ def test_amaterasu_hunt_command_documents_the_import_root_export():
     assert "AMATERASU_IMPORT_ROOT" in body
     assert "export AMATERASU_IMPORT_ROOT" in body
     assert "CONNECTION_CLOSED" in body
+
+
+def test_amaterasu_hunt_command_does_not_print_the_wrong_cwd_relative_recipe():
+    """Round 2 review findings 2/3: the old remediation line was
+    `export AMATERASU_IMPORT_ROOT="$(cd .. && pwd)"`. Per CLAUDE.md, the
+    autonomous CLI (the only caller of `preflight()`) runs from the PARENT
+    dir -- which already IS the import root -- so that recipe, run from the
+    cwd this call site actually runs in, yields the GRANDPARENT: one level
+    too shallow, silently breaking every interactive python MCP server.
+    Fails red if that literal snippet reappears in the command body."""
+    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
+    assert "$(cd .. && pwd)" not in body
+
+
+def test_install_sh_documents_the_scope_file_caveat():
+    """Round 2 review finding 7, install.sh half: the printed
+    AMATERASU_IMPORT_ROOT export recipe (install.sh) must also say plainly
+    that mcp__arsenal__*/mcp__replay__* stay scope-denied in an interactive
+    session without AMATERASU_SCOPE_FILE/AMATERASU_APEX_DIR too, which the
+    installer never sets. Fails red if this caveat is ever dropped."""
+    text = (_REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+    assert "AMATERASU_SCOPE_FILE" in text
+    assert "AMATERASU_APEX_DIR" in text
+    assert "arsenal/runner.py" in text
+
+
+def test_amaterasu_hunt_command_documents_the_scope_file_caveat():
+    """Round 2 review finding 7: exporting AMATERASU_IMPORT_ROOT alone does
+    not unlock `mcp__arsenal__*`/`mcp__replay__*` -- both additionally
+    fail-closed on AMATERASU_SCOPE_FILE (arsenal_mcp_server.py) and
+    AMATERASU_APEX_DIR (replay_mcp_server.py), which only the autonomous
+    orchestrator/dsh_bridge paths set. Without this documented, an
+    interactive hunter reads the Step 0 promise that the export "returns"
+    the arsenal, dispatches mcp__replay__ for a cross-account authz check,
+    gets scope-denied for every host, and the lead dies at `suspected` with
+    no PoC. Fails red if this caveat is ever dropped from the command body."""
+    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
+    assert "AMATERASU_SCOPE_FILE" in body
+    assert "AMATERASU_APEX_DIR" in body
+    assert "arsenal/runner.py" in body

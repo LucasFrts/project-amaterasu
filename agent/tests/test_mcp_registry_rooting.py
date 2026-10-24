@@ -21,16 +21,53 @@ def _registry() -> dict:
     return json.loads(_BUNDLE.read_text())
 
 
+def _imports_amaterasu_package(cfg: dict) -> bool:
+    """True iff this server's own invocation actually imports the `amaterasu`
+    package (needs its parent dir on `sys.path`), not merely "is a python3
+    command". Round 2 review finding 1: the prior predicate (`command ==
+    "python3"`) forced `env.PYTHONPATH` onto EVERY python3 server regardless
+    of what it imports, which broke `cve` -- a site-packages `-m cve_mcp.server`
+    form needing no rooting at all -- by giving it an unresolvable env var and
+    making Claude Code refuse to spawn it on a fresh clone. Keyed instead on
+    the args actually referencing the amaterasu import (an `-m amaterasu.`
+    module form, or an `${AMATERASU_IMPORT_ROOT}` path element)."""
+    if cfg.get("command") != "python3":
+        return False
+    args = cfg.get("args") or []
+    for arg in args:
+        if not isinstance(arg, str):
+            continue
+        if arg.startswith("amaterasu.") or "${AMATERASU_IMPORT_ROOT}" in arg:
+            return True
+    return False
+
+
 def test_every_python3_server_has_pythonpath_rooted_via_the_env_var():
     data = _registry()
     python_servers = {name: cfg for name, cfg in data["mcpServers"].items()
-                       if cfg.get("command") == "python3"}
-    assert python_servers, "expected at least one python3 server in the registry"
+                       if _imports_amaterasu_package(cfg)}
+    assert python_servers, "expected at least one amaterasu-importing python3 server in the registry"
     for name, cfg in python_servers.items():
         env = cfg.get("env") or {}
         assert env.get("PYTHONPATH") == "${AMATERASU_IMPORT_ROOT}", (
             f"server {name!r} must set env.PYTHONPATH to ${{AMATERASU_IMPORT_ROOT}}, got {env!r}"
         )
+
+
+def test_cve_server_does_not_carry_an_unresolvable_pythonpath():
+    """Round 2 review finding 1, proven live: giving `cve` an
+    `env.PYTHONPATH=${AMATERASU_IMPORT_ROOT}` makes Claude Code refuse to
+    spawn it at all when that var is unset (`Missing environment variables`),
+    regressing a server that needs no rooting (`-m cve_mcp.server` resolves
+    from site-packages) and was connected pre-branch. Fails red if `cve`
+    regains a PYTHONPATH env entry."""
+    data = _registry()
+    cve_env = data["mcpServers"]["cve"].get("env") or {}
+    assert "PYTHONPATH" not in cve_env, (
+        f"cve must not carry env.PYTHONPATH -- it does not import amaterasu "
+        f"and the var has no default, so Claude Code refuses to spawn it "
+        f"when unset: {cve_env!r}"
+    )
 
 
 def test_hackerone_script_path_is_cwd_independent_and_resolves():
@@ -227,8 +264,8 @@ def test_root_mcp_json_every_python_server_carries_the_token_none_absolute():
     repo_root = Path(__file__).resolve().parents[2]
     data = json.loads((repo_root / ".mcp.json").read_text(encoding="utf-8"))
     python_servers = {name: cfg for name, cfg in data["mcpServers"].items()
-                       if cfg.get("command") == "python3"}
-    assert python_servers, "expected at least one python3 server in .mcp.json"
+                       if _imports_amaterasu_package(cfg)}
+    assert python_servers, "expected at least one amaterasu-importing python3 server in .mcp.json"
     for name, cfg in python_servers.items():
         env = cfg.get("env") or {}
         assert env.get("PYTHONPATH") == "${AMATERASU_IMPORT_ROOT}", (
@@ -236,6 +273,17 @@ def test_root_mcp_json_every_python_server_carries_the_token_none_absolute():
         )
     offenders = _mcp_server_absolute_path_offenders(data["mcpServers"])
     assert not offenders, f".mcp.json bakes an absolute path: {offenders!r}"
+
+
+def test_root_mcp_json_cve_does_not_carry_an_unresolvable_pythonpath():
+    """Same regression guard as the registry-file test above, pinned on the
+    file Claude Code actually reads for an interactive session."""
+    repo_root = Path(__file__).resolve().parents[2]
+    data = json.loads((repo_root / ".mcp.json").read_text(encoding="utf-8"))
+    cve_env = data["mcpServers"]["cve"].get("env") or {}
+    assert "PYTHONPATH" not in cve_env, (
+        f".mcp.json's cve entry must not carry env.PYTHONPATH: {cve_env!r}"
+    )
 
 
 def test_root_mcp_json_keeps_cve_and_chrome_with_its_leak_protection_flags():

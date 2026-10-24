@@ -78,6 +78,15 @@ against this exact checkout): export it in the shell that starts Claude Code
 
 Then relaunch Claude Code from that shell and re-check with 'claude mcp list'.
 
+NOTE: that export alone does not unlock 'mcp__arsenal__*' / 'mcp__replay__*'
+tool calls in an interactive session. Those two servers additionally
+fail-closed on AMATERASU_SCOPE_FILE (every call denied, scope_ok=False, when
+unset) and AMATERASU_APEX_DIR (replay falls back to an empty, deny-all scope
+gate) — both are set today only by the autonomous orchestrator/CLI paths,
+never by an interactive session. Drive the arsenal via
+'arsenal/runner.py run <tool> ...' over Bash instead in that flow, or those
+tools stay scope-denied for every call.
+
 =============================================================================
 REQUIRED BEFORE HUNTING — egress/VPN layer (the host runs NO VPN; this layer
 is the ONLY thing hiding your real IP). See docs/egress-bringup.md.

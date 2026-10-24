@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import os
 import socket
+from pathlib import Path
 from urllib.parse import urlparse
+
+from amaterasu.agent.mcp.rooting import import_root
 
 _SETUP_HINT = ("Setup: in Burp, install the 'MCP Server' extension (BApp Store) "
                "and enable it; set BURP_MCP_URL / BURP_MCP_PROXY_JAR. See "
@@ -17,47 +20,83 @@ def _jar_set() -> bool:
 
 
 def import_root_env_set() -> bool:
-    """AMATERASU_IMPORT_ROOT present in this process's own environment.
-
-    Shaped like `_jar_set()` above (Task 7 round 1, finding 5): an interactive
-    Claude Code session spawns every python MCP server (rag/arsenal/replay/
-    memory/capabilities/cve/hackerone) directly from the tracked `.mcp.json`
-    at session start, before any amaterasu code runs -- so by the time this
-    check (or any of our code) executes, that spawn has already succeeded or
-    failed. This cannot preflight-block an interactive session; it exists for
-    the paths that DO run this module (the autonomous CLI's own preflight)
-    and so the warning text is discoverable/testable in one place rather than
-    only living in a comment. The actual mitigation for the interactive path
-    is documentation at the point of use -- see the Step 0 export
-    prerequisite in plugin/assemble.py's `amaterasu-hunt` command body."""
+    """AMATERASU_IMPORT_ROOT present (non-empty) in this process's own
+    environment. Presence only -- does NOT mean the value is correct. See
+    `import_root_env_status()` for the value-aware check; presence alone is
+    not a safe signal to skip a warning on (round 2 review findings 3/4/6:
+    a wrong-but-set value is worse than an unset one, and this predicate
+    alone cannot tell them apart)."""
     return bool(os.environ.get("AMATERASU_IMPORT_ROOT"))
 
 
-def warn_if_import_root_unset(*, log_fn=print) -> None:
-    """Print a loud, non-fatal warning when AMATERASU_IMPORT_ROOT is unset.
+def import_root_env_status() -> str:
+    """'unset' | 'correct' | 'wrong' for AMATERASU_IMPORT_ROOT in this
+    process's own environment.
 
-    Non-fatal because the autonomous CLI path that calls `preflight()` does
-    not actually need the export itself (ClaudeCodeProvider roots its own
-    child's env in `complete_ex`; McpBridge roots its own resolution env in
-    `__init__` -- see agent/tests/test_mcp_registry_rooting.py). The var only
-    matters for a *separately launched*, fully-interactive `claude` session
-    (the `/amaterasu-hunt` plugin flow), which this module is never imported
-    by. Still worth surfacing here: without it, nothing in the whole
-    amaterasu tree ever points an operator at the gap before they are mid-run
-    with every MCP tool CONNECTION_CLOSED and no failure obviously tied to
-    this cause (the complies-but-silent gap finding 5 flagged)."""
-    if import_root_env_set():
+    'correct' requires more than presence: the value must actually be a
+    directory containing the amaterasu package (checked via the same
+    `<value>/amaterasu/agent/mcp/rooting.py` marker file Task 7 round 2
+    review finding 3 asked for), and it is compared against
+    `import_root()` -- the single canonical, already-tested derivation --
+    rather than trusted at face value. A wrong-but-set value (stale export,
+    one checkout's root pasted into another's shell profile, a typo) is the
+    dangerous case: every python MCP server dies with ModuleNotFoundError /
+    CONNECTION_CLOSED exactly as if the var were unset, but a presence-only
+    check stays silent (round 2 findings 2/3/4/6, all proven live)."""
+    value = os.environ.get("AMATERASU_IMPORT_ROOT")
+    if not value:
+        return "unset"
+    try:
+        marker = Path(value) / "amaterasu" / "agent" / "mcp" / "rooting.py"
+        value_ok = marker.is_file()
+    except OSError:
+        value_ok = False
+    if value_ok and value == str(import_root()):
+        return "correct"
+    return "wrong"
+
+
+def warn_if_import_root_unset(*, log_fn=print) -> None:
+    """Print a loud, non-fatal warning when AMATERASU_IMPORT_ROOT is unset OR
+    set to the wrong value.
+
+    Non-fatal because the autonomous CLI path does not actually need the
+    export itself (ClaudeCodeProvider roots its own child's env in
+    `complete_ex`; McpBridge roots its own resolution env in `__init__` --
+    see agent/tests/test_mcp_registry_rooting.py). The var only matters for
+    a *separately launched*, fully-interactive `claude` session (the
+    `/amaterasu-hunt` plugin flow), which this module is never imported by.
+    This function is kept as a directly-callable, directly-tested check
+    (round 2 review finding 5: `preflight()` itself no longer calls it
+    unconditionally -- see that function's docstring for why firing it on
+    every autonomous run was noise, not signal)."""
+    status = import_root_env_status()
+    if status == "correct":
         return
-    log_fn(
-        "WARNING: AMATERASU_IMPORT_ROOT is not set in this process's "
-        "environment. This run does not need it (the orchestrator roots its "
-        "own child processes), but a SEPARATE interactive `claude` session "
-        "using the /amaterasu-hunt plugin command DOES need it exported in "
-        "the shell that launches `claude`, or every python MCP server "
-        "(rag/arsenal/replay/memory/capabilities/cve/hackerone) will be "
-        "CONNECTION_CLOSED with no further warning. "
-        "export AMATERASU_IMPORT_ROOT=\"$(cd .. && pwd)\" before launching "
-        "Claude Code from this checkout.")
+    correct_root = str(import_root())
+    if status == "unset":
+        log_fn(
+            "WARNING: AMATERASU_IMPORT_ROOT is not set in this process's "
+            "environment. This run does not need it (the orchestrator roots its "
+            "own child processes), but a SEPARATE interactive `claude` session "
+            "using the /amaterasu-hunt plugin command DOES need it exported in "
+            "the shell that launches `claude`, or every python MCP server "
+            "(rag/arsenal/replay/memory/capabilities/cve/hackerone) will be "
+            "CONNECTION_CLOSED with no further warning. "
+            f'export AMATERASU_IMPORT_ROOT="{correct_root}" before launching '
+            "Claude Code from this checkout.")
+    else:
+        value = os.environ.get("AMATERASU_IMPORT_ROOT")
+        log_fn(
+            f"WARNING: AMATERASU_IMPORT_ROOT is set to {value!r}, but that is "
+            f"NOT the amaterasu import root -- expected {correct_root!r}. A "
+            "wrong-but-set value is worse than an unset one: every python MCP "
+            "server (rag/arsenal/replay/memory/capabilities/cve/hackerone) "
+            "spawned by a SEPARATE interactive `claude` session using the "
+            "/amaterasu-hunt plugin command will be CONNECTION_CLOSED with "
+            "ModuleNotFoundError, with no further warning. Fix the export: "
+            f'export AMATERASU_IMPORT_ROOT="{correct_root}" before launching '
+            "Claude Code from this checkout.")
 
 
 class PreflightAbort(Exception):
@@ -93,8 +132,17 @@ def burp_status(jar_set: bool, endpoint_up: bool) -> str:
 
 def preflight(*, burp_mode: str, burp_url: str, interactive: bool,
               probe=probe_burp, input_fn=input, log_fn=print) -> dict:
-    """Decide whether to run with Burp. Returns {"burp": "on"|"off"} or aborts."""
-    warn_if_import_root_unset(log_fn=log_fn)
+    """Decide whether to run with Burp. Returns {"burp": "on"|"off"} or aborts.
+
+    Does NOT call `warn_if_import_root_unset()` (round 2 review finding 5):
+    this is the autonomous CLI's own preflight, called on every `--mock` run,
+    every eval run and every `--burp off` run, and AMATERASU_IMPORT_ROOT does
+    not matter on this path at all (see that function's docstring) -- so the
+    warning fired as unconditional, 100%-of-runs noise sitting two lines
+    above the one warning that does cost the hunt evidence (`Burp MCP
+    unavailable`, directly below). The interactive mitigation lives at the
+    point of use instead: the `/amaterasu-hunt` Step 0 prerequisite text in
+    `plugin/assemble.py`, which is the path that actually needs the export."""
     if burp_mode == "off":
         return {"burp": "off"}
 

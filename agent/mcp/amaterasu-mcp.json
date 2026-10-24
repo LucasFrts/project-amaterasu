@@ -37,7 +37,7 @@
     "cve": {
       "command": "python3",
       "args": ["-m", "cve_mcp.server"],
-      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
+      "env": { "NVD_API_KEY": "${NVD_API_KEY:-}" }
     },
     "chrome": {
       "command": "npx",
