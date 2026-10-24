@@ -900,3 +900,170 @@ def test_per_host_probe_cap_truncation_is_counted_not_silent(tmp_path, monkeypat
     monkeypatch.setattr(corpus_probe_mod, "PROBE_CAP_PER_HOST", 1)
     ev = _corpus_event_detail(tmp_path, monkeypatch=monkeypatch)
     assert ev["probe_cap_dropped"] > 0
+
+
+# --- Task 9 fix-round-2 (controller-ruling fix round 2, 2026-10-24) ---------
+#
+# Four reviewers flagged that a per-host `rank_corpus` fault (findings 1/2/3)
+# and a scope gate denying every harvested URL (finding 4) were both still
+# silent: no `error`, no `degraded`, no counter, reading identically to a
+# healthy corpus. These tests would FAIL against the code as it stood before
+# `rank_failed_hosts`/`gate_denied` were folded into the emitted event and
+# the `degraded`/`error` decisions below the per-host loop.
+
+def test_rank_corpus_raising_on_one_of_two_hosts_sets_rank_failed_hosts_and_degraded(
+        tmp_path, monkeypatch):
+    """Findings 1/2/3: `rank_corpus` raises on host b of a 2-host run. Host
+    a's ranked corpus must survive (already covered by
+    `test_rank_corpus_raising_on_second_host_leaves_ranked_matching_out`),
+    but the event itself must now also carry a non-zero `rank_failed_hosts`
+    and fold it into `degraded` -- WITHOUT escalating to `error`, since the
+    corpus still ranked something (host a). Before this fix, the only trace
+    of host b's lost corpus was `dropped_over_budget: "unknown"`, which is
+    emitted identically for the unrelated benign case of a `rank_corpus`
+    whose stats dict simply omitted the counter -- this test fails against
+    that code because `rank_failed_hosts` is absent and `degraded` never
+    mentions a failed host."""
+    import amaterasu.agent.corpus_rank as corpus_rank_mod
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    apex = Apex(tmp_path / "apex")
+    for host in ("a.example.com", "b.example.com"):
+        apex.add_subdomain(host, live=True, tech=[])
+        sd = apex.subdomain(host)
+        sd.state["fingerprint"] = {"server": "nginx"}
+        sd.save()
+
+    def _two_host_runner(tool, target, **kwargs):
+        if tool == "gau":
+            base = target if "://" in target else f"https://{target}"
+            return _Res(stdout=f"{base}/a?id=1&foo=2\n{base}/b?x=1&y=2\n")
+        return _Res(stdout="")
+
+    real_rank_corpus = corpus_rank_mod.rank_corpus
+    calls = {"n": 0}
+
+    def _raise_on_second(rows, *, budget, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise ValueError("rank_corpus exploded on host b")
+        return real_rank_corpus(rows, budget=budget, **kwargs)
+
+    monkeypatch.setattr(corpus_rank_mod, "rank_corpus", _raise_on_second)
+
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_two_host_runner, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+
+    assert ev["ranked"] > 0
+    assert ev.get("rank_failed_hosts") == 1
+    assert "error" not in ev
+    assert "degraded" in ev
+    assert "1 host(s) failed to rank" in ev["degraded"]
+
+
+def test_rank_corpus_raising_on_two_of_three_hosts_counts_both_failures(
+        tmp_path, monkeypatch):
+    """Finding 2's own repro: 3 hosts, `rank_corpus` raises on the 2nd AND
+    3rd. Only host a ranks -- 2 of 3 hosts lose their entire ranked corpus
+    with zero battery injection points, and the pre-fix event carried no
+    counter for either loss. `rank_failed_hosts` must read 2, not 0 or 1,
+    and `degraded` must mention it."""
+    import amaterasu.agent.corpus_rank as corpus_rank_mod
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    apex = Apex(tmp_path / "apex")
+    for host in ("a.example.com", "b.example.com", "c.example.com"):
+        apex.add_subdomain(host, live=True, tech=[])
+        sd = apex.subdomain(host)
+        sd.state["fingerprint"] = {"server": "nginx"}
+        sd.save()
+
+    def _three_host_runner(tool, target, **kwargs):
+        if tool == "gau":
+            base = target if "://" in target else f"https://{target}"
+            return _Res(stdout=f"{base}/a?id=1&foo=2\n{base}/b?x=1&y=2\n")
+        return _Res(stdout="")
+
+    real_rank_corpus = corpus_rank_mod.rank_corpus
+    calls = {"n": 0}
+
+    def _raise_on_second_and_third(rows, *, budget, **kwargs):
+        calls["n"] += 1
+        if calls["n"] in (2, 3):
+            raise ValueError(f"rank_corpus exploded on call {calls['n']}")
+        return real_rank_corpus(rows, budget=budget, **kwargs)
+
+    monkeypatch.setattr(corpus_rank_mod, "rank_corpus", _raise_on_second_and_third)
+
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_three_host_runner, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+
+    assert ev["ranked"] > 0
+    assert ev.get("rank_failed_hosts") == 2
+    assert "error" not in ev
+    assert "degraded" in ev
+    assert "2 host(s) failed to rank" in ev["degraded"]
+
+
+def test_gate_denying_every_harvested_url_is_distinguishable_from_no_history(
+        tmp_path, monkeypatch):
+    """Finding 4: a mis-anchored/carve-out scope file (the TikTok USDS and
+    bare-IP cases in this project's own memory) that denies every archive
+    URL `harvest_requests` found left `harvested == dispatch_failed == 0`,
+    reading byte-for-byte identically to a target with no archive history
+    at all -- no `error`, FIRED. This must now distinguish the two: with
+    `gate_denied > 0` and `harvested == 0`, `error` must be stamped and
+    must say the gate denied the URLs, not just 'zero ranked items'. Would
+    fail against the pre-fix code, where `gate_denied` was never counted
+    and the error condition never fired for this case at all."""
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    class _AnchorMismatchGate:
+        """Mimics a mis-anchored/carve-out scope file: the host-level probe
+        `_harvest_archive_pairs` runs before any dispatch (`allows("https://"
+        + host)`) passes, so the archive tools actually get dispatched -- but
+        every URL they come back with (a different, out-of-scope host or
+        path) is denied on parse by `_scope_lines`. A gate that denies
+        everything, including the host-level probe, never reaches
+        `_scope_lines` at all and so would not exercise this finding."""
+
+        def allows(self, url):
+            return url == "https://example.com"
+
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=elog)
+    rs.gate = _AnchorMismatchGate()
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+
+    assert ev["harvested"] == 0
+    assert ev.get("gate_denied", 0) > 0
+    assert ev["ranked"] == 0
+    assert "error" in ev
+    assert "scope gate denied" in ev["error"]
+
+
+def test_gate_denying_nothing_does_not_stamp_the_gate_denied_error(tmp_path, monkeypatch):
+    """Negative case for finding 4: the ordinary clean-empty-harvest path
+    (every tool ran, found nothing, gate denied nothing) must keep reading
+    as `reason == "no_records"` with no `error` -- `gate_denied == 0` must
+    never itself satisfy the new error condition."""
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=lambda tool, target, **kw: _Res(stdout=""),
+                        send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+    assert ev.get("gate_denied", 0) == 0
+    assert ev["reason"] == "no_records"
+    assert "error" not in ev

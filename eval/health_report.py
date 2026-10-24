@@ -137,6 +137,19 @@ def _corpus_summary(own: list[dict]) -> str:
             f"live={d.get('live', 0)}"]
     if d.get("reason"):
         bits.append(f"reason={d['reason']}")
+    # Task 9 fix-round-2 finding 4: a scope gate that denied every harvested
+    # URL (mis-anchored/carve-out scope file) must be visible in the table
+    # itself, not only in `detail.error`'s free-text -- `gate_denied` is the
+    # one counter that distinguishes that case from a target with no archive
+    # history at all. `rank_failed_hosts` (findings 1/2/3) is the companion
+    # counter for a per-host `rank_corpus` crash that still left the corpus
+    # non-empty (so no `error`, only `degraded`).
+    if d.get("gate_denied", 0):
+        bits.append(f"gate_denied={d['gate_denied']}")
+    if d.get("rank_failed_hosts", 0):
+        bits.append(f"rank_failed_hosts={d['rank_failed_hosts']}")
+    if d.get("degraded"):
+        bits.append(f"degraded={d['degraded']}")
     return ", ".join(bits)
 
 

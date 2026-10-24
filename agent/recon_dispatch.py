@@ -626,14 +626,19 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
     `stats`, when given, is filled in place with `by_source` (per-tool raw
     URL counts -- zero, not absent, for a tool that ran and found nothing),
     `dispatch_failed` (archive-pass calls that raised/overran), `ffuf_calls`,
-    `harvested` (pre-dedup record count) and `merge` (the `corpus.merge`
-    stats dict: `skipped`/`merged`) -- fix-round finding 5, the one source of
-    truth Task 8's telemetry needs."""
+    `harvested` (pre-dedup record count), `gate_denied` (candidate URLs the
+    scope gate itself dropped on parse, across both the archive and ffuf
+    passes -- Task 9 fix-round-2 finding 4: without this, a mis-anchored/
+    carve-out scope file that denies every archive hit reads identically to
+    a target with no archive history at all -- `harvested=0` either way) and
+    `merge` (the `corpus.merge` stats dict: `skipped`/`merged`) -- fix-round
+    finding 5, the one source of truth Task 8's telemetry needs."""
     pairs = _harvest_archive_pairs(hosts, gate=gate)
     records: list[RequestRecord | None] = []
     by_source: dict[str, int] = {tool: 0 for tool in sorted(HARVEST_TOOLS)}
     dispatch_failed = 0
     all_urls: list[str] = []
+    gate_denied = [0]
     for pair, res in _dispatch_targets(pairs, runner_fn=runner_fn):
         stage, _dispatch_target = pair
         tool = stage["tool"]
@@ -641,7 +646,7 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
             dispatch_failed += 1
             continue
         stdout = getattr(res, "stdout", "") or ""
-        for u in _scope_lines(stdout, gate.allows):
+        for u in _scope_lines(stdout, gate.allows, denied=gate_denied):
             records.append(from_url(u, source=tool))
             by_source[tool] += 1
             all_urls.append(u)
@@ -671,7 +676,7 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
             _stage, base = pair
             ffuf_calls += 1
             stdout = getattr(res, "stdout", "") or ""
-            for found in _ffuf_urls(base, stdout, gate.allows):
+            for found in _ffuf_urls(base, stdout, gate.allows, denied=gate_denied):
                 records.append(from_url(found, source="ffuf"))
                 ffuf_found += 1
 
@@ -701,5 +706,6 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
         stats["dispatch_failed"] = dispatch_failed
         stats["ffuf_calls"] = ffuf_calls
         stats["harvested"] = harvested
+        stats["gate_denied"] = gate_denied[0]
         stats["merge"] = merge_stats
     return out

@@ -2242,7 +2242,7 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
     same discipline `EventLog.emit` already applies to its own notifier."""
     harvest_stats: dict = {
         "harvested": 0, "dispatch_failed": 0, "ffuf_calls": 0, "by_source": {},
-        "merge_skipped": 0, "merge_collapsed": 0,
+        "merge_skipped": 0, "merge_collapsed": 0, "gate_denied": 0,
     }
     out: dict[str, list[dict]] = {}
     detail: dict = {}
@@ -2253,6 +2253,7 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
         harvest_stats["harvested"] += batch_stats.get("harvested", 0)
         harvest_stats["dispatch_failed"] += batch_stats.get("dispatch_failed", 0)
         harvest_stats["ffuf_calls"] += batch_stats.get("ffuf_calls", 0)
+        harvest_stats["gate_denied"] += batch_stats.get("gate_denied", 0)
         for tool, n in (batch_stats.get("by_source") or {}).items():
             harvest_stats["by_source"][tool] = harvest_stats["by_source"].get(tool, 0) + n
         merge_stats = batch_stats.get("merge") or {}
@@ -2355,6 +2356,16 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
                 ranked_total = 0
                 dropped_over_budget = 0
                 dropped_over_budget_unknown = False
+                # Task 9 fix-round-2 (findings 1/2/3): count a host whose
+                # `rank_corpus` call itself raises -- that host's entire
+                # ranked corpus is lost (no battery injection points for it),
+                # and the only other trace was `dropped_over_budget_unknown`,
+                # a flag already overloaded by the OTHER, benign case (a
+                # `rank_corpus` whose stats dict just omitted the counter).
+                # This counter is the one that can distinguish "a host
+                # crashed" from "a counter was not reported" -- see the
+                # degraded-folding below and `_publish_rank_detail`.
+                rank_failed_hosts = 0
 
                 # Task 9 fix-round-2 (findings 2/5/8/12): the four counters
                 # below are published through this one helper, called from
@@ -2378,6 +2389,7 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
                     detail["generic_tail"] = generic_tail
                     detail["dropped_over_budget"] = ("unknown" if dropped_over_budget_unknown
                                                        else dropped_over_budget)
+                    detail["rank_failed_hosts"] = rank_failed_hosts
 
                 for host, host_rows in by_host.items():
                     # `rank_corpus`'s own `stats=` out-param is now the one
@@ -2393,6 +2405,7 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
                                               stats=host_stats)
                     except Exception:  # noqa: BLE001 - one host's rank fault must not cost the rest
                         dropped_over_budget_unknown = True
+                        rank_failed_hosts += 1
                         _publish_rank_detail()
                         continue
                     if ranked:
@@ -2419,31 +2432,47 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
         error = repr(exc)
 
     # The stage genuinely ran (hosts existed) but shipped nothing rankable --
-    # every harvest tool failed, the scope gate denied everything, or every
-    # probed record came back dead. Stamp an `error` so eval/health_report.py's
-    # existing ERROR escalation (which only ever looks at `detail.error`)
-    # catches this instead of reading FIRED/healthy identically to a corpus
-    # that shipped 1200 ranked items (fix-round findings 3/9). `reason ==
-    # "no_hosts"` is excluded: no subdomains existed yet, which is not this
-    # stage's own defect -- upstream recon/fingerprint specs already alarm on
-    # that absence of input. `detail.get("ranked", 0) == 0` is ANDed in
-    # (never ORed with `dispatch_failed > 0` alone, Task 9 fix-round-2
-    # findings 1/4/10): a single archive-tool dispatch failure is the common
+    # every harvest tool failed, the scope gate denied everything (tracked
+    # via `harvest_stats["gate_denied"]` -- Task 9 fix-round-2 finding 4; a
+    # mis-anchored/carve-out scope file that denies every archive hit used
+    # to leave `harvested == dispatch_failed == 0`, reading identically to a
+    # target with no archive history at all), or every probed record came
+    # back dead. Stamp an `error` so eval/health_report.py's existing ERROR
+    # escalation (which only ever looks at `detail.error`) catches this
+    # instead of reading FIRED/healthy identically to a corpus that shipped
+    # 1200 ranked items (fix-round findings 3/9). `reason == "no_hosts"` is
+    # excluded: no subdomains existed yet, which is not this stage's own
+    # defect -- upstream recon/fingerprint specs already alarm on that
+    # absence of input. `detail.get("ranked", 0) == 0` is ANDed in (never
+    # ORed with `dispatch_failed > 0` alone, Task 9 fix-round-2 findings
+    # 1/4/10): a single archive-tool dispatch failure is the common
     # real-target case and must never stamp `error` while the corpus still
     # ranked something -- that re-creates the exact false ERROR alarm ruling
     # 1 was written to kill, with a message ("zero ranked items") that
     # directly contradicts the event's own `ranked` counter.
     if error is None and reason != "no_hosts" and detail.get("ranked", 0) == 0 and (
-            harvest_stats["dispatch_failed"] > 0 or harvest_stats["harvested"] > 0):
-        error = "corpus produced zero ranked items" + (f" (reason={reason})" if reason else "")
-    elif harvest_stats["dispatch_failed"] > 0 and detail.get("ranked", 0) > 0:
-        # Task 9 fix-round-2 (findings 1/4/10): a partial harvest-tool
-        # dispatch failure alongside a corpus that ranked fine is visible
-        # but non-escalating -- never stamped as `error` (that re-created
-        # the exact false ERROR alarm ruling 1 was written to kill: one
-        # missing/rate-limited archive tool is the common case on a real
-        # target, not a corner case).
-        detail["degraded"] = f"{harvest_stats['dispatch_failed']} harvest call(s) failed"
+            harvest_stats["dispatch_failed"] > 0 or harvest_stats["harvested"] > 0
+            or harvest_stats.get("gate_denied", 0) > 0):
+        _why = [f"reason={reason}"] if reason else []
+        if harvest_stats.get("gate_denied", 0) > 0 and harvest_stats["harvested"] == 0:
+            _why.append(f"scope gate denied {harvest_stats['gate_denied']} url(s)")
+        error = "corpus produced zero ranked items" + (f" ({', '.join(_why)})" if _why else "")
+    else:
+        # Task 9 fix-round-2 (findings 1/2/3/4/10): partial, non-escalating
+        # faults -- a harvest-tool dispatch failure and/or a per-host
+        # `rank_corpus` crash -- alongside a corpus that still ranked
+        # something are visible but never stamped as `error` (that would
+        # re-create the exact false ERROR alarm ruling 1 was written to
+        # kill: a single missing/rate-limited archive tool, or one bad host
+        # among many, is the common real-target case, not a corner case).
+        _degraded_bits = []
+        if harvest_stats["dispatch_failed"] > 0 and detail.get("ranked", 0) > 0:
+            _degraded_bits.append(f"{harvest_stats['dispatch_failed']} harvest call(s) failed")
+        _rank_failed_hosts = detail.get("rank_failed_hosts", 0)
+        if _rank_failed_hosts > 0 and detail.get("ranked", 0) > 0:
+            _degraded_bits.append(f"{_rank_failed_hosts} host(s) failed to rank")
+        if _degraded_bits:
+            detail["degraded"] = "; ".join(_degraded_bits)
 
     if rs.elog is not None:
         try:
@@ -2456,6 +2485,7 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
             "by_source": harvest_stats["by_source"],
             "dispatch_failed": harvest_stats["dispatch_failed"],
             "ffuf_calls": harvest_stats["ffuf_calls"],
+            "gate_denied": harvest_stats["gate_denied"],
             "merge_skipped": harvest_stats["merge_skipped"],
             "merge_collapsed": harvest_stats["merge_collapsed"],
             "paced_waits_s": paced_waits_s,

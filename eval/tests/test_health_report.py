@@ -81,6 +81,29 @@ def test_corpus_zero_ranked_with_dispatch_failed_reads_as_error_not_healthy():
     assert "ranked=0" in g["corpus"]["note"]
 
 
+def test_corpus_note_surfaces_gate_denied_and_rank_failed_hosts():
+    """Task 9 fix-round-2 finding 4 (controller-ruling fix round 2): before
+    this fix, `_corpus_summary` rendered only harvested/ranked/live/reason,
+    so even once the orchestrator started counting `gate_denied` and
+    `rank_failed_hosts` into the event detail, the health table itself
+    still showed none of it -- an operator reading the table alone (not
+    `detail.error`'s free text) could not tell a gate-denied or
+    partial-rank-failure run apart from a clean one. Would fail against
+    the pre-fix `_corpus_summary` body, which has no branch for either key."""
+    evs = [{"type": "phase_change", "detail": {"new": "battery"}},
+           _sub("corpus", harvested=0, ranked=0, gate_denied=7, reason="no_records",
+                error="corpus produced zero ranked items (scope gate denied 7 url(s))")]
+    g = grade(evs)
+    assert "gate_denied=7" in g["corpus"]["note"]
+
+    evs2 = [{"type": "phase_change", "detail": {"new": "battery"}},
+            _sub("corpus", harvested=10, ranked=4, rank_failed_hosts=1,
+                 degraded="1 host(s) failed to rank")]
+    g2 = grade(evs2)
+    assert "rank_failed_hosts=1" in g2["corpus"]["note"]
+    assert "degraded=1 host(s) failed to rank" in g2["corpus"]["note"]
+
+
 def test_corpus_no_hosts_without_error_still_reads_fired():
     """No subdomains enumerated yet is not corpus's own defect (upstream
     fingerprint/recon specs already alarm on the missing input), so this
