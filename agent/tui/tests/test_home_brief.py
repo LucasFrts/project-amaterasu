@@ -281,13 +281,18 @@ def test_running_with_no_events_is_not_reported_as_stalled():
 
 
 def test_running_with_no_events_and_old_anchor_reads_stalled():
-    """The regression the round-1 `now`-fallback made impossible to catch:
-    a RUNNING apex with zero events whose real spawn anchor is older than
-    `liveness.STARTING_CEILING_S` must read `stalled` -- the orchestrator
-    wrote its pidfile and then wedged (egress bring-up, a browser login, a
-    stuck LLM call). If anyone reintroduces a `now`-anchored fallback in
-    `build_brief`, the anchor's age can never advance and this test goes
-    green for the wrong reason by regressing back to `status != "stalled"`."""
+    """What this pins (Task 7 Ruling 5 reword): once a caller supplies a
+    REAL spawn anchor, `liveness.STARTING_CEILING_S` must still be
+    reachable as that anchor ages past it -- a RUNNING apex with zero
+    events whose real spawn anchor is older than the ceiling reads
+    `stalled`, the orchestrator wrote its pidfile and then wedged (egress
+    bring-up, a browser login, a stuck LLM call).
+
+    This test does NOT catch a reintroduced `now`-anchored fallback (that
+    protection belongs to -- and is proven by mutation in --
+    `test_running_with_no_spawn_anchor_at_all_reads_stalled` below, since
+    the removed fallback was guarded by `effective_spawned_ts is None` and
+    this test's anchor is never `None`)."""
     row = _row(phase="recon")
     now = 1_793_000_000.0
     old_anchor = now - (liveness.STARTING_CEILING_S + 30)
@@ -300,7 +305,14 @@ def test_running_with_no_spawn_anchor_at_all_reads_stalled():
     """A caller with no real anchor at all (`spawned_ts=None`, the state
     `brief_for_target` cannot produce for a running apex) gets the honest
     `compute_status` reading, never a fabricated healthy one -- zero
-    evidence of life, by `EntityState`'s own documented precondition."""
+    evidence of life, by `EntityState`'s own documented precondition.
+
+    THIS is the test that catches a reintroduced `now`-anchored fallback:
+    the removed fallback (`if effective_spawned_ts is None: effective_spawned_ts
+    = now`) is guarded on exactly the `spawned_ts=None` case exercised
+    here, so re-adding it flips this assertion from `stalled` to
+    `starting` (mutation-verified: re-injecting the fallback gives this
+    test 1 failed while the old-anchor test above still passes)."""
     row = _row(phase="recon")
     b = B.build_brief(row, state={"phase": "recon"}, events=None,
                        running=True, now=1_793_000_000.0, spawned_ts=None)
@@ -623,3 +635,107 @@ def test_blocker_buried_past_old_tail_window_still_surfaces():
     joined = " ".join(b.blockers)
     assert "human_needed" in joined
     assert "no_auth_session_registered" in joined
+
+
+# -- Task 7: close the Task 6 adjudication ------------------------------------
+
+@pytest.mark.parametrize("bad_detail", ["pwn", [1, 2], 7, None])
+def test_brief_for_target_survives_non_dict_session_end_detail(tmp_path, bad_detail):
+    """Ruling 1: a literal `events.jsonl` line with a non-dict `detail` on
+    a `session_end` (a torn/hand-edited line -- `{"type":"session_end",
+    "detail":"pwn"}` or `"detail":[1,2]`) must not propagate
+    `AttributeError: '<type>' object has no attribute 'get'` out of
+    `telemetry.compute_health_from`, which `build_brief` calls on the
+    not-running branch (`brief.py`'s only live caller today). Driven
+    THROUGH `brief_for_target` -- the path that actually crashes, per the
+    plan's own repro -- not just `compute_health_from` directly (that is
+    `test_telemetry.py`'s job)."""
+    def fake_read(path):
+        if path.name == "state.json":
+            return json.dumps({"phase": "hunt"})
+        if path.name == "events.jsonl":
+            line = json.dumps({"ts": "2026-10-24T10:00:00Z",
+                                "type": "session_end", "detail": bad_detail})
+            return line + "\n"
+        return None
+
+    b = B.brief_for_target("crashy.com", targets_dir=tmp_path,
+                            now=1_793_000_000.0, read_fn=fake_read,
+                            is_running_fn=lambda d: False)
+    assert isinstance(b, B.Brief)
+
+
+def test_future_spawn_anchor_is_not_treated_as_evidence_of_life():
+    """Ruling 2: an anchor in the FUTURE (NFS skew, a touched file, a VM
+    clock jump) must not make `elapsed = now - spawned_ts` negative and
+    hold `compute_status`'s `starting` branch open forever -- that is the
+    exact failure (a wedged orchestrator rendering as a healthy young run)
+    the Task 6 ruling banned, reached through the clock instead of through
+    a fabricated anchor. A future anchor is treated as NO anchor (`None`),
+    so the honest `stalled`/"sem sinal" reading applies -- not clamped
+    silently to `now`, which would reintroduce the fabricated anchor by
+    another name."""
+    row = _row(phase="recon")
+    now = 1_793_000_000.0
+    future_anchor = now + 3600.0
+    b = B.build_brief(row, state={"phase": "recon"}, events=None,
+                       running=True, now=now, spawned_ts=future_anchor)
+    assert b.status == "stalled"
+
+
+def test_unreadable_events_file_is_not_reported_as_clean_finish(tmp_path):
+    """Ruling 3: when `events.jsonl` cannot be read (missing or an OSError/
+    UnicodeDecodeError on read), `brief_for_target` sets `events=None`;
+    `build_brief` must NOT then treat that absence as `compute_health_from([])`
+    == "idle" == a clean finish. A crashed run whose event stream
+    cannot be read must not assert a clean end from an absence of
+    evidence -- the absence is named in the headline, matching the
+    Findings popup's "indisponível" convention, and `run_ended` stays
+    False so the honest silence-based status still applies."""
+    def fake_read(path):
+        if path.name == "state.json":
+            return json.dumps({"phase": "hunt"})
+        return None  # events.jsonl "missing or unreadable"
+
+    b = B.brief_for_target("unreadable-events.com", targets_dir=tmp_path,
+                            now=1_793_000_000.0, read_fn=fake_read,
+                            is_running_fn=lambda d: False)
+    assert "execução encerrada" not in b.headline
+    assert "indisponível" in b.headline
+
+
+def test_blocker_reason_is_truncated_and_escaped_at_the_source():
+    """Ruling 4 (part 1): a sourced `reason` is capped to 120 chars +
+    ellipsis and Rich-markup-escaped BEFORE it reaches the blocker string
+    -- an event's `detail.reason` can quote target-derived text (a
+    response excerpt, a header value), so an unbounded/unescaped render
+    both pushes the Home layout apart and lets that text's own Rich
+    markup execute on the entry screen."""
+    row = _row(phase="hunt")
+    long_reason = "RESP: [bold red]x[/]" + "A" * 500
+    events = [_ev("2026-10-24T10:00:00Z", "limit_hit", reason=long_reason)]
+    b = B.build_brief(row, state={"phase": "hunt"}, events=events,
+                       running=True, now=B._parse_ts("2026-10-24T10:00:05Z"),
+                       spawned_ts=None)
+    joined = " ".join(b.blockers)
+    # Escaped at the source: Rich's own `escape()` prepends a backslash to
+    # every "[" so it renders literally instead of being parsed as markup.
+    assert "\\[bold red]" in joined
+    # capped: ev_type + ": " + 120 chars + ellipsis, nowhere near 500+.
+    assert len(joined) < 200
+
+
+def test_blocker_present_but_empty_reason_does_not_fall_back_to_marker():
+    """Ruling 4 (part 2): `detail.get("reason") or detail.get("marker")`
+    is an `or`-default on an EVIDENCE field -- `{"reason": "", "marker":
+    "quota"}` must not render as "limit_hit: quota", because the
+    displayed text would then not be the `reason` that was actually
+    recorded. Falling through to `marker` is correct only when the
+    `reason` KEY is wholly absent, never when it is present-but-empty."""
+    row = _row(phase="hunt")
+    events = [_ev("2026-10-24T10:00:00Z", "limit_hit", reason="", marker="quota")]
+    b = B.build_brief(row, state={"phase": "hunt"}, events=events,
+                       running=True, now=B._parse_ts("2026-10-24T10:00:05Z"),
+                       spawned_ts=None)
+    joined = " ".join(b.blockers)
+    assert "quota" not in joined

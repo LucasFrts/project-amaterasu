@@ -6,6 +6,8 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from amaterasu.agent.telemetry import EventLog, compute_health, parse_events, host_health, host_phase
 
 
@@ -189,6 +191,28 @@ def test_health_tolerates_null_detail_in_session_end(tmp_path):
         {"ts": "2026-06-18T10:05:00Z", "type": "session_end", "host": None, "phase": None, "detail": None},
     ])
     # detail is null, so reason is not "done" → should return "idle", not raise
+    assert compute_health(events) == "idle"
+
+
+@pytest.mark.parametrize("bad_detail", ["pwn", [1, 2], 7])
+def test_health_tolerates_non_dict_detail_in_session_end(tmp_path, bad_detail):
+    """Task 7 Ruling 1: a `detail` that is a str/list/int on a `session_end`
+    line must not raise. `detail = last.get("detail") or {}` followed by
+    `detail.get(...)` raises `AttributeError: '<type>' object has no
+    attribute 'get'` for any non-dict, truthy `detail` -- `or {}` only
+    substitutes a falsy value (None, "", [], 0), so a non-empty string or
+    list sails through untouched into the `.get()` call two lines down.
+    This is the ONLY live caller of `compute_health_from` today
+    (`amaterasu.agent.tui.home.brief.build_brief`), so a torn/hand-edited
+    events.jsonl line of exactly this shape crashes the Home screen brief
+    instead of rendering one degraded row."""
+    events = tmp_path / "events.jsonl"
+    _write_lines(events, [
+        {"ts": "2026-10-24T10:00:00Z", "type": "session_end", "host": None,
+         "phase": None, "detail": bad_detail},
+    ])
+    # Not "done"/"budget_exhausted" by any reading of a non-dict detail, so
+    # this must land on "idle" -- never raise.
     assert compute_health(events) == "idle"
 
 

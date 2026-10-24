@@ -54,6 +54,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from rich.markup import escape as _escape_markup
+
 from amaterasu.agent import config, runlock, telemetry
 from amaterasu.agent.tui import liveness
 
@@ -67,6 +69,10 @@ _BLOCKER_SCAN_CAP = 5
 # Event types that are a blocker when found, verbatim-sourced (the raw
 # `detail` field named, never paraphrased into an invented severity word).
 _BLOCKER_TYPES = ("limit_hit", "human_needed")
+
+# A sourced `reason` can quote target-derived text; capped to this width
+# (+ ellipsis) before it ever reaches a blocker string (Task 7 Ruling 4).
+_BLOCKER_REASON_MAX_LEN = 120
 
 
 @dataclass(frozen=True)
@@ -104,8 +110,29 @@ def _blocker_key_and_text(ev: dict) -> tuple[tuple[str, object], str] | None:
     if ev_type not in _BLOCKER_TYPES:
         return None
     detail = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
-    reason = detail.get("reason") or detail.get("marker")
-    text = f"{ev_type}: {reason}" if reason else str(ev_type)
+    # Task 7 Ruling 4 (part 2): fall through to `marker` only when the
+    # `reason` KEY is wholly ABSENT -- a present-but-empty `reason` ("")
+    # IS the recorded evidence and must not be silently swapped for a
+    # different field (`{"reason": "", "marker": "quota"}` must not
+    # render as "limit_hit: quota", which would not be the reason that
+    # was actually recorded).
+    if "reason" in detail:
+        reason = detail.get("reason")
+    else:
+        reason = detail.get("marker")
+    if reason:
+        reason_str = reason if isinstance(reason, str) else repr(reason)
+        # Task 7 Ruling 4 (part 1): a sourced `reason` can quote
+        # target-derived text (a response excerpt, a header value)
+        # verbatim -- truncate to a fixed width and escape Rich markup AT
+        # THE SOURCE, before it reaches the blocker string, so a single
+        # event can neither push the Home layout apart nor let that
+        # text's own markup execute on the entry screen.
+        if len(reason_str) > _BLOCKER_REASON_MAX_LEN:
+            reason_str = reason_str[:_BLOCKER_REASON_MAX_LEN] + "…"
+        text = f"{ev_type}: {_escape_markup(reason_str)}"
+    else:
+        text = str(ev_type)
     # `reason` goes into a dedupe set's key below (`seen: set[...]`), so it
     # must be hashable. Today's emitters only ever write a str reason, but
     # a hand-edited/torn events.jsonl line or a future structured-reason
@@ -142,7 +169,8 @@ def _subdomain_counts(state: dict | None) -> tuple[int, int] | None:
 
 def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
                  running: bool, now: float, spawned_ts: float | None,
-                 state_unreadable: bool = False) -> Brief:
+                 state_unreadable: bool = False,
+                 events_unreadable: bool = False) -> Brief:
     """Pure. `row` is a `picker.scan_targets`-shaped row (at least `apex`,
     optionally `subdomain_count`/`live_count`/...); `state`/`events` are the
     raw parsed contents of `state.json`/`events.jsonl` (or `None` when
@@ -215,6 +243,18 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
     if effective_spawned_ts is None:
         effective_spawned_ts = spawned_ts
 
+    # Task 7 Ruling 2: a FUTURE anchor (NFS skew, a touched file, a VM
+    # clock jump) is not evidence of life. `elapsed = now - spawned_ts`
+    # negative would hold `compute_status`'s `starting` branch
+    # (`elapsed <= STARTING_CEILING_S`) open forever -- the exact failure
+    # (a wedged orchestrator rendering as a healthy young run) the Task 6
+    # ruling banned, reached through the clock instead of through a
+    # fabricated anchor. Treated as no anchor at all (`None`), not clamped
+    # to `now` -- clamping would reintroduce the fabricated anchor by
+    # another name.
+    if effective_spawned_ts is not None and effective_spawned_ts > now:
+        effective_spawned_ts = None
+
     entity = liveness.EntityState(
         kind="host", id=apex,
         phase=phase_raw if phase_known else None,
@@ -234,6 +274,18 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
     # it, not a clean "execução encerrada".
     health: str | None = None
     if running:
+        run_ended = False
+    elif events_unreadable:
+        # Task 7 Ruling 3: `events=None` from `brief_for_target` means
+        # EITHER "no events.jsonl file" OR "events.jsonl exists but could
+        # not be read" -- never "a run that cleanly produced zero events".
+        # `compute_health_from([])` returns "idle" (`run_ended=True`,
+        # status `inactive`, headline "execução encerrada"), which would
+        # assert a CLEAN END from an absence of evidence -- a crashed run
+        # whose event stream cannot be read must not render identically
+        # to `session_end{reason:done}`. Skip the classifier entirely;
+        # `run_ended` stays False so the ordinary silence-based status
+        # still applies honestly.
         run_ended = False
     else:
         health = telemetry.compute_health_from(
@@ -255,6 +307,11 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
         headline = f"{apex}: fase não reconhecida no state.json ({phase_raw}), {host_part}"
     elif running:
         headline = f"{apex}: {phase_raw} em andamento, {host_part}"
+    elif events_unreadable:
+        # Absence of a readable event stream is not a measured clean end --
+        # named explicitly, matching the Findings popup's "indisponível"
+        # convention for an absent measurement.
+        headline = f"{apex}: eventos indisponível na fase {phase_raw}, {host_part}"
     elif health == "crashed":
         headline = f"{apex}: execução interrompida (crash) na fase {phase_raw}, {host_part}"
     elif health == "token-exhausted":
@@ -336,6 +393,8 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
         blockers.append(
             f"execução interrompida por limite de tokens na fase {phase_raw or 'desconhecida'}"
         )
+    elif not running and events_unreadable:
+        blockers.append("eventos indisponíveis -- fim da execução não confirmado")
     if safe_events:
         last_ev = safe_events[-1]
         if last_ev.get("type") == "session_end":
@@ -509,6 +568,13 @@ def brief_for_target(
     # hundreds of mapped hosts sitting behind corrupt-on-this-read JSON.
     state_unreadable = state_raw is not None and state is None
     events = _parse_events(read(apex_dir / "events.jsonl"))
+    # Task 7 Ruling 3: `events is None` here means `read_fn` returned
+    # `None` for events.jsonl -- missing file OR unreadable (OSError/
+    # UnicodeDecodeError in `_default_read`) -- never "read and found
+    # empty" (that case parses to `[]`, not `None`). Threaded through so
+    # `build_brief` does not read this absence of evidence as a measured
+    # clean finish.
+    events_unreadable = events is None
     running = is_running(apex_dir)
 
     # Row fields come straight from the SAME parsed `state` this function
@@ -532,4 +598,5 @@ def brief_for_target(
     return build_brief(
         row, state=state, events=events, running=running, now=now,
         spawned_ts=spawned_ts, state_unreadable=state_unreadable,
+        events_unreadable=events_unreadable,
     )

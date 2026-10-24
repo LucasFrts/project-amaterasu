@@ -271,7 +271,14 @@ def compute_health_from(records: list[dict], *, now: datetime | None = None) -> 
     last_type = last.get("type")
 
     if last_type == "session_end":
-        detail = last.get("detail") or {}
+        # `or {}` only substitutes a FALSY detail (None, "", [], 0) -- a
+        # torn/hand-edited events.jsonl line can carry a non-dict, truthy
+        # detail (a str, a populated list, a nonzero int), which sails
+        # through `or {}` untouched and raises `AttributeError` on the
+        # `.get()` below. Same degrade-don't-raise shape as
+        # `amaterasu.agent.tui.home.brief`'s own `detail` reads.
+        d = last.get("detail")
+        detail = d if isinstance(d, dict) else {}
         # Both reasons are a clean terminus — the run finished. `budget_exhausted`
         # means ranked leads remain (surfaced via detail.unhunted), NOT a crash.
         return "done" if detail.get("reason") in ("done", "budget_exhausted") else "idle"
