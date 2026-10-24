@@ -1,0 +1,52 @@
+{
+  "mcpServers": {
+    "rag": {
+      "command": "python3",
+      "args": ["-m", "amaterasu.rag.mcp_server"],
+      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
+    },
+    "hackerone": {
+      "command": "python3",
+      "args": ["${AMATERASU_IMPORT_ROOT}/amaterasu/dependencies/mcp/hackerone-mcp/server.py"],
+      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
+    },
+    "burp": {
+      "command": "java",
+      "args": ["-jar", "${BURP_MCP_PROXY_JAR}", "--sse-url", "${BURP_MCP_URL:-http://localhost:9876}"]
+    },
+    "arsenal": {
+      "command": "python3",
+      "args": ["-m", "amaterasu.agent.mcp.arsenal_mcp_server"],
+      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
+    },
+    "replay": {
+      "command": "python3",
+      "args": ["-m", "amaterasu.agent.mcp.replay_mcp_server"],
+      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
+    },
+    "memory": {
+      "command": "python3",
+      "args": ["-m", "amaterasu.agent.mcp.memory_mcp_server"],
+      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
+    },
+    "capabilities": {
+      "command": "python3",
+      "args": ["-m", "amaterasu.agent.mcp.capabilities_mcp_server"],
+      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
+    },
+    "cve": {
+      "command": "python3",
+      "args": ["-m", "cve_mcp.server"],
+      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
+    },
+    "chrome": {
+      "command": "npx",
+      "args": ["chrome-devtools-mcp@1.5.0", "--no-usage-statistics", "--headless",
+               "--no-performance-crux",
+               "--proxyServer=http://127.0.0.1:8888",
+               "--chromeArg=--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+               "--chromeArg=--disable-features=WebRtcHideLocalIpsWithMdns"],
+      "env": { "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1" }
+    }
+  }
+}

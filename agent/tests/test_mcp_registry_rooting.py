@@ -111,33 +111,41 @@ def test_offenders_catch_an_absolute_args_path_with_no_env_block():
     assert offenders[0][0] == "hackerone" and offenders[0][1] == "args[0]"
 
 
+def _git_available(repo_root: Path) -> bool:
+    try:
+        probe = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=repo_root, capture_output=True, text=True,
+        )
+    except OSError:
+        return False
+    return probe.returncode == 0 and probe.stdout.strip() == "true"
+
+
 def test_mcp_json_registries_do_not_bake_an_absolute_pythonpath():
-    """Task 5 acceptance criterion, repo-wide, but SCOPED to the thing that
-    actually matters: round 1 of this fix replaced a repo-wide raw-path-
-    substring sweep (`needle = str(import_root())`, i.e. the checkout's
-    PARENT dir) that was green only by accident of this worktree's unusually
-    deep path. Run the identical substring sweep from the REAL checkout
-    (`/home/lucas/projects/bug-bounty/amaterasu`, import_root() ==
-    `/home/lucas/projects/bug-bounty`) and 46 tracked files legitimately
-    contain that prefix -- `agent/tests/test_reference_skills.py` (hardcodes
-    `cwd="/home/lucas/projects/bug-bounty"`), `.dsh/skills/amaterasu-pipeline/
-    SKILL.md`, 17+ `docs/superpowers/plans/*.md` -- none of which are MCP
-    registries. Worse, the needle flips with wherever an operator happened to
-    clone, so the assertion is machine-dependent. This version instead walks
-    every tracked `*.json` file, parses the ones shaped like an MCP registry
-    (top-level `mcpServers` dict), and asserts no server's `command`, `args`
-    members or `env` values is an absolute path -- the literal condition
-    Task 4's regression (the repo-root `.mcp.json` getting the real import
-    root baked in by install.sh/assemble()) would trip, AND the round-2
-    regression (a second tracked registry's hackerone `args` carrying a
-    hardcoded checkout path with no `env` block). It also pins the
-    complementary half of that acceptance criterion: `.mcp.json` itself must
-    be untracked AND gitignored (assemble()'s generated artifact, never
-    committed source)."""
+    """Task 7 (controller ruling, supersedes Task 5): `.mcp.json` stays
+    TRACKED source now, so this content-keyed guard is the real acceptance
+    criterion for "no absolute path ever lands in a tracked registry" -- it
+    is no longer backed by a gitignore check.
+
+    Round 1 of this fix used a repo-wide raw-path-substring sweep
+    (`needle = str(import_root())`) that was green only by accident of this
+    worktree's unusually deep path -- run from the REAL checkout 46 tracked
+    files legitimately contain that prefix, none of them MCP registries, and
+    the needle flips with wherever an operator happened to clone. This
+    version instead enumerates EVERY tracked file (`git ls-files -z`, no
+    `*.json` pathspec -- Task 7's content-keyed guard, not a filename-suffix
+    one), attempts `json.loads` on each, and for every one shaped like an
+    MCP registry (top-level `mcpServers` dict) asserts no server's
+    `command`, `args` members or `env` values is an absolute path. Skips
+    cleanly (never fails) when git is unavailable or this isn't a real
+    checkout."""
     repo_root = Path(__file__).resolve().parents[2]
+    if not _git_available(repo_root):
+        pytest.skip("not a git checkout -- no tracked-file sweep possible")
 
     out = subprocess.run(
-        ["git", "ls-files", "-z", "*.json"], cwd=repo_root, capture_output=True, check=True,
+        ["git", "ls-files", "-z"], cwd=repo_root, capture_output=True, check=True,
     ).stdout
     paths = [p for p in out.decode().split("\0") if p]
     assert paths, "git ls-files returned nothing -- is this actually a git checkout?"
@@ -161,21 +169,98 @@ def test_mcp_json_registries_do_not_bake_an_absolute_pythonpath():
         f"absolute path: {offenders!r}"
     )
 
+
+def test_root_mcp_json_is_tracked_source_not_gitignored():
+    """Task 7 reverses Task 5's ruling: `.mcp.json` must be tracked, present
+    in every clone with no install step between a pull and a working
+    interactive session -- the opposite of the old "generated, gitignored
+    artifact" assertion this test replaces."""
+    repo_root = Path(__file__).resolve().parents[2]
+    if not _git_available(repo_root):
+        pytest.skip("not a git checkout")
+
     tracked = subprocess.run(
         ["git", "ls-files", "--error-unmatch", ".mcp.json"],
         cwd=repo_root, capture_output=True, text=True,
     )
-    assert tracked.returncode != 0, (
-        ".mcp.json must not be tracked source -- it is assemble()'s "
-        "generated artifact (Task 5)"
+    assert tracked.returncode == 0, (
+        ".mcp.json must be tracked source (Task 7) -- every clone needs it "
+        "present with no install step in between"
     )
     ignored = subprocess.run(
         ["git", "check-ignore", "-v", str(repo_root / ".mcp.json")],
         cwd=repo_root, capture_output=True, text=True,
     )
-    assert ignored.returncode == 0, (
-        f".mcp.json is not gitignored: check-ignore exited "
-        f"{ignored.returncode}, stdout={ignored.stdout!r} stderr={ignored.stderr!r}"
+    assert ignored.returncode != 0, (
+        f".mcp.json must NOT be gitignored any more (Task 7): check-ignore "
+        f"reported it ignored -- stdout={ignored.stdout!r}"
+    )
+
+
+def test_root_mcp_json_matches_tracked_registry_with_no_substitution():
+    """Drift guard (Task 7): the repo-root `.mcp.json` and
+    `agent/mcp/amaterasu-mcp.json` must carry the SAME `mcpServers` content,
+    token-for-token -- no substitution at all, both still carrying
+    `${AMATERASU_IMPORT_ROOT}`. Pure file reads, no git needed; green on a
+    bare export."""
+    repo_root = Path(__file__).resolve().parents[2]
+    root_mcp_json = repo_root / ".mcp.json"
+    assert root_mcp_json.exists(), f"missing {root_mcp_json}"
+
+    root_data = json.loads(root_mcp_json.read_text(encoding="utf-8"))
+    registry_data = _registry()
+    assert root_data["mcpServers"] == registry_data["mcpServers"], (
+        ".mcp.json has drifted from agent/mcp/amaterasu-mcp.json -- they "
+        "must stay identical, token included"
+    )
+    # and the token really is still there in both -- a drifted copy that
+    # happened to match post-substitution would slip past the equality
+    # check above if the registry itself had been substituted too.
+    assert "${AMATERASU_IMPORT_ROOT}" in root_mcp_json.read_text(encoding="utf-8")
+
+
+def test_root_mcp_json_every_python_server_carries_the_token_none_absolute():
+    """Every python3 server entry in the repo-root `.mcp.json` must carry
+    `${AMATERASU_IMPORT_ROOT}`, and none may carry a committed absolute
+    path -- the same invariant Task 3 pinned for the registry file, now
+    pinned for the file that is actually read by an interactive session."""
+    repo_root = Path(__file__).resolve().parents[2]
+    data = json.loads((repo_root / ".mcp.json").read_text(encoding="utf-8"))
+    python_servers = {name: cfg for name, cfg in data["mcpServers"].items()
+                       if cfg.get("command") == "python3"}
+    assert python_servers, "expected at least one python3 server in .mcp.json"
+    for name, cfg in python_servers.items():
+        env = cfg.get("env") or {}
+        assert env.get("PYTHONPATH") == "${AMATERASU_IMPORT_ROOT}", (
+            f"server {name!r} must set env.PYTHONPATH to ${{AMATERASU_IMPORT_ROOT}}, got {env!r}"
+        )
+    offenders = _mcp_server_absolute_path_offenders(data["mcpServers"])
+    assert not offenders, f".mcp.json bakes an absolute path: {offenders!r}"
+
+
+def test_root_mcp_json_keeps_cve_and_chrome_with_its_leak_protection_flags():
+    """Regression test for the finding that caused Task 7: `cve` (the
+    CVE-context lookup behind the `cve_analyst` phase) and `chrome` (the
+    only DOM/XSS-confirmation and auth-capture oracle, carrying the
+    `--proxyServer`/WebRTC-off flags that exist because of a CRITICAL IP-leak
+    fix) must still be present in the tracked `.mcp.json` -- Task 5's
+    `git rm --cached` would have dropped both from every merge target with
+    nothing regenerating them."""
+    repo_root = Path(__file__).resolve().parents[2]
+    data = json.loads((repo_root / ".mcp.json").read_text(encoding="utf-8"))
+    servers = data["mcpServers"]
+
+    assert "cve" in servers, "cve server missing from .mcp.json"
+    assert servers["cve"]["command"] == "python3"
+    assert servers["cve"]["args"] == ["-m", "cve_mcp.server"]
+
+    assert "chrome" in servers, "chrome server missing from .mcp.json"
+    chrome_args = servers["chrome"]["args"]
+    assert any(a.startswith("--proxyServer=") for a in chrome_args), (
+        "chrome lost its --proxyServer flag -- IP-leak protection regression"
+    )
+    assert any("disable_non_proxied_udp" in a for a in chrome_args), (
+        "chrome lost its WebRTC-off flag -- IP-leak protection regression"
     )
 
 

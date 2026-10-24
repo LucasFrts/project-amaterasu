@@ -46,30 +46,32 @@ def test_assemble_is_idempotent(tmp_path):
     assert len(list((root / "skills").iterdir())) == 1
 
 
-def test_assemble_writes_root_level_mcp_json(tmp_path):
-    # Claude Code's plugin loader discovers MCP servers from a .mcp.json at the
-    # plugin root — assemble() must copy the canonical bundle there so the
-    # interactive plugin gets the same MCP hands the autonomous CLI already
-    # wires via --mcp-config (bug: previously never copied, so the interactive
-    # plugin had zero MCP servers regardless of amaterasu-mcp.json's content).
-    import json
+def test_assemble_does_not_touch_mcp_json(tmp_path):
+    # Task 7 (controller ruling, supersedes Tasks 4/5): assemble() must not
+    # write the repo/plugin root's .mcp.json at all any more. `.mcp.json`
+    # stays TRACKED, token-rooted source, identical to
+    # agent/mcp/amaterasu-mcp.json — Claude Code (or the DeepSeek bridge)
+    # expands ${AMATERASU_IMPORT_ROOT} itself; assemble() has no business
+    # materializing an absolute path into it. This replaces
+    # test_assemble_writes_root_level_mcp_json, which pinned the opposite,
+    # now-reverted behavior.
     root = _fake_root(tmp_path)
     counts = assemble(root, link=False)
-    assert counts["mcp_servers"] == 1
-    dst = root / ".mcp.json"
-    assert dst.exists()
-    # The generated copy is the source registry with ONLY the
-    # ${AMATERASU_IMPORT_ROOT} token substituted (root.parent) — not a
-    # byte-identical copy, so this assertion must go red on a plain
-    # `shutil.copy` revert that stops substituting the token at all.
-    source_text = (root / "agent" / "mcp" / "amaterasu-mcp.json").read_text()
-    expected = json.loads(source_text.replace("${AMATERASU_IMPORT_ROOT}", str(root.parent)))
-    assert json.loads(dst.read_text()) == expected
+    assert "mcp_servers" not in counts
+    assert not (root / ".mcp.json").exists(), (
+        "assemble() must not create a .mcp.json -- that behavior was removed"
+    )
+    assert not (root / ".mcp.json.tmp").exists()
 
 
-def test_assemble_mcp_json_idempotent(tmp_path):
+def test_assemble_leaves_an_existing_mcp_json_untouched(tmp_path):
+    """If a tracked `.mcp.json` already sits at `root` (the real-world case:
+    it's checked in), assemble() must not rewrite or delete it."""
     root = _fake_root(tmp_path)
+    existing = root / ".mcp.json"
+    existing.write_text('{"mcpServers": {"rag": {"command": "python3"}}}', encoding="utf-8")
+    before = existing.read_text()
+
     assemble(root, link=False)
-    counts = assemble(root, link=False)
-    assert counts["mcp_servers"] == 1
-    assert (root / ".mcp.json").exists()
+
+    assert existing.read_text() == before

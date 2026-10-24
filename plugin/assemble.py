@@ -1,7 +1,6 @@
 """Assemble the Claude Code plugin layout from amaterasu's canonical assets."""
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
 
@@ -94,11 +93,19 @@ def _link_or_copy(dst: Path, src: Path, link: bool) -> None:
 
 
 def assemble(root: Path, *, link: bool = True) -> dict:
-    """Build skills/ + agents/ + commands/ under `root`. Idempotent."""
-    # Resolve eagerly: `root.parent` below is baked verbatim into the
-    # generated .mcp.json's PYTHONPATH, so a relative `root` (e.g. a caller
-    # that passes a cwd-relative path) must not leak a cwd-relative "."
-    # into that env var -- the exact bug this branch exists to close.
+    """Build skills/ + agents/ + commands/ under `root`. Idempotent.
+
+    Does NOT touch `.mcp.json` (Task 7, controller ruling, supersedes Tasks
+    4/5): that file stays TRACKED, token-rooted source at the repo/plugin
+    root, identical to `agent/mcp/amaterasu-mcp.json` -- Claude Code (or the
+    DeepSeek bridge) expands `${AMATERASU_IMPORT_ROOT}` itself from its own
+    environment. Generating an absolute-path copy here was tried (Tasks 4-5)
+    and reverted: it risked baking a machine-specific absolute path into
+    source via a stray `git add -A`, raced a fixed-name temp file across
+    concurrent assemble() runs, and a freshness test for it went red on
+    every clean checkout. See docs/superpowers/plans/2026-10-24-mcp-import-rooting.md
+    Task 7.
+    """
     root = Path(root).resolve()
     skills_src, roles_src = root / "arsenal" / "skills", root / "agent" / "roles"
     skills_dst, agents_dst, cmds_dst = root / "skills", root / "agents", root / "commands"
@@ -126,82 +133,15 @@ def assemble(root: Path, *, link: bool = True) -> dict:
     for name, desc, body in _COMMANDS:
         (cmds_dst / f"{name}.md").write_text(render_command(name, desc, body), encoding="utf-8")
 
-    # Claude Code's plugin loader discovers MCP servers from a `.mcp.json` at
-    # the plugin root — write the canonical bundle there so the interactive
-    # plugin gets the same MCP hands (rag/memory/replay/arsenal/capabilities/
-    # burp/hackerone/chrome) the autonomous CLI already wires via
-    # --mcp-config. Previously never copied, so the interactive plugin had
-    # zero MCP servers regardless of amaterasu-mcp.json's content.
-    #
-    # The generated copy is NOT a byte-identical copy of the tracked
-    # registry: the tracked file references ${AMATERASU_IMPORT_ROOT}
-    # relatively (CLAUDE.md package rooting), but an installed plugin is
-    # launched by Claude Code from an arbitrary cwd with nobody to export
-    # that var first — so this is the one place an absolute path belongs.
-    # Substitute only that one placeholder; ${BURP_MCP_PROXY_JAR} and
-    # friends are left for the runtime to resolve.
-    #
-    # The substituted value is `root.parent` — the import root of THE
-    # CHECKOUT BEING ASSEMBLED (`root` is the `amaterasu` package dir) —
-    # never the module-global `import_root()`, which resolves relative to
-    # THIS file's own location and would silently bake in the wrong root
-    # for any `root` other than the checkout running this code (e.g. a
-    # fixture in a test, or a future multi-checkout install).
-    #
-    # The written `.mcp.json` is a GENERATED, gitignored artifact (Task 5)
-    # — never tracked source — exactly like `skills/`, `agents/` and
-    # `commands/` above.
-    n_mcp_servers = 0
-    mcp_src = root / "agent" / "mcp" / "amaterasu-mcp.json"
-    if mcp_src.exists():
-        # Round-2 review: a raw text.replace() splices `str(root.parent)`
-        # into the JSON *unescaped* -- a checkout path with a backslash
-        # (e.g. "...\back...") is then misread by json.loads as a JSON
-        # escape (`\b` -> backspace), silently baking a PYTHONPATH that
-        # does not exist (every python MCP server then dies with
-        # ModuleNotFoundError -- the exact bug this branch exists to
-        # close) while assemble() still reports success. A `"` or newline
-        # in the path corrupts the JSON outright, and the old code wrote
-        # that corrupt text to disk BEFORE validating it, leaving a broken
-        # `.mcp.json` behind on failure.
-        #
-        # Fix: parse the registry as JSON first, substitute the token only
-        # inside string VALUES of the parsed structure (so the replacement
-        # goes through json.dumps' own escaping, never raw text splicing),
-        # then serialize and validate by parsing again before the file is
-        # ever touched. Write via a temp file + atomic rename so a failure
-        # between "build the text" and "write it" can never leave a
-        # half-written or corrupt `.mcp.json` on disk.
-        data = json.loads(mcp_src.read_text(encoding="utf-8"))
-        root_parent = str(root.parent)
-
-        def _substitute(obj):
-            if isinstance(obj, str):
-                return obj.replace("${AMATERASU_IMPORT_ROOT}", root_parent)
-            if isinstance(obj, dict):
-                return {k: _substitute(v) for k, v in obj.items()}
-            if isinstance(obj, list):
-                return [_substitute(v) for v in obj]
-            return obj
-
-        substituted = _substitute(data)
-        text = json.dumps(substituted, indent=2)
-        json.loads(text)  # validate before any write touches disk
-        tmp_path = root / ".mcp.json.tmp"
-        tmp_path.write_text(text, encoding="utf-8")
-        tmp_path.replace(root / ".mcp.json")  # atomic on the same filesystem
-        n_mcp_servers = len(substituted["mcpServers"])
-
-    return {"skills": n_skills, "agents": n_agents, "commands": len(_COMMANDS),
-            "mcp_servers": n_mcp_servers}
+    return {"skills": n_skills, "agents": n_agents, "commands": len(_COMMANDS)}
 
 
 def main() -> None:
     # repo root (the amaterasu/ package dir): plugin/assemble.py -> plugin -> amaterasu
     counts = assemble(Path(__file__).resolve().parent.parent)
     print(f"Assembled plugin: {counts['skills']} skills, {counts['agents']} agents, "
-          f"{counts['commands']} commands, {counts['mcp_servers']} MCP servers -> "
-          f"amaterasu/{{skills,agents,commands,.mcp.json}}")
+          f"{counts['commands']} commands -> amaterasu/{{skills,agents,commands}} "
+          f"(.mcp.json is tracked source, untouched by assemble())")
 
 
 if __name__ == "__main__":

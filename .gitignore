@@ -42,10 +42,11 @@ dependencies/audit-sources/
 
 # Assembled plugin layout (rebuilt by plugin/assemble.py) — repo-root only, so
 # tracked source dirs (arsenal/skills/, agent/...) are NOT silenced.
+# .mcp.json is NOT listed here (Task 7, controller ruling, supersedes Task 5):
+# it stays TRACKED, token-rooted source — assemble() no longer writes it.
 /skills/
 /agents/
 /commands/
-/.mcp.json
 
 # git worktrees (subagent-driven dev isolation)
 .worktrees/
