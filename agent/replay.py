@@ -49,7 +49,13 @@ def replay(instance: dict, *, identity, scope_gate, send_fn,
     if method in NON_IDEMPOTENT_METHODS and not confirm:
         return {"refused": "destructive-needs-confirm", "method": method}
     headers = _inject_identity(instance.get("headers"), identity)
-    host_hdr = next((v for k, v in headers.items() if k.lower() == "host"), None)
+    # .strip().lower() rather than .lower() alone: not currently a live bypass
+    # (httpx/h11 raises LocalProtocolError on a whitespace-padded header name
+    # like b' Host' before any bytes leave, and build_send_fn turns that into
+    # a send-error refusal), but the scope check must not depend on the HTTP
+    # client's own validation — a future raw-socket send_fn would make a
+    # padded key a real scope bypass here.
+    host_hdr = next((v for k, v in headers.items() if k.strip().lower() == "host"), None)
     if host_hdr and not scope_gate.allows(host_hdr):
         return {"refused": "out-of-scope-host-header", "host": host_hdr}
     return dict(send_fn(method, url, headers, instance.get("body")) or {})
@@ -118,7 +124,12 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -
             row["refused"] = "malformed-headers"
             out.append(row)
             continue
-        override = next((k for k in headers if k.lower() in PROBE_MANY_OVERRIDE_HEADERS), None)
+        # .strip().lower() rather than .lower() alone: same rationale as
+        # replay()'s host-header check above — not currently a live bypass
+        # (h11 refuses a whitespace-padded header name before send), but the
+        # control must not depend on that, in case a future raw-socket
+        # send_fn skips that validation.
+        override = next((k for k in headers if k.strip().lower() in PROBE_MANY_OVERRIDE_HEADERS), None)
         if override is not None:
             row["refused"] = f"method-override-header:{override}"
             out.append(row)
@@ -127,7 +138,7 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -
             row["refused"] = "out-of-scope"
             out.append(row)
             continue
-        host_matches = [v for k, v in headers.items() if k.lower() == "host"]
+        host_matches = [v for k, v in headers.items() if k.strip().lower() == "host"]
         if len(host_matches) > 1:
             row["refused"] = "duplicate-host-header"
             out.append(row)
@@ -143,7 +154,12 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -
                 out.append(row)
                 continue
         start = time.monotonic()
-        resp = send_fn(method, url, headers, entry.get("body")) or {}
+        # Drop any entry["body"] — probe_many's contract is read-only
+        # (GET/HEAD/OPTIONS only, enforced above); forwarding a body on a
+        # read-only verb has no legitimate use here and only invites an
+        # agent to smuggle payload intent through the "bounded probe"
+        # primitive instead of the real send path (replay()).
+        resp = send_fn(method, url, headers, None) or {}
         row["elapsed_ms"] = round((time.monotonic() - start) * 1000, 1)
         if resp.get("refused"):
             row["refused"] = str(resp["refused"])

@@ -267,3 +267,46 @@ def test_probe_many_refuses_none_host_header_without_aborting_batch():
     assert rows[1]["refused"] is None
     assert rows[1]["status"] == 200
     assert sent == ["https://x.test/b"]
+
+
+# --- minor fix-wave items: whitespace-padded header keys, body drop ---
+
+
+def _body_recorder():
+    calls: list = []
+
+    def send_fn(method, url, headers, body):
+        calls.append({"method": method, "url": url, "headers": headers, "body": body})
+        return {"status": 200, "headers": {}, "body": "ok"}
+    return send_fn, calls
+
+
+def test_replay_strips_whitespace_padded_host_header_key():
+    # " Host" (leading space) must still be treated as the Host header by the
+    # scope check — the control must not rely on the HTTP client rejecting a
+    # padded header name before any bytes leave.
+    send_fn, seen = _recorder()
+    inst = {**INST, "headers": {" Host": "evil.test"}}
+    out = replay.replay(inst, identity=None, scope_gate=ScopeGate(["x.test"]),
+                        send_fn=send_fn)
+    assert out.get("refused") == "out-of-scope-host-header"
+    assert seen == {}
+
+
+def test_probe_many_strips_whitespace_padded_host_header_key():
+    send_fn, sent = _sent_urls_recorder()
+    rows = replay.probe_many(
+        [{"url": "https://x.test/a", "headers": {" Host": "evil.test"}}],
+        scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
+    assert rows[0]["refused"] == "out-of-scope-host-header"
+    assert sent == []
+
+
+def test_probe_many_drops_body_on_a_read_only_send():
+    send_fn, calls = _body_recorder()
+    rows = replay.probe_many(
+        [{"url": "https://x.test/a", "method": "GET", "body": "smuggled=1"}],
+        scope_gate=ScopeGate(["x.test"]), send_fn=send_fn)
+    assert rows[0]["refused"] is None
+    assert len(calls) == 1
+    assert calls[0]["body"] is None

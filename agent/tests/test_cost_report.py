@@ -35,3 +35,19 @@ def test_cost_report_shows_cache_pct():
     report = analyze_run(events)
     formatted = _format(report)
     assert "80%" in formatted or "80.0%" in formatted
+
+
+def test_cost_report_folds_battery_escalations_into_the_battery_line():
+    """count_battery_escalations() previously had no production caller — the
+    acceptance number existed only in a test. Fold it into the battery block
+    this module already owns and prints."""
+    events = [
+        {"type": "battery_oracle", "detail": {"tier": "strong"}},
+        {"type": "lead_escalated", "detail": {"reason": "battery_escalation"}},
+        {"type": "lead_escalated", "detail": {"reason": "battery_escalation"}},
+        {"type": "lead_escalated", "detail": {"reason": "capped"}},  # unrelated, must not count
+    ]
+    report = analyze_run(events)
+    assert report["battery"]["escalations"] == 2
+    formatted = _format(report)
+    assert "escalations 2" in formatted
