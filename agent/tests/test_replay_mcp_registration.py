@@ -3,7 +3,7 @@ import amaterasu.agent.mcp.replay_mcp_server as srv
 
 def test_tools_registered():
     names = set(srv.registered_tool_names())
-    assert "replay" in names and "replay_race" in names
+    assert "replay" in names and "replay_race" in names and "probe_many" in names
 
 
 def test_replay_race_requires_justification_in_schema():
@@ -63,3 +63,29 @@ def test_race_n_clamped_to_burst_cap(monkeypatch):
                            justification="lead", n=9999)
     assert seen["n"] == RACE_BURST_N
     assert "statuses" not in out          # output stays bounded
+
+
+def test_probe_many_refuses_write_method_never_sends(monkeypatch):
+    def _boom(*a, **k):
+        raise AssertionError("send_fn must not be called for a refused entry")
+    monkeypatch.setattr(srv, "_scope_gate", lambda: _AllowAll())
+    monkeypatch.setattr(srv.replay_mod, "build_send_fn", lambda *a, **k: _boom)
+    out = srv._probe_many([{"url": "https://x.test/a", "method": "DELETE"}])
+    assert len(out) == 1
+    assert "method" in out[0]["refused"]
+
+
+def test_probe_many_bounded_no_bodies(monkeypatch):
+    monkeypatch.setattr(srv, "_scope_gate", lambda: _AllowAll())
+    monkeypatch.setattr(srv.replay_mod, "build_send_fn",
+                        lambda *a, **k: (lambda method, url, headers, body:
+                                         {"status": 200, "headers": {}, "body": "x" * 999}))
+    out = srv._probe_many([{"url": "https://x.test/a"}, {"url": "https://x.test/b"}])
+    assert len(out) == 2
+    assert all("body" not in r for r in out)
+    assert out[0]["status"] == 200 and out[0]["len"] == 999
+
+
+class _AllowAll:
+    def allows(self, url):
+        return True

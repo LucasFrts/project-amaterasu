@@ -311,6 +311,8 @@ REPLAY_HTTP_TIMEOUT = 20        # seconds, per replayed request through the egre
 REPLAY_MAX_CONCURRENCY = RACE_BURST_N   # MUST be >= RACE_BURST_N: a race needs all N
                                         # shots in flight at once; a smaller cap silently
                                         # throttles the window -> race false negatives.
+PROBE_MANY_MAX_REQUESTS = 50    # hard cap on probe_many's input list (read-only
+                                 # multi-URL probe) — bounds one MCP call's egress fanout
 
 # ── SP3 §4.8 authenticated-hunt budget ────────────────────────────────────────
 AUTH_HUNT_PER_CONTEXT = 4       # authed hunts allotted per live AuthContext

@@ -127,6 +127,23 @@ def replay_race(url: str, method: str, justification: str, mode: str = "burst",
                         headers=headers, body=body)
 
 
+def _probe_many(requests: list) -> list[dict]:
+    send_fn = replay_mod.build_send_fn()
+    return replay_mod.probe_many(requests or [], scope_gate=_scope_gate(), send_fn=send_fn)
+
+
+@mcp.tool()
+def probe_many(requests: list[dict]) -> list[dict]:
+    """Bounded, READ-ONLY probe across MANY urls in one call (GET/HEAD/OPTIONS
+    only -- any other method is refused per-entry). Each request is {"url",
+    "method"?, "headers"?, "body"?}. Returns one row per request with status,
+    length, and timing only -- NEVER a response body -- so use this to confirm
+    or rule out a lead across many URLs in one call without flooding the
+    transcript with raw responses. Capped at PROBE_MANY_MAX_REQUESTS; scope-gated
+    per entry (fail-closed), egress-proxied."""
+    return _probe_many(requests)
+
+
 def registered_tool_names() -> list[str]:
     import asyncio
     return [t.name for t in asyncio.run(mcp.list_tools())]

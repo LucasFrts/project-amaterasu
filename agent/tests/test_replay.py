@@ -102,3 +102,36 @@ def test_matrix_to_classify_flags_strong_idor():
     # matrix has no own-object baseline -> caps at weak (still a flagged idor lead).
     assert classes["idor"]["confidence"] == "weak"     # B saw A's object
     assert "bac" not in classes                         # unauth was denied
+
+
+# ── probe_many: bounded read-only multi-URL probe (Task 7) ──────────────────
+
+def _fake_send(method, url, headers, body):
+    return {"status": 200, "headers": {}, "body": "x" * 7}
+
+
+def test_probe_many_returns_one_row_per_request_without_bodies():
+    rows = replay.probe_many([{"url": "https://x.test/a"}, {"url": "https://x.test/b"}],
+                             scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send)
+    assert len(rows) == 2
+    assert all("body" not in r for r in rows)
+
+
+def test_probe_many_refuses_out_of_scope_entry_without_aborting():
+    rows = replay.probe_many([{"url": "https://x.test/a"}, {"url": "https://evil.test/b"}],
+                             scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send)
+    assert rows[0]["refused"] is None
+    assert "scope" in rows[1]["refused"]
+
+
+def test_probe_many_refuses_write_method_per_entry():
+    rows = replay.probe_many([{"url": "https://x.test/a", "method": "POST"}],
+                             scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send)
+    assert "method" in rows[0]["refused"]
+
+
+def test_probe_many_truncates_at_cap():
+    from amaterasu.agent import config
+    rows = replay.probe_many([{"url": f"https://x.test/{i}"} for i in range(500)],
+                             scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send)
+    assert len(rows) == config.PROBE_MANY_MAX_REQUESTS

@@ -10,9 +10,11 @@ from pathlib import Path
 
 from amaterasu.agent import crawl as crawl_mod, diff as diff_mod, roe as roe_mod, session as session_mod
 from amaterasu.agent.config import (MAX_REPLAY_INSTANCES, NON_IDEMPOTENT_METHODS,
-                                     RACE_BURST_N, RACE_TIMEOUT,
+                                     PROBE_MANY_MAX_REQUESTS, RACE_BURST_N, RACE_TIMEOUT,
                                      REPLAY_EXPECTED_MAX_SUCCESS, REPLAY_HTTP_TIMEOUT,
                                      REPLAY_MAX_CONCURRENCY, SEQUENCE_MAX_STEPS)
+
+PROBE_MANY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})   # read-only by construction
 
 
 def _inject_identity(headers: dict, identity) -> dict:
@@ -59,6 +61,43 @@ def replay_matrix(instance: dict, *, owner_identity, other_identity, scope_gate,
         "cross": _r(other_identity) if other_identity else None,
         "unauth": _r(None),
     }
+
+
+def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -> list[dict]:
+    """Bounded, read-only multi-URL probe: send up to `cap` GET/HEAD/OPTIONS
+    requests in one call and return one row per request with status/length/timing
+    only (no bodies — a big fanout must never flood the hunt's context). Each
+    entry is {"url", "method"?, "headers"?, "body"?}; method defaults to GET.
+    Gated per-entry, fail-closed, never aborting the rest of the batch: a
+    non-read method is refused without sending, and an out-of-scope (or
+    unparseable) url is refused via the SAME scope_gate.allows() check replay()
+    uses. Reuses the injected send_fn seam (the scope/egress-gated transport
+    burst() also sends through) — no new HTTP path."""
+    import time
+    cap = PROBE_MANY_MAX_REQUESTS if cap is None else cap
+    out: list[dict] = []
+    for entry in (requests or [])[:cap]:
+        url = str(entry.get("url", "") or "")
+        method = str(entry.get("method", "GET") or "GET").upper()
+        row = {"url": url, "status": None, "len": None, "elapsed_ms": None, "refused": None}
+        if method not in PROBE_MANY_METHODS:
+            row["refused"] = f"method-not-allowed:{method}"
+            out.append(row)
+            continue
+        if not scope_gate.allows(url):
+            row["refused"] = "out-of-scope"
+            out.append(row)
+            continue
+        start = time.monotonic()
+        resp = send_fn(method, url, entry.get("headers") or {}, entry.get("body")) or {}
+        row["elapsed_ms"] = round((time.monotonic() - start) * 1000, 1)
+        if resp.get("refused"):
+            row["refused"] = str(resp["refused"])
+        else:
+            row["status"] = resp.get("status")
+            row["len"] = len(str(resp.get("body", "") or ""))
+        out.append(row)
+    return out
 
 
 # ── SP3 §4.5 race / concurrency primitives ───────────────────────────────────
