@@ -1,4 +1,7 @@
 from amaterasu.agent.battery import assemble as asm
+from amaterasu.agent.battery.assemble import scenario_key
+from amaterasu.agent.battery.executor import Scenario
+from amaterasu.agent.battery.oracle import OracleSpec
 
 # A minimal, self-contained XSS template so these tests exercise assemble LOGIC
 # independent of the shipping seed library (which grows over time).
@@ -85,3 +88,29 @@ def test_empty_when_no_match_and_no_budget(tmp_path):
                        suspected=[], in_scope=["h"], forge_ctx=None,
                        template_root=_root(tmp_path), cap=20)
     assert out == []  # the only template needs a "q" param, which is absent
+
+
+def _scn(*, url="http://h/s", param="id", inject_at="param", payload="'",
+         template_id="sqli-error", vuln_class="sqli", tier="strong", method="GET"):
+    return Scenario(template_id=template_id, vuln_class=vuln_class, tier=tier,
+                     method=method, url=url, inject_at=inject_at,
+                     oracle=OracleSpec(type="sql-error"), param=param,
+                     payload=payload)
+
+
+def test_same_template_different_urls_are_distinct_scenarios():
+    # two endpoints, one literal-payload sqli template -> two scenarios, not one
+    eps = [{"method": "GET", "path": "/a", "params": ["id"], "url": "https://h/a?id=1"},
+           {"method": "GET", "path": "/b", "params": ["id"], "url": "https://h/b?id=1"}]
+    out = asm.assemble(host="https://h", fingerprint={}, endpoints=eps,
+                       suspected=["sqli"], in_scope=["h"], forge_ctx=None)
+    urls = {(s.url, s.param) for s in out if s.vuln_class == "sqli"}
+    assert len(urls) >= 2
+
+
+def test_scenario_key_separates_param_and_inject_at():
+    a = _scn(url="https://h/a", param="id", inject_at="param")
+    b = _scn(url="https://h/a", param="q", inject_at="param")
+    c = _scn(url="https://h/a", param="id", inject_at="header")
+    keys = {scenario_key(s, host="https://h", tech_sig="x") for s in (a, b, c)}
+    assert len(keys) == 3

@@ -44,6 +44,17 @@ def _base_url(host: str) -> str:
     return host if "://" in host else f"https://{host}"
 
 
+def scenario_key(s: Scenario, *, host: str, tech_sig: str) -> tuple:
+    """Identity for dedup/ranking. Must separate scenarios that hit different
+    endpoints/params/injection points even when they share a template+payload
+    (a literal-payload template like sqli/error-quote is otherwise identical
+    across every endpoint it matches) — url/param/inject_at are the fields
+    that actually distinguish one endpoint's probe from another's.
+    """
+    return (host, normalize_vuln_class(s.vuln_class), s.template_id, s.url,
+            s.param or "", s.inject_at, s.payload, tech_sig)
+
+
 def assemble(*, host: str, fingerprint: dict, endpoints: list[dict],
              suspected: list[str], in_scope: list[str],
              forge_ctx: ForgeCtx | None = None,
@@ -84,13 +95,15 @@ def assemble(*, host: str, fingerprint: dict, endpoints: list[dict],
             for d in out or []:
                 forged.append(Scenario.from_forge(d, base_url=base_url))
 
-    # dedup by (host, class, template_id, tech_sig); strong-tier library first
+    # dedup by (host, class, template_id, url, param, inject_at, payload, tech_sig)
+    # — url/param/inject_at keep distinct endpoints as distinct scenarios even when
+    # they share a literal payload; strong-tier library first.
     sig = pf.tech_sig(fingerprint)
     ranked = sorted(lib, key=lambda s: 0 if s.tier == "strong" else 1) + forged
     out: list[Scenario] = []
     seen: set[tuple] = set()
     for s in ranked:
-        key = (host, normalize_vuln_class(s.vuln_class), s.template_id, s.payload, sig)
+        key = scenario_key(s, host=host, tech_sig=sig)
         if key in seen:
             continue
         seen.add(key)
