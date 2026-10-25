@@ -671,6 +671,150 @@ mapping as the single source of truth. **needs: []** (Tasks 6 and 8 have landed)
 
 ---
 
+## Task 11 — close the interactive `capabilities` exposure this branch opened (whole-branch review, critical)
+
+**Why this task exists.** The whole-branch security lens found, and the controller
+re-verified, that rooting the two tracked MCP registries brings the `capabilities`
+server **to life in interactive Claude Code sessions** for the first time. Before this
+branch it was `CONNECTION_CLOSED` (the very `ModuleNotFoundError` this plan fixes); the
+rooted entry plus this operator's `.claude/settings.local.json`, which already lists
+`capabilities` in `enabledMcpjsonServers`, makes it live the moment the documented
+`export AMATERASU_IMPORT_ROOT=...` is in place — with no new consent step.
+
+That server is the one MCP surface with **no rails**. `agent/capabilities.py:110-139`:
+`invoke_capability(cap_id, target, in_scope, args)` writes the **caller's own**
+`in_scope` list to a temp scope file and calls
+`run_tool(cap_id, target, scope_file=…, confirm=bool(args.get("confirm")))` — so the
+model supplies both the scope and the confirmation. It reaches every
+`arsenal/tools.yaml` entry, including the five CLAUDE.md names as human-only
+(`fuxploider`, `multipart-mutator`, `h1-race`, `zero-day-fuzzer`, `msfconsole`), plus
+the `full_hunt` pipeline. Its own in-code NOTE says exactly this and says not to widen
+it "without first building equivalent rails"; the parked ruling honored that for
+`provider.DEFAULT_ALLOWED` (the DeepSeek bridge path — correctly still 0 patterns), but
+the **interactive** path has no `DEFAULT_ALLOWED`: every server in `.mcp.json` is handed
+straight to the model. One
+`mcp__capabilities__invoke_capability(cap_id="h1-race", target="https://victim",
+in_scope=["*.com"], args={"confirm": true})` replaces deterministic safety layer 1 with
+LLM judgment and points a flood tool at a third-party production target.
+
+> **Ruled:** `capabilities` does not ship in a tracked registry. Remove its entry from
+> both `.mcp.json` and `agent/mcp/amaterasu-mcp.json`. The module stays on disk for
+> deliberate operator use through an explicit `--mcp-config` pointing at an untracked,
+> operator-only registry; document that in the same breath so the capability is not
+> silently lost. Pin it the way `agent/tests/test_exposed_tools_safety_invariant.py`
+> pins the human-only tool set: a test asserting **no tracked MCP registry carries a
+> `capabilities` server**, whose failure message names the breakage —
+> "`invoke_capability`'s arsenal_tool branch takes `in_scope` and `confirm` from the
+> caller, so exposing it to a model bypasses `EXPOSED`, the arg policy and the scope
+> gate."
+>
+> Rails-first is the alternative, not a shortcut: if the entry is ever restored it needs
+> `AMATERASU_SCOPE_FILE` instead of the caller's `in_scope`, `cap_id` restricted to the
+> `EXPOSED` set, the `pipeline`/`persona` branches dropped, and `confirm` routed through
+> `_confirm_allowed()`. Do not build that here.
+
+**Files:**
+- Modify: `.mcp.json`, `agent/mcp/amaterasu-mcp.json`, `CLAUDE.md` (the registry list in
+  Layout Notes, which names `capabilities` today — replace with the operator-only note),
+  `agent/mcp/capabilities_mcp_server.py` (docstring only: state that no tracked registry
+  may carry it and why)
+- Test: `agent/tests/test_capabilities_not_in_tracked_registries.py` (new)
+
+**Interfaces: Consumes** nothing. **Produces** the registry invariant. **needs: []**
+
+**Steps**
+- [ ] **Step 1: Write the failing test first** — walk every tracked `*.mcp.json` /
+  `*mcp*.json` registry in the repo (glob, do not hardcode two paths — a third copy is
+  how this would come back) and assert none declares a `capabilities` server. Red today.
+- [ ] **Step 2: Run it; confirm it fails naming both registries.**
+- [ ] **Step 3: Remove both entries**, update `CLAUDE.md`'s registry list and the server
+  module docstring, and state the operator-only `--mcp-config` path.
+- [ ] **Step 4: Run** `python3 -m pytest agent/battery/tests agent/tests plugin/tests -q`
+  — and confirm `agent/tests/test_mcp_registry_rooting.py` still passes with one fewer
+  server (it may enumerate the registry).
+- [ ] **Step 5: Commit** by explicit path — never `git add -A`.
+
+---
+
+## Task 12 — the two remaining blocking findings + the deduped minors (whole-branch review)
+
+**Why this task exists.** Two important findings and four minors survived the
+whole-branch review. None is a defect in a reviewer; each is verified against the
+branch.
+
+**Blocking:**
+- **The Step 0 root recipe is cwd-sensitive** (redteam, verified). The rendered
+  `/amaterasu-hunt` body opens with "all commands below run from the PARENT directory",
+  and Step 0 then says to compute the root with
+  `python3 -c "import pathlib; print(pathlib.Path.cwd().resolve().parent)"` and export
+  **exactly** what it prints. Run in the cwd the body itself establishes, that prints the
+  **grandparent** — and every python MCP server goes back to `CONNECTION_CLOSED`, i.e.
+  the bug this plan exists to fix, now stated as fact by the agent.
+  `plugin/tests/test_assemble.py:96` pins only the old literal `$(cd .. && pwd)` string,
+  so it stays green while the property is back, and
+  `test_amaterasu_hunt_command_root_recipe_actually_runs` (line 166) runs the recipe in
+  the single cwd where it happens to be correct.
+  > **Ruled:** make the recipe **cwd-independent** (take the checkout path as an
+  > argument, or `dirname "$(git -C <checkout> rev-parse --show-toplevel)"`), and convert
+  > the line-96 literal pin into the property pin it was meant to be by parameterizing
+  > `test_amaterasu_hunt_command_root_recipe_actually_runs` over at least two cwds (the
+  > checkout and its parent), asserting `stdout == str(import_root())` in both.
+- **The initial MCP child spawn is still missing the run-identity env** (bughunter,
+  verified by probe). The live-env fix covers fault **respawns** only; the first spawn —
+  the one that serves the whole run — goes out without `AMATERASU_APEX_DIR`,
+  `AMATERASU_RUN_ID`, `AMATERASU_EVENTS_FILE`, so `mcp__memory__recall` returns `[]` and
+  `mcp__replay__*` refuses every named identity for the entire autonomous run, while the
+  new comment asserts the opposite.
+  > **Ruled:** fix the initial spawn to build its env from the same source the respawn
+  > path uses, and pin it with a test that captures the **first** child's env (not a
+  > respawn's) and asserts all three vars are present. Correct the comment to describe
+  > what the code does.
+
+**Minors, deduped (raised by more than one lens where noted):**
+- **The remedy registry covers 2 of 4 emit sites** (raised 2×). Task 10's registry lives
+  in the DeepSeek-specific bridge and classifies only the two reasons that task touched;
+  `session_refresh.py`'s `token_dead`/`cf_headless_refresh_disabled` and
+  `orchestrator.py::_auth_hunt_recover`'s `no_live_auth_session`/
+  `no_auth_session_registered` still emit raw dicts, and the AST pin that would have
+  noticed is gone. Route all four through `human_needed_detail()` and declare them in
+  `HUMAN_NEEDED_REMEDY`; keep the back-compat denylist default for records that predate
+  it. Task 10's write-set deliberately excluded those files — this is the follow-through,
+  not a reversal.
+- **`import_root()` does not validate its own result** — it never checks that the
+  computed root actually contains a directory named `amaterasu`, so a differently-named
+  or symlinked checkout yields a root under which `import amaterasu` cannot resolve, and
+  the only symptom is seven `CONNECTION_CLOSED`s. Fail loudly at the source instead.
+- **The branch's deliverable is gated on an undocumented manual export** (raised 2×).
+  `AMATERASU_IMPORT_ROOT` appears in `install.sh` stdout and the agent-facing Step 0
+  prose, but not in `CLAUDE.md` or `.env.example`; neither is the new invariant that the
+  two tracked registry copies must stay byte-identical. Document both where the next
+  reader looks.
+- **Do NOT act on the "unlock arsenal/replay for interactive sessions" suggestion.**
+  One lens proposed exporting `AMATERASU_SCOPE_FILE`/`AMATERASU_APEX_DIR` to make
+  `mcp__arsenal__*`/`mcp__replay__*` usable interactively. That is a safety-envelope
+  change, not a rooting fix, and it is out of this plan's scope. Leave Step 0's statement
+  that those calls stay scope-denied in an interactive session as-is.
+
+**Files:**
+- Modify: `plugin/assemble.py`, `agent/deepseek/mcp_bridge.py`, `agent/mcp/rooting.py`,
+  `agent/session_refresh.py`, `agent/orchestrator.py`, `CLAUDE.md`, `.env.example`
+- Test: `plugin/tests/test_assemble.py`, `agent/tests/test_mcp_bridge_skip_events.py`,
+  `agent/tests/test_mcp_registry_rooting.py`
+
+**Interfaces: Consumes** Task 11's registry invariant (both touch `CLAUDE.md`).
+**needs: [11]**
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first** — the two-cwd recipe property, the
+  first-child env capture, all four `human_needed` reasons routed through the registry,
+  and `import_root()` refusing a root with no `amaterasu` directory under it.
+- [ ] **Step 2: Run them; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `python3 -m pytest agent/battery/tests agent/tests plugin/tests agent/tui/tests -q`.
+- [ ] **Step 5: Commit** by explicit path — never `git add -A`.
+
+---
+
 ## Acceptance for the whole branch
 
 1. From INSIDE the repo (the cwd that breaks today), each server imports:
