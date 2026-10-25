@@ -239,7 +239,19 @@ class EventLog:
 
 def parse_events(events_path: Path) -> list[dict]:
     """Read an events.jsonl file and return all records as a list of dicts.
-    Missing file returns []; malformed lines are silently skipped."""
+    Missing file returns []; malformed lines are silently skipped.
+
+    Finding 6: a line that parses as valid JSON but is not an object (a
+    bare scalar/list, e.g. a hand-edited or torn line that happens to
+    read as `"pwn"`, `[1, 2]`, `42`, `null`) is ALSO skipped here, never
+    appended -- matching `amaterasu.agent.tui.home.brief`'s own
+    `_parse_events`, which already does this. Without it, every reader
+    of this function's output that does `.get(...)` on a record (this
+    module's own `compute_health_from`, and `tui/picker.py::scan_targets`
+    live on the Home-screen path) raises `AttributeError` on that one
+    non-dict line -- for `scan_targets`, which scans every target in one
+    pass, that aborts the WHOLE Home screen over one torn file in one
+    target's directory, not just that target's row."""
     path = Path(events_path)
     if not path.exists():
         return []
@@ -248,9 +260,11 @@ def parse_events(events_path: Path) -> list[dict]:
         line = line.strip()
         if line:
             try:
-                records.append(json.loads(line))
+                obj = json.loads(line)
             except json.JSONDecodeError:
-                pass
+                continue
+            if isinstance(obj, dict):
+                records.append(obj)
     return records
 
 
@@ -268,6 +282,14 @@ def compute_health_from(records: list[dict], *, now: datetime | None = None) -> 
         return "idle"
 
     last = records[-1]
+    # Finding 6: `records` is `list[dict]` by this function's own
+    # signature, but it is reachable with externally-supplied lists too
+    # (a test, or any future caller that does not route through this
+    # module's own `parse_events`) -- a non-dict last element (a bare
+    # JSON scalar/list that slipped through) must not raise
+    # `AttributeError` here, one line above the `detail`-read guard this
+    # function already has for the same class of torn/hand-edited input.
+    last = last if isinstance(last, dict) else {}
     last_type = last.get("type")
 
     if last_type == "session_end":

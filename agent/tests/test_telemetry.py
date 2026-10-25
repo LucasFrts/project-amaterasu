@@ -669,3 +669,62 @@ def test_explore_bot_dispatch_carries_agent_id_and_parent(tmp_path, monkeypatch)
     subsys = [e for e in events if e.get("type") == "subsystem"
               and e.get("detail", {}).get("name") == "explore_bot"]
     assert subsys and subsys[0]["agent_id"] == seen_kwargs["agent_id"]
+
+
+def test_parse_events_drops_non_dict_lines(tmp_path):
+    """Finding 6: a line that parses as valid JSON but is not an object
+    (a bare scalar/list -- `"pwn"`, `[1, 2]`, `42`, `null`) must be
+    dropped by `parse_events`, matching
+    `amaterasu.agent.tui.home.brief._parse_events`'s own filtering.
+    Without it, every reader that does `.get(...)` on a record --
+    `compute_health_from` and `tui/picker.py::scan_targets` -- raises
+    `AttributeError` on exactly this input."""
+    events = tmp_path / "events.jsonl"
+    events.write_text(
+        '{"ts":"2026-10-24T10:00:00Z","type":"heartbeat"}\n'
+        '"pwn"\n'
+        "[1, 2]\n"
+        "42\n"
+        "null\n"
+    )
+    records = parse_events(events)
+    assert records == [{"ts": "2026-10-24T10:00:00Z", "type": "heartbeat"}]
+
+
+def test_compute_health_tolerates_non_dict_last_record():
+    """Finding 6: `compute_health_from`'s `last.get("type")` -- one line
+    above the already-guarded `detail` read -- must not raise
+    `AttributeError` when the LAST record itself is a non-dict (a bare
+    JSON scalar/list reached directly, bypassing `parse_events`'s own
+    filter -- e.g. a caller that built the list another way)."""
+    from amaterasu.agent.telemetry import compute_health_from
+
+    for bad_last in ("pwn", [1, 2], 42, None):
+        records = [{"ts": "2026-10-24T10:00:00Z", "type": "heartbeat"}, bad_last]
+        # Must not raise.
+        assert compute_health_from(records) in ("idle", "crashed", "running",
+                                                  "token-exhausted", "done")
+
+
+def test_scan_targets_survives_one_torn_events_line_in_one_target(tmp_path):
+    """Finding 6, live reachability: `picker.scan_targets` iterates raw
+    `parse_events` output directly (`e.get("type")`, `events[-1].get("ts")`)
+    with no try/except of its own -- one torn/hand-edited line in ONE
+    target's `events.jsonl` must not take down the whole Home screen's
+    row listing for every other target too."""
+    from amaterasu.agent.tui import picker
+
+    good = tmp_path / "good.com"
+    good.mkdir()
+    (good / "state.json").write_text(json.dumps({"phase": "hunt"}))
+
+    torn = tmp_path / "torn.com"
+    torn.mkdir()
+    (torn / "state.json").write_text(json.dumps({"phase": "hunt"}))
+    (torn / "events.jsonl").write_text(
+        '{"ts":"2026-10-24T10:00:00Z","type":"heartbeat"}\n"pwn"\n'
+    )
+
+    rows = picker.scan_targets(tmp_path)
+    apexes = {r["apex"] for r in rows}
+    assert {"good.com", "torn.com"} <= apexes

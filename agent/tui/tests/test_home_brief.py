@@ -704,13 +704,11 @@ def test_unreadable_events_file_is_not_reported_as_clean_finish(tmp_path):
     assert "indisponível" in b.headline
 
 
-def test_blocker_reason_is_truncated_and_escaped_at_the_source():
+def test_blocker_reason_is_truncated_at_the_source():
     """Ruling 4 (part 1): a sourced `reason` is capped to 120 chars +
-    ellipsis and Rich-markup-escaped BEFORE it reaches the blocker string
-    -- an event's `detail.reason` can quote target-derived text (a
-    response excerpt, a header value), so an unbounded/unescaped render
-    both pushes the Home layout apart and lets that text's own Rich
-    markup execute on the entry screen."""
+    ellipsis BEFORE it reaches the blocker string -- an event's
+    `detail.reason` can quote target-derived text (a response excerpt, a
+    header value), so an unbounded render pushes the Home layout apart."""
     row = _row(phase="hunt")
     long_reason = "RESP: [bold red]x[/]" + "A" * 500
     events = [_ev("2026-10-24T10:00:00Z", "limit_hit", reason=long_reason)]
@@ -718,11 +716,45 @@ def test_blocker_reason_is_truncated_and_escaped_at_the_source():
                        running=True, now=B._parse_ts("2026-10-24T10:00:05Z"),
                        spawned_ts=None)
     joined = " ".join(b.blockers)
-    # Escaped at the source: Rich's own `escape()` prepends a backslash to
-    # every "[" so it renders literally instead of being parsed as markup.
-    assert "\\[bold red]" in joined
     # capped: ev_type + ": " + 120 chars + ellipsis, nowhere near 500+.
     assert len(joined) < 200
+
+
+def test_blocker_reason_is_not_double_escaped_by_the_render_boundary():
+    """Finding 3: `brief.py` must NOT escape Rich markup at the source --
+    `screen.py::_rescan`/`_update_right_pane` already escapes the WHOLE
+    rendered brief at its one render boundary
+    (`_escape_markup(render_brief_text(brief))`). Escaping at the source
+    too means the operator sees literal backslashes
+    (`\\[bold red]pwn\\[/]`) instead of the recorded reason
+    (`[bold red]pwn[/]`) rendered as plain text -- and every non-Rich
+    consumer of `blockers` (a log line, a plain print, a future JSON
+    export) would inherit backslashes that were never actually in the
+    source event. Drives the REAL two-layer pipeline (`brief` then
+    `screen`'s own `_escape_markup`/`render_brief_text`), not `brief.py`
+    in isolation, so a regression that reintroduces source-level escaping
+    is caught here even though `brief.py`'s own unit tests would still
+    pass."""
+    from rich.markup import escape as screen_escape
+
+    from amaterasu.agent.tui.home import screen as home_screen
+
+    row = _row(phase="hunt")
+    raw_reason = "RESP: [bold red]pwn[/]"
+    events = [_ev("2026-10-24T10:00:00Z", "limit_hit", reason=raw_reason)]
+    b = B.build_brief(row, state={"phase": "hunt"}, events=events,
+                       running=True, now=B._parse_ts("2026-10-24T10:00:05Z"),
+                       spawned_ts=None)
+    # One layer of escaping (the render boundary's), not two: Rich's own
+    # `escape()` is idempotent-free -- escaping an already-escaped string
+    # doubles its backslashes, so this pins the single-escape invariant
+    # directly rather than just asserting "no backslash".
+    rendered = screen_escape(home_screen.render_brief_text(b))
+    # Exactly ONE backslash per literal "[" from the raw reason -- a
+    # double-escape (the source escaping, then the render boundary
+    # escaping that already-escaped text) would produce "\\\\[" instead.
+    assert "\\\\[" not in rendered
+    assert rendered.count("\\[") == raw_reason.count("[")
 
 
 def test_blocker_present_but_empty_reason_does_not_fall_back_to_marker():
@@ -739,3 +771,127 @@ def test_blocker_present_but_empty_reason_does_not_fall_back_to_marker():
                        spawned_ts=None)
     joined = " ".join(b.blockers)
     assert "quota" not in joined
+
+
+# -- Fix round 1 (review of Task 7) ------------------------------------------
+
+def test_never_run_target_with_empty_apex_dir_is_inactive_not_stalled(tmp_path):
+    """Finding 1: a target that has NEVER run (no `state.json`, no
+    `events.jsonl` -- an apex dir that exists but is otherwise empty)
+    must read `inactive`/`○` with NO blockers, same as before Task 7.
+    Before Task 7's fix, `events_unreadable` was set from `events is
+    None` alone, which is also true for a never-run target -- so a
+    never-run target rendered the `stalled` alarm plus an
+    "eventos indisponíveis" blocker about an execution that never
+    happened."""
+    apex_dir = tmp_path / "nevers.com"
+    apex_dir.mkdir(parents=True)
+    b = B.brief_for_target("nevers.com", targets_dir=tmp_path,
+                            now=1_793_000_000.0,
+                            is_running_fn=lambda d: False)
+    assert b.status == "inactive"
+    assert b.glyph == "○"
+    assert b.blockers == ()
+
+
+def test_future_last_event_timestamp_is_not_treated_as_evidence_of_life():
+    """Findings 2/5: a FUTURE `last_ts` (NFS skew, a touched file, a VM
+    clock jump -- the same clock-input class Ruling 2 names) must not
+    make `elapsed = now - last_event_ts` negative and fall through every
+    `elapsed > threshold` check into a permanent, false `active` reading
+    -- worse than the `starting`-forever failure Task 6 banned, because
+    `active` suppresses the stall blocker entirely."""
+    row = _row(phase="hunt")
+    now = 1_793_000_000.0
+    future_ts = "2030-01-01T00:00:00Z"
+    events = [_ev(future_ts, "phase_start")]
+    b = B.build_brief(row, state={"phase": "hunt"}, events=events,
+                       running=True, now=now, spawned_ts=now - 10_000)
+    assert b.status != "active"
+
+
+def test_future_last_event_timestamp_not_running_is_not_active():
+    """Findings 2/5, not-running variant: the same future-timestamp bypass
+    reached with no process attached must not render `active` either --
+    there is no agent "actively working" with nothing attached."""
+    row = _row(phase="hunt")
+    now = 1_793_000_000.0
+    future_ts = "2030-01-01T00:00:00Z"
+    events = [_ev(future_ts, "phase_start")]
+    b = B.build_brief(row, state={"phase": "hunt"}, events=events,
+                       running=False, now=now, spawned_ts=None)
+    assert b.status != "active"
+
+
+def test_torn_events_file_with_zero_records_is_not_a_clean_finish(tmp_path):
+    """Finding 4: `events.jsonl` that EXISTS but yields zero parseable
+    records (a torn final write with no closing brace, or a genuinely
+    empty file) must not assert a clean finish either -- `_parse_events`
+    collapses both to `[]`, which is indistinguishable from "read and
+    found truly empty", so `run_ended` must not be inferred `True` from
+    it. Before this fix: `events_unreadable` stayed `False` for a
+    present-but-empty-after-parse file, `compute_health_from([])`
+    returned `"idle"`, and the brief read `execução encerrada` (a clean
+    end) for a torn write."""
+    def fake_read(path):
+        if path.name == "state.json":
+            return json.dumps({"phase": "hunt"})
+        if path.name == "events.jsonl":
+            # Torn mid-write: no closing brace, not valid JSON.
+            return '{"ts":"2026-10-24T10:00:00Z","type":"ses'
+        return None
+
+    b = B.brief_for_target("torn.com", targets_dir=tmp_path,
+                            now=1_793_000_000.0, read_fn=fake_read,
+                            is_running_fn=lambda d: False)
+    assert "execução encerrada" not in b.headline
+    assert "indisponível" in b.headline
+
+
+def test_empty_events_file_is_not_a_clean_finish(tmp_path):
+    """Finding 4, empty-file variant: a zero-byte `events.jsonl` must read
+    the same way as the torn-line case -- not a measured clean end."""
+    def fake_read(path):
+        if path.name == "state.json":
+            return json.dumps({"phase": "hunt"})
+        if path.name == "events.jsonl":
+            return ""
+        return None
+
+    b = B.brief_for_target("empty-events.com", targets_dir=tmp_path,
+                            now=1_793_000_000.0, read_fn=fake_read,
+                            is_running_fn=lambda d: False)
+    assert "execução encerrada" not in b.headline
+    assert "indisponível" in b.headline
+
+
+def test_not_running_never_reads_starting_status():
+    """Finding 7: when `running` is False, a spawn-time anchor (a
+    pidfile/`state.json` mtime) must not grant the `starting` grace --
+    no process exists, so that mtime is not evidence of life, it is a
+    stale fact about a dead run. Fuzzes a handful of fresh anchors to
+    pin the invariant generally, not just at one offset."""
+    for age in (0.0, 1.0, 30.0, 59.0):
+        row = _row(phase="hunt")
+        now = 1_793_000_000.0
+        b = B.build_brief(row, state={"phase": "hunt"}, events=None,
+                           running=False, now=now, spawned_ts=now - age)
+        assert b.status != "starting", f"age={age}"
+
+
+def test_not_running_events_unreadable_has_its_own_next_move(tmp_path):
+    """Finding 7, next_move half: an unreadable event stream with no
+    process attached must get a next_move that names the actual problem
+    (investigate the unreadable stream), not the generic clean-finish
+    sentence that used to fall through underneath it."""
+    def fake_read(path):
+        if path.name == "state.json":
+            return json.dumps({"phase": "hunt"})
+        return None  # events.jsonl missing/unreadable
+
+    b = B.brief_for_target("crashy2.com", targets_dir=tmp_path,
+                            now=1_793_000_000.0, read_fn=fake_read,
+                            is_running_fn=lambda d: False)
+    assert b.status != "starting"
+    assert "ilegível" in b.next_move or "eventos" in b.next_move
+    assert "iniciar uma nova hunt" not in b.next_move

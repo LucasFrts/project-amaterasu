@@ -54,8 +54,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from rich.markup import escape as _escape_markup
-
 from amaterasu.agent import config, runlock, telemetry
 from amaterasu.agent.tui import liveness
 
@@ -122,15 +120,24 @@ def _blocker_key_and_text(ev: dict) -> tuple[tuple[str, object], str] | None:
         reason = detail.get("marker")
     if reason:
         reason_str = reason if isinstance(reason, str) else repr(reason)
-        # Task 7 Ruling 4 (part 1): a sourced `reason` can quote
-        # target-derived text (a response excerpt, a header value)
-        # verbatim -- truncate to a fixed width and escape Rich markup AT
-        # THE SOURCE, before it reaches the blocker string, so a single
-        # event can neither push the Home layout apart nor let that
-        # text's own markup execute on the entry screen.
+        # Task 7 Ruling 4 (part 1), corrected by Finding 3: a sourced
+        # `reason` can quote target-derived text (a response excerpt, a
+        # header value) verbatim -- truncate to a fixed width so a single
+        # event cannot push the Home layout apart. Markup is NOT escaped
+        # here: this module's own `blockers` field is documented
+        # verbatim-sourced data, and `screen.py` already escapes the
+        # WHOLE rendered brief at its one render boundary
+        # (`_escape_markup(render_brief_text(brief))`) before it reaches
+        # Textual. Escaping here too double-escapes -- the operator would
+        # see literal backslashes instead of the recorded reason -- and
+        # duplicates the safety property across two layers, which is how
+        # the next non-Rich consumer (a log line, a plain print, a future
+        # JSON export) inherits backslashes that were never actually in
+        # the source text. Leave sanitizing-for-display to that one
+        # render boundary; this layer only bounds the length.
         if len(reason_str) > _BLOCKER_REASON_MAX_LEN:
             reason_str = reason_str[:_BLOCKER_REASON_MAX_LEN] + "…"
-        text = f"{ev_type}: {_escape_markup(reason_str)}"
+        text = f"{ev_type}: {reason_str}"
     else:
         text = str(ev_type)
     # `reason` goes into a dedupe set's key below (`seen: set[...]`), so it
@@ -225,6 +232,23 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
     event_spawned_ts = _parse_ts(safe_events[0].get("ts")) if safe_events else None
     last_type = safe_events[-1].get("type") if safe_events else None
 
+    # Task 7 Rulings 2 & 5 (Findings 2/5): a FUTURE event timestamp (NFS
+    # skew, a touched file, a VM clock jump -- the same clock-input class
+    # Ruling 2 already names) is not evidence of life either. Left
+    # unguarded, a future `last_ts` makes `compute_status`'s ordinary
+    # `elapsed = now - last_event_ts` negative, which can satisfy
+    # `elapsed <= LLM_CALL_CEILING_S`/fail every `elapsed > threshold`
+    # check and fall through to a permanent `active` reading -- worse than
+    # the "starting forever" failure the Task 6 ruling banned, since
+    # `active` suppresses the stall blocker entirely. Treated as no
+    # timestamp at all (`None`), same as the spawn anchor below, never
+    # clamped to `now` (clamping would fabricate a timestamp that was
+    # never actually recorded).
+    if last_ts is not None and last_ts > now:
+        last_ts = None
+    if event_spawned_ts is not None and event_spawned_ts > now:
+        event_spawned_ts = None
+
     # Anchor preference: a real first event beats the injected spawn-time
     # anchor beats nothing. Deliberately NOT falling back to `now` when the
     # run is RUNNING with zero events -- that anchor is recomputed on every
@@ -239,8 +263,18 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
     # (which, for a no-event entity with `spawned_ts=None`, is `stalled` --
     # zero evidence of life, by `EntityState`'s own documented precondition)
     # rather than a fabricated one.
+    # Finding 7: the pidfile/`state.json`-mtime anchor is only evidence of
+    # life while a process is actually attached (`running`). When
+    # `running` is False, no process exists to have touched that file
+    # moments ago -- an mtime anchor at that point is not evidence, it is
+    # a stale fact about a dead run, and granting it the `starting` grace
+    # (`compute_status`'s `elapsed <= STARTING_CEILING_S` branch) is
+    # exactly the "wedged orchestrator rendering as a healthy young run"
+    # lie Ruling 2 banned, reached through `running=False` instead of
+    # through the clock. A real first EVENT (`event_spawned_ts`) is still
+    # honored either way -- that is actual evidence something happened.
     effective_spawned_ts = event_spawned_ts
-    if effective_spawned_ts is None:
+    if effective_spawned_ts is None and running:
         effective_spawned_ts = spawned_ts
 
     # Task 7 Ruling 2: a FUTURE anchor (NFS skew, a touched file, a VM
@@ -276,9 +310,12 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
     if running:
         run_ended = False
     elif events_unreadable:
-        # Task 7 Ruling 3: `events=None` from `brief_for_target` means
-        # EITHER "no events.jsonl file" OR "events.jsonl exists but could
-        # not be read" -- never "a run that cleanly produced zero events".
+        # Task 7 Ruling 3 + Finding 4: `events_unreadable` from
+        # `brief_for_target` means the target DID run (`never_ran` is
+        # false) and its event stream is EITHER unreadable (missing file
+        # or a read error) OR present but parsed to zero records (a torn
+        # write, an empty file) -- never "a run that cleanly produced
+        # zero events".
         # `compute_health_from([])` returns "idle" (`run_ended=True`,
         # status `inactive`, headline "execução encerrada"), which would
         # assert a CLEAN END from an absence of evidence -- a crashed run
@@ -440,6 +477,12 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
             next_move = "anexar ao cockpit — a execução parece travada"
         else:
             next_move = "anexar ao cockpit para acompanhar a execução"
+    elif events_unreadable:
+        # Finding 7: an unreadable event stream is not the same claim as
+        # "a fresh run is spinning up" (the old fall-through below) nor
+        # "a clean finish" -- name the actual problem (an unreadable
+        # stream means the end of the run cannot be confirmed either way).
+        next_move = "investigar a execução -- stream de eventos ilegível"
     elif health == "crashed":
         next_move = "retomar a hunt (execução interrompida) ou revisar o state.json"
     elif health == "token-exhausted":
@@ -568,13 +611,26 @@ def brief_for_target(
     # hundreds of mapped hosts sitting behind corrupt-on-this-read JSON.
     state_unreadable = state_raw is not None and state is None
     events = _parse_events(read(apex_dir / "events.jsonl"))
-    # Task 7 Ruling 3: `events is None` here means `read_fn` returned
-    # `None` for events.jsonl -- missing file OR unreadable (OSError/
-    # UnicodeDecodeError in `_default_read`) -- never "read and found
-    # empty" (that case parses to `[]`, not `None`). Threaded through so
-    # `build_brief` does not read this absence of evidence as a measured
-    # clean finish.
-    events_unreadable = events is None
+    # Finding 1: "never ran" (no `state.json` at all, and it is not that
+    # `state.json` is unreadable -- `never_ran` below) must NOT also carry
+    # the "events stream is unreadable" alarm just because there is no
+    # `events.jsonl` either -- a target nobody has ever launched has, by
+    # definition, no event stream to be unreadable, and flagging it as
+    # one renders the stalled alarm plus an unconfirmed-end blocker on an
+    # execution that never happened. `events_unreadable` only means
+    # something for a target that DID run.
+    never_ran = state is None and not state_unreadable
+    # Task 7 Ruling 3 + Finding 4: zero evidence of a readable, non-empty
+    # event stream -- EITHER the read failed (`events is None`: missing
+    # file or an OSError/UnicodeDecodeError in `_default_read`) OR it
+    # succeeded but produced not one parseable record (`not events`: a
+    # torn final write, or a genuinely empty file -- `_parse_events`
+    # collapses both to `[]`, which is indistinguishable from "read and
+    # found truly empty", so neither may be read as a measured clean
+    # finish either). Threaded through so `build_brief` never reads
+    # either absence as `compute_health_from([]) == "idle"` == a clean
+    # finish.
+    events_unreadable = (events is None or not events) and not never_ran
     running = is_running(apex_dir)
 
     # Row fields come straight from the SAME parsed `state` this function
