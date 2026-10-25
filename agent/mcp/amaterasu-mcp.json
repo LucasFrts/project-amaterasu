@@ -29,11 +29,6 @@
       "args": ["-m", "amaterasu.agent.mcp.memory_mcp_server"],
       "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
     },
-    "capabilities": {
-      "command": "python3",
-      "args": ["-m", "amaterasu.agent.mcp.capabilities_mcp_server"],
-      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
-    },
     "cve": {
       "command": "python3",
       "args": ["-m", "cve_mcp.server"]

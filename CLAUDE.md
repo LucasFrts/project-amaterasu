@@ -339,9 +339,16 @@ current human-only set so an addition there needs an explicit, reviewed change.
 - `agent/mcp/amaterasu-mcp.json` — MCP server registry: `rag`, `hackerone`,
   `burp` (needs `BURP_MCP_PROXY_JAR`; the old `BURP_MCP_JAR` name still works as a
   legacy fallback — see `agent/preflight.py`), `arsenal` (the curated tool table — see Safety
-  above), `replay`, `memory`, `capabilities`, `cve`, `chrome`. (`caido` is wired
+  above), `replay`, `memory`, `cve`, `chrome`. (`caido` is wired
   as a bridge inside `arsenal/strix_bridge.py`, not as its own top-level MCP
-  server entry here.)
+  server entry here.) `capabilities` (`agent/mcp/capabilities_mcp_server.py`) is
+  deliberately NOT in this tracked registry — its `invoke_capability` takes
+  `in_scope` and `confirm` straight from the caller, bypassing `EXPOSED`, the
+  arg policy and the scope gate (see its module docstring). It stays on disk
+  for deliberate operator use only, via an explicit, untracked, operator-owned
+  registry passed with `claude --mcp-config <path>` — never added back to
+  `.mcp.json` or `agent/mcp/amaterasu-mcp.json`
+  (`agent/tests/test_capabilities_not_in_tracked_registries.py` pins this).
 - `agent/tui/` — the Textual cockpit, the single UI for attaching to a live or
   finished hunt run (superseded the React/FastAPI web dashboard, retired
   2026-10-23). Tails `events.jsonl` natively instead of a websocket stream; its

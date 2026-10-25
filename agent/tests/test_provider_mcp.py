@@ -58,4 +58,8 @@ def test_bundle_json_declares_servers():
     data = json.loads(bundle.read_text())
     # caido removed: dead npm pkg (@caido/mcp-server 404), redundant with burp,
     # and never in DEFAULT_ALLOWED. See agent/AGENT.md.
-    assert set(data["mcpServers"]) == {"rag", "hackerone", "burp", "arsenal", "chrome", "replay", "memory", "capabilities", "cve"}
+    # capabilities removed (Task 11, whole-branch review): invoke_capability
+    # takes in_scope/confirm straight from the caller with no DEFAULT_ALLOWED
+    # -equivalent gate on the interactive path -- see
+    # agent/tests/test_capabilities_not_in_tracked_registries.py.
+    assert set(data["mcpServers"]) == {"rag", "hackerone", "burp", "arsenal", "chrome", "replay", "memory", "cve"}
