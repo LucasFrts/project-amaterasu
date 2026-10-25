@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 
 from amaterasu.agent.tui.home import brief as home_brief
 from amaterasu.agent.tui.home.screen import HomeApp, render_list_text
@@ -345,6 +346,66 @@ def test_confirm_card_argv_always_matches_spawned_argv_for_any_tool(tmp_path):
     _run(go())
 
 
+def test_confirm_card_captures_tool_log_path_from_spawn_fn(tmp_path):
+    """Finding 8: `_confirm_card` must capture whatever `log_path` the real
+    `spawn_fn` attached to the object it returns (the redirected
+    stdout/stderr destination for a detached tool child) onto
+    `self.tool_log_path`, so `__main__.main` can report it instead of only
+    the argv. A `spawn_fn` that returns an object with no such attribute
+    (an older test double, or a non-tool plan) must leave it `None`, never
+    raise."""
+    _seed_target(tmp_path, "a.com")
+
+    def registry_fn():
+        return [{"name": "subfinder", "category": "recon", "engine": "native",
+                 "invoke": "subfinder -d {target}", "target_arg": "target",
+                 "scope_required": True, "safety": "passive", "output": "lines",
+                 "requires_confirmation": False, "when_to_use": "x",
+                 "what_for": "passive subdomain enum", "avoid_when": ""}]
+
+    class _Proc:
+        tool_log_path = Path("/tmp/evidence/tool-subfinder-20260101T000000Z.log")
+
+    def spawn(argv):
+        return _Proc()
+
+    async def go():
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running,
+                      registry_fn=registry_fn)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("t")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+
+        assert app.tool_log_path == _Proc.tool_log_path
+
+    _run(go())
+
+
+def test_confirm_card_tool_log_path_stays_none_without_the_attribute(tmp_path):
+    """The degrade-don't-raise half of the same contract: a `spawn_fn` that
+    returns a plain object (no `tool_log_path` attribute at all -- every
+    existing test double in this file) must not raise, and must leave
+    `app.tool_log_path` `None`."""
+    _seed_target(tmp_path, "a.com")
+
+    async def go():
+        spawn, _ = _spawn_recorder()  # returns object(), no tool_log_path
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+
+        assert app.tool_log_path is None
+
+    _run(go())
+
+
 def test_tool_card_lets_operator_pick_a_different_tool_than_index_0(tmp_path):
     """Findings 2/9/11/14: `t` must not be a fixed invocation of catalog
     row 0 -- the operator can cycle to and launch any row."""
@@ -538,6 +599,89 @@ def test_live_target_enter_attaches_and_never_spawns(tmp_path):
         assert app.selected_apex == "a.com"
         assert app.launched is None
         assert calls == []
+
+    _run(go())
+
+
+def test_finished_target_enter_attaches_read_only_instead_of_hunt_card(tmp_path):
+    """Task 5 fix round 2, Findings 2/4/6: a target that already ran but is
+    NOT currently running (`is_running_fn` False, a real `state.json` on
+    disk) previously fell through to `_open_hunt_card` on `enter` -- the
+    only confirmable action on that card is a brand-new full hunt against a
+    live target. `enter` must attach read-only instead, exactly like the
+    already-running case; without this fix, `app.launched` would be a hunt
+    plan here instead of `None` and no card would ever have opened for the
+    operator to even see, since the card path is never reached by this
+    assertion -- `app.selected_apex`/`calls` pin the real behavior."""
+    _seed_target(tmp_path, "a.com")  # writes state.json; not running
+
+    async def go():
+        spawn, calls = _spawn_recorder()
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+
+        assert app.selected_apex == "a.com"
+        assert app.launched is None
+        assert calls == []  # never spawns on the attach path
+
+    _run(go())
+
+
+def test_finished_target_n_still_opens_a_fresh_hunt_card(tmp_path):
+    """The companion case: `n` must still reach a launchable hunt card for
+    a finished-but-not-running target -- Finding 2's fix narrows `enter`,
+    not `n`, which stays the one key that always means "start a new hunt"."""
+    _seed_target(tmp_path, "a.com")  # writes state.json + program.txt; not running
+
+    async def go():
+        spawn, calls = _spawn_recorder()
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            from textual.widgets import Static
+            card = app.query_one("#confirm-card", Static)
+            assert "hidden" not in card.classes
+            await pilot.press("enter")
+            await pilot.pause()
+
+        assert len(calls) == 1
+        assert "a.com" in calls[0]
+
+    _run(go())
+
+
+def test_never_run_scaffold_is_listed_and_launchable(tmp_path):
+    """Finding 7: a scaffolded-but-never-run program (`program.txt` present,
+    no `state.json`) was invisible to `scan_targets`/`_rescan` -- the first,
+    highest-value hunt on a freshly scoped program had no row to select.
+    It must now appear as a row, and `n` on it must open a launchable (not
+    refused) hunt card."""
+    d = tmp_path / "fresh.com"
+    d.mkdir()
+    (d / "program.txt").write_text("fresh.com\n", encoding="utf-8")
+
+    async def go():
+        spawn, calls = _spawn_recorder()
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            from textual.widgets import Static
+            list_text = str(app.query_one("#target-list", Static).render())
+            assert "fresh.com" in list_text
+            await pilot.press("n")
+            await pilot.pause()
+            card = app.query_one("#confirm-card", Static)
+            assert "recusado" not in str(card.render())
+            await pilot.press("enter")
+            await pilot.pause()
+
+        assert len(calls) == 1
+        assert "fresh.com" in calls[0]
 
     _run(go())
 

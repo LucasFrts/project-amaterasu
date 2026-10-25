@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Sequence
 
 from rich.text import Text
 
@@ -115,6 +117,85 @@ def scan_targets(targets_dir: Path) -> list[dict]:
             "spawn_anchor": home_brief.spawn_anchor(d),
         })
     return rows
+
+
+def has_run_history(apex_dir: Path) -> bool:
+    """True when `apex_dir` holds evidence of a current or prior run --
+    `state.json` or `events.jsonl`, either one. This is the READ-ONLY attach
+    decision (Task 5 fix round 2, Findings 1/2/4/6): "is there a run here to
+    look at", which is a different question from the LAUNCH decision
+    (`home.launch._apex_dir_and_refusal`'s `program.txt` fail-closed check,
+    "is it safe to start a FRESH hunt here"). `program.txt` lives in the
+    operator's `--scope` dir and is never written into `targets/<apex>/` by
+    the orchestrator, so a finished real run routinely has `state.json`/
+    `events.jsonl` with no `program.txt` sitting beside them -- gating
+    attach on the launch-only file made every such run unreachable."""
+    d = Path(apex_dir)
+    return (d / "state.json").exists() or (d / "events.jsonl").exists()
+
+
+def scan_never_run(targets_dir: Path) -> list[dict]:
+    """One minimal row per target dir that has NOT run yet (no `state.json`)
+    but is scaffolded for one -- `program.txt` or `00-scope.md` present
+    (`scripts/new-program.sh` writes these before any hunt starts). Each row
+    carries only what `render_list_text`/`format_row` need to show it;
+    `home.brief.brief_for_target` derives the rest once Home calls it per
+    apex (its own `state is None` branch renders "nunca executado") -- this
+    function reads no state/events itself, so a never-run row never claims a
+    measurement it did not take (Finding 7: a scaffolded-but-never-run
+    program was previously invisible to `scan_targets`, which lists only
+    dirs with a readable `state.json`, so the first, highest-value hunt on a
+    freshly scoped program had no row to select)."""
+    base = Path(targets_dir)
+    if not base.is_dir():
+        return []
+    rows: list[dict] = []
+    for apex in sorted(p.name for p in base.iterdir() if p.is_dir()):
+        d = base / apex
+        if (d / "state.json").exists():
+            continue  # scan_targets already covers this one
+        if not ((d / "program.txt").exists() or (d / "00-scope.md").exists()):
+            continue
+        rows.append({
+            "apex": apex,
+            "phase": "?",
+            "subdomain_count": None,
+            "live_count": None,
+            "tier_counts": {},
+            "finding_count": 0,
+            "last_activity": "",
+            "spawn_anchor": None,
+        })
+    return rows
+
+
+def tool_log_path(argv: Sequence[str], *, ts: str | None = None) -> Path | None:
+    """The evidence-log path for a `python3 -m amaterasu.arsenal.runner run
+    <tool> ... --scope <dir> ...` argv (exactly what `home.launch.plan_tool`
+    builds), or `None` for any other argv shape -- a `hunt`/`phases`
+    orchestrator launch writes its own `events.jsonl` and needs no separate
+    log. Derives the tool name and scope straight from argv, the SAME argv
+    the confirm card showed and the operator confirmed, never a separate
+    assumption about where a tool's scope lives (Finding 8: the detached
+    tool child previously had no stdout/stderr capture and
+    `arsenal/runner.py` persists nothing of its own, so a real finding's
+    only evidence was whatever happened to still be on the operator's
+    terminal when they looked). `ts` is injectable for a hermetic test;
+    left `None`, a real UTC timestamp is used so concurrent tool runs on the
+    same apex/tool don't overwrite each other's log."""
+    argv = list(argv)
+    if "amaterasu.arsenal.runner" not in argv or "run" not in argv:
+        return None
+    try:
+        tool = argv[argv.index("run") + 1]
+    except IndexError:
+        return None
+    try:
+        scope = argv[argv.index("--scope") + 1]
+    except (ValueError, IndexError):
+        return None
+    stamp = ts if ts is not None else datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return Path(scope) / "evidence" / f"tool-{tool}-{stamp}.log"
 
 
 def _subdomain_cell(row: dict) -> str:

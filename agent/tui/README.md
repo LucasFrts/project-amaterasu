@@ -17,10 +17,17 @@ python3 -m amaterasu.agent.tui <apex>   # attach directly to one target
 python3 -m amaterasu.agent.tui          # no apex: opens the Home screen
 ```
 
-With an apex, it attaches directly (spawning the orchestrator first if it
-isn't already running). If `targets/<apex>/` doesn't exist yet, it prints a
-friendly `no run found for <apex>` and exits non-zero instead of opening an
-empty screen.
+With an apex, it attaches directly, spawning the orchestrator first if it
+isn't already running -- this spawn has NO confirm card and no keypress, a
+deliberate exception to the confirm-before-spawn rule below for this one-arg
+form (see `__main__.py`'s module docstring). If `targets/<apex>/` doesn't
+exist yet, it prints a friendly `no run found for <apex>` and exits
+non-zero instead of opening an empty screen. If the fail-closed preflight
+refuses the spawn (most often: no `program.txt`, which lives in the
+operator's `--scope` dir and is never written into `targets/<apex>/`) but
+the target dir already holds a prior run (`state.json`/`events.jsonl`), it
+attaches read-only to that run instead of refusing -- a target with
+neither a live run nor any run history is the only hard refusal.
 
 ## Home screen (Task 5, `agent/tui/home/`)
 
@@ -34,13 +41,18 @@ actually says happened.
 **What it shows:** one row per target (apex, phase, a liveness badge, a
 spinner frame while actually live — `motion.spinner_frame`, never drawn on a
 stalled/inactive row) plus the selected row's derived brief text underneath.
+A target scaffolded for a hunt but never run yet (`program.txt`/
+`00-scope.md` present, no `state.json`) is listed too (`picker.scan_never_run`)
+so the first hunt on a freshly scoped program has a row to select.
 
-**Keys:** `↑↓` navigate · `↵` attach to the selected target if it's already
-running, else open a "start a hunt" confirm card for it · `n` open a confirm
-card for a fresh hunt on the selected target · `p` open a card to pick a
-subset of `config.PHASES` to run · `t` open a card to run one arsenal tool ·
-`r` rescan · `q`/`escape` close an open card (one layer), or quit with none
-open.
+**Keys:** `↑↓` navigate · `↵` attach to the selected target, read-only, if
+it's already running OR has run before (a real `state.json`/`events.jsonl`
+on disk — `picker.has_run_history`), else open a "start a hunt" confirm
+card for it (a never-run target always takes this second branch) · `n`
+open a confirm card for a fresh hunt on the selected target regardless of
+its history · `p` open a card to pick a subset of `config.PHASES` to run ·
+`t` open a card to run one arsenal tool · `r` rescan · `q`/`escape` close an
+open card (one layer), or quit with none open.
 
 **Confirm-before-spawn rule:** every launch path (`n`/`p`/`t`, and `↵` on a
 not-yet-running target) opens a card built by `home.launch`'s fail-closed
@@ -54,10 +66,17 @@ correct cwd/import root) and exits with `launched` set to that plan;
 same argv a second time. See `home/screen.py`'s module docstring and
 `home/launch.py` for the preflight itself.
 
-`picker.py` now holds only the pure `scan_targets`/`format_row`/
-`launch_argv_for`/`is_sandbox_apex` helpers Home's scan and launch cards
-consume — no app class, no Textual import; the interactive shell lives in
-`home/screen.py`.
+`picker.py` now holds only the pure `scan_targets`/`scan_never_run`/
+`has_run_history`/`tool_log_path`/`format_row`/`launch_argv_for`/
+`is_sandbox_apex` helpers Home's scan and launch cards consume — no app
+class, no Textual import; the interactive shell lives in `home/screen.py`.
+
+**Tool evidence (Finding 8):** a confirmed `t` (tool) launch's detached
+child has its stdout/stderr redirected into
+`targets/<apex>/evidence/tool-<name>-<timestamp>.log` (`picker.tool_log_path`
+derives the path from the same argv the confirm card showed); `main`
+prints that path alongside the argv so the run is re-readable later instead
+of existing only on whatever terminal happened to be open when it wrote.
 
 ## Shell (Task 7)
 

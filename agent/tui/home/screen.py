@@ -240,15 +240,32 @@ _IMPORT_ROOT = Path(__file__).resolve().parents[4]
 def _default_spawn(argv: list[str]):  # pragma: no cover - real detached process
     import subprocess
 
-    return subprocess.Popen(argv, start_new_session=True, cwd=str(_IMPORT_ROOT))
+    log_path = picker.tool_log_path(argv)
+    if log_path is not None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_file = open(log_path, "wb")
+        proc = subprocess.Popen(argv, start_new_session=True, cwd=str(_IMPORT_ROOT),
+                                 stdout=log_file, stderr=log_file)
+    else:
+        proc = subprocess.Popen(argv, start_new_session=True, cwd=str(_IMPORT_ROOT))
+    # Attached, never relied on by any caller that doesn't check for it
+    # (`getattr(proc, "tool_log_path", None)`) -- a fake `spawn_fn` in a
+    # test, or a real `Popen` from before this attribute existed, degrades
+    # to `None` rather than raising (Finding 8).
+    proc.tool_log_path = log_path
+    return proc
 
 
 class HomeApp(App):
     """The Home screen. `selected_apex`/`launched` are read by `__main__`
     after `run()` returns, the same contract shape
     `picker.TargetPickerApp.selected_apex` already established:
-    `selected_apex` set + `launched is None` means "attach to this
-    already-running target"; both set means "I just confirmed this launch
+    `selected_apex` set + `launched is None` means "attach to this target,
+    read-only -- it is either already running, or it has run before and
+    `_activate` is reopening it for reading rather than offering a fresh
+    launch" (Task 5 fix round 2, Findings 2/4/6: a FINISHED run is a valid
+    attach target, not only a live one -- see `_activate` and
+    `picker.has_run_history`); both set means "I just confirmed this launch
     plan, spawn it and then attach"; neither set means cancel."""
 
     CSS_PATH = "home.tcss"
@@ -273,6 +290,12 @@ class HomeApp(App):
 
         self.selected_apex: str | None = None
         self.launched: LaunchPlan | None = None
+        # Set by `_confirm_card` for a `kind="tool"` plan, from whatever
+        # `self.spawn_fn` attached to its return value -- `None` when the
+        # plan wasn't a tool, or the injected `spawn_fn` didn't attach one
+        # (a test double, or a pre-Finding-8 caller). `__main__.main` reads
+        # this back to tell the operator where the tool's output landed.
+        self.tool_log_path: Path | None = None
 
         self._rows: list[dict] = []
         self._briefs: dict[str, home_brief.Brief] = {}
@@ -323,6 +346,13 @@ class HomeApp(App):
 
     def _rescan(self) -> None:
         self._rows = picker.scan_targets(self.targets_dir)
+        # Union in never-run scaffolds (program.txt/00-scope.md, no
+        # state.json yet) so the first hunt on a freshly scoped program has
+        # a row to select at all (Finding 7) -- `scan_targets` already
+        # covers every apex with a real `state.json`, so this can never
+        # double-list one.
+        self._rows += picker.scan_never_run(self.targets_dir)
+        self._rows.sort(key=lambda r: str(r.get("apex") or ""))
         now = self.clock()
         self._briefs = {
             str(row["apex"]): home_brief.brief_for_target(
@@ -528,7 +558,8 @@ class HomeApp(App):
             # The card already names the refusal; nothing to spawn. Stays
             # open so the operator can see why (e.g. select a phase first).
             return
-        self.spawn_fn(list(plan.argv))
+        proc = self.spawn_fn(list(plan.argv))
+        self.tool_log_path = getattr(proc, "tool_log_path", None)
         self.launched = plan
         self.selected_apex = self._selected_apex()
         self._close_card()
@@ -539,9 +570,14 @@ class HomeApp(App):
         if apex is None:
             return
         apex_dir = Path(self.targets_dir) / apex
-        if self.is_running_fn(apex_dir):
-            # Already running: attach, never spawn a second orchestrator
-            # for the same apex.
+        if self.is_running_fn(apex_dir) or picker.has_run_history(apex_dir):
+            # Already running, or has run before (a real `state.json`/
+            # `events.jsonl` on disk): attach read-only. Findings 2/4/6 --
+            # a finished run with no live pidfile previously fell through
+            # to `_open_hunt_card`, whose only confirmable action is a
+            # BRAND NEW hunt (fresh attack traffic) against a target the
+            # operator may only want to read; `n` stays the one key that
+            # always means "launch", so it's still reachable for that.
             self.selected_apex = apex
             self.exit()
             return

@@ -203,3 +203,86 @@ def test_launch_argv_for_targets_dir_override(tmp_path):
 def test_launch_argv_for_egress_override():
     argv = P.launch_argv_for("acme.com", egress="direct")
     assert argv[argv.index("--egress") + 1] == "direct"
+
+
+# ---------------------------------------------------------------------------
+# has_run_history / scan_never_run / tool_log_path -- Task 5 fix round 2
+# (Findings 1/2/4/6/7/8)
+# ---------------------------------------------------------------------------
+
+def test_has_run_history_false_for_a_dir_with_neither_file(tmp_path):
+    d = tmp_path / "fresh.com"
+    d.mkdir()
+    assert not P.has_run_history(d)
+
+
+def test_has_run_history_true_for_state_json_alone(tmp_path):
+    """Findings 1/4/6: `program.txt` lives in the operator's `--scope` dir,
+    never in `targets/<apex>/`, so a real finished run routinely has
+    `state.json` with no `program.txt` beside it. Gating attach on
+    `program.txt` (the LAUNCH-safety file) made every such run unreachable."""
+    d = tmp_path / "stripchat.com"
+    d.mkdir()
+    (d / "state.json").write_text("{}", encoding="utf-8")
+    assert P.has_run_history(d)
+
+
+def test_has_run_history_true_for_events_jsonl_alone(tmp_path):
+    d = tmp_path / "a.com"
+    d.mkdir()
+    (d / "events.jsonl").write_text("", encoding="utf-8")
+    assert P.has_run_history(d)
+
+
+def test_scan_never_run_lists_program_txt_scaffold_with_no_state_json(tmp_path):
+    d = tmp_path / "fresh.com"
+    d.mkdir()
+    (d / "program.txt").write_text("fresh.com\n", encoding="utf-8")
+    rows = P.scan_never_run(tmp_path)
+    assert [r["apex"] for r in rows] == ["fresh.com"]
+
+
+def test_scan_never_run_lists_00_scope_md_scaffold(tmp_path):
+    d = tmp_path / "fresh.com"
+    d.mkdir()
+    (d / "00-scope.md").write_text("# scope\n", encoding="utf-8")
+    rows = P.scan_never_run(tmp_path)
+    assert [r["apex"] for r in rows] == ["fresh.com"]
+
+
+def test_scan_never_run_excludes_a_dir_that_already_has_state_json(tmp_path):
+    """Finding 7's fix must never double-list an apex `scan_targets` already
+    covers -- the whole point of the union is to add what `scan_targets`
+    cannot see, not to duplicate what it already lists."""
+    d = tmp_path / "a.com"
+    d.mkdir()
+    (d / "program.txt").write_text("a.com\n", encoding="utf-8")
+    (d / "state.json").write_text("{}", encoding="utf-8")
+    assert P.scan_never_run(tmp_path) == []
+
+
+def test_scan_never_run_excludes_a_bare_dir_with_neither_marker(tmp_path):
+    (tmp_path / "junk").mkdir()
+    assert P.scan_never_run(tmp_path) == []
+
+
+def test_tool_log_path_for_an_arsenal_runner_argv(tmp_path):
+    argv = ["python3", "-m", "amaterasu.arsenal.runner", "run", "httpx",
+            "--target", "a.com", "--scope", str(tmp_path / "a.com"), "--egress", "proxy"]
+    path = P.tool_log_path(argv, ts="20260101T000000Z")
+    assert path == tmp_path / "a.com" / "evidence" / "tool-httpx-20260101T000000Z.log"
+
+
+def test_tool_log_path_none_for_a_hunt_argv():
+    """A `hunt`/`phases` orchestrator launch writes its own `events.jsonl`
+    and must not get a log path -- only an `arsenal.runner run ...` argv
+    does (Finding 8 is scoped to the tool spawn, not every spawn)."""
+    argv = ["python3", "-m", "amaterasu.agent.orchestrator", "a.com",
+            "--scope", "/x/a.com"]
+    assert P.tool_log_path(argv) is None
+
+
+def test_tool_log_path_none_without_a_scope_flag():
+    argv = ["python3", "-m", "amaterasu.arsenal.runner", "run", "httpx",
+            "--target", "a.com"]
+    assert P.tool_log_path(argv) is None

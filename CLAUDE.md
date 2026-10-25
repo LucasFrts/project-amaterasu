@@ -376,9 +376,21 @@ exactly how `probe_many` shipped dead (see slice-0 fix wave).
   hunt boundary, scope-gated). `agent/cost_report.py` summarizes a run's
   cost/tool/loop telemetry from the same events. `python3 -m amaterasu.agent.tui
   [<apex>]` is the entry point (`agent/tui/__main__.py`): with an apex it
-  attaches directly; with none it opens `agent/tui/home/screen.py`'s `HomeApp`
-  (Task 5, 2026-10-24) — the analyst-first Home screen that replaced the old
-  bare `picker.TargetPickerApp` grid. `picker.py` now holds only the pure
-  scan/format/argv helpers Home's scan and launch cards consume. See
-  `agent/tui/README.md`.
+  spawns a fresh orchestrator run (no confirm card -- a deliberate,
+  plan-sanctioned exception to the confirm-before-spawn rule below) when none
+  is already live and the fail-closed preflight allows it, then attaches;
+  when the preflight instead refuses the spawn (most often: no
+  `program.txt`, which lives in the operator's `--scope` dir, never written
+  into `targets/<apex>/`) but the target dir already holds a prior run
+  (`state.json`/`events.jsonl`), it attaches read-only to that run instead
+  of refusing outright -- only a target with neither a live run nor any run
+  history is a hard refusal (Task 5 fix round 2, 2026-10-25, Findings
+  1/3/5/6). With none it opens `agent/tui/home/screen.py`'s `HomeApp` (Task
+  5, 2026-10-24) — the analyst-first Home screen that replaced the old bare
+  `picker.TargetPickerApp` grid; `↵` there now also attaches read-only to a
+  target that has run before but isn't currently running (not just a live
+  one), and a scaffolded-but-never-run program (`program.txt`/`00-scope.md`,
+  no `state.json` yet) is listed too, so the first hunt on it is reachable
+  (Findings 2/4/7). `picker.py` now holds only the pure scan/format/argv
+  helpers Home's scan and launch cards consume. See `agent/tui/README.md`.
 ```

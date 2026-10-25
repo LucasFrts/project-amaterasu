@@ -1,7 +1,15 @@
+from pathlib import Path
+
 import pytest
 
 from amaterasu.agent.tui import __main__ as M
 from amaterasu.agent.tui.home.launch import LaunchPlan
+
+# Captured at import time, before the autouse `_patched_default_spawn`
+# fixture below ever runs -- the one real reference a test can restore
+# `M._default_spawn` to when it specifically wants to pin THIS path's own
+# behavior (Finding 5) rather than have it swallowed by that fixture.
+_REAL_DEFAULT_SPAWN = M._default_spawn
 
 
 @pytest.fixture(autouse=True)
@@ -22,6 +30,17 @@ def _patched_default_spawn(monkeypatch):
     return calls
 
 
+@pytest.fixture(autouse=True)
+def _reset_fake_home_app_class_state():
+    """Autouse: `_FakeHomeApp.tool_log_path` is a class-level default a test
+    can script before constructing the app (Finding 8's test). Without this
+    reset, a scripted value from one test would leak into every later test
+    that never touches the attribute itself."""
+    _FakeHomeApp.tool_log_path = None
+    yield
+    _FakeHomeApp.tool_log_path = None
+
+
 class _FakeHomeApp:
     """Stand-in for the real `HomeApp`: no Textual runtime, no TTY. Its
     `run()` simulates whatever the operator did on the real screen by
@@ -36,6 +55,12 @@ class _FakeHomeApp:
 
     outcome: tuple[str | None, LaunchPlan | None] = (None, None)
     received_kwargs: dict | None = None
+    # Scripted `tool_log_path` for a test to set before constructing this
+    # app (Finding 8) -- `None` by default, matching the real
+    # `HomeApp.__init__`'s own default, and reset to `None` in `__init__` so
+    # one test's scripted value can never leak into a later test that never
+    # touches this attribute at all.
+    tool_log_path: Path | None = None
 
     def __init__(self, **kwargs):
         type(self).received_kwargs = kwargs
@@ -46,6 +71,7 @@ class _FakeHomeApp:
         self.targets_dir = kwargs.get("targets_dir")
         self.selected_apex = None
         self.launched = None
+        self.tool_log_path = type(self).tool_log_path
 
     def run(self):
         apex, plan = type(self).outcome
@@ -324,3 +350,141 @@ def test_main_no_arg_picker_cancelled_returns_zero(tmp_path, monkeypatch,
     rc = M.main([])
     assert rc == 0
     assert _patched_default_spawn == []
+
+
+def test_main_with_apex_arg_attaches_readonly_when_no_program_txt_but_has_history(
+        tmp_path, monkeypatch, capsys, _patched_default_spawn):
+    """Findings 1/6: a target dir with no `program.txt` (scope unknown --
+    `program.txt` lives in the operator's `--scope` dir, never in
+    `targets/<apex>/`) but a real `state.json` must still attach read-only.
+    Before the fix round-2 fix, the preflight refusal aborted `main`
+    outright (rc=1) for this exact shape -- most real finished runs on
+    disk, per the finding's live audit."""
+    from amaterasu.agent import config
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    d = tmp_path / "stripchat.com"
+    d.mkdir()
+    (d / "state.json").write_text("{}", encoding="utf-8")  # no program.txt
+    monkeypatch.setattr(M.runlock, "is_running", lambda d: False)
+    cockpit_cls, cockpit_calls = _cockpit_stub()
+    monkeypatch.setattr(M, "CockpitApp", cockpit_cls)
+
+    rc = M.main(["stripchat.com"])
+
+    assert rc == 0
+    assert cockpit_calls == ["stripchat.com"]
+    assert _patched_default_spawn == []  # the refusal still blocked the SPAWN
+    assert "program.txt" in capsys.readouterr().out
+
+
+def test_main_with_apex_arg_still_refuses_with_no_history_at_all(
+        tmp_path, monkeypatch, capsys, _patched_default_spawn):
+    """The companion case pinning the narrowed scope of the fix above: a
+    target with no `program.txt` AND no `state.json`/`events.jsonl` (truly
+    nothing to view) must still hard-refuse with rc=1, exactly like before
+    -- the fix must not turn the fail-closed launch gate into an
+    always-attach no-op."""
+    from amaterasu.agent import config
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    (tmp_path / "live.com").mkdir()  # no program.txt, no state.json, no events.jsonl
+    monkeypatch.setattr(M.runlock, "is_running", lambda d: False)
+    cockpit_cls, cockpit_calls = _cockpit_stub()
+    monkeypatch.setattr(M, "CockpitApp", cockpit_cls)
+
+    rc = M.main(["live.com"])
+
+    assert rc == 1
+    assert cockpit_calls == []
+    assert _patched_default_spawn == []
+
+
+def test_main_with_apex_arg_really_spawns_when_launchable(tmp_path, monkeypatch):
+    """Finding 5: no test in this file pinned the one code path that starts
+    real attack traffic from a bare shell command -- every other test here
+    stubs `_ensure_running` away. This one does not: it lets `main` call
+    the real `_ensure_running` -> `home_launch.plan_hunt` and asserts the
+    exact argv that reaches `subprocess.Popen` (patched here, not via the
+    `_default_spawn` fixture, specifically so this path's own behavior is
+    pinned rather than assumed)."""
+    from amaterasu.agent import config
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    d = tmp_path / "acme.com"
+    d.mkdir()
+    (d / "program.txt").write_text("acme.com\n", encoding="utf-8")
+    monkeypatch.setattr(M.runlock, "is_running", lambda d: False)
+    # Undo the autouse `_patched_default_spawn` fixture's replacement for
+    # this one test: it exists to stop every OTHER test from firing a real
+    # detached process, but that is exactly the path this test must pin.
+    monkeypatch.setattr(M, "_default_spawn", _REAL_DEFAULT_SPAWN)
+    popen_calls = []
+
+    class _FakePopen:
+        def __init__(self, argv, **kwargs):
+            popen_calls.append((list(argv), kwargs))
+
+    monkeypatch.setattr(M.subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(M, "CockpitApp",
+                         lambda apex: type("A", (), {"run": lambda self: None})())
+
+    rc = M.main(["acme.com"])
+
+    assert rc == 0
+    assert len(popen_calls) == 1
+    argv, kwargs = popen_calls[0]
+    assert argv[:3] == ["python3", "-m", "amaterasu.agent.orchestrator"]
+    assert "acme.com" in argv
+    assert kwargs.get("start_new_session") is True
+
+
+def test_main_home_selected_apex_no_plan_attaches_when_finished_with_history(
+        tmp_path, monkeypatch, _patched_default_spawn):
+    """Finding 4: `HomeApp._activate` now also takes the plain-attach path
+    (`selected_apex` set, `launched` stays `None`) for a target that is NOT
+    running but has run before (`picker.has_run_history`). `main`'s no-plan
+    branch must attach to it rather than reporting "ended before attach"."""
+    from amaterasu.agent import config
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    d = tmp_path / "a.com"
+    d.mkdir()
+    (d / "state.json").write_text("{}", encoding="utf-8")
+    _FakeHomeApp.outcome = ("a.com", None)
+    monkeypatch.setattr(M, "HomeApp", _FakeHomeApp)
+    monkeypatch.setattr(M.runlock, "is_running", lambda d: False)
+    cockpit_cls, cockpit_calls = _cockpit_stub()
+    monkeypatch.setattr(M, "CockpitApp", cockpit_cls)
+
+    rc = M.main([])
+
+    assert rc == 0
+    assert cockpit_calls == ["a.com"]
+    assert _patched_default_spawn == []
+
+
+def test_main_home_launched_tool_plan_reports_the_evidence_log_path(
+        tmp_path, monkeypatch, capsys, _patched_default_spawn):
+    """Finding 8: when the real `spawn_fn` attaches a `tool_log_path` to
+    whatever it returns, `HomeApp` carries it to `home_app.tool_log_path`
+    and `main` must print it -- otherwise a detected hit has no durable,
+    re-readable location once the terminal scrolls past it."""
+    from amaterasu.agent import config
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    (tmp_path / "a.com").mkdir()
+    plan = LaunchPlan(
+        kind="tool",
+        argv=("python3", "-m", "amaterasu.arsenal.runner", "run", "httpx",
+              "--target", "a.com"),
+        summary="s",
+    )
+    _FakeHomeApp.outcome = ("a.com", plan)
+    _FakeHomeApp.tool_log_path = tmp_path / "a.com" / "evidence" / "tool-httpx-x.log"
+    monkeypatch.setattr(M, "HomeApp", _FakeHomeApp)
+    cockpit_cls, cockpit_calls = _cockpit_stub()
+    monkeypatch.setattr(M, "CockpitApp", cockpit_cls)
+
+    rc = M.main([])
+
+    assert rc == 0
+    assert cockpit_calls == []
+    out = capsys.readouterr().out
+    assert "httpx" in out
+    assert str(_FakeHomeApp.tool_log_path) in out
