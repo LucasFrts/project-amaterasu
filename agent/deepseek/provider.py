@@ -8,7 +8,7 @@ import os
 import time
 
 from amaterasu.agent.deepseek.agent_loop import run_loop
-from amaterasu.agent.deepseek.mcp_bridge import McpBridge
+from amaterasu.agent.deepseek.mcp_bridge import McpBridge, human_needed_detail
 from amaterasu.agent.deepseek.sandbox import docker_shell_exec
 from amaterasu.agent.deepseek.tools import ToolExecutor
 from amaterasu.agent.provider import (emit_llm_call_aborted, emit_llm_call_start,
@@ -100,16 +100,18 @@ class DeepSeekProvider:
                     {"server": "*", "reason": "bridge-unavailable", "exc": detail_exc})
                 self._record_or_emit(
                     "human_needed",
-                    {"reason": "mcp_bridge_unavailable",
-                     "severity": "critical",
-                     "remedy": "operator",  # Task 8: declared at the emit
-                                            # site -- same class of fix as
-                                            # arsenal_mcp_required_but_absent.
-                     "action": "check mcp_config (valid JSON, 'mcpServers' an "
+                    # Task 10: routed through `mcp_bridge.py`'s declared
+                    # reason -> remedy mapping (imported as
+                    # `human_needed_detail`) rather than a hand-rolled
+                    # `remedy` literal -- same single source of truth
+                    # `arsenal_mcp_required_but_absent` uses.
+                    human_needed_detail(
+                        "mcp_bridge_unavailable",
+                        action="check mcp_config (valid JSON, 'mcpServers' an "
                                "object) -- the whole MCP bridge failed to "
                                "construct, so every mcp__* tool (arsenal, rag, "
                                "replay, burp, …) is unreachable for this run",
-                     "exc": detail_exc})
+                        exc=detail_exc))
         # Production default: run model-authored shell commands inside the arsenal
         # container (host-FS isolation). Tests inject a fake shell_exec; the host
         # default is never reached offline. Network egress stays gated in tools.py.

@@ -74,11 +74,19 @@ _FIELDS = ("username", "password", "note")
 # bridge failed to construct; remedy is "check mcp_config", not a
 # credential) -- and shipped it without adding it here, so it defaulted to
 # credentials-answerable and auto-opened the same wrong form a second time.
-# Added below. See `agent/tests/test_mcp_bridge_skip_events.py::
-# test_every_critical_human_needed_reason_is_explicitly_classified` for the
-# seam meant to catch a third occurrence: it scans every critical
-# `human_needed` emit site in `agent/**.py` and fails if a new reason is
-# neither here nor in that test's credentials-answerable set.
+# Added below.
+#
+# Task 10 (controller ruling) replaced Task 8's AST source-scanner pin --
+# every one of that scanner's surviving findings was a defect in the
+# scanner, not the product -- with a structural one: both reasons above are
+# now also declared in `agent/deepseek/mcp_bridge.py`'s
+# `HUMAN_NEEDED_REMEDY` mapping, and every NEW critical reason an emit site
+# wants to raise must go through that mapping's `human_needed_detail()`
+# helper, which raises `KeyError` for a reason not in it -- a lookup
+# failure at the call site, not a test that may or may not notice. This
+# denylist stays only as the back-compat default for a record with no
+# `remedy` field at all (`session_refresh.py`/`orchestrator.py`'s two
+# pre-existing emit sites, which that mapping does not cover).
 NOT_CREDENTIALS_REASONS = frozenset({
     "arsenal_mcp_required_but_absent",
     "mcp_bridge_unavailable",

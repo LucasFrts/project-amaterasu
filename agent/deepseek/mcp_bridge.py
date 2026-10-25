@@ -30,6 +30,41 @@ _log = logging.getLogger(__name__)
 
 _UNRESOLVED = re.compile(r"\$\{[^}]+\}")
 
+# Task 10 (controller ruling): replaces Task 8's AST source-scanner pin.
+# Every one of Task 8's surviving review findings was a defect in the
+# scanner (name resolution across function boundaries, walk-order
+# ambiguity, a mutation guard that missed `.update()`/`|=`/`.setdefault()`,
+# `remedied` tracked per reason-string instead of per emit-site) -- never
+# in the product. Statically recovering an arbitrary Python value is
+# unbounded, and doing it inside a test means every shape it misses is a
+# SILENT pass. So the invariant becomes STRUCTURAL instead of INFERRED:
+# this is the single declared mapping from `human_needed` reason -> remedy
+# ("credentials" if the credentials modal can answer it, "operator"
+# otherwise), and every in-process emit site that wants to raise a NEW
+# critical `human_needed` reason must go through `human_needed_detail()`
+# below, which raises `KeyError` for a reason not in this mapping -- a
+# lookup failure at the call site, not a test that may or may not notice.
+#
+# `session_refresh.py`'s `token_dead`/`cf_headless_refresh_disabled` and
+# `orchestrator.py::_auth_hunt_recover`'s `no_live_auth_session`/
+# `no_auth_session_registered` predate this mapping and are NOT routed
+# through it -- Task 10's write-set does not touch either file -- so they
+# keep relying on `credentials.NOT_CREDENTIALS_REASONS`'s back-compat
+# default (no `remedy` key -> credentials-answerable unless denylisted).
+HUMAN_NEEDED_REMEDY: dict[str, str] = {
+    "arsenal_mcp_required_but_absent": "operator",
+    "mcp_bridge_unavailable": "operator",
+}
+
+
+def human_needed_detail(reason: str, **extra) -> dict:
+    """Build a critical `human_needed` detail dict for a `reason` declared
+    in `HUMAN_NEEDED_REMEDY`. `extra` (e.g. `action=`, `exc=`) is merged in
+    verbatim. Raises `KeyError` for a reason this mapping does not
+    classify -- the enforcement IS the lookup, not a side test."""
+    remedy = HUMAN_NEEDED_REMEDY[reason]
+    return {"reason": reason, "severity": "critical", "remedy": remedy, **extra}
+
 
 def _merge_env(base: dict, overlay: dict) -> dict:
     """`overlay` (the registry's resolved `env` block) wins over `base` (the
@@ -452,14 +487,14 @@ class McpBridge:
                    "will silently die at suspected")
         self._record_or_emit(
             "human_needed",
-            {"reason": "arsenal_mcp_required_but_absent",
-             "severity": "critical",
-             "remedy": "operator",  # Task 8: declared at the emit site, not
-                                    # left for the TUI denylist to guess.
-             "action": "check arsenal MCP server spawn (command/env "
+            # Task 10: routed through the declared mapping above, not a
+            # hand-rolled `remedy` literal (that was Task 8's shape).
+            human_needed_detail(
+                "arsenal_mcp_required_but_absent",
+                action="check arsenal MCP server spawn (command/env "
                        "resolution, container health) -- "
                        "allowed_tools lists mcp__arsenal__* but no "
-                       "arsenal session was built"})
+                       "arsenal session was built"))
 
     def _build(self, servers: dict) -> None:
         for name, cfg in servers.items():
