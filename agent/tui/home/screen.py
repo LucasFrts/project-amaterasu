@@ -227,10 +227,20 @@ _HINT_BAR_TEXT = (
 )
 
 
+# parents[4] of this file is the import root (the directory holding the
+# package) -- same derivation as `agent/tui/__main__.py`'s `_IMPORT_ROOT`,
+# one level deeper since this module lives in `agent/tui/home/`. Only used
+# when a caller constructs `HomeApp` without injecting its own `spawn_fn`;
+# `agent/tui/__main__.py:main` always injects `_default_spawn` from THAT
+# module, so this fallback exists only to fail loudly with the right cwd
+# rather than silently misfiring with the operator's shell cwd (Finding 8).
+_IMPORT_ROOT = Path(__file__).resolve().parents[4]
+
+
 def _default_spawn(argv: list[str]):  # pragma: no cover - real detached process
     import subprocess
 
-    return subprocess.Popen(argv, start_new_session=True)
+    return subprocess.Popen(argv, start_new_session=True, cwd=str(_IMPORT_ROOT))
 
 
 class HomeApp(App):

@@ -20,6 +20,8 @@ from pathlib import Path
 
 from amaterasu.agent import config, runlock
 from amaterasu.agent.tui.app import CockpitApp
+from amaterasu.agent.tui.home import launch as home_launch
+from amaterasu.agent.tui.home.launch import LaunchPlan
 from amaterasu.agent.tui.home.screen import HomeApp
 
 # parents[3] of this file is the import root (the directory holding the package).
@@ -30,12 +32,29 @@ def _default_spawn(argv: list[str]):  # pragma: no cover - real detached process
     return subprocess.Popen(argv, start_new_session=True, cwd=str(_IMPORT_ROOT))
 
 
-def _ensure_running(apex: str, apex_dir: Path, *, spawn_fn=None, is_running_fn=None) -> None:
-    """Spawn the orchestrator for `apex` unless a live run already holds its pidfile."""
+def _ensure_running(apex: str, apex_dir: Path, *, spawn_fn=None, is_running_fn=None,
+                     targets_dir=None) -> LaunchPlan | None:
+    """Spawn the orchestrator for `apex` unless a live run already holds its
+    pidfile -- gated through `home_launch.plan_hunt`'s fail-closed preflight
+    (safe-token check, `program.txt` presence, not-already-running), the
+    SAME gate every Home-screen hunt card goes through. This used to call
+    `picker.launch_argv_for` directly with no gate at all, so a bare CLI
+    apex with no scope file, or an empty apex (`config.TARGETS_DIR / ""` is
+    `TARGETS_DIR` itself, which `.is_dir()` so the old no-op check never
+    caught it), spawned an unconfirmed orchestrator anyway.
+
+    Returns the refused `LaunchPlan` when the preflight declines (nothing is
+    spawned), or `None` when either the run was already live or a fresh one
+    was spawned successfully."""
     running = (is_running_fn or runlock.is_running)(apex_dir)
-    if not running:
-        from amaterasu.agent.tui import picker
-        (spawn_fn or _default_spawn)(picker.launch_argv_for(apex))
+    if running:
+        return None
+    base = targets_dir if targets_dir is not None else config.TARGETS_DIR
+    plan = home_launch.plan_hunt(apex, targets_dir=base, is_running=False)
+    if not home_launch.is_launchable(plan):
+        return plan
+    (spawn_fn or _default_spawn)(list(plan.argv))
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -46,7 +65,10 @@ def main(argv: list[str] | None = None) -> int:
         if not apex_dir.is_dir():
             print(f"no run found for {apex} (looked in {apex_dir})")
             return 1
-        _ensure_running(apex, apex_dir)
+        refusal = _ensure_running(apex, apex_dir, targets_dir=config.TARGETS_DIR)
+        if refusal is not None:
+            print(refusal.refusal or refusal.summary)
+            return 1
         app = CockpitApp(apex)
         app.run()
         return 0
@@ -57,15 +79,37 @@ def main(argv: list[str] | None = None) -> int:
     if apex is None:
         return 0
 
-    if home_app.launched is None:
-        # Plain attach: no launch was confirmed on Home, so the orchestrator
-        # for this apex may or may not already be running.
+    plan = home_app.launched
+    if plan is None:
+        # Plain attach: `HomeApp._activate` only takes this path (no card,
+        # `launched` stays None) when `is_running_fn` was already True at
+        # keypress time, so the operator never confirmed a launch here.
+        # Re-verify and attach directly -- do NOT fall back to
+        # `_ensure_running`/`plan_hunt`: if the run ended in the gap between
+        # that keypress and `main` reading `selected_apex` back (Textual
+        # teardown), a fresh, unconfirmed hunt must not spawn on the same
+        # keypress that only ever meant "attach" (Review Focus: "One
+        # keypress must never start traffic").
         apex_dir = config.TARGETS_DIR / apex
-        _ensure_running(apex, apex_dir)
-    # else: a launch plan was confirmed. Home already spawned its argv
-    # itself (through the `spawn_fn` injected above), so `main` must not
-    # spawn it again -- it only attaches the cockpit the operator expects
-    # to land in.
+        if not runlock.is_running(apex_dir):
+            print(f"run for {apex} ended before attach -- nothing to attach to "
+                  "(re-run to start a new hunt)")
+            return 0
+        app = CockpitApp(apex)
+        app.run()
+        return 0
+
+    # A launch plan was confirmed. Home already spawned its argv itself
+    # (through the `spawn_fn` injected above), so `main` must not spawn it
+    # again -- it only decides what to do with the result.
+    if plan.kind == "tool":
+        # `arsenal/runner.py` writes no `events.jsonl`, so attaching the
+        # cockpit here would render a stale or unrelated hunt run instead of
+        # the tool that actually launched, while also handing the TTY to
+        # Textual with nowhere readable for the detached tool's own output
+        # to land. Report the spawned argv and return to the shell instead.
+        print(f"spawned: {' '.join(plan.argv)}")
+        return 0
 
     app = CockpitApp(apex)
     app.run()
