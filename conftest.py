@@ -134,6 +134,14 @@ def _no_real_deepseek_client(request, monkeypatch):
     not a silent billable API call, for every non-`slow` test."""
     if request.node.get_closest_marker("slow"):
         return  # a slow/integration test may genuinely want the real client
+    if request.node.get_closest_marker("builds_client"):
+        # A test OF `_build_client()` itself (it fakes `openai.OpenAI` and
+        # asserts on the kwargs the builder passes). Replacing the function
+        # under test with a raise made those tests fail on the guard instead
+        # of on their own assertion -- a false positive, since a faked
+        # `openai.OpenAI` cannot spend anything. The marker is the narrow
+        # opt-out: only the builder's own tests carry it.
+        return
     try:
         import amaterasu.agent.deepseek.provider as _ds_provider_mod
     except Exception:

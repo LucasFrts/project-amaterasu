@@ -191,7 +191,7 @@ def test_complete_emits_llm_call_start_even_when_run_loop_raises(monkeypatch):
 def test_complete_emits_llm_call_summed(monkeypatch):
     """complete() emits one llm_call event that sums token usage across all turns."""
     log = _RecLog()
-    prov = DeepSeekProvider([], event_log=log)
+    prov = DeepSeekProvider([], event_log=log, client=_FakeClient([]))
 
     def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
                       usage_sink=None, **kw):
@@ -218,7 +218,7 @@ def test_complete_emits_llm_call_summed(monkeypatch):
 def test_complete_emits_thoughts_on_llm_call(monkeypatch):
     """complete() attaches the accumulated thoughts_sink to the llm_call event."""
     log = _RecLog()
-    prov = DeepSeekProvider([], event_log=log)
+    prov = DeepSeekProvider([], event_log=log, client=_FakeClient([]))
 
     def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
                       usage_sink=None, thoughts_sink=None, **kw):
@@ -238,7 +238,7 @@ def test_complete_emits_thoughts_on_llm_call(monkeypatch):
 def test_complete_caps_thoughts_to_last_15_turns(monkeypatch):
     """Only the most recent 15 turns survive onto the llm_call event."""
     log = _RecLog()
-    prov = DeepSeekProvider([], event_log=log)
+    prov = DeepSeekProvider([], event_log=log, client=_FakeClient([]))
 
     def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
                       usage_sink=None, thoughts_sink=None, **kw):
@@ -259,7 +259,7 @@ def test_complete_caps_thoughts_to_last_15_turns(monkeypatch):
 def test_complete_thoughts_empty_when_no_tool_calls(monkeypatch):
     """A plain no-tool-call reply yields thoughts=[] (no synthetic entry)."""
     log = _RecLog()
-    prov = DeepSeekProvider([], event_log=log)
+    prov = DeepSeekProvider([], event_log=log, client=_FakeClient([]))
 
     def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
                       usage_sink=None, thoughts_sink=None, **kw):
@@ -274,7 +274,7 @@ def test_complete_thoughts_empty_when_no_tool_calls(monkeypatch):
 def test_complete_no_llm_call_on_limit_hit(monkeypatch):
     """When LimitHit is raised, no llm_call event is emitted (only limit_hit)."""
     log = _RecLog()
-    prov = DeepSeekProvider([], event_log=log)
+    prov = DeepSeekProvider([], event_log=log, client=_FakeClient([]))
 
     def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
                       usage_sink=None, **kw):
@@ -311,7 +311,7 @@ def test_complete_closes_llm_call_start_on_non_limithit_exception(monkeypatch):
 
 def test_complete_no_emit_when_no_event_log(monkeypatch):
     """No error when event_log is None (default)."""
-    prov = DeepSeekProvider([])
+    prov = DeepSeekProvider([], client=_FakeClient([]))
 
     def fake_run_loop(create_fn, executor, messages, *, max_turns, timeout,
                       usage_sink=None, **kw):
@@ -359,6 +359,7 @@ def test_sequential_complete_calls_reuse_bridge(tmp_path):
     assert close_calls == [True], "bridge is closed only by explicit provider.close()"
 
 
+@pytest.mark.builds_client
 def test_build_client_sets_request_timeout(monkeypatch):
     import amaterasu.agent.deepseek.provider as prov
     from amaterasu.agent.config import DS_API_TIMEOUT
@@ -378,7 +379,7 @@ def test_build_client_sets_request_timeout(monkeypatch):
 def test_emit_llm_call_captures_cache_tokens():
     """_emit_llm_call sums prompt_cache_hit/miss_tokens into the llm_call detail."""
     log = _RecLog()
-    prov = DeepSeekProvider([], event_log=log)
+    prov = DeepSeekProvider([], event_log=log, client=_FakeClient([]))
     usage_sink = [SimpleNamespace(prompt_tokens=100, completion_tokens=10,
                                    prompt_cache_hit_tokens=80, prompt_cache_miss_tokens=20)]
     prov._emit_llm_call("deepseek-chat", usage_sink, [])
@@ -390,7 +391,7 @@ def test_emit_llm_call_captures_cache_tokens():
 def test_emit_llm_call_cache_absent_defaults_zero():
     """Usage objects without cache attrs (e.g. test doubles) default to 0, no raise."""
     log = _RecLog()
-    prov = DeepSeekProvider([], event_log=log)
+    prov = DeepSeekProvider([], event_log=log, client=_FakeClient([]))
     usage_sink = [SimpleNamespace(prompt_tokens=100, completion_tokens=10)]
     prov._emit_llm_call("deepseek-chat", usage_sink, [])
     calls = [e for e in log.events if e["type"] == "llm_call"]
