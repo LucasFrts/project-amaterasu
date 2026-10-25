@@ -32,8 +32,13 @@ def test_invoke_capability_tool_unknown_id_raises():
         srv.invoke_capability("not-a-real-capability", "x", ["*.x.com"])
 
 
-def test_registry_has_capabilities_server():
+def test_registry_does_not_have_capabilities_server():
+    """Task 11 (whole-branch review, critical): the tracked registry must
+    NOT carry a capabilities entry -- invoke_capability takes in_scope/
+    confirm straight from the caller with no DEFAULT_ALLOWED-equivalent gate
+    on the interactive path. See
+    agent/tests/test_capabilities_not_in_tracked_registries.py for the
+    repo-wide invariant this reaffirms for this one file."""
     reg = json.loads(
         (Path(__file__).resolve().parents[1] / "mcp" / "amaterasu-mcp.json").read_text())
-    assert "capabilities" in reg["mcpServers"]
-    assert reg["mcpServers"]["capabilities"]["args"][-1].endswith("capabilities_mcp_server")
+    assert "capabilities" not in reg["mcpServers"]

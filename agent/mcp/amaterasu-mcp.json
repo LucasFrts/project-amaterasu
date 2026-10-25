@@ -24,10 +24,6 @@
       "command": "python3",
       "args": ["-m", "amaterasu.agent.mcp.memory_mcp_server"]
     },
-    "capabilities": {
-      "command": "python3",
-      "args": ["-m", "amaterasu.agent.mcp.capabilities_mcp_server"]
-    },
     "cve": {
       "command": "python3",
       "args": ["-m", "cve_mcp.server"],
