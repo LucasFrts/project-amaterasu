@@ -1,9 +1,12 @@
-"""No-arg TUI launcher: a target picker over `config.TARGETS_DIR`.
+"""Pure scan/format/argv helpers for the Home screen (`agent/tui/home/screen.py`).
 
 Each row summarises one target from its own state.json and events.jsonl: phase,
-subdomain count with a live/tier breakdown, finding count, last activity. Pure
-scan/format/argv helpers sit at module level so they are unit-tested without a
-Textual runtime; TargetPickerApp is the thin interactive shell over them."""
+subdomain count with a live/tier breakdown, finding count, last activity. These
+are module-level pure functions, unit-tested without a Textual runtime; the
+Home screen's `HomeApp` (`agent/tui/home/screen.py`) is the interactive shell
+that consumes them -- the no-arg `TargetPickerApp` this module used to also
+hold was retired in favor of Home (Task 5,
+`docs/superpowers/plans/2026-10-24-tui-home-screen.md`)."""
 from __future__ import annotations
 
 import json
@@ -11,8 +14,6 @@ from collections import Counter
 from pathlib import Path
 
 from rich.text import Text
-from textual.app import App, ComposeResult
-from textual.widgets import DataTable, Footer, Header, Static
 
 from amaterasu.agent import config, telemetry
 from amaterasu.agent.tui.home import brief as home_brief
@@ -163,47 +164,3 @@ def launch_argv_for(apex: str, *, targets_dir=None, egress: str | None = None) -
     if eff_egress is not None:
         argv += ["--egress", eff_egress]
     return argv
-
-
-class TargetPickerApp(App):
-    """Pick a target; the chosen apex lands in `selected_apex` (None on cancel)."""
-
-    BINDINGS = [("q", "cancel", "Quit"), ("escape", "cancel", "Quit")]
-
-    CSS = """
-    #picker-empty { padding: 1 2; color: $warning; }
-    #picker-empty.hidden { display: none; }
-    """
-
-    selected_apex: str | None = None
-
-    def __init__(self, *, targets_dir: Path | None = None) -> None:
-        super().__init__()
-        self.targets_dir = Path(targets_dir) if targets_dir else config.TARGETS_DIR
-        self._rows: list[str] = []
-
-    def compose(self) -> ComposeResult:
-        yield Header(show_clock=False)
-        yield DataTable(id="targets", cursor_type="row")
-        yield Static("no targets yet: run an orchestrator session to create one",
-                     id="picker-empty", classes="hidden")
-        yield Footer()
-
-    def on_mount(self) -> None:
-        table = self.query_one("#targets", DataTable)
-        table.add_columns(*_COLUMNS)
-        scanned = scan_targets(self.targets_dir)
-        self._rows = [r["apex"] for r in scanned]
-        for r in scanned:
-            table.add_row(*format_row(r))
-        self.query_one("#picker-empty", Static).set_class(bool(scanned), "hidden")
-        table.focus()
-
-    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        if 0 <= event.cursor_row < len(self._rows):
-            self.selected_apex = self._rows[event.cursor_row]
-            self.exit()
-
-    def action_cancel(self) -> None:
-        self.selected_apex = None
-        self.exit()

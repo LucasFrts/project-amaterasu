@@ -374,5 +374,11 @@ exactly how `probe_many` shipped dead (see slice-0 fix wave).
   Reasoning view's causal tree reuses `agent/graph.py`'s `build_graph()`
   derivation. Accepts steering directives (`directives.jsonl`, drained at the
   hunt boundary, scope-gated). `agent/cost_report.py` summarizes a run's
-  cost/tool/loop telemetry from the same events. See `agent/tui/README.md`.
+  cost/tool/loop telemetry from the same events. `python3 -m amaterasu.agent.tui
+  [<apex>]` is the entry point (`agent/tui/__main__.py`): with an apex it
+  attaches directly; with none it opens `agent/tui/home/screen.py`'s `HomeApp`
+  (Task 5, 2026-10-24) — the analyst-first Home screen that replaced the old
+  bare `picker.TargetPickerApp` grid. `picker.py` now holds only the pure
+  scan/format/argv helpers Home's scan and launch cards consume. See
+  `agent/tui/README.md`.
 ```

@@ -13,12 +13,51 @@ path into those files.
 
 ```bash
 # from the PARENT of this repo checkout (the import root):
-python3 -m amaterasu.agent.tui <apex>
+python3 -m amaterasu.agent.tui <apex>   # attach directly to one target
+python3 -m amaterasu.agent.tui          # no apex: opens the Home screen
 ```
 
-If `targets/<apex>/` doesn't exist yet, it prints a friendly
-`no run found for <apex>` and exits non-zero instead of opening an empty
-screen.
+With an apex, it attaches directly (spawning the orchestrator first if it
+isn't already running). If `targets/<apex>/` doesn't exist yet, it prints a
+friendly `no run found for <apex>` and exits non-zero instead of opening an
+empty screen.
+
+## Home screen (Task 5, `agent/tui/home/`)
+
+With no apex, `__main__.py` opens `home.screen.HomeApp` instead of attaching
+blind — the cockpit's analyst-first entry point, replacing the old bare
+`picker.TargetPickerApp` grid-and-nothing-else. It scans `config.TARGETS_DIR`
+and, per target, composes a short derived brief (`home.brief`) instead of
+handing over a table to decode: status, phase, and what the state on disk
+actually says happened.
+
+**What it shows:** one row per target (apex, phase, a liveness badge, a
+spinner frame while actually live — `motion.spinner_frame`, never drawn on a
+stalled/inactive row) plus the selected row's derived brief text underneath.
+
+**Keys:** `↑↓` navigate · `↵` attach to the selected target if it's already
+running, else open a "start a hunt" confirm card for it · `n` open a confirm
+card for a fresh hunt on the selected target · `p` open a card to pick a
+subset of `config.PHASES` to run · `t` open a card to run one arsenal tool ·
+`r` rescan · `q`/`escape` close an open card (one layer), or quit with none
+open.
+
+**Confirm-before-spawn rule:** every launch path (`n`/`p`/`t`, and `↵` on a
+not-yet-running target) opens a card built by `home.launch`'s fail-closed
+preflight (`LaunchPlan`) that renders the *exact* argv before anything can
+run. `home.launch.is_launchable(plan)` must hold AND the operator must
+press `enter` on that open card — one keypress alone never starts traffic;
+`escape` closes the card without spawning anything. On confirm, `HomeApp`
+calls the `spawn_fn` it was constructed with (so a real launch gets the
+correct cwd/import root) and exits with `launched` set to that plan;
+`__main__.main` then attaches the cockpit for that apex without spawning the
+same argv a second time. See `home/screen.py`'s module docstring and
+`home/launch.py` for the preflight itself.
+
+`picker.py` now holds only the pure `scan_targets`/`format_row`/
+`launch_argv_for`/`is_sandbox_apex` helpers Home's scan and launch cards
+consume — no app class, no Textual import; the interactive shell lives in
+`home/screen.py`.
 
 ## Shell (Task 7)
 
