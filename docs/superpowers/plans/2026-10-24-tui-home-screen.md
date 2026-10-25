@@ -26,6 +26,133 @@
 - Baseline to beat: the count recorded by `amaterasu-ship` at launch. No task may reduce it.
 - **Existing code this plan must NOT duplicate:** `picker.scan_targets`, `picker.format_row`, `picker.is_sandbox_apex`, `picker.SANDBOX_APEX_MARKERS` and `picker.launch_argv_for` (extend/consume, keep them as the module-level helpers they are); `agent/runlock.py` for "is a run already going"; `agent/tui/liveness.py` for status and glyphs; `agent/tui/theme.py` for badges and breakpoints; `agent/config.py:PHASES` for the canonical phase list; `arsenal/registry.py:load_registry`/`index_by_name` for the tool catalog; `agent/tui/datasource.py` for reading a run's events.
 
+### Task 8: Close the Task 5 adjudication (controller ruling, 2026-10-25)
+
+Task 5 ran through the implementer and **both** permitted fix loops and still drew
+blocking findings from the final review round. The loop cap is two, so these are ruled
+here rather than looped a third time. Three of the four survivors are defects the fix
+rounds themselves introduced — the standing "did the fix introduce the regression?"
+check earning its keep.
+
+**Blocking, each verified live by a reviewer and re-read by the controller:**
+
+1. **The round-2 evidence-log fix can take down the whole TUI**
+   (`agent/tui/home/screen.py:240-246`, duplicated in `agent/tui/__main__.py`; raised by
+   3 lenses). `_default_spawn` now does
+   `log_path.parent.mkdir(parents=True, exist_ok=True)` then `open(log_path, "wb")`
+   **before** `Popen`, with no `except OSError` — and `_confirm_card` (screen.py:561)
+   calls `self.spawn_fn(...)` unprotected, so the exception unwinds out of `on_key`.
+   `mkdir` raises `FileExistsError` when `targets/<apex>/evidence` exists as a *file*,
+   and `open` raises `PermissionError` when that dir is root-owned — a routine state,
+   because arsenal tools run in the Kali container as root and write into the mounted
+   scope dir. A Pilot run of `t` then `enter` died with `FileExistsError`, the app never
+   exited cleanly, and `launched`/`selected_apex` stayed unset. Both copies are
+   `# pragma: no cover`, so nothing tests either.
+   > **Ruled:** wrap the log-path setup in `try/except OSError` and degrade to the
+   > un-redirected `Popen` (`log_path=None`) with the reason surfaced on the card; and
+   > catch spawn failures in `_confirm_card` so a failed launch renders as a refusal on
+   > the open card instead of unwinding Textual. Drop the blanket `# pragma: no cover`
+   > and unit-test both on-disk shapes (evidence-as-file, unwritable dir). Close the
+   > file handle on the `Popen` failure path.
+
+2. **A crashed run with a torn `state.json` is invisible on the only no-arg entry point**
+   (`agent/tui/picker.py:137`; raised by 3 lenses, live-proven). `scan_never_run` skips a
+   dir whose `state.json` merely **exists**, while `scan_targets` skips a dir whose
+   `state.json` is **unreadable** — so a run killed mid-write appears in *neither* list.
+   Verified: `targets/crashed.com/` with `state.json = '{"phase":"hunt","subdom'`, an
+   `events.jsonl` carrying a `finding` line and a `program.txt` yields `_rows == []` and
+   Home renders the empty state "nenhum alvo em targets/ ainda" — a synthesized claim the
+   directory contradicts, while `picker.has_run_history()` returns True and
+   `python3 -m amaterasu.agent.tui crashed.com` attaches fine. This is the loudest case
+   the Review Focus rule exists for ("a stalled or crashed run must be visibly stalled on
+   the Home screen — the operator must not have to attach to find out"), and
+   `scan_never_run`'s own comment claiming it "can never double-list one" is false
+   exactly here. `test_scan_never_run_excludes_a_dir_that_already_has_state_json` pins
+   file presence, which is the wrong invariant, and so ships this green.
+   > **Ruled:** gate on readability with the **same predicate** `scan_targets` uses —
+   > `if picker._read_state(d / "state.json") is not None: continue`. The no-double-list
+   > invariant then holds by construction (identical predicate), and the torn-state target
+   > gets a row whose brief derives from `state=None` + `events`
+   > (`build_brief` already has a `state_unreadable` branch to say so honestly). Also make
+   > `scan_never_run` skip — never raise — on an unreadable target dir (`PermissionError`
+   > today, called unguarded from `_rescan`). Rewrite the presence-based test as a
+   > readability-based one and add the torn-`state.json` case asserting the apex appears
+   > in `_rows` and `#empty-state` is hidden.
+
+3. **The SANDBOX/live marker is gone from the entry point, and the helpers that carried
+   it are dead** (`agent/tui/home/screen.py:129`, `agent/tui/picker.py:139`; raised by 4
+   lenses). `render_list_text` emits glyph + apex + `fase:` + liveness only;
+   `picker.format_row`/`_mode_cell`/`_subdomain_cell`/`_COLUMNS` have no caller from any
+   entry point (5 green tests keep them looking alive). `_mode_cell`'s own comment records
+   *why* the badge exists — "a text prefix on the apex column wasn't visible enough
+   (operator feedback)" — and sandbox-ness is what decides whether `--egress off`
+   (**bare real IP**) goes into the argv. Two docs assert the opposite of the code:
+   `screen.py`'s module docstring claims it composes `picker.is_sandbox_apex` (it never
+   references it) and `agent/tui/README.md` lists `format_row` among the helpers Home
+   consumes.
+   > **Ruled:** render the live/sandbox marker in `render_list_text` (reuse
+   > `picker.is_sandbox_apex` + `theme.badge` — no new color decision), then delete
+   > `format_row`/`_mode_cell`/`_subdomain_cell`/`_COLUMNS` and their tests. Correct
+   > `screen.py`'s docstring and README's helper list either way.
+
+4. **`is_sandbox_apex`'s prefix rule hands `--egress off` to live third-party hosts**
+   (`agent/tui/picker.py:49`). `name.startswith("juiceshop.")` makes
+   `juiceshop.acme.com` — a perfectly ordinary live FQDN, and the kind of demo host a
+   real program's scope does include — read as a sandbox, and Task 5 is what routes that
+   verdict into the launch argv. On this box the egress layer is the only IP cover (the
+   host runs no VPN), so this is an IP-leak path, not a cosmetic mislabel. The reviewer
+   filed it minor; the controller **escalates it to blocking** on that basis.
+   > **Ruled:** a sandbox verdict may only come from an address that cannot be a third
+   > party: exact `127.0.0.1`, exact `localhost` or a `.localhost` suffix, or the exact
+   > names `juiceshop`/`juice-shop` (no dotted prefix match). Anything with a public
+   > suffix is live, full stop. Test `juiceshop.acme.com` → live and
+   > `juiceshop.localhost` → sandbox.
+
+**Minors to fold in (no separate task):**
+- `scan_never_run` rows carry `finding_count: 0` for a target nothing was read from — a
+  fabricated measured zero, the exact conflation Task 6's ruling banned. Emit `None`.
+- The read-only attach branch in `__main__.py` routes around `launch._is_safe_token`, so a
+  traversal-shaped apex can attach the cockpit outside `targets/`. Validate the apex on
+  that path with the same predicate.
+- `launch._is_safe_token` permits `/`, so a CLI apex like `a.com/b.com` launches with the
+  argv apex and `--scope` disagreeing in spelling. Refuse `/`.
+- `plan_hunt` raises `OSError: [Errno 36] File name too long` on an over-long apex instead
+  of returning a refusal, against its own "never raises on bad operator input" contract.
+- `README.md` documents `q` as closing an open confirm card; `on_key` swallows it. Fix the
+  doc or handle the key — pick one and make them agree.
+- The two `_default_spawn`/`_IMPORT_ROOT` copies (`parents[3]` vs `parents[4]`) must stay
+  in sync by comment alone; move the one implementation into a shared module.
+- `_rescan`'s comment claims the two scans "can never double-list" — with ruling 2 applied
+  that becomes true by construction, so correct the comment to say why rather than
+  asserting it.
+
+**Explicitly NOT acted on:** the lenses' repeated objection that the documented one-arg
+`python3 -m amaterasu.agent.tui <apex>` path spawns a hunt with no confirm card. The plan
+sanctions that path and CLAUDE.md now records it as a deliberate exception. What **is**
+in scope here is the docstring on `_ensure_running` that claims parity with the Home card
+gate — delete that claim; the code does not have it.
+
+**Files:**
+- Modify: `agent/tui/home/screen.py`, `agent/tui/picker.py`, `agent/tui/__main__.py`,
+  `agent/tui/home/launch.py`, `agent/tui/README.md`
+- Test: `agent/tui/tests/test_home_screen.py`, `agent/tui/tests/test_picker.py`,
+  `agent/tui/tests/test_main_launcher.py`, `agent/tui/tests/test_home_launch.py`
+
+**Interfaces: Consumes** everything Tasks 1-5 produced. **needs: []**
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first** — the two spawn-failure on-disk shapes; a
+  torn `state.json` target appearing in `_rows` with `#empty-state` hidden; the sandbox
+  badge present in `render_list_text`; `juiceshop.acme.com` → live; `finding_count` is
+  `None` on a never-run row; a traversal-shaped apex refused on the attach path.
+- [ ] **Step 2: Run them; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `python3 -m pytest agent/battery/tests agent/tests agent/tui/tests plugin/tests -q`.
+  Keep `test_e2e_render.py` work cheap — it flakes against its 15s timeout under xdist.
+- [ ] **Step 5: Commit** by explicit path — never `git add -A`.
+
+---
+
 ## Review Focus
 
 Spawning a hunt is **outward-facing**: the child process sends real attack traffic at a third party's production systems under a bug-bounty ROE. The picker's single hardcoded invocation hid that behind one code path; this plan opens the launcher up to operator-chosen phases, flags and tools, so the review lenses must treat the launcher as a **gate**, not a convenience:
