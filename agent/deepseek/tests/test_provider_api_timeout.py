@@ -35,6 +35,7 @@ def _stalling_server():
     return srv, port
 
 
+@pytest.mark.builds_client
 def test_build_client_disables_sdk_internal_retries(monkeypatch):
     import amaterasu.agent.deepseek.provider as prov
     captured = {}
