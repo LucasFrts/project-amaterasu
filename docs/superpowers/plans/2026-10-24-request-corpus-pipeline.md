@@ -754,3 +754,265 @@ Deferred deliberately, so this one ships on its own:
 - **Phase-level run control, TUI launcher, resource leases** (spec §3, §4, §8) — plan 5.
 - **Raising `BATTERY_SCENARIO_BUDGET` or the executor's `max_scenarios`** — only with evidence from a paced run, never speculatively.
 - **Cross-url tail sampling in `rank_scenarios`** (the slice-0 residual) — Task 5's `rank_corpus` is where that behavior now lives for the corpus path; the older `rank_scenarios` docstring gap stays recorded until the two are reconciled.
+
+
+## Whole-branch review adjudication (controller, 2026-10-25)
+
+Four opus lenses over `c9e52fe..7f761dd`: **2 critical, 12 important, 13 minors**, with
+heavy overlap between lenses. Every finding below was verified by execution by at least
+one reviewer, and the two criticals were re-read by the controller against the code.
+
+The shape of the result matters more than the count: the branch built a request corpus
+with class bucketing, a reserved generic tail and a cross-cutting rate ceiling — and
+then **three independent seams throw that work away**: the battery re-sorts the ranking,
+the template binder only accepts 55 exact param names, and the one production harvest
+call never passes captures. Meanwhile the ffuf pass added to the harvest emits roughly
+two orders of magnitude more traffic than the ceiling this same branch introduced. So
+Tasks 12-15 are not polish; without them the pipeline is paid for and unused, and the
+one thing it reliably delivers is request volume at a third-party target.
+
+**Task 11 is confirmed never implemented** (two lenses, verified: no commit touches
+`corpus_rank.py` for it and every bullet it names is still live). It stays as written
+and must land.
+
+---
+
+## Task 12 — the two criticals: honor the ranking, and pace the tool that floods
+
+**Why this task exists.**
+
+- **The battery discards corpus_rank's entire ordering** (`agent/battery/assemble.py:92`,
+  verified). `rank_scenarios` re-sorts corpus-sourced scenarios by
+  `(tier, has-params, signal-param, URL string)` and truncates to the send cap, so class
+  tier, `param_echo`, bucket rank and the reserved generic tail have **zero** effect on
+  what is actually sent. The ranking that is this plan's whole product is computed, paid
+  for in probes, emitted in telemetry — and then overwritten one call later.
+- **The ffuf pass is not paced** (`agent/recon_dispatch.py:731,740`, verified live by two
+  lenses). `pacer.acquire()` is taken once per tool **dispatch**, not per request, and
+  there is no cap on the number of destination hosts. One core host with 200 parameterised
+  URLs produces 25 ffuf processes — each ~2.5k words at `-rate 60 -t 30` — i.e. up to
+  ~60k requests at an aggregate ~180 rps against one third-party production host, against
+  this branch's own declared 2.0 rps/host and 8 rps/apex. Before this branch the same host
+  received exactly **one** ffuf call. `Pacer.stats()['total_wait_s']`, emitted as the
+  corpus event's `paced_waits_s`, reports those 25 processes as 25 requests, so the
+  telemetry actively conceals it. The docstring claiming this stage "is counted by the
+  same cross-cutting rate ceiling as probe_corpus and the battery executor" is false by
+  three orders of magnitude.
+
+> **Ruled, ordering:** corpus-sourced scenarios keep the corpus order. `rank_scenarios`
+> must not re-sort a scenario that carries a corpus rank — either partition
+> corpus-sourced scenarios out of the re-sort and preserve their sequence, or carry the
+> corpus rank as the primary sort key with the existing tuple as tie-break only. The
+> truncation stays (the send cap is a real control) but it must cut the corpus tail, not
+> a re-shuffled list. Pin it with a test that feeds two corpus items whose corpus order
+> contradicts the current tuple's order and asserts the sent order follows the corpus.
+>
+> **Ruled, pacing:** the ffuf pass gets a request budget, not a dispatch token.
+> (a) Derive ffuf's `-rate`/`-t` from `config.RATE_PER_HOST_RPS` and pass them via the
+> runner's existing `extra_args`, so one process cannot exceed the per-host ceiling by
+> itself; (b) count each dispatch's **expected** request budget into the pacer (wordlist
+> length x page count), not one token; (c) cut `FFUF_PAGE_CAP` to a value whose
+> worst-case volume fits the apex ceiling, and cap the number of destination hosts per
+> run; (d) correct the docstring and make the telemetry report tool-launched request
+> volume separately from paced probe volume, so `paced_waits_s` never again describes
+> 60k requests as 25. A cap the operator cannot see is not a control — this is the
+> project's own anti-goal, and the reason the pacer was built in Task 2.
+> **Do not** satisfy this by raising `RATE_PER_HOST_RPS`.
+
+**Files:**
+- Modify: `agent/battery/assemble.py`, `agent/recon_dispatch.py`, `agent/pacer.py`,
+  `agent/config.py`
+- Test: `agent/battery/tests/test_assemble.py`, `agent/tests/test_recon_dispatch_harvest.py`,
+  `agent/tests/test_pacer.py`
+
+**Interfaces: Consumes** the ranked corpus (Task 5) and the pacer (Task 2).
+**Produces** an order-preserving battery seam and a request-budgeted harvest. **needs: []**
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first** — corpus order survives `rank_scenarios`;
+  one ffuf dispatch of N words costs ~N pacer tokens, not 1; the harvest's worst case for
+  one host fits `RATE_PER_HOST_RPS`; the corpus event reports tool-launched volume
+  separately. Red today.
+- [ ] **Step 2: Run them; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `python3 -m pytest agent/battery/tests agent/tests arsenal/tests eval/tests -q`.
+- [ ] **Step 5: Commit** by explicit path — never `git add -A`.
+
+---
+
+## Task 13 — close the corpus-to-battery consumption seam (or stop emitting what nobody consumes)
+
+**Why this task exists.** Three verified findings say the same thing from different
+angles: the corpus's richest output never becomes traffic.
+
+- **`inject_at`/`content_type` are dropped at the seam** (`agent/orchestrator.py:1414`).
+  `_corpus_endpoints` emits both keys; `loader.match_templates` binds on `ep["params"]`
+  alone and `to_scenarios` takes `inject_at`/`content_type` from the **template**. Observed:
+  a `POST /api` body field `uid` is sent as `GET /api?uid=<payload>`; a header point
+  (`X-Forwarded-Host`) arrives as a query-param NAME; a path point (`path:2`) likewise.
+  The Task 7 test the plan specified
+  (`test_a_body_injection_item_reaches_the_battery_as_inject_at_body`) is absent, replaced
+  by a docstring documenting the loss.
+- **`capture_rows` has no production caller** (`agent/orchestrator.py:2301`,
+  `agent/recon_dispatch.py:615`). Every production record comes from `from_url` → GET,
+  query params only, `body_shape=None`, `captured=False`. So `build_body_skeleton`,
+  `skeleton_value`, vetted headers, the synthesized Host/X-Forwarded-Host points,
+  `auth_level` and `merge`'s `_richness` body/header preference are all complete, tested
+  and unreachable — dead capability #4 by CLAUDE.md's own definition. **And no battery
+  template declares `inject_at: body`**, so even a correct seam would have nothing to bind
+  to. The problem is also structural: the corpus stage runs inside `_phase_battery`, which
+  the phase machine executes *before* crawl/auth_hunt/replay capture anything.
+- **Only 55 exact param names ever bind** (`agent/orchestrator.py:1360`). A corpus item
+  becomes traffic only if its param name exactly matches a string in a seed template's
+  `param_profile`. `user_id`, `orderId`, `redirect_url`, `file_path`, `return` — bucketed,
+  ranked, probed, and then silently unsent. This is also why the §1.5 generic-tail
+  reservation and most of `CORPUS_BUDGET_PER_HOST`=1200 are unconsumed.
+
+> **Ruled:** deliver the consumption, or stop paying for the production — in that order of
+> preference, and say which was chosen.
+> (a) `to_scenarios` must honor the item's own `inject_at`/`content_type` (the executor's
+> `_inject` already supports both) and bind a body item to a body-capable template; add at
+> least one seed template with `inject_at: body` so the path is real, plus the plan's named
+> Task 7 test.
+> (b) Replace exact-name binding with the bucket the corpus already computed: a param in
+> the `idor` bucket binds the idor templates whatever it is called. Keep exact names as a
+> boost, not a gate.
+> (c) For captures, either seed `capture_rows` from what exists by battery time
+> (`sd.state["surface"]`/js-catalog rows carrying method+headers+body, `crawl.harvest_instances`
+> if it ran) or move the corpus build to a point where captures exist. If neither is
+> acceptable this round, **delete the capture-only code paths** and say so in the plan —
+> shipping them unreachable is the drift CLAUDE.md's wiring checklist exists to prevent.
+> A class whose every scenario was refused must stop landing in `cleared_classes`
+> (`agent/orchestrator.py:1331`): reported as tested-and-negative when nothing was judged
+> is a false negative the hunter inherits.
+
+**Files:**
+- Modify: `agent/orchestrator.py`, `agent/battery/loader.py`, `agent/battery/templates/` (a
+  body-capable seed), `agent/corpus.py`
+- Test: `agent/tests/test_battery_corpus_wiring.py`, `agent/battery/tests/test_loader.py`,
+  `agent/tests/test_corpus.py`
+
+**Interfaces: Consumes** Task 12's order-preserving seam. **needs: [12]**
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first** — a body item reaches the executor with
+  `inject_at="body"` and the right content type; a header item as a header; a bucketed
+  param with a non-canonical name (`orderId`) produces scenarios; a fully-refused class is
+  not cleared.
+- [ ] **Step 2: Run them; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement**, and record in this plan which branch of (c) was taken.
+- [ ] **Step 4: Run** `python3 -m pytest agent/battery/tests agent/tests eval/tests -q`.
+- [ ] **Step 5: Commit** by explicit path — never `git add -A`.
+
+---
+
+## Task 14 — the three precision regressions that drop real bugs
+
+**Why this task exists.** The bug-hunter and architect lenses agree these three gates,
+all added by this branch, drop exactly the responses a real finding arrives in. Silent
+coverage loss is this project's stated definition of failure.
+
+- **`corpus_probe` calls `evidence.is_waf_block_response(body)` with no status gate**
+  (`agent/corpus_probe.py:262`). A live **200** page whose HTML merely mentions a WAF/CDN
+  vendor is marked `refused="waf-block"`, `live=False`, and dropped from the corpus — on a
+  Cloudflare-fronted target that can be most of the surface.
+- **Liveness is judged from a MUTATED request, and 400/429/5xx count as dead**
+  (`agent/corpus_probe.py:128`). Every query value is replaced with an alnum marker, so a
+  typed param answers 400 and the endpoint is discarded; a rate-limited host answers 429
+  and its whole surface reads dead; a type-confusion 500 — itself a signal worth hunting —
+  is treated as absence.
+- **`response_is_judgeable` refuses 404/410 unconditionally** and refuses a near-empty
+  401/403/405/429/5xx for every oracle but `time`/`oob` (`agent/battery/oracle.py:112`).
+  A reflected XSS rendered by the 404 handler, a SQL error disclosed in a 500 body, a
+  template injection echoed on a 403 — all become unjudgeable.
+
+> **Ruled:** a gate may refuse a response only on evidence that the response is
+> content-free, never on its status alone.
+> (a) `is_waf_block_response` is consulted only for statuses that plausibly carry a block
+> page (403/406/429/503) — the same anchoring `evidence.py` already documents — never for
+> a 200.
+> (b) Liveness must consult the **unmutated** request before declaring an endpoint dead, and
+> 400/429/5xx become `inconclusive`, not `dead`: a 429 pauses (the pacer exists for this)
+> and a 500 keeps the endpoint with a `type_confusion` marker rather than dropping it.
+> (c) Judgeability is decided on body content, not status class: a 404/403/500 with a body
+> long enough to contain a reflection stays judgeable for the reflection oracles. Keep the
+> refusal for a genuinely empty body. Each sub-ruling needs a test built from the concrete
+> bug in the finding (a reflected XSS on a 404 page; a boolean SQLi whose false branch is a
+> not-found page), not a status-code table.
+> (d) The `time` oracle's evidence dict must carry the observed statuses, so a tarpitted
+> edge cannot render as a strong deterministic verdict with nothing to audit.
+
+**Files:**
+- Modify: `agent/corpus_probe.py`, `agent/battery/oracle.py`, `agent/evidence.py`
+- Test: `agent/tests/test_corpus_probe.py`, `agent/battery/tests/test_oracle.py`,
+  `agent/tests/test_evidence.py`
+
+**Interfaces: Consumes** the corpus records (Task 1) and the battery oracles.
+**needs: [12]**
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first**, each from the concrete bug named above.
+- [ ] **Step 2: Run them; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `python3 -m pytest agent/battery/tests agent/tests eval/tests -q`.
+- [ ] **Step 5: Commit** by explicit path — never `git add -A`.
+
+---
+
+## Task 15 — resume cost, telemetry honesty, and the deduped minors
+
+**Why this task exists.**
+
+- **A resume pays for a corpus it throws away** (`agent/orchestrator.py:2600`, two lenses,
+  verified). `_phase_battery` builds the whole corpus — archive harvest, the ffuf pass, up
+  to `PROBE_CAP_PER_HOST`=300 live probes per host — **before** `_battery_phase` applies
+  its `already-battered` skip. The phase machine is documented as resumable, so the normal
+  second entry fires a full round of real traffic at a third-party target and discards all
+  of it, while the corpus event reports it as work that influenced something.
+  > **Ruled:** compute the set of hosts `_battery_phase` will actually batter
+  > (`not sd.state.get("battery") or refresh`) first, and pass only those into
+  > `_build_corpus_items_by_host`. A resume costs zero requests.
+- **Telemetry that cannot expose the above** (`agent/orchestrator.py:2490`): the corpus
+  event declares health on `ranked > 0` and never emits how many items actually bound a
+  template and were sent — the one number that would have surfaced Tasks 12 and 13 in the
+  first run. Emit `bound` and `sent`, and base health on them.
+- **The dead-corpus alarm fires on the expected archive shape**
+  (`agent/orchestrator.py:2487`): `harvested > 0 and ranked == 0` stamps `detail.error`,
+  which `health_report.grade()` escalates to ERROR and `run_eval.py` prints as SUBSYSTEM
+  ALARM — on an outcome the plan itself describes as normal. Narrow it the way Ruling 1
+  and Ruling 6 already narrowed their siblings.
+- **Minors, deduped:** `.lower()` without `.strip()` in `_corpus_safe_endpoints` /
+  `_corpus_sanitize_headers` (a whitespace-padded method or header key walks through both —
+  the exact bypass class this branch hardened in `replay.py`); `Pacer.wrap` keying the token
+  bucket on the `Host:` header instead of the URL host (a Host sweep against one real
+  destination fragments into one bucket per value, so the per-host ceiling stops applying —
+  and a `Host:` header IS a destination in this codebase); `replay.probe_many` aborting the
+  whole batch on a raising/non-dict `send_fn` against its own per-entry-refusal contract;
+  the `denied=` out-parameter on `_scope_lines`/`_ffuf_urls` with no caller, and
+  wave-cancelled ffuf dispatches counted nowhere; `count_battery_escalations` dead while
+  `cost_report.py` duplicates its predicate inline; the `Pacer` constructed with the real
+  `time.sleep` inside `_phase_battery`, so the one test driving it really sleeps ~5.7s; and
+  the unused `injection_points as _corpus_injection_points` import.
+
+**Files:**
+- Modify: `agent/orchestrator.py`, `agent/pacer.py`, `agent/replay.py`,
+  `agent/fingerprint.py`, `agent/cost_report.py`, `eval/health_report.py`
+- Test: `agent/tests/test_corpus_telemetry.py`, `agent/tests/test_pacer.py`,
+  `agent/tests/test_replay.py`, `agent/tests/test_orchestrator_battery.py`,
+  `eval/tests/test_health_report.py`
+
+**Interfaces: Consumes** Tasks 12-14. **needs: [12, 13, 14]**
+
+**Steps**
+- [ ] **Step 1: Write the failing tests first** — a second `_phase_battery` entry on an
+  already-battered apex sends zero requests; the corpus event carries `bound`/`sent`; the
+  alarm does not fire on `harvested>0, ranked==0` alone; a padded `" post"`/`" host"` is
+  refused; `Pacer.wrap` buckets by URL host; `probe_many` refuses per entry.
+- [ ] **Step 2: Run them; confirm each fails for the stated reason.**
+- [ ] **Step 3: Implement.** Inject the `Pacer` (and its sleep) at the production entry
+  point so no test sleeps for real.
+- [ ] **Step 4: Run** `python3 -m pytest agent/battery/tests agent/tests arsenal/tests rag/tests plugin/tests agent/tui/tests eval/tests -q`.
+- [ ] **Step 5: Commit** by explicit path — never `git add -A`.
+
+---
+
