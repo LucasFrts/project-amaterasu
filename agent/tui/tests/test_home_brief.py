@@ -618,6 +618,55 @@ def test_absent_state_vs_unreadable_state_have_distinct_wording():
     assert "nunca executado" not in unreadable.headline
 
 
+def test_unreadable_state_never_tells_the_operator_to_start_a_fresh_hunt():
+    """F11: a target whose state.json is unreadable (EACCES from a
+    root-owned arsenal artifact -- fs_safe.py's own docstring calls this
+    routine) ran a FULL session already sitting on disk. Before this fix,
+    `next_move` fell through the SAME `state is None` branch as a target
+    that has literally never been launched ("iniciar uma hunt para
+    começar a mapear este alvo") -- telling the operator to fire fresh
+    attack traffic at a target that already has a full run on disk. A
+    distinct, honest next_move is required for state_unreadable=True."""
+    unreadable = B.build_brief({"apex": "n.com"}, state=None, events=None,
+                                running=False, now=1_793_000_000.0,
+                                state_unreadable=True, spawned_ts=None)
+    assert unreadable.next_move != "iniciar uma hunt para começar a mapear este alvo"
+    assert "ilegível" in unreadable.next_move or "ilegível" in " ".join(unreadable.blockers)
+
+    never_run = B.build_brief({"apex": "n.com"}, state=None, events=None,
+                               running=False, now=1_793_000_000.0, spawned_ts=None)
+    assert never_run.next_move == "iniciar uma hunt para começar a mapear este alvo"
+
+
+def test_brief_for_target_unreadable_state_json_distinct_from_never_ran(tmp_path):
+    """F11, end to end through the real I/O wrapper: `state.json` exists on
+    disk (the target DID run) but the injected `read_fn` returns `None` for
+    it, the same collapse `_default_read` performs on a real `OSError`
+    (EACCES). Before the fix this was indistinguishable from an apex
+    nobody ever launched: `scan_all` already classifies this shape
+    `not_readable` (`picker.py`) -- `brief_for_target` must agree, not
+    silently re-derive 'absent' from the same None `read_fn` returns for a
+    genuinely missing file."""
+    apex_dir = tmp_path / "root-owned.com"
+    apex_dir.mkdir()
+    (apex_dir / "state.json").write_text('{"phase": "hunt"}', encoding="utf-8")
+    (apex_dir / "events.jsonl").write_text(
+        '{"ts": "2026-10-24T10:00:00Z", "type": "finding", "detail": {"confirmed": true}}\n',
+        encoding="utf-8")
+
+    def rf(path):
+        if path.name == "state.json":
+            return None  # simulates the real _default_read's EACCES swallow
+        return path.read_text(encoding="utf-8")
+
+    b = B.brief_for_target("root-owned.com", targets_dir=tmp_path,
+                            now=1_793_000_000.0, read_fn=rf,
+                            is_running_fn=lambda d: False)
+    assert "ilegível" in b.headline
+    assert "nunca executado" not in b.headline
+    assert b.next_move != "iniciar uma hunt para começar a mapear este alvo"
+
+
 def test_budget_exhausted_unhunted_count_surfaces_as_fact_and_blocker():
     """Finding 12: `session_end.detail.unhunted` is the single most
     hunt-relevant number on a budget-exhausted run and must not be

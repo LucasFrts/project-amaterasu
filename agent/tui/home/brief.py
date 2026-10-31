@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import Callable
 
 from amaterasu.agent import config, runlock, telemetry
+from amaterasu.agent.fs_safe import exists_safe
 from amaterasu.agent.tui import liveness
 
 # How many DISTINCT (type, reason) blockers are rendered. A blocker is a
@@ -478,7 +479,14 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
         blockers.extend(limit_texts[:remaining])
 
     # -- next move -------------------------------------------------------------
-    if state is None:
+    if state is None and state_unreadable:
+        # F11: an unreadable state.json means the target DID run (a
+        # root-owned arsenal artifact, the case fs_safe.py's own docstring
+        # calls routine) -- "start a fresh hunt" is the one sentence this
+        # branch must never say on unknown data. Falling through to the
+        # `state is None` branch below would say exactly that.
+        next_move = "investigar a execução -- state.json ilegível (permissão?)"
+    elif state is None:
         next_move = "iniciar uma hunt para começar a mapear este alvo"
     elif running:
         if status == "stalled":
@@ -586,6 +594,7 @@ def brief_for_target(
     read_fn: Callable[[Path], str | None] | None = None,
     is_running_fn: Callable[[Path], bool] | None = None,
     mtime_fn: Callable[[Path], float | None] | None = None,
+    exists_fn: Callable[[Path], bool] | None = None,
 ) -> Brief:
     """The thin I/O wrapper around `build_brief`. Reads `state.json` and
     `events.jsonl` under `targets_dir/<apex>` through `read_fn` (default:
@@ -610,14 +619,22 @@ def brief_for_target(
     mtime = mtime_fn or _default_mtime
     is_running = is_running_fn or runlock.is_running
 
-    state_raw = read(apex_dir / "state.json")
+    state_path = apex_dir / "state.json"
+    state_raw = read(state_path)
     state = _parse_state(state_raw)
-    # `state_raw is not None` but `state is None` means state.json exists
-    # and was readable as text, but was not parseable JSON (or not a JSON
-    # object) -- distinct from "never ran" (no file at all), which must not
-    # claim "nunca executado" for a target that in fact ran and has
-    # hundreds of mapped hosts sitting behind corrupt-on-this-read JSON.
-    state_unreadable = state_raw is not None and state is None
+    # F11: `state_raw is not None and state is None` only caught a
+    # state.json that WAS read as text but failed to parse as JSON -- it
+    # could not tell "never ran" (no file at all) from "ran, but this read
+    # hit an OSError" (EACCES on a root-owned arsenal artifact, the case
+    # `fs_safe.py`'s own docstring calls routine), because `_default_read`
+    # collapses BOTH a missing file and a PermissionError to the SAME
+    # `None` `state_raw`. `exists(state_path)` (default: `exists_safe`,
+    # which itself never raises on EACCES) is consulted so a file that is
+    # physically present but unreadable on THIS read is distinguished from
+    # one that is genuinely absent -- the same distinction `scan_all`
+    # already makes via its own `not_readable` partition.
+    state_exists = (exists_fn or exists_safe)(state_path)
+    state_unreadable = state is None and state_exists
     events = _parse_events(read(apex_dir / "events.jsonl"))
     # Finding 1: "never ran" (no `state.json` at all, and it is not that
     # `state.json` is unreadable -- `never_ran` below) must NOT also carry
