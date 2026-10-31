@@ -78,10 +78,12 @@ def ensure_fresh(apex_dir: Path, ctx: dict, *, probe_fn, refresh_fn, elog=None) 
         # config.PHASES, and aggregate._touch would store it on the host
         # entity, making liveness.compute_status raise KeyError (see the
         # LANDMINE comment in tui/aggregate.py::_touch).
+        from amaterasu.agent.telemetry import human_needed_detail
         elog.emit("human_needed", phase="session_refresh",
-                  detail={"reason": reason, "severity": "critical",
-                          "action": "run: browser.py up <apex> --login, resolve "
-                                    "CAPTCHA/2FA, then capture"})
+                  detail=human_needed_detail(
+                      reason,
+                      action="run: browser.py up <apex> --login, resolve "
+                             "CAPTCHA/2FA, then capture"))
     return "human_needed"
 
 

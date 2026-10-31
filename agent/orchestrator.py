@@ -2359,12 +2359,14 @@ def _auth_hunt_recover(rs: RunState, ctx_names: list, transport: str, send_fn) -
     record, it just never blocks."""
     if rs.mock:
         return []
+    from amaterasu.agent.telemetry import human_needed_detail
     rs.elog.emit("human_needed", phase="auth_hunt",
-                 detail={"reason": "no_live_auth_session" if ctx_names
-                                   else "no_auth_session_registered",
-                         "registered": len(ctx_names), "severity": "critical",
-                         "action": "run: browser.py up <apex> --login, resolve "
-                                   "CAPTCHA/2FA, then capture"})
+                 detail=human_needed_detail(
+                     "no_live_auth_session" if ctx_names
+                     else "no_auth_session_registered",
+                     registered=len(ctx_names),
+                     action="run: browser.py up <apex> --login, resolve "
+                            "CAPTCHA/2FA, then capture"))
     if rs.unattended:
         return []   # alert is on record; no operator to resolve it, so never block
     # Only now hold the gate -- writing the control file before this point would

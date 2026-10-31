@@ -19,6 +19,14 @@ from amaterasu.agent.config import (ARSENAL_MCP_CALL_TIMEOUT, MCP_CALL_BUDGET,
                                      MCP_CALL_TIMEOUT, MCP_LOCK_WAIT,
                                      MCP_RETRY_BACKOFF, ARSENAL_SESSION_POOL_SIZE)
 from amaterasu.agent.mcp.rooting import ensure_import_root_env
+# Finish task 5 (redesign-mcproot.md): HUMAN_NEEDED_REMEDY/human_needed_detail
+# moved to agent/telemetry.py (a provider-agnostic module, where EventLog
+# lives) because two of its four reasons are raised by orchestrator.py and
+# session_refresh.py, neither of which may depend on a DeepSeek-specific
+# module just for a telemetry vocabulary. Re-exported here, unchanged in
+# shape and identity, for back-compat -- agent/deepseek/provider.py imports
+# human_needed_detail from THIS module, and that import must keep working.
+from amaterasu.agent.telemetry import HUMAN_NEEDED_REMEDY, human_needed_detail  # noqa: F401
 
 
 class McpBusy(Exception):
@@ -29,41 +37,6 @@ class McpBusy(Exception):
 _log = logging.getLogger(__name__)
 
 _UNRESOLVED = re.compile(r"\$\{[^}]+\}")
-
-# Task 10 (controller ruling): replaces Task 8's AST source-scanner pin.
-# Every one of Task 8's surviving review findings was a defect in the
-# scanner (name resolution across function boundaries, walk-order
-# ambiguity, a mutation guard that missed `.update()`/`|=`/`.setdefault()`,
-# `remedied` tracked per reason-string instead of per emit-site) -- never
-# in the product. Statically recovering an arbitrary Python value is
-# unbounded, and doing it inside a test means every shape it misses is a
-# SILENT pass. So the invariant becomes STRUCTURAL instead of INFERRED:
-# this is the single declared mapping from `human_needed` reason -> remedy
-# ("credentials" if the credentials modal can answer it, "operator"
-# otherwise), and every in-process emit site that wants to raise a NEW
-# critical `human_needed` reason must go through `human_needed_detail()`
-# below, which raises `KeyError` for a reason not in this mapping -- a
-# lookup failure at the call site, not a test that may or may not notice.
-#
-# `session_refresh.py`'s `token_dead`/`cf_headless_refresh_disabled` and
-# `orchestrator.py::_auth_hunt_recover`'s `no_live_auth_session`/
-# `no_auth_session_registered` predate this mapping and are NOT routed
-# through it -- Task 10's write-set does not touch either file -- so they
-# keep relying on `credentials.NOT_CREDENTIALS_REASONS`'s back-compat
-# default (no `remedy` key -> credentials-answerable unless denylisted).
-HUMAN_NEEDED_REMEDY: dict[str, str] = {
-    "arsenal_mcp_required_but_absent": "operator",
-    "mcp_bridge_unavailable": "operator",
-}
-
-
-def human_needed_detail(reason: str, **extra) -> dict:
-    """Build a critical `human_needed` detail dict for a `reason` declared
-    in `HUMAN_NEEDED_REMEDY`. `extra` (e.g. `action=`, `exc=`) is merged in
-    verbatim. Raises `KeyError` for a reason this mapping does not
-    classify -- the enforcement IS the lookup, not a side test."""
-    remedy = HUMAN_NEEDED_REMEDY[reason]
-    return {"reason": reason, "severity": "critical", "remedy": remedy, **extra}
 
 
 def _merge_env(base: dict, overlay: dict) -> dict:
