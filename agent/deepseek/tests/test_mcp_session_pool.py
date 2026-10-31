@@ -74,16 +74,34 @@ def test_pool_exposes_timeout_for_retry_budget():
     assert pool._timeout == 420
 
 
-def test_pool_close_closes_all_members():
+def test_pool_close_closes_no_members_when_never_used():
+    """Finish task 1 (lazy fill): a pool whose tools are never called spawns no
+    long-lived session. Closing it before any checkout must not spawn anything
+    just to close it."""
     made = []
     def spawn(argv, **kw):
         s = _FakeSession(argv, **kw); made.append(s); return s
     pool = _SessionPool(spawn, ["x"], size=3, timeout=90)
     pool.close()
-    assert len(made) == 3 and all(s.closed for s in made)
+    assert made == []
+
+
+def test_pool_close_closes_only_the_members_actually_used():
+    made = []
+    def spawn(argv, **kw):
+        s = _FakeSession(argv, **kw); made.append(s); return s
+    pool = _SessionPool(spawn, ["x"], size=3, timeout=90)
+    pool.call_tool("run", {})           # lazily spawns exactly 1 of the 3
+    pool.close()
+    assert len(made) == 1 and all(s.closed for s in made)
 
 
 def test_bridge_gives_arsenal_a_pool_generic_size_one():
+    """Finish task 1 (lazy fill): build time only spawns ONE disposable probe
+    session per server (for tool-schema discovery) regardless of that
+    server's configured pool size -- the pool itself (ARSENAL_SESSION_POOL_SIZE
+    members for arsenal) only fills lazily once real hunt calls are made,
+    which happens after orchestrator.run()'s env exports."""
     from amaterasu.agent.config import ARSENAL_SESSION_POOL_SIZE
     spawned = {"n": 0}
     def spawn(argv, **kw):
@@ -93,10 +111,14 @@ def test_bridge_gives_arsenal_a_pool_generic_size_one():
         "arsenal": {"command": "python3", "args": ["-m", "a"]},
         "rag": {"command": "python3", "args": ["-m", "b"]}}}
     b = McpBridge(reg, env={}, spawn=spawn)
-    # arsenal: ARSENAL_SESSION_POOL_SIZE members; rag: 1 member
-    assert spawned["n"] == ARSENAL_SESSION_POOL_SIZE + 1
+    # one disposable discovery probe per server, not per pool slot
+    assert spawned["n"] == 2
     names = [s["function"]["name"] for s in b.schemas()]
     assert "mcp__arsenal__run" in names and "mcp__rag__run" in names
+    # the real arsenal pool still grows up to its configured size on demand
+    for _ in range(ARSENAL_SESSION_POOL_SIZE):
+        assert b.call("mcp__arsenal__run", {}).split(":")[0] != ""
+    assert spawned["n"] == 2 + ARSENAL_SESSION_POOL_SIZE
 
 
 def test_pool_size_invariant_matches_wave_width():

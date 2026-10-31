@@ -119,7 +119,20 @@ class _SessionPool:
     the next caller) is NOT returned to the pool: it is closed and replaced by a
     fresh session, so the pool stays N healthy sessions instead of degrading to N-1
     under the very slow-tool case this exists to fix. size=1 is behaviorally a
-    single bare session."""
+    single bare session.
+
+    LAZY FILL (Finish task 1, redesign-mcproot.md): `__init__` spawns NOTHING.
+    `McpBridge._build` constructs this pool and immediately calls `list_tools()`
+    for schema discovery, well BEFORE `orchestrator.run()` exports
+    `AMATERASU_EVENTS_FILE`/`AMATERASU_APEX_DIR`/`AMATERASU_RUN_ID` (`_make_provider`
+    at `orchestrator.py:4312` precedes those exports at `:1570-1577`). Eagerly
+    spawning `size` real members here would freeze that pre-export env into every
+    long-lived member for the whole run, so `mcp__memory__recall` would return `[]`
+    and `mcp__replay__*` could never resolve a named identity. `list_tools()` below
+    spawns one DISPOSABLE probe session for discovery and closes it immediately,
+    never adding it to the pool; the pool's real members spawn lazily on the first
+    real `call_tool`/`list_tools` checkout made during the actual run — well after
+    the exports, through `_env_fn` (already re-read live at every spawn)."""
 
     def __init__(self, spawn, argv: list[str], *, size: int, timeout: float,
                  event_log=None, name: str = "",
@@ -138,15 +151,17 @@ class _SessionPool:
         # snapshot would mean every respawned python MCP child -- memory, replay,
         # arsenal's audit log -- never sees those vars for the rest of the run.
         self._env_fn = env_fn
-        self._q: queue.Queue = queue.Queue(maxsize=max(1, size))
+        self._size = max(1, size)
+        self._q: queue.Queue = queue.Queue(maxsize=self._size)
         # _members is mutated (append/remove/list) only by the one thread holding a
         # checked-out session (plus construction/close) — relied on as atomic on
         # CPython (GIL). No separate lock: the queue is the sync primitive.
         self._members: list = []
-        for _ in range(max(1, size)):
-            s = self._spawn_one()
-            self._members.append(s)
-            self._q.put(s)
+        # Guards the lazy-fill decision itself ("have we spawned `size` members
+        # yet?") across concurrent first-checkouts from a width>1 wave -- without
+        # it two threads racing the very first checkout could both see
+        # len(_members) < size and over-spawn past the configured pool size.
+        self._fill_lock = threading.Lock()
 
     def _spawn_one(self):
         # Additive, not a breaking signature change: `env` is passed to the
@@ -158,7 +173,32 @@ class _SessionPool:
             kwargs["env"] = self._env_fn()
         return self._spawn(self._argv, **kwargs)
 
+    def _ensure_filled_one(self) -> None:
+        """Lazily spawn ONE member if the pool hasn't reached `size` yet, and
+        queue it. Called at the top of every `_checkout()` so the first `size`
+        concurrent checkouts each contribute one fresh member (preserving the
+        width>1 concurrency property) and every checkout after that just waits
+        on the queue, same as the old eager-fill pool.
+
+        A spawn failure here is swallowed (logged), not raised: `_checkout`'s
+        own `queue.Empty` branch already distinguishes "pool empty, server is
+        down" from "pool busy" -- letting a raw exception escape here instead
+        would surface as an unrelated crash on every subsequent call once a
+        server is permanently down, rather than that distinct McpBusy."""
+        with self._fill_lock:
+            if len(self._members) >= self._size:
+                return
+            try:
+                s = self._spawn_one()
+            except Exception as exc:
+                _log.warning(f"mcp_bridge: {self._name or 'pool'} lazy spawn "
+                             f"failed ({exc})")
+                return
+            self._members.append(s)
+        self._q.put(s)
+
     def _checkout(self):
+        self._ensure_filled_one()
         try:
             return self._q.get(timeout=MCP_LOCK_WAIT)
         except queue.Empty:
@@ -218,14 +258,24 @@ class _SessionPool:
         return result
 
     def list_tools(self):
-        sess = self._checkout()
+        """Tool-schema discovery, called exactly once per server by
+        `McpBridge._build` right after construction -- which happens before
+        `orchestrator.run()` exports the run-identity env (see the class
+        docstring). Spawning a REAL pool member here would freeze that
+        pre-export env into a long-lived session for the rest of the run, so
+        this spawns a single DISPOSABLE probe session instead -- never added
+        to `_members`/`_q` -- reads its tools, and closes it immediately. The
+        pool's real members still fill lazily, from `call_tool`, on first use
+        during the actual run."""
+        probe = self._spawn_one()
         try:
-            tools = sess.list_tools()
-        except Exception:
-            self._replace(sess)
-            raise
-        self._q.put(sess)
-        return tools
+            return probe.list_tools()
+        finally:
+            if getattr(probe, "close", None) is not None:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
 
     def close(self) -> None:
         for s in list(self._members):
@@ -565,6 +615,14 @@ class McpBridge:
             # orchestrator.run() exports AFTER the provider/bridge is built
             # (_make_provider precedes those exports). A caller-supplied `env`
             # (every test) stays frozen/deterministic, matching prior behavior.
+            # Finish task 1 (redesign-mcproot.md): "every spawn" now genuinely
+            # includes the FIRST one too. `_SessionPool`'s real members fill
+            # lazily (first `call_tool`, not construction), and `_env_fn` is
+            # whatever runs that first spawn -- which happens well inside
+            # `run()`, after the three exports above. Only the one disposable
+            # probe session `_SessionPool.list_tools()` spawns right here, at
+            # build time, is still pre-export -- and it is read-only tool
+            # discovery, closed immediately, never a long-lived member.
             if self._env_is_live:
                 def _env_fn(_overlay=resolved_env):
                     return ensure_import_root_env(_merge_env(os.environ, _overlay))
