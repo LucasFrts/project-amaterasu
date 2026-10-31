@@ -41,6 +41,14 @@ class Scenario:
     header_name: str | None = None
     marker: str | None = None
     source: str = "library"
+    # R5: the item's own index in rank_corpus's output (Task 5's ranked
+    # corpus), when this scenario was produced from a corpus-sourced
+    # endpoint -- None for a mined-surface scenario. Carries corpus_rank's
+    # own priority (bucket tier, param_echo, the §1.5 generic-tail
+    # reservation) through match_templates/to_scenarios so rank_scenarios
+    # can preserve it instead of re-sorting it away (R5's fix; see that
+    # function's own docstring).
+    corpus_rank: int | None = None
     # Non-credential headers to send on every request this scenario makes
     # (e.g. a corpus endpoint's captured X-Tenant/X-Forwarded-* — never a
     # Cookie/Authorization, which `agent/corpus.py`'s RequestRecord never
@@ -119,6 +127,7 @@ def to_scenarios(matched: list[tuple[Template, dict]], *, base_url: str,
                 oracle=spec, param=param, payload=text, encodings=enc,
                 content_type=t.send.content_type, header_name=t.send.header_name,
                 marker=spec_marker, source="library", base_headers=base_headers,
+                corpus_rank=ep.get("corpus_rank"),
             ))
     return out
 

@@ -112,14 +112,27 @@ def rank_scenarios(scenarios: list[Scenario], *, host_tech: dict | None = None) 
     The round-robin-by-url pass (grouping by url in rank order, then taking
     one item per group per round) only helps WITHIN a url: without it, one
     endpoint with many matched templates could spend its own whole share of
-    the budget on its weakest templates before trying every strong one. It
-    does NOT give the tail across urls real sampling — urls themselves are
-    still taken in rank order, so at a tight budget the low-ranked urls get
-    nothing at all (e.g. 1000 equal-ranked urls at budget 40 -> the first 40
-    by url-string get one scenario each, the other 960 get zero). Real
-    cross-url tail sampling is still owed to spec §1.5, not implemented here.
+    the budget on its weakest templates before trying every strong one.
+
+    Cross-url tail sampling for a corpus-sourced scenario is NOT this
+    function's job to re-derive -- `agent/corpus_rank.py`'s `rank_corpus`
+    already computed it (bucket tier, param_echo, the §1.5 interleaved
+    generic tail), and stamped it onto each corpus-sourced `Scenario` as
+    `corpus_rank` (R5, request-corpus-pipeline plan). A scenario with
+    `corpus_rank is not None` is therefore pulled OUT of this function's own
+    sort/round-robin entirely and placed first, in corpus_rank order --
+    re-sorting it by the tuple below would discard that ordering and make
+    the bucket priority / param_echo signal / tail reservation it encodes
+    have zero effect on what the executor actually sends (precision audit
+    P4). Mined-surface scenarios (`corpus_rank is None`) still get the
+    tier/signal/round-robin treatment below, unchanged.
     """
     del host_tech  # intentionally unused today — see docstring above
+
+    corpus_scenarios = sorted(
+        (s for s in scenarios if s.corpus_rank is not None),
+        key=lambda s: s.corpus_rank)
+    mined = [s for s in scenarios if s.corpus_rank is None]
 
     def key(s: Scenario) -> tuple:
         return (
@@ -129,7 +142,7 @@ def rank_scenarios(scenarios: list[Scenario], *, host_tech: dict | None = None) 
             s.url, s.param or "", s.template_id,
         )
 
-    ordered = sorted(scenarios, key=key)
+    ordered = sorted(mined, key=key)
     groups: dict[str, list[Scenario]] = {}
     group_order: list[str] = []
     for s in ordered:
@@ -138,10 +151,10 @@ def rank_scenarios(scenarios: list[Scenario], *, host_tech: dict | None = None) 
             group_order.append(s.url)
         bucket.append(s)
 
-    result: list[Scenario] = []
+    mined_result: list[Scenario] = []
     for round_items in itertools.zip_longest(*(groups[u] for u in group_order)):
-        result.extend(item for item in round_items if item is not None)
-    return result
+        mined_result.extend(item for item in round_items if item is not None)
+    return corpus_scenarios + mined_result
 
 
 def _effective_budget(*, budget: int | None, cap: int | None, forge_ctx: ForgeCtx | None) -> int:

@@ -1403,7 +1403,7 @@ def _corpus_endpoints(sd, base_url: str, *, corpus_items: list[dict]) -> list[di
     look at the endpoint's own method.
     """
     eps: list[dict] = []
-    for item in corpus_items or []:
+    for idx, item in enumerate(corpus_items or []):
         rec = item.get("record")
         url = (getattr(rec, "url", None) if rec is not None else None) or item.get("url") or base_url
         method = (getattr(rec, "method", None) if rec is not None else None) or item.get("method", "GET")
@@ -1421,6 +1421,11 @@ def _corpus_endpoints(sd, base_url: str, *, corpus_items: list[dict]) -> list[di
             "vuln_class": item.get("vuln_class") or "generic",
             "content_type": content_type,
             "headers": headers,
+            # R5: this item's own index in rank_corpus's output -- carried
+            # through match_templates/to_scenarios onto the Scenario itself
+            # so rank_scenarios can preserve corpus order instead of
+            # re-sorting it away.
+            "corpus_rank": idx,
         })
     return eps
 

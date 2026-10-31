@@ -127,6 +127,53 @@ def _many_eps(n):
     return eps
 
 
+# --- R5: rank_scenarios must preserve corpus_rank, not re-sort it away ----
+
+def test_rank_scenarios_preserves_corpus_order_over_its_own_sort_key():
+    """Two corpus-sourced scenarios whose corpus_rank order CONTRADICTS the
+    existing tuple's own (tier, signal, url, ...) order: the sent order must
+    follow corpus_rank, not the tuple."""
+    weak_but_corpus_first = Scenario(
+        template_id="t1", vuln_class="generic", tier="weak", method="GET",
+        url="http://h/z", inject_at="param", oracle=OracleSpec(type="diff"),
+        param="zzz", payload="", corpus_rank=0)
+    strong_but_corpus_second = Scenario(
+        template_id="t2", vuln_class="sqli", tier="strong", method="GET",
+        url="http://h/a", inject_at="param", oracle=OracleSpec(type="diff"),
+        param="id", payload="", corpus_rank=1)
+    out = asm.rank_scenarios([strong_but_corpus_second, weak_but_corpus_first])
+    assert [s.corpus_rank for s in out] == [0, 1]
+
+
+def test_rank_scenarios_merges_corpus_scenarios_ahead_of_mined_surface_ones():
+    corpus_scn = Scenario(
+        template_id="t1", vuln_class="generic", tier="weak", method="GET",
+        url="http://h/corpus", inject_at="param", oracle=OracleSpec(type="diff"),
+        param="x", payload="", corpus_rank=0)
+    mined_scn = _scn(url="http://h/mined", param="id", tier="strong")
+    out = asm.rank_scenarios([mined_scn, corpus_scn])
+    assert out[0] is corpus_scn
+    assert out[1] is mined_scn
+
+
+def test_the_generic_tail_reservation_survives_truncation_in_the_send_log():
+    """At a tight budget over a large corpus with a reserved generic tail
+    (corpus_rank's own §1.5 interleaving), at least one low-tier/generic
+    corpus scenario must still be present in assemble()'s actual output --
+    not merely in rank_corpus's own return value."""
+    eps = []
+    for i in range(30):
+        eps.append({"method": "GET", "path": f"/c{i}", "params": ["id"],
+                   "url": f"http://h/c{i}?id=1", "param": "id",
+                   "inject_at": "param", "vuln_class": "generic",
+                   "corpus_rank": i})
+    out = asm.assemble(host="https://h", fingerprint={}, endpoints=eps,
+                       suspected=["sqli"], in_scope=["h"], forge_ctx=None, budget=5)
+    assert len(out) == 5
+    assert all(s.corpus_rank is not None for s in out)
+    assert [s.corpus_rank for s in out] == sorted(s.corpus_rank for s in out)
+
+
 def test_budget_truncates_by_rank_not_insertion_order():
     # 200 weak scenarios then 1 strong-tier one, budget 10 -> strong survives
     out = asm.assemble(host="https://h", fingerprint={}, endpoints=_many_eps(200),
