@@ -246,6 +246,27 @@ _HINT_BAR_TEXT = (
     "p fases · t ferramenta · r rescan · q/esc sair"
 )
 
+# Task 6: the brief must not freeze while Home is open. `_rescan` (mount, or
+# `r`) pins `now` once; with no timer, a run that wedges AFTER that scan
+# keeps rendering its last-known phase/status forever, until the operator
+# happens to press `r` -- the exact "wedged run reads as healthy" failure
+# the Task 6 brief ruling existed to kill, one layer up, through a frozen
+# RENDER instead of a fabricated anchor. Two separate cadences, both reread
+# with a fresh `self.clock()` on every tick (never a cached `now`):
+# - `_LIST_TICK_S`: the cockpit's own existing poll cadence (`app.py`'s
+#   `POLL_INTERVAL`) -- re-renders the list only, so the spinner on a LIVE
+#   row actually spins. Skipped entirely when `motion.motion_enabled` is
+#   False (TERM=dumb/NO_COLOR/reduced-motion) -- nothing to animate there.
+# - `_BRIEF_TICK_S`: a slower cadence that re-derives every row's `Brief`
+#   via `brief_for_target` with a fresh `now` -- this is what lets a wedged
+#   run's glyph flip to `stalled` with no keypress. Always scheduled, even
+#   under TERM=dumb, as the one low-frequency refresh that keeps the
+#   STATIC render honest without an operator-visible animation.
+# Neither tick disturbs an OPEN confirm card -- the operator's attention is
+# on the card's frozen plan/argv, not the background list.
+_LIST_TICK_S = 0.3
+_BRIEF_TICK_S = 3.0
+
 
 class HomeApp(App):
     """The Home screen. `selected_apex`/`launched` are read by `__main__`
@@ -306,6 +327,12 @@ class HomeApp(App):
         self._tool_index = 0
         self._tool_name: str | None = None
 
+        # Task 6 -- set in `on_mount`; `None` until then, and `None`
+        # permanently for `_list_timer` under a motion-disabled env (see
+        # `_LIST_TICK_S`'s docstring above).
+        self._list_timer = None
+        self._brief_timer = None
+
     # -- compose ---------------------------------------------------------
 
     def compose(self) -> ComposeResult:
@@ -322,6 +349,35 @@ class HomeApp(App):
     def on_mount(self) -> None:
         self._rescan()
         self._apply_breakpoint(self.size.width)
+        if motion.motion_enabled(self.env):
+            self._list_timer = self.set_interval(_LIST_TICK_S, self._tick_list)
+        self._brief_timer = self.set_interval(_BRIEF_TICK_S, self._tick_brief)
+
+    def _tick_list(self) -> None:
+        if self._card_plan is not None:
+            return  # an open card owns the operator's attention, not the list
+        self._render_list()
+
+    def _tick_brief(self) -> None:
+        if self._card_plan is not None:
+            return
+        self._recompute_briefs()
+        self._render_list()
+        self._render_brief()
+
+    def _recompute_briefs(self) -> None:
+        """One real read of every current row's `state.json`/`events.jsonl`
+        with a FRESH `self.clock()` -- shared by `_rescan` (a fresh row
+        list) and `_tick_brief` (the same rows, re-timed) so the two never
+        drift into two different brief-derivation paths."""
+        now = self.clock()
+        self._briefs = {
+            str(row["apex"]): home_brief.brief_for_target(
+                str(row["apex"]), targets_dir=self.targets_dir, now=now,
+                is_running_fn=self.is_running_fn,
+            )
+            for row in self._rows
+        }
 
     def on_resize(self, event: events.Resize) -> None:
         self._apply_breakpoint(event.size.width)
@@ -355,14 +411,7 @@ class HomeApp(App):
         readable, not_readable = picker.scan_all(self.targets_dir)
         self._rows = readable + not_readable
         self._rows.sort(key=lambda r: str(r.get("apex") or ""))
-        now = self.clock()
-        self._briefs = {
-            str(row["apex"]): home_brief.brief_for_target(
-                str(row["apex"]), targets_dir=self.targets_dir, now=now,
-                is_running_fn=self.is_running_fn,
-            )
-            for row in self._rows
-        }
+        self._recompute_briefs()
         if self._index >= len(self._rows):
             self._index = max(0, len(self._rows) - 1)
         self._update_empty_state()

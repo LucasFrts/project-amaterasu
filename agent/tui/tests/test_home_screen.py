@@ -930,3 +930,89 @@ def test_spawn_fn_raising_oserror_leaves_the_app_alive_card_open_launched_unset(
             await pilot.pause()
 
     _run(go())
+
+
+# ---------------------------------------------------------------------------
+# Task 6 -- the brief must not freeze while Home is open. `_rescan` pins
+# `now` at mount/`r` time with no timer to refresh it; a run that wedges
+# AFTER that scan must still flip to `stalled` with no keypress.
+# ---------------------------------------------------------------------------
+
+def test_tick_brief_flips_a_wedged_run_to_stalled_with_no_keypress(tmp_path):
+    import amaterasu.agent.runlock as runlock_mod
+
+    d = tmp_path / "a.com"
+    d.mkdir()
+    (d / "program.txt").write_text("a.com\n", encoding="utf-8")
+    (d / "state.json").write_text(json.dumps({"phase": "recon"}), encoding="utf-8")
+    pid_path = runlock_mod.write(d, pid=12345)
+
+    box = {"t": 1_793_000_000.0}
+    os.utime(pid_path, (box["t"] - 5.0, box["t"] - 5.0))  # fresh anchor at mount
+
+    async def go():
+        spawn, _ = _spawn_recorder()
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn,
+                      is_running_fn=lambda _d: True, clock=lambda: box["t"])
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            assert app._briefs["a.com"].status != "stalled"
+
+            from amaterasu.agent.tui import liveness
+            box["t"] += liveness.STARTING_CEILING_S + 30  # wedge, no keypress
+            app._tick_brief()
+            assert app._briefs["a.com"].status == "stalled"
+            from textual.widgets import Static
+            list_text = str(app.query_one("#target-list", Static).render())
+            assert liveness.GLYPHS["stalled"] in list_text
+
+    _run(go())
+
+
+def test_tick_brief_is_skipped_while_a_card_is_open(tmp_path):
+    """A background tick must not disturb an open confirm card's frozen
+    brief pane -- the operator's attention is on the card, not the list."""
+    _seed_target(tmp_path, "a.com")
+
+    async def go():
+        spawn, _ = _spawn_recorder()
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("n")  # open the hunt card
+            await pilot.pause()
+            briefs_before = dict(app._briefs)
+            app._tick_brief()
+            assert app._briefs == briefs_before  # untouched
+
+    _run(go())
+
+
+def test_term_dumb_schedules_no_list_tick_but_still_schedules_a_brief_tick(tmp_path):
+    _seed_target(tmp_path, "a.com")
+
+    async def go():
+        spawn, _ = _spawn_recorder()
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running,
+                      env={"TERM": "dumb"})
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            assert app._list_timer is None
+            assert app._brief_timer is not None
+
+    _run(go())
+
+
+def test_motion_enabled_env_schedules_both_ticks(tmp_path):
+    _seed_target(tmp_path, "a.com")
+
+    async def go():
+        spawn, _ = _spawn_recorder()
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running,
+                      env={})
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            assert app._list_timer is not None
+            assert app._brief_timer is not None
+
+    _run(go())
