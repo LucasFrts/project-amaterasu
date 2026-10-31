@@ -1486,30 +1486,6 @@ _BATTERY_AUTHZ_CLASSES = {"idor", "broken-access-control", "bola",
                           "access-control", "authorization"}
 
 
-def count_battery_escalations(events: list[dict]) -> int:
-    """Count real battery escalations from an events.jsonl stream (Task 6).
-
-    `_battery_phase`'s own per-host `battery` subsystem event is emitted
-    BEFORE any hunt runs on that host, so it can never carry a true escalation
-    count — the escalation itself only happens later, inside the hunt loop,
-    when `_battery_escalation(...)` hands a confirmed class's evidence to a
-    matching lead. That already-shipped moment emits its own event
-    (`lead_escalated`, detail `reason="battery_escalation"`); this function is
-    the single, machine-readable predicate for counting it back out of
-    events.jsonl, so a reader never has to parse prose to tell whether the
-    escalation path fired. Keys off BOTH the event type AND the `reason`
-    field, never the type alone — `lead_escalated` also covers skip
-    accounting unrelated to the battery, and the type alone lied about what
-    happened before (see Task 6 note)."""
-    n = 0
-    for ev in events or []:
-        if ev.get("type") != "lead_escalated":
-            continue
-        if (ev.get("detail") or {}).get("reason") == "battery_escalation":
-            n += 1
-    return n
-
-
 def _battery_escalation(lead_class: str, capped: set, brief: dict) -> dict | None:
     """A lead whose class the battery already confirmed on this host is not an
     unknown to re-prove — it's a demonstrated low-severity fact (a reflection, an

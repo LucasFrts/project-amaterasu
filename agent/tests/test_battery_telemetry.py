@@ -171,17 +171,6 @@ def test_errored_host_emits_distinct_skip_reason(tmp_path):
     assert "already-battered" not in reasons
 
 
-def test_count_battery_escalations_keys_off_reason_not_just_type():
-    events = [
-        {"type": "lead_escalated", "detail": {"reason": "battery_escalation"}},
-        {"type": "lead_escalated", "detail": {"reason": "battery_escalation"}},
-        # same event type, different reason -> must NOT count
-        {"type": "lead_escalated", "detail": {"reason": "other"}},
-        {"type": "lead_skipped", "detail": {"reason": "battery_escalation"}},
-    ]
-    assert orch.count_battery_escalations(events) == 2
-
-
 def test_cost_report_counts_battery():
     events = [
         {"type": "battery_oracle", "detail": {"vuln_class": "xss", "tier": "strong"}},

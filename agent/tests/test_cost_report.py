@@ -38,9 +38,12 @@ def test_cost_report_shows_cache_pct():
 
 
 def test_cost_report_folds_battery_escalations_into_the_battery_line():
-    """count_battery_escalations() previously had no production caller — the
-    acceptance number existed only in a test. Fold it into the battery block
-    this module already owns and prints."""
+    """T7 (slice-0 fix wave): orchestrator.count_battery_escalations() was a
+    second, DEAD copy of this exact predicate -- this module already owned
+    the inline version below and was the only place a human reads the
+    number, so the standalone function was deleted (not wired) rather than
+    kept as a second source of truth for one rule. This test is now the
+    only coverage of the predicate."""
     events = [
         {"type": "battery_oracle", "detail": {"tier": "strong"}},
         {"type": "lead_escalated", "detail": {"reason": "battery_escalation"}},
