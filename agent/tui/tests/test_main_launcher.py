@@ -200,6 +200,36 @@ def test_main_no_arg_runs_home_app_not_picker(tmp_path, monkeypatch, _patched_de
     assert _FakeHomeApp.received_kwargs.get("spawn_fn") is M._default_spawn
 
 
+# ---------------------------------------------------------------------------
+# Task 7 minor -- the one-arg CLI apex is used to build `apex_dir` and
+# checked with `has_run_history` BEFORE any character-safety validation,
+# so a `..`-shaped or absolute CLI apex could attach the cockpit READ-ONLY
+# to a directory outside `targets/`.
+# ---------------------------------------------------------------------------
+
+def test_main_with_apex_arg_refuses_a_path_traversal_apex_before_building_apex_dir(
+        tmp_path, monkeypatch, capsys, _patched_default_spawn):
+    """A directory OUTSIDE `targets_dir` that genuinely has a `state.json`
+    (so, pre-fix, `has_run_history` would have said yes and attached) must
+    still be refused outright -- the apex string itself is unsafe,
+    independent of what happens to live at the path it resolves to."""
+    from amaterasu.agent import config
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "state.json").write_text("{}", encoding="utf-8")
+    targets_dir = tmp_path / "targets"
+    targets_dir.mkdir()
+    monkeypatch.setattr(config, "TARGETS_DIR", targets_dir)
+    cockpit_cls, cockpit_calls = _cockpit_stub()
+    monkeypatch.setattr(M, "CockpitApp", cockpit_cls)
+
+    rc = M.main(["../outside"])
+
+    assert rc == 1
+    assert cockpit_calls == []
+    assert _patched_default_spawn == []
+
+
 def test_main_home_selected_apex_no_plan_attaches_when_still_running(
         tmp_path, monkeypatch, _patched_default_spawn):
     """Home exits with `selected_apex` set and no plan (plain attach --

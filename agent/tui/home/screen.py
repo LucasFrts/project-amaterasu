@@ -699,6 +699,13 @@ class HomeApp(App):
                 self._toggle_phase(_phase_index_for_key(key))
             elif self._card_kind == "tool" and key in ("up", "down"):
                 self._cycle_tool(-1 if key == "up" else 1)
+            elif key == "q":
+                # README.md: "q/escape close an open card (one layer), or
+                # quit with none open" -- only reached once the phase-letter
+                # check above has already had first refusal, so a future
+                # `config.PHASES` growth past 26 letters that makes "q" a
+                # real phase key keeps that meaning instead of this one.
+                self._close_card()
             return
 
         if key in ("up", "down"):

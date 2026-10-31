@@ -361,8 +361,16 @@ def build_brief(row: dict, *, state: dict | None, events: list[dict] | None,
     if host_count_known:
         if total:
             live = row.get("live_count")
-            live = int(live) if isinstance(live, int) else 0
-            facts.append(f"{total} subdomínios mapeados ({live} ativos)")
+            # `live_count` absent (or not an int) is "no measurement taken"
+            # for the live/dead breakdown -- the SAME rule `host_count_known`
+            # just applied to `subdomain_count` above. A default-0 here
+            # would pass a fabricated "(0 ativos)" for a real measured
+            # count whenever a caller builds a row with `subdomain_count`
+            # set but `live_count` omitted.
+            if isinstance(live, int):
+                facts.append(f"{total} subdomínios mapeados ({live} ativos)")
+            else:
+                facts.append(f"{total} subdomínios mapeados")
         else:
             facts.append("nenhum subdomínio mapeado ainda")
 

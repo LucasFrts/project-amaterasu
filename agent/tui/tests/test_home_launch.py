@@ -53,9 +53,46 @@ def test_plan_hunt_missing_dir_refuses(tmp_path):
     assert L.is_launchable(plan) is False
 
 
+def test_plan_hunt_refuses_not_raises_on_an_over_long_apex(tmp_path):
+    """Task 7 minor: `Path.is_dir()` raises `OSError: ENAMETOOLONG` on a
+    pathologically long path component (not in pathlib's own
+    `_IGNORED_ERRNOS`) -- `_apex_dir_and_refusal`'s own contract is "never
+    raise, refuse instead", and this is the one case it didn't honor."""
+    huge = "a" * 5000
+    plan = L.plan_hunt(huge, targets_dir=tmp_path)  # must not raise
+    assert plan.refusal is not None
+    assert plan.argv == ()
+
+
 def test_plan_hunt_missing_scope_file_refuses(tmp_path):
     _seed_target(tmp_path, "noscopeyet.com", scope_lines=None)
     plan = L.plan_hunt("noscopeyet.com", targets_dir=tmp_path)
+    assert plan.refusal is not None
+    assert plan.argv == ()
+
+
+# ---------------------------------------------------------------------------
+# Task 7 minor -- _is_safe_token must refuse '/' AND ':', not just '..'.
+# A '/' lets the orchestrator's positional apex and --scope disagree in
+# spelling (a nested apex under targets_dir with no real escape); ':'
+# has no legitimate apex use either.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("unsafe_apex", ["a.com/b.com", "a.com:8080", "/a.com", "a.com/"])
+def test_is_safe_token_rejects_slash_and_colon(unsafe_apex):
+    assert L._is_safe_token(unsafe_apex) is False
+
+
+def test_plan_hunt_refuses_a_nested_apex_even_when_the_nested_dir_really_exists(tmp_path):
+    """Isolates the character-safety refusal from the (separate) is_dir()
+    refusal: seed the NESTED directory for real, so a plan that only
+    checked is_dir() would otherwise succeed. A '/' in the apex lets the
+    orchestrator's positional apex arg and --scope disagree in spelling --
+    refused on character safety alone, before is_dir() is ever reached."""
+    nested = tmp_path / "a.com" / "b.com"
+    nested.mkdir(parents=True)
+    (nested / "program.txt").write_text("a.com/b.com\n", encoding="utf-8")
+    plan = L.plan_hunt("a.com/b.com", targets_dir=tmp_path)
     assert plan.refusal is not None
     assert plan.argv == ()
 

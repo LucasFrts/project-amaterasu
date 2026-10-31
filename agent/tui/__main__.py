@@ -100,6 +100,18 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv:
         apex = argv[0]
+        # Task 7 minor: validate the CLI apex's character safety BEFORE
+        # building `apex_dir` at all -- `_ensure_running`'s own preflight
+        # (`home_launch.plan_hunt` -> `_is_safe_token`) already refuses a
+        # `..`-shaped apex for the LAUNCH decision, but this function's own
+        # read-only ATTACH fallback below (`picker.has_run_history(apex_dir)`)
+        # used to run against the SAME unsafe `apex_dir` regardless, so a
+        # `..`-shaped or absolute CLI apex could attach the cockpit
+        # read-only to a real directory outside `targets/` that happens to
+        # have its own `state.json`/`events.jsonl`.
+        if not home_launch._is_safe_token(apex):
+            print(f"'{apex}' is not a usable target name (unsafe characters)")
+            return 1
         apex_dir = config.TARGETS_DIR / apex
         if not apex_dir.is_dir():
             print(f"no run found for {apex} (looked in {apex_dir})")

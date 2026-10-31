@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Callable, Literal, Sequence
 
 from amaterasu.agent import config
+from amaterasu.agent.fs_safe import exists_safe, is_dir_safe
 from amaterasu.agent.tui import picker
 from amaterasu.arsenal.registry import index_by_name, load_registry
 
@@ -32,8 +33,19 @@ from amaterasu.arsenal.registry import index_by_name, load_registry
 # target) that ends up as an argv element. No shell metacharacters, no spaces,
 # no newlines, no leading '-' (which argparse would read as a flag), and never
 # '..' (path traversal) even though '.' itself is allowed (real apexes are
-# dotted hostnames).
-_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+# dotted hostnames). `/` and `:` are refused in this STRICT form -- a `/` lets
+# the orchestrator's positional apex arg and the `--scope` path built from it
+# disagree in spelling (a nested target dir, no real traversal since '..' is
+# separately blocked and a leading '/' fails the anchor, but still two
+# different strings naming "the same" apex); `:` has no legitimate apex/tool-
+# name use either.
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+# `target` (plan_tool's optional explicit scan target) legitimately needs `/`
+# and `:` -- it can be a full URL (`https://acme.com:8443/path`), which an
+# apex or a tool-catalog name never is. Same shell-metacharacter/traversal
+# discipline as the strict form above, just without the `/`/`:` restriction.
+_SAFE_URL_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
 
 # The only egress tiers the runner/orchestrator understand. Validated as an
 # exact, case-sensitive member of this set — never normalized (lowercased/
@@ -78,6 +90,17 @@ def _is_safe_token(value: str) -> bool:
     return bool(_SAFE_TOKEN_RE.match(value))
 
 
+def _is_safe_url_token(value: str) -> bool:
+    """The permissive sibling of `_is_safe_token`, for `plan_tool`'s
+    explicit `target` ONLY -- never for an apex or a tool-catalog name,
+    both of which must go through the strict form above."""
+    if not isinstance(value, str) or not value:
+        return False
+    if ".." in value:
+        return False
+    return bool(_SAFE_URL_TOKEN_RE.match(value))
+
+
 @dataclass(frozen=True)
 class LaunchPlan:
     """What the Home screen shows on a confirm card and, once confirmed, hands
@@ -105,9 +128,9 @@ def _apex_dir_and_refusal(apex: str, targets_dir) -> tuple[Path | None, str | No
     if not _is_safe_token(apex):
         return None, f"'{apex}' is not a usable target name (unsafe characters)"
     apex_dir = Path(targets_dir) / apex
-    if not apex_dir.is_dir():
+    if not is_dir_safe(apex_dir):
         return None, f"no target directory for '{apex}' (looked in {apex_dir})"
-    if not (apex_dir / "program.txt").exists():
+    if not exists_safe(apex_dir / "program.txt"):
         return None, f"'{apex}' has no program.txt — scope is unknown, refusing (fail-closed)"
     return apex_dir, None
 
@@ -312,7 +335,7 @@ def plan_tool(tool: str, *, apex: str, target: str | None, targets_dir,
     if row is None:
         return _refused("tool", f"'{tool}' is not in the tool catalog")
 
-    if target is not None and not _is_safe_token(target):
+    if target is not None and not _is_safe_url_token(target):
         return _refused("tool", f"'{target}' is not a usable target (unsafe characters)")
 
     egress, egress_err = _valid_egress_or_refusal(egress)

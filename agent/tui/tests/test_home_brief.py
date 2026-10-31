@@ -127,6 +127,20 @@ def test_facts_capped_at_four_and_well_formed():
         assert "provavelmente" not in f.lower()
 
 
+def test_live_count_absent_is_not_fabricated_as_a_measured_zero():
+    """Task 7 minor: `live = int(live) if isinstance(live, int) else 0`
+    rendered "{total} subdomínios mapeados (0 ativos)" when `live_count`
+    was absent but `subdomain_count` was present -- a default-0 passing
+    for a measured count, the exact conflation the module's OWN
+    'sem medição de hosts' vs '0 hosts mapeados' rule (a few lines above
+    this one) forbids for `subdomain_count` itself."""
+    row = _row(subdomain_count=3, live_count=None)
+    b = B.build_brief(row, state={"phase": "hunt"}, events=None,
+                       running=False, now=1_793_000_000.0, spawned_ts=None)
+    assert not any("ativos" in f for f in b.facts)
+    assert any("3 subdomínios mapeados" in f for f in b.facts)
+
+
 def test_build_brief_is_pure_and_does_not_mutate_inputs():
     row = _row(phase="hunt", subdomain_count=4, live_count=2)
     state = {"phase": "hunt"}

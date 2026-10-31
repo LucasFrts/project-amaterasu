@@ -286,6 +286,29 @@ def test_escape_closes_card_without_spawning_second_escape_quits(tmp_path):
     # assertion is that the FIRST escape (above) did not call app.exit().
 
 
+def test_q_also_closes_an_open_card_matching_readme(tmp_path):
+    """README.md: "`q`/`escape` close an open card (one layer), or quit
+    with none open" -- the code only ever implemented the `escape` half."""
+    _seed_target(tmp_path, "a.com")
+
+    async def go():
+        spawn, calls = _spawn_recorder()
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            await pilot.press("q")
+            await pilot.pause()
+            assert calls == []
+            from textual.widgets import Static
+            card = app.query_one("#confirm-card", Static)
+            assert "hidden" in card.classes
+            assert app.is_running  # the card closed; the app itself did not quit
+
+    _run(go())
+
+
 def test_tool_card_shows_warning_for_a_requires_confirmation_tool(tmp_path):
     _seed_target(tmp_path, "a.com")
 
