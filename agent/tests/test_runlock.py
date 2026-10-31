@@ -1,4 +1,7 @@
 import os
+
+import pytest
+
 from amaterasu.agent import runlock as RL
 
 
@@ -45,3 +48,21 @@ def test_write_defaults_to_current_pid(tmp_path):
 def test_default_alive_fn_is_true_for_own_pid(tmp_path):
     RL.write(tmp_path)
     assert RL.is_running(tmp_path) is True
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission bits")
+def test_read_degrades_to_none_not_raise_on_permission_denied_dir(tmp_path):
+    """Task 8 survivor 2 widened (C6): `read`'s own `p.exists()` is not
+    caught by `pathlib`'s `_IGNORED_ERRNOS` -- a root-owned apex dir
+    (routine: arsenal tools run as root inside the Kali container) makes
+    `is_running` (called from `HomeApp._rescan`/`_activate`/
+    `_open_hunt_card`/etc.) raise `PermissionError` instead of reading as
+    "not running"."""
+    locked = tmp_path / "locked.com"
+    locked.mkdir()
+    os.chmod(locked, 0o000)
+    try:
+        assert RL.read(locked) is None
+        assert RL.is_running(locked) is False
+    finally:
+        os.chmod(locked, 0o700)

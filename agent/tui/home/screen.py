@@ -324,13 +324,17 @@ class HomeApp(App):
         return str(self._rows[self._index].get("apex"))
 
     def _rescan(self) -> None:
-        self._rows = picker.scan_targets(self.targets_dir)
-        # Union in never-run scaffolds (program.txt/00-scope.md, no
-        # state.json yet) so the first hunt on a freshly scoped program has
-        # a row to select at all (Finding 7) -- `scan_targets` already
-        # covers every apex with a real `state.json`, so this can never
-        # double-list one.
-        self._rows += picker.scan_never_run(self.targets_dir)
+        # One disk pass (`picker.scan_all`) partitions every target dir by
+        # state.json READABILITY -- readable rows, plus everything else
+        # (a never-run scaffold with program.txt/00-scope.md, Finding 7; or
+        # a torn state.json that ran before but is unreadable right now,
+        # Task 8 survivor 2 re-adjudicated). The two halves are disjoint BY
+        # CONSTRUCTION (they come from the same per-apex branch in
+        # `scan_all`, not two independently-written existence checks that
+        # could drift back out of sync), so this union can never
+        # double-list one apex.
+        readable, not_readable = picker.scan_all(self.targets_dir)
+        self._rows = readable + not_readable
         self._rows.sort(key=lambda r: str(r.get("apex") or ""))
         now = self.clock()
         self._briefs = {

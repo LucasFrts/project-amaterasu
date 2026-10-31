@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 from amaterasu.agent.tui.home import brief as home_brief
 from amaterasu.agent.tui.home.screen import HomeApp, render_list_text
@@ -706,6 +709,61 @@ def test_stalled_target_renders_stalled_glyph_without_any_keypress(tmp_path):
             assert liveness.GLYPHS["stalled"] in list_text
 
     _run(go())
+
+
+# ---------------------------------------------------------------------------
+# Task 8 survivor 2 (re-adjudicated, C6) -- a torn state.json must land in
+# `_rows` (not vanish between the readable and never-run lists), and a
+# permission-denied target dir must degrade that one apex, never crash
+# `_rescan` for the whole screen.
+# ---------------------------------------------------------------------------
+
+def test_torn_state_json_target_is_listed_not_hidden_behind_empty_state(tmp_path):
+    good = tmp_path / "good.com"
+    good.mkdir()
+    (good / "program.txt").write_text("good.com\n", encoding="utf-8")
+    (good / "state.json").write_text(json.dumps({"phase": "hunt"}), encoding="utf-8")
+
+    torn = tmp_path / "torn.com"
+    torn.mkdir()
+    (torn / "program.txt").write_text("torn.com\n", encoding="utf-8")
+    (torn / "state.json").write_text("{not json", encoding="utf-8")
+    (torn / "events.jsonl").write_text("", encoding="utf-8")
+
+    async def go():
+        spawn, _ = _spawn_recorder()
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            apexes = {str(r.get("apex")) for r in app._rows}
+            assert apexes == {"good.com", "torn.com"}
+            from textual.widgets import Static
+            assert "hidden" in app.query_one("#empty-state", Static).classes
+
+    _run(go())
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission bits")
+def test_rescan_survives_a_permission_denied_target_dir(tmp_path):
+    good = tmp_path / "good.com"
+    good.mkdir()
+    (good / "state.json").write_text(json.dumps({"phase": "hunt"}), encoding="utf-8")
+
+    locked = tmp_path / "locked.com"
+    locked.mkdir()
+    os.chmod(locked, 0o000)
+    try:
+        async def go():
+            spawn, _ = _spawn_recorder()
+            app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()  # must not raise
+                apexes = {str(r.get("apex")) for r in app._rows}
+                assert apexes == {"good.com"}
+
+        _run(go())
+    finally:
+        os.chmod(locked, 0o700)
 
 
 def test_term_dumb_renders_full_static_state(tmp_path):

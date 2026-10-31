@@ -302,6 +302,47 @@ def test_scan_never_run_excludes_a_bare_dir_with_neither_marker(tmp_path):
     assert P.scan_never_run(tmp_path) == []
 
 
+def test_scan_never_run_includes_a_torn_state_json_not_just_absent_one(tmp_path):
+    """Task 8 survivor 2, re-adjudicated (C6): `scan_targets` gates on
+    READABILITY (`_read_state(...) is None` -> skip) while the old
+    `scan_never_run` gated on PRESENCE (`.exists()` -> skip) -- a dir whose
+    `state.json` exists but is torn/corrupt satisfies neither predicate, so
+    it was invisible to BOTH lists even though the directory plainly has a
+    real (if now unreadable) run in it."""
+    d = tmp_path / "torn.com"
+    d.mkdir()
+    (d / "state.json").write_text("{not json", encoding="utf-8")
+    assert P.scan_targets(tmp_path) == []  # unreadable -- not in the readable list
+    rows = P.scan_never_run(tmp_path)
+    assert [r["apex"] for r in rows] == ["torn.com"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission bits")
+def test_scan_never_run_does_not_crash_on_a_permission_denied_target_dir(tmp_path):
+    good = tmp_path / "good.com"
+    good.mkdir()
+    (good / "program.txt").write_text("good.com\n", encoding="utf-8")
+    locked = tmp_path / "locked.com"
+    locked.mkdir()
+    os.chmod(locked, 0o000)
+    try:
+        rows = P.scan_never_run(tmp_path)  # must not raise
+        assert [r["apex"] for r in rows] == ["good.com"]
+    finally:
+        os.chmod(locked, 0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission bits")
+def test_has_run_history_does_not_crash_on_a_permission_denied_dir(tmp_path):
+    locked = tmp_path / "locked.com"
+    locked.mkdir()
+    os.chmod(locked, 0o000)
+    try:
+        assert P.has_run_history(locked) is False  # must not raise
+    finally:
+        os.chmod(locked, 0o700)
+
+
 def test_tool_log_path_for_an_arsenal_runner_argv(tmp_path):
     argv = ["python3", "-m", "amaterasu.arsenal.runner", "run", "httpx",
             "--target", "a.com", "--scope", str(tmp_path / "a.com"), "--egress", "proxy"]

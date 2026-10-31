@@ -728,3 +728,24 @@ def test_scan_targets_survives_one_torn_events_line_in_one_target(tmp_path):
     rows = picker.scan_targets(tmp_path)
     apexes = {r["apex"] for r in rows}
     assert {"good.com", "torn.com"} <= apexes
+
+
+@pytest.mark.skipif(__import__("os").geteuid() == 0, reason="root ignores permission bits")
+def test_parse_events_degrades_to_empty_not_raise_on_permission_denied_dir(tmp_path):
+    """Task 8 survivor 2 widened (C6): `parse_events`'s own `path.exists()`
+    is not caught by `pathlib`'s `_IGNORED_ERRNOS` -- a root-owned target
+    dir (routine: arsenal tools run as root inside the Kali container and
+    write into the mounted scope dir) makes this raise `PermissionError`
+    straight out of `picker.scan_targets:102`, one target's crash taking
+    down the whole Home-screen scan."""
+    import os
+
+    locked = tmp_path / "locked.com"
+    locked.mkdir()
+    events_path = locked / "events.jsonl"
+    events_path.write_text("", encoding="utf-8")
+    os.chmod(locked, 0o000)
+    try:
+        assert parse_events(events_path) == []
+    finally:
+        os.chmod(locked, 0o700)

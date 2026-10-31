@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from amaterasu.agent.fs_safe import exists_safe
 from amaterasu.agent.notify import format_alert, should_desktop_notify
 from amaterasu.agent.session import scrub as _scrub_session
 
@@ -253,7 +254,7 @@ def parse_events(events_path: Path) -> list[dict]:
     pass, that aborts the WHOLE Home screen over one torn file in one
     target's directory, not just that target's row."""
     path = Path(events_path)
-    if not path.exists():
+    if not exists_safe(path):
         return []
     records: list[dict] = []
     for line in path.read_text(encoding="utf-8").splitlines():

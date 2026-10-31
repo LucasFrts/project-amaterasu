@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 
+from amaterasu.agent.fs_safe import exists_safe
+
 
 def path(apex_dir: Path) -> Path:
     return Path(apex_dir) / "orchestrator.pid"
@@ -23,7 +25,7 @@ def write(apex_dir: Path, pid: int | None = None) -> Path:
 
 def read(apex_dir: Path) -> int | None:
     p = path(apex_dir)
-    if not p.exists():
+    if not exists_safe(p):
         return None
     try:
         pid = json.loads(p.read_text(encoding="utf-8")).get("pid")
