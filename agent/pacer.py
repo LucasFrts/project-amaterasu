@@ -192,6 +192,45 @@ class Pacer:
             self._sleep_fn(wait)
         return wait
 
+    def acquire_many(self, host: str, n: int) -> float:
+        """Reserve `n` tokens for `host` (and the shared apex bucket)
+        atomically under one lock, as if `acquire(host)` had been called `n`
+        times in a row -- then sleep ONCE for however long the LAST of those
+        n reservations needs (not the sum of all n waits: each successive
+        `commit()` already measures its wait relative to `now`, not relative
+        to the previous reservation, so only the final one is the real
+        wall-clock delay before the whole batch is "ready").
+
+        This is the fix for R1 (request-corpus-pipeline plan): a tool
+        dispatch that will itself fire `n` requests once it starts (e.g. one
+        `ffuf` process against a wordlist) must charge the pacer `n` tokens
+        BEFORE it is launched, not the single token `acquire()` would give
+        it -- otherwise the pacer's own telemetry (`stats()`) describes a
+        2,500-request dispatch as one acquire, and the very next caller
+        (another host's dispatch, a probe, a battery send) is not made to
+        wait out the volume that dispatch is about to put on the wire.
+
+        `n <= 0` is a no-op (returns 0.0, nothing is charged) -- a caller
+        with a zero remaining budget for this host must not round up to a
+        phantom charge."""
+        n = int(n)
+        if n <= 0:
+            return 0.0
+        host = _normalize_host(host)
+        wait = 0.0
+        with self._lock:
+            host_bucket = self._host_bucket(host)
+            for _ in range(n):
+                wait = max(host_bucket.peek_wait(), self._apex_bucket.peek_wait())
+                host_bucket.commit(wait)
+                self._apex_bucket.commit(wait)
+            self._acquired += n
+            self._total_wait_s += wait
+            self._per_host[host] = self._per_host.get(host, 0) + n
+        if wait > 0.0:
+            self._sleep_fn(wait)
+        return wait
+
     def wrap(self, send_fn: Callable, *, host_of: Callable[..., str] | None = None) -> Callable:
         """Return a `send_fn` of the repo-canonical `(method, url, headers,
         body)` shape (the one `agent/replay.py`'s `build_send_fn` and

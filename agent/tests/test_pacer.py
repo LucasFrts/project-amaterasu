@@ -66,6 +66,59 @@ def test_stats_reports_acquired_total_wait_and_per_host(fake):
     assert stats["per_host"] == {"a": 2}
 
 
+# --- R1: acquire_many charges N tokens for one dispatch, not one ----------
+# request-corpus-pipeline's ffuf harvest previously took ONE pacer token
+# per tool DISPATCH (a whole wordlist-sized process), not per request the
+# process would actually fire -- `stats()["total_wait_s"]`/`per_host` then
+# described a 2,500-word ffuf run as a single acquire. acquire_many(host, n)
+# is the fix: it charges n tokens atomically, as if n sequential acquire()
+# calls had happened, so a caller dispatching one process that will make n
+# requests can pre-charge the real expected volume up front.
+
+def test_acquire_many_charges_n_not_one(fake):
+    p = Pacer(per_host_rps=2.0, per_apex_rps=80.0, clock=fake.now, sleep_fn=fake.sleep)
+    p.acquire_many("h", 10)
+    stats = p.stats()
+    assert stats["acquired"] == 10
+    assert stats["per_host"] == {"h": 10}
+
+
+def test_acquire_many_waits_as_long_as_n_sequential_acquires(fake):
+    # Two pacers under the same fake clock/sleep, started from the same
+    # state: one is charged via 10 individual acquire() calls, the other via
+    # one acquire_many(host, 10) call. Both must end up waiting the same
+    # total amount -- acquire_many is a faithful batched equivalent, not a
+    # cheaper approximation.
+    one_by_one = Pacer(per_host_rps=2.0, per_apex_rps=80.0, clock=fake.now, sleep_fn=fake.sleep)
+    waited_individually = 0.0
+    for _ in range(10):
+        waited_individually += one_by_one.acquire("h")
+
+    fake2 = FakeClockSleep()
+    batched = Pacer(per_host_rps=2.0, per_apex_rps=80.0, clock=fake2.now, sleep_fn=fake2.sleep)
+    waited_batched = batched.acquire_many("h", 10)
+    assert waited_batched == pytest.approx(waited_individually, rel=0.01)
+
+
+def test_acquire_many_of_zero_or_negative_is_a_no_op(fake):
+    p = Pacer(per_host_rps=2.0, per_apex_rps=8.0, clock=fake.now, sleep_fn=fake.sleep)
+    assert p.acquire_many("h", 0) == 0.0
+    assert p.acquire_many("h", -5) == 0.0
+    assert p.stats()["acquired"] == 0
+
+
+def test_acquire_many_bounds_wall_clock_for_a_large_n():
+    # The property R1's acceptance criterion needs: N requests charged
+    # against a per_host_rps ceiling must take at least (N-1)/rps real time
+    # to clear -- i.e. the ceiling actually binds the aggregate, it doesn't
+    # let a single dispatch's whole volume through at once.
+    fake = FakeClockSleep()
+    p = Pacer(per_host_rps=2.0, per_apex_rps=200.0, clock=fake.now, sleep_fn=fake.sleep)
+    n = 200
+    waited = p.acquire_many("h", n)
+    assert waited == pytest.approx((n - 1) / 2.0, rel=0.02)
+
+
 def test_acquire_returns_seconds_waited_not_a_boolean(fake):
     p = Pacer(per_host_rps=1.0, per_apex_rps=8.0, clock=fake.now, sleep_fn=fake.sleep)
     p.acquire("h")
