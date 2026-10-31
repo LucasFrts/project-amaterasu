@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from amaterasu.plugin.assemble import render_command, assemble, _COMMANDS
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -198,3 +200,53 @@ def test_amaterasu_hunt_command_root_recipe_actually_runs(tmp_path):
     assert result.stdout.strip() == str(import_root()), (
         f"root recipe printed {result.stdout!r}, expected {str(import_root())!r}"
     )
+
+
+@pytest.mark.parametrize("cwd_name,cwd", [
+    ("inside_the_checkout", _REPO_ROOT),
+    ("the_parent_directory", _REPO_ROOT.parent),
+])
+def test_amaterasu_hunt_command_root_recipe_is_cwd_independent(cwd_name, cwd):
+    """Task 12 blocking-1 re-adjudication (redesign-mcproot.md): the Step 0
+    body used to open with "run from the PARENT directory" and then offer a
+    root recipe that only gives the right answer run from INSIDE the
+    checkout -- probe F in the audit showed that combination prints the
+    GRANDPARENT when actually followed in order. The fixed recipe must give
+    the correct import root from EITHER cwd, with no need to first work out
+    which one you're in."""
+    import os
+    import re
+    import subprocess
+
+    from amaterasu.agent.mcp.rooting import import_root
+
+    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
+    step0 = body.split("## Step 1", 1)[0]
+    match = re.search(r'python3 -c "([^"]*)"', step0)
+    assert match, f"no `python3 -c \"...\"` root recipe found in Step 0: {step0!r}"
+    recipe = match.group(1)
+
+    env = {k: v for k, v in os.environ.items()
+            if k not in ("PYTHONPATH", "AMATERASU_IMPORT_ROOT")}
+    result = subprocess.run(
+        ["python3", "-c", recipe], cwd=str(cwd),
+        capture_output=True, text=True, env=env, timeout=10,
+    )
+    assert result.returncode == 0, (
+        f"root recipe failed from cwd={cwd_name} ({cwd}): "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert result.stdout.strip() == str(import_root()), (
+        f"root recipe run from cwd={cwd_name} printed {result.stdout!r}, "
+        f"expected {str(import_root())!r}"
+    )
+
+
+def test_amaterasu_hunt_command_does_not_list_capabilities_as_a_session_server():
+    """Residual drift (redesign-mcproot.md): Task 11 removed `capabilities`
+    from both tracked MCP registries, but Step 0's own prose still listed it
+    among the session's servers -- telling a hunt agent that a server which
+    must never ship is part of its session, exactly the invitation Task 11
+    exists to prevent."""
+    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
+    assert "capabilities" not in body

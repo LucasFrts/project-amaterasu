@@ -63,9 +63,10 @@ symlink. In Claude Code, run:
     /plugin install amaterasu@amaterasu
 
 Then restart Claude Code. The 74 skills auto-load by topic; /amaterasu-hunt,
-/amaterasu-recon, /amaterasu-validate become available, and the 8 MCP
-servers (rag/hackerone/burp/arsenal/replay/memory/chrome/capabilities) are
-wired via .mcp.json at the plugin root.
+/amaterasu-recon, /amaterasu-validate become available, and the 7 MCP
+servers (rag/hackerone/burp/arsenal/replay/memory/chrome) are wired via
+.mcp.json at the plugin root. 'capabilities' (agent/mcp/capabilities_mcp_server.py)
+is deliberately NOT one of them -- see CLAUDE.md's Layout Notes for why.
 
 AMATERASU_IMPORT_ROOT, which .mcp.json's python servers need to resolve
 \${AMATERASU_IMPORT_ROOT}, is NOT written anywhere by this installer (a
