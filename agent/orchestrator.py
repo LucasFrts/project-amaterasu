@@ -1310,10 +1310,24 @@ def _battery_brief(results: list[dict]) -> dict:
     signals: list[dict] = []
     staged: list[dict] = []
     ran: set[str] = set()
+    # R9: a result row this stage never actually judged -- refused before
+    # the oracle ran (payload-gate/scope denial) or refused BY the oracle's
+    # own judgeability gate (a dead/archive URL, `evidence["why"]` starting
+    # "not-judgeable:") -- must not count as "ran" at all. Before this fix
+    # EVERY result's class landed in `ran`, including these, so a class
+    # whose every single scenario was refused/unjudgeable still cleared --
+    # the hunt brief told the LLM hunter "tested, negative" when nothing
+    # was ever judged.
+    refused_only: set[str] = set()
     for r in results:
         cls = r.get("vuln_class")
-        ran.add(cls)
         o = r.get("oracle")
+        why = str((getattr(o, "evidence", None) or {}).get("why", ""))
+        not_judgeable = why.startswith("not-judgeable:")
+        if r.get("refused") or not_judgeable:
+            refused_only.add(cls)
+            continue
+        ran.add(cls)
         url = (r.get("request") or {}).get("url")
         if r.get("tier") == "strong":
             if cls not in confirmed:
@@ -1335,8 +1349,14 @@ def _battery_brief(results: list[dict]) -> dict:
             })
     signaled = {s["vuln_class"] for s in signals}
     cleared = sorted(ran - set(confirmed) - signaled)
+    # A class is "refused" (untested, never "clear") only when it has ZERO
+    # real verdicts -- a class with even one genuinely-judged row among its
+    # other refused scenarios already has a real answer and belongs in
+    # `ran`/`cleared` as before.
+    refused_classes = sorted(refused_only - ran)
     return {"confirmed_classes": sorted(set(confirmed)), "signals": signals,
             "cleared_classes": cleared, "staged_candidates": staged,
+            "refused_classes": refused_classes,
             "results": [_battery_result_row(r) for r in results]}
 
 
