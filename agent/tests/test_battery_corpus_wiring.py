@@ -145,6 +145,31 @@ def test_real_executor_sends_distinct_baseline_and_primary_for_a_corpus_item(tmp
     assert "xss" not in brief["cleared_classes"]
 
 
+def test_non_canonical_param_name_reaches_the_real_executor_via_class_profile(tmp_path):
+    """R6: `redirect_url` is NOT in open-redirect-param's hardcoded
+    param_profile list (redirect/redirect_uri/redirecturl/url/uri/next/
+    return/returnurl/callback/continue/dest/destination/goto) -- before R6
+    this corpus item matched NO template and was never sent, no matter how
+    the ranking/budget/bucketing stages treated it. With class_profile
+    binding (the item's own vuln_class='open-redirect', corpus_rank.py's
+    bucket classification), it now reaches the REAL open-redirect-param
+    template and the real executor sends it."""
+    _, sd = _apex(tmp_path)
+    seen = []
+
+    def send_fn(method, url, headers, body):
+        seen.append(url)
+        return {"status": 302, "headers": {"Location": "https://attacker.example/"},
+               "body": ""}
+
+    corpus_items = [_row("http://h/go", param="redirect_url", vuln_class="open-redirect")]
+    brief = orch._run_battery(sd, base_url="http://h", in_scope=["h"], send_fn=send_fn,
+                              corpus_items=corpus_items)
+    redirect_calls = [u for u in seen if "redirect_url" in u]
+    assert redirect_calls, "the non-canonical param never reached the real executor"
+    assert any(r.get("vuln_class") == "open-redirect" for r in brief["results"])
+
+
 def test_seed_template_battery_still_runs_when_a_corpus_is_given(tmp_path):
     """Finding 8/17: a corpus must UNION with the mined-surface battery, not
     replace it. With no mined surface recorded, `_battery_endpoints` falls
