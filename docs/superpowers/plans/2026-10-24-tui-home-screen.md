@@ -322,6 +322,7 @@ Two tasks share a wave only if their write-sets are disjoint **and** neither nee
   - no-arg `main([])` runs `HomeApp`, not `TargetPickerApp`, with the real `config.TARGETS_DIR` (injected in the test).
   - Home exits with `selected_apex` set and no plan → `main` attaches: `_ensure_running` is consulted and `CockpitApp` is constructed for that apex.
   - Home exits with a `launched` plan → `main` spawns that plan's argv through the injected `spawn_fn` **and** then attaches the cockpit for that apex (a launch the operator confirmed should land them in the cockpit, not back at a shell prompt).
+    - **[Annotated post-ship, 2026-10-31 convergence]** the code deliberately rejected this shape: `HomeApp` itself calls `self.spawn_fn(plan.argv)` inside `_confirm_card` (so the spawn gets `HomeApp`'s own injected `spawn_fn`/import-root, not a second one `main` would have to re-derive), and `main` only reads back `home_app.launched`/`.selected_apex` to decide whether to attach — it never spawns the confirmed argv a SECOND time. This is the better shape (no double-spawn risk) and is what shipped; this bullet is left as a record of what the plan asked for, not what runs.
   - Home exits with neither (cancel) → return code 0, nothing spawned, no cockpit.
   - `main(["<apex>"])` still bypasses Home entirely — the documented one-arg path does not change.
   - `agent/tui/tests/test_picker.py` still covers `scan_targets`/`format_row`/`launch_argv_for`/`is_sandbox_apex` (they are now consumed by `home.launch`, so they are load-bearing, not legacy).

@@ -375,22 +375,18 @@ exactly how `probe_many` shipped dead (see slice-0 fix wave).
   derivation. Accepts steering directives (`directives.jsonl`, drained at the
   hunt boundary, scope-gated). `agent/cost_report.py` summarizes a run's
   cost/tool/loop telemetry from the same events. `python3 -m amaterasu.agent.tui
-  [<apex>]` is the entry point (`agent/tui/__main__.py`): with an apex it
-  spawns a fresh orchestrator run (no confirm card -- a deliberate,
-  plan-sanctioned exception to the confirm-before-spawn rule below) when none
-  is already live and the fail-closed preflight allows it, then attaches;
-  when the preflight instead refuses the spawn (most often: no
-  `program.txt`, which lives in the operator's `--scope` dir, never written
-  into `targets/<apex>/`) but the target dir already holds a prior run
-  (`state.json`/`events.jsonl`), it attaches read-only to that run instead
-  of refusing outright -- only a target with neither a live run nor any run
-  history is a hard refusal (Task 5 fix round 2, 2026-10-25, Findings
-  1/3/5/6). With none it opens `agent/tui/home/screen.py`'s `HomeApp` (Task
-  5, 2026-10-24) — the analyst-first Home screen that replaced the old bare
-  `picker.TargetPickerApp` grid; `↵` there now also attaches read-only to a
-  target that has run before but isn't currently running (not just a live
-  one), and a scaffolded-but-never-run program (`program.txt`/`00-scope.md`,
-  no `state.json` yet) is listed too, so the first hunt on it is reachable
-  (Findings 2/4/7). `picker.py` now holds only the pure scan/format/argv
-  helpers Home's scan and launch cards consume. See `agent/tui/README.md`.
+  [<apex>]` is the entry point (`agent/tui/__main__.py`): `[<apex>]`
+  spawns-or-attaches with no confirm card (a deliberate, plan-sanctioned
+  exception to the confirm-before-spawn rule below — `program.txt` lives in
+  the operator's `--scope` dir, never in `targets/<apex>/`, so the preflight
+  routinely refuses a FRESH spawn but still attaches read-only to a prior
+  run); no-arg opens `agent/tui/home/screen.py`'s `HomeApp`, where every
+  launch (a full hunt, a phase subset, or a catalog tool) is confirm-gated
+  behind a card showing the exact argv, re-checked for a since-started
+  concurrent run immediately before it spawns (not just when the card
+  opened); `↵` there attaches read-only to any target with run history,
+  including a scaffolded-but-never-run program
+  (`program.txt`/`00-scope.md`, no `state.json` yet). `picker.py` holds only
+  the pure scan/argv helpers Home's scan and launch cards consume. See
+  `agent/tui/README.md`.
 ```
