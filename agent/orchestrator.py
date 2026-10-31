@@ -2285,11 +2285,28 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
         from amaterasu.agent.corpus_probe import _host_of as _corpus_host_of
         from amaterasu.agent.corpus_rank import CORPUS_BUDGET_PER_HOST, rank_corpus
 
-        subs = rs.apex.state.get("subdomains", [])
+        # R3: restrict to the host set `_battery_phase` will actually batter
+        # -- a host already carrying a battery brief is skipped there
+        # (orchestrator.py's own "already-battered" loud skip, `refresh`
+        # never True in production today). Before this filter, an ordinary
+        # resume ran the WHOLE harvest -> probe -> rank pipeline (a full
+        # archive harvest, any content-discovery ffuf pass, and up to
+        # PROBE_CAP_PER_HOST live probes PER HOST) for every subdomain, then
+        # handed the result to a phase that discarded every bit of it
+        # because every host was already battered -- real traffic spent on
+        # work whose outcome was thrown away before it was ever used.
+        all_subs = rs.apex.state.get("subdomains", [])
+        subs = [s for s in all_subs if not rs.apex.subdomain(s["host"]).state.get("battery")]
         hosts = [s["host"] for s in subs]
         total_hosts = len(hosts)
-        if not hosts:
+        if not all_subs:
             reason = "no_hosts"
+        elif not hosts:
+            # Distinct from `no_hosts` (no subdomains exist at all): every
+            # subdomain exists AND was already battered -- the resume case
+            # this fix targets. Same honesty discipline as every other
+            # early-exit reason this event already carries.
+            reason = "all_hosts_battered"
         else:
             core_hosts = {s["host"] for s in subs if s.get("tier", "core") == "core"}
             core_list = [h for h in hosts if h in core_hosts]

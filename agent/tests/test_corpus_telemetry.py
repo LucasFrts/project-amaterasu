@@ -46,6 +46,8 @@ class _FakeRunState:
         self.elog = elog
         self.battery_send_fn = send_fn
         self.content_discovery_enabled = content_discovery_enabled
+        self.provider = None
+        self.mock = True  # this fixture sends no real traffic; see _phase_battery's offline check
 
     def set_phase(self, phase):
         pass
@@ -294,6 +296,61 @@ def test_content_discovery_on_enables_ffuf_for_core_hosts(tmp_path, monkeypatch)
     pacer = Pacer(per_host_rps=1000, per_apex_rps=1000, sleep_fn=lambda s: None)
     orch._build_corpus_items_by_host(rs, pacer=pacer, send_fn=_send_fn)
     assert ffuf_calls != []
+
+
+def test_resume_on_an_already_battered_apex_makes_zero_requests(tmp_path, monkeypatch):
+    """R3: `_build_corpus_items_by_host` (called from `_phase_battery`)
+    previously ran the WHOLE harvest -> probe -> rank pipeline for every
+    subdomain BEFORE `_battery_phase`'s own already-battered skip
+    (orchestrator.py:1555) ever got a chance to apply -- so an ordinary
+    resume on an apex whose only host already has a battery brief spent a
+    full archive harvest + (if content-discovery is on) ffuf pass + up to
+    PROBE_CAP_PER_HOST live probes, then handed the result to a phase that
+    discarded all of it. A resume must cost ZERO runner_fn/send_fn calls."""
+    from amaterasu.agent import orchestrator as orch
+
+    apex, sd = _apex(tmp_path)
+    sd.set_battery({"confirmed_classes": [], "signals": [], "cleared_classes": [],
+                   "staged_candidates": [], "results": []})
+
+    runner_calls = []
+    send_calls = []
+
+    def runner_fn(tool, target, **kwargs):
+        runner_calls.append(tool)
+        return _runner_fn(tool, target, **kwargs)
+
+    def send_fn(method, url, headers, body):
+        send_calls.append(url)
+        return {"status": 200, "headers": {}, "body": "ok"}
+
+    elog = EventLog(apex.dir)
+    rs = _FakeRunState(apex, runner_fn=runner_fn, send_fn=send_fn, elog=elog)
+    orch._phase_battery(rs)
+    assert runner_calls == [], f"resume dispatched tools: {runner_calls}"
+    assert send_calls == [], f"resume sent requests: {send_calls}"
+
+
+def test_resume_corpus_event_names_the_all_hosts_battered_reason(tmp_path, monkeypatch):
+    """R3: the corpus event on a no-op resume must say WHY it did nothing
+    (`reason="all_hosts_battered"`), distinct from `no_hosts` (no subdomains
+    exist at all) -- the same honesty discipline the other early-exit
+    reasons already have."""
+    from amaterasu.agent import orchestrator as orch
+
+    apex, sd = _apex(tmp_path)
+    sd.set_battery({"confirmed_classes": [], "signals": [], "cleared_classes": [],
+                   "staged_candidates": [], "results": []})
+
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_runner_fn, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    events = [__import__("json").loads(l) for l in
+              (tmp_path / "run" / "events.jsonl").read_text().splitlines()]
+    corpus_events = [e["detail"] for e in events
+                      if e.get("type") == "subsystem" and e.get("detail", {}).get("name") == "corpus"]
+    assert len(corpus_events) == 1, corpus_events
+    assert corpus_events[0].get("reason") == "all_hosts_battered"
 
 
 def test_dispatch_failed_and_ffuf_calls_in_event(tmp_path, monkeypatch):
