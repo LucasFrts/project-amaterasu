@@ -57,6 +57,15 @@ phases) card, `c` toggles `--crawl` (deep authenticated endpoint harvest —
 the single highest-impact flag `launch._extra_opts` validates; it is the
 only one of that allowlist reachable from Home today).
 
+**Needs-confirm tools get a SECOND gesture:** on an open `t` (tool) card,
+`--confirm` is NOT in the argv the card shows for a `requires_confirmation`
+row until the operator presses `c` to arm it — a plain `enter` on an
+unarmed row refuses, naming the missing `c`. Cycling to a different row
+(`↑↓`) disarms again, so switching from a passive tool to an exploit one
+always re-requires the explicit gesture. This closes the gap where
+`t` → `↓`×n → `enter` could fire `msfconsole --confirm` on one
+unsupervised keypress.
+
 **Confirm-before-spawn rule:** every launch path (`n`/`p`/`t`, and `↵` on a
 not-yet-running target) opens a card built by `home.launch`'s fail-closed
 preflight (`LaunchPlan`) that renders the *exact* argv before anything can

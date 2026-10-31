@@ -410,6 +410,23 @@ def test_tool_card_shows_warning_for_a_requires_confirmation_tool(tmp_path):
             card_text = str(app.query_one("#confirm-card", Static).render())
             assert "aviso" in card_text
             assert "sqlmap" in card_text
+            # Task 10: a plain `enter` on an unarmed needs_confirm row must
+            # refuse, naming what is missing -- `--confirm` is NOT in the
+            # argv the card showed until the operator presses `c` first
+            # (t -> down*n -> enter firing `--confirm` unsupervised was
+            # exactly the bug this closes).
+            assert "--confirm" not in app._card_plan.argv
+            await pilot.press("enter")
+            await pilot.pause()
+            assert calls == []
+            card_text = str(app.query_one("#confirm-card", Static).render())
+            assert "recusado" in card_text
+            assert "c" in card_text  # names the arming key
+
+            await pilot.press("c")
+            await pilot.pause()
+            card_text = str(app.query_one("#confirm-card", Static).render())
+            assert "--confirm" in app._card_plan.argv
             await pilot.press("enter")
             await pilot.pause()
             assert len(calls) == 1
@@ -460,12 +477,23 @@ def test_confirm_card_argv_always_matches_spawned_argv_for_any_tool(tmp_path):
             assert app._tool_name == "fuxploider"
             card_text = str(app.query_one("#confirm-card", Static).render())
             assert "HUMAN-RUN ONLY" in card_text
+            # Task 10: a needs_confirm row stays unarmed until `c` -- enter
+            # before that is a refusal, not a spawn.
+            await pilot.press("enter")
+            await pilot.pause()
+            assert calls == []
+            await pilot.press("c")
+            await pilot.pause()
+            # Capture the armed card's argv BEFORE the confirming enter
+            # closes it -- this is the byte-identical check (the card the
+            # operator reads vs what spawn_fn receives next).
+            armed_card_text = str(app.query_one("#confirm-card", Static).render())
             await pilot.press("enter")
             await pilot.pause()
             assert len(calls) == 1
             assert calls[0][4] == "fuxploider"
             assert "--confirm" in calls[0]
-            assert "argv: " + " ".join(calls[0]) in card_text
+            assert "argv: " + " ".join(calls[0]) in armed_card_text
 
     _run(go())
 

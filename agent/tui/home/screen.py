@@ -240,6 +240,10 @@ def render_card_text(
                 lines.append(f"{marker} {name}{tag}")
         else:
             lines.append("nenhuma ferramenta no catálogo")
+        if plan.needs_confirm_flag:
+            armed = "--confirm" in plan.argv
+            lines.append("--confirm: armado (c)" if armed else
+                         "--confirm: não armado -- pressione c para armar")
     for warning in plan.warnings:
         lines.append(f"aviso: {warning}")
     lines.append("↵ confirma  —  esc cancela")
@@ -338,6 +342,12 @@ class HomeApp(App):
         self._tool_rows: list[dict] = []
         self._tool_index = 0
         self._tool_name: str | None = None
+        # Task 10: a `needs_confirm` row's `--confirm` flag is NOT in the
+        # plan `_refresh_tool_plan` builds until this is armed -- see
+        # `_arm_tool_confirm`. Reset on every fresh tool-card open AND on
+        # every row cycle (switching to a different, possibly MORE
+        # dangerous, tool must re-require the explicit gesture).
+        self._tool_confirm_armed = False
 
         # Task 6 -- set in `on_mount`; `None` until then, and `None`
         # permanently for `_list_timer` under a motion-disabled env (see
@@ -613,15 +623,22 @@ class HomeApp(App):
             return
         self._tool_rows = home_launch.launchable_tools(registry_fn=self.registry_fn)
         self._tool_index = self._default_tool_index(self._tool_rows)
+        self._tool_confirm_armed = False
         self._refresh_tool_plan(apex)
 
     def _refresh_tool_plan(self, apex: str) -> None:
         """Build (and open) the plan for whichever row `_tool_index`
-        currently highlights. The plan is ALWAYS built with `confirm=True`
-        -- `plan_tool` only appends `--confirm` when the row actually needs
-        it, so the argv this renders is byte-identical to the argv
-        `_confirm_card` spawns; there is no separate confirm-time rebuild
-        that could diverge from what the card showed."""
+        currently highlights, with `confirm=self._tool_confirm_armed`
+        (Task 10 -- NOT unconditionally `True`: a `needs_confirm` row's
+        `--confirm` must not be in the argv the card shows until the
+        operator takes the SECOND, explicit `c` gesture `_arm_tool_confirm`
+        is -- `t` -> `down`*n -> `enter` firing an exploit tool's
+        `--confirm` on one unsupervised keypress was exactly the bug this
+        closes). `plan_tool` only appends `--confirm` when the row both
+        needs it AND `confirm` is True, so the argv this renders is still
+        byte-identical to the argv `_confirm_card` spawns -- there is no
+        separate confirm-time rebuild that could diverge from what the
+        card showed, same invariant as before this fix."""
         if not self._tool_rows:
             self._tool_name = None
             self._open_card(LaunchPlan(
@@ -635,7 +652,7 @@ class HomeApp(App):
         apex_dir = Path(self.targets_dir) / apex
         plan = home_launch.plan_tool(
             name, apex=apex, target=None, targets_dir=self.targets_dir,
-            registry_fn=self.registry_fn, confirm=True,
+            registry_fn=self.registry_fn, confirm=self._tool_confirm_armed,
             is_running=self.is_running_fn(apex_dir),
         )
         self._open_card(plan)
@@ -647,6 +664,18 @@ class HomeApp(App):
         if apex is None:
             return
         self._tool_index = (self._tool_index + delta) % len(self._tool_rows)
+        self._tool_confirm_armed = False
+        self._refresh_tool_plan(apex)
+
+    def _arm_tool_confirm(self) -> None:
+        """Task 10: the second, explicit gesture a `needs_confirm` tool row
+        requires before `--confirm` enters the plan's argv at all. A plain
+        `enter` on a still-unarmed row is handled by `_confirm_card`'s own
+        refusal (naming this key), never a silent spawn."""
+        apex = self._selected_apex()
+        if apex is None:
+            return
+        self._tool_confirm_armed = True
         self._refresh_tool_plan(apex)
 
     def _rebuild_card_plan_if_now_running(self, plan: LaunchPlan) -> LaunchPlan:
@@ -681,7 +710,8 @@ class HomeApp(App):
         name = self._tool_name or ""
         return home_launch.plan_tool(
             name, apex=apex, target=None, targets_dir=self.targets_dir,
-            registry_fn=self.registry_fn, confirm=True, is_running=True)
+            registry_fn=self.registry_fn, confirm=self._tool_confirm_armed,
+            is_running=True)
 
     def _confirm_card(self) -> None:
         plan = self._card_plan
@@ -693,6 +723,21 @@ class HomeApp(App):
             # just discovered one -- either way, nothing to spawn. Show the
             # (possibly just-rebuilt) refusal and stay open.
             self._card_plan = plan
+            self._render_card()
+            return
+        if plan.kind == "tool" and plan.needs_confirm_flag and "--confirm" not in plan.argv:
+            # Task 10: a needs_confirm row's plan is LAUNCHABLE (no
+            # plan.refusal -- `plan_tool` itself never refuses on a missing
+            # `--confirm`, by design: the unarmed argv IS the honest
+            # preview), but this screen's own gate requires the second,
+            # explicit `c` gesture before it will actually spawn one. Name
+            # it rather than silently spawning the tool WITHOUT --confirm
+            # (which the runner would separately reject anyway, but with
+            # no explanation on THIS card).
+            self._card_plan = LaunchPlan(
+                kind="tool", argv=(), summary=plan.summary, warnings=plan.warnings,
+                refusal=(f"'{self._tool_name}' precisa de --confirm -- pressione c "
+                         "para armar, depois ↵ de novo"))
             self._render_card()
             return
         try:
@@ -761,6 +806,10 @@ class HomeApp(App):
                 # reached once the phase-letter check already had first
                 # refusal of "c" (today, out of range for 11 phases).
                 self._toggle_crawl()
+            elif key == "c" and self._card_kind == "tool":
+                # Task 10: the second, explicit gesture a needs_confirm
+                # tool row requires before --confirm enters the argv.
+                self._arm_tool_confirm()
             return
 
         if key in ("up", "down"):
