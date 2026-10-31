@@ -168,6 +168,58 @@ def test_run_emits_lead_escalated_not_lead_skipped_for_confirmed_class(tmp_path,
     assert any("/live" in c for c in hunt_prompts), "the escalated lead was never hunted"
 
 
+def test_escalation_capped_to_one_lead_per_host_class(tmp_path, monkeypatch):
+    """T6 (I6): a confirmed class with N leads on one host must escalate only
+    the FIRST one -- _battery_escalation is consulted per-lead with no cap,
+    so without this a confirmed class with N always-on/strategist/KB leads on
+    the same host spends N LLM hunts chaining the same already-proven fact,
+    where main spent 0. Subsequent same-class leads fall through as ordinary
+    (non-escalated) leads instead."""
+    from amaterasu.agent import orchestrator as O
+    from amaterasu.agent.blackboard import Apex
+    from amaterasu.agent.provider import FakeProvider
+
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("a.t.com", live=True, tech=[])
+    sd = apex.subdomain("a.t.com")
+    sd.state["battery"] = {
+        "staged_candidates": [{"vuln_class": "xss", "url": "https://a.t.com/live",
+                               "battery_evidence": {"tier": "strong", "otype": "reflection"}}],
+        "signals": [], "authz_candidates": [], "confirmed_classes": [],
+        "cleared_classes": [], "results": [],
+    }
+    sd.save()
+
+    # Isolate from real 7-Q-gate/LLM validate behavior — confirm the staged xss
+    # candidate deterministically so the class lands in `capped` (same seam as
+    # test_run_emits_lead_escalated_not_lead_skipped_for_confirmed_class above).
+    monkeypatch.setattr(O, "_validate_candidate", lambda *a, **k: True)
+
+    def runner_fn(tool, target):
+        class _R:
+            stdout = "a.t.com\n" if tool == "subfinder" else ""
+        return _R()
+
+    def send(method, url, headers, body):
+        return {"status": 200, "headers": {}, "body": ""}
+
+    # three distinct-endpoint leads, all the SAME confirmed class ("xss").
+    seed = [{"url": f"https://a.t.com/x{i}", "host": "a.t.com", "param": "q",
+             "vuln_class": "xss", "impact_tier": 1} for i in range(3)]
+    provider = FakeProvider(['```json\n[]\n```'] * 12)
+
+    O.run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+          provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+          seed_surface=seed, phases=["recon", "hunt"], max_hunts=20,
+          always_on=False, payload_forge=False, reachability_send_fn=send)
+
+    events = (tmp_path / "t.com" / "events.jsonl").read_text()
+    lines = events.splitlines()
+    escalated = [l for l in lines
+                 if '"lead_escalated"' in l and "battery_escalation" in l]
+    assert len(escalated) == 1, f"expected exactly 1 escalation, got {len(escalated)}"
+
+
 def test_bridge_skips_authz_without_identities(tmp_path):
     apex = _apex(tmp_path, staged=[
         {"vuln_class": "idor", "url": "u", "battery_evidence": {}},

@@ -3581,6 +3581,13 @@ def _phase_hunt(rs: RunState) -> None:
         # goes to unproven surface instead of re-proving what code already proved.
         _battery_capped: set = set()
         _battery_brief: dict = {}
+        # T6 (I6): escalate at most ONE lead per (host, class) -- this set is
+        # per-host (reset every loop iteration over subdomains, same scope as
+        # _battery_capped) and tracks which confirmed classes have already
+        # been handed an escalation on THIS host. Without it, a confirmed
+        # class with N always-on/strategist/KB leads on the same host spends
+        # N LLM hunts chaining the same already-proven fact — main spent 0.
+        _escalated_classes: set = set()
         if rs.battery_enabled and sd.state.get("battery"):
             _bridge = _battery_bridge(
                 sd, validate_fn=_validate_candidate, identities=_iv_ids,
@@ -3666,12 +3673,15 @@ def _phase_hunt(rs: RunState) -> None:
                 key = worklist.key(lead)
                 if sd.is_tested(key) or "hunt" not in phases:
                     continue
-                _esc_evidence = _battery_escalation(lead.vuln_class, _battery_capped,
-                                                     _battery_brief)
+                _esc_cls = normalize_vuln_class(lead.vuln_class or "")
+                _esc_evidence = (
+                    _battery_escalation(lead.vuln_class, _battery_capped, _battery_brief)
+                    if _esc_cls not in _escalated_classes else None)
                 if _esc_evidence is not None:
+                    _escalated_classes.add(_esc_cls)
                     elog.emit("lead_escalated", host=sub["host"], phase="hunt",
                               detail={"lead_key": key, "reason": "battery_escalation",
-                                      "vuln_class": normalize_vuln_class(lead.vuln_class or "")})
+                                      "vuln_class": _esc_cls})
                     item["escalate"] = True
                     item["battery_evidence"] = _esc_evidence
                     # Fall through into the hunt (NOT skipped, NOT mark_tested): the
