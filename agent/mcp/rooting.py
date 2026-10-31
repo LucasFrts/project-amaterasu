@@ -22,8 +22,27 @@ def import_root() -> Path:
     This file lives at `<root>/amaterasu/agent/mcp/rooting.py`, so `<root>` is
     `parents[3]` of its resolved path. Derived only from `__file__` — no cwd,
     no env, no hardcoded path.
+
+    Finish task 4 (redesign-mcproot.md): self-validates before returning.
+    `parents[3]` used to be returned UNCHECKED -- a checkout cloned under any
+    name other than `amaterasu` (CLAUDE.md's own "CRITICAL: Package Rooting"
+    section requires that exact name) yields a root under which
+    `import amaterasu` cannot resolve, diagnosable before this fix only as
+    five opaque CONNECTION_CLOSEDs with no hint why. Catches it right here,
+    with a message naming the bad directory and the expected layout.
     """
-    return Path(__file__).resolve().parents[3]
+    root = Path(__file__).resolve().parents[3]
+    if not (root / "amaterasu" / "agent" / "mcp" / "rooting.py").exists():
+        checkout = Path(__file__).resolve().parents[2]
+        raise RuntimeError(
+            f"amaterasu import root computed as {root}, but "
+            f"{root / 'amaterasu' / 'agent' / 'mcp' / 'rooting.py'} does not "
+            f"exist -- the checkout directory ({checkout}) is not named "
+            f"'amaterasu'. CLAUDE.md's \"CRITICAL: Package Rooting\" section "
+            f"requires the checkout dir be named exactly 'amaterasu' (clone "
+            f"with `git clone <url> amaterasu` if needed)."
+        )
+    return root
 
 
 def ensure_import_root_env(environ) -> dict:
