@@ -38,6 +38,30 @@ def test_dead_rows_are_dropped_entirely():
     assert rank_corpus([row_dead], budget=10) == []
 
 
+# --- R4(b): an inconclusive record (400/429/5xx) stays in the corpus -------
+
+def test_inconclusive_row_is_not_dropped_like_a_dead_one():
+    row_inconclusive = _row(from_url("https://h/x?id=1", source="gau"), live=False)
+    row_inconclusive["verdict"] = "inconclusive"
+
+    out = rank_corpus([row_inconclusive], budget=10)
+    assert out != []
+    assert out[0]["record"] is row_inconclusive["record"]
+
+
+def test_inconclusive_row_ranks_below_a_confirmed_live_one_in_the_same_bucket():
+    live_record = from_url("https://h/a?id=1", source="gau")
+    inconclusive_record = from_url("https://h/b?id=1", source="gau")
+    row_live = _row(live_record, live=True)
+    row_inconclusive = _row(inconclusive_record, live=False)
+    row_inconclusive["verdict"] = "inconclusive"
+
+    out = rank_corpus([row_inconclusive, row_live], budget=10)
+    live_idx = next(i for i, item in enumerate(out) if item["record"] is live_record)
+    inconclusive_idx = next(i for i, item in enumerate(out) if item["record"] is inconclusive_record)
+    assert live_idx < inconclusive_idx
+
+
 def test_unbucketed_params_keep_a_share_of_the_budget():
     bucketed_names = ["id", "redirect_uri", "url", "file", "user_id", "q"]
     rows = []

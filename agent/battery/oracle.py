@@ -366,11 +366,23 @@ def _time(spec, baseline, responses, marker) -> OracleResult:
         ms = float(r.get("elapsed_ms", 0) or 0)
         if ms >= threshold and (base_ms == 0 or ms >= base_ms + threshold * 0.8):
             over += 1
+    # R4(d): a reviewer judging a time-based finding needs to know whether
+    # the slow responses were ordinary 200s or e.g. a 500 timeout/edge
+    # block, without re-reading the raw `responses` list by hand -- the
+    # delay alone doesn't say which.
+    def _status_or_none(r):
+        try:
+            return int(r.get("status"))
+        except (TypeError, ValueError):
+            return None
+    statuses = [_status_or_none(r) for r in responses]
     if over >= 2:
-        return OracleResult(True, "strong", "time", {"over_threshold": over, "threshold_ms": threshold})
+        return OracleResult(True, "strong", "time",
+                            {"over_threshold": over, "threshold_ms": threshold, "statuses": statuses})
     if over == 1:
-        return OracleResult(True, "weak", "time", {"over_threshold": 1, "threshold_ms": threshold})
-    return OracleResult(False, "none", "time", {})
+        return OracleResult(True, "weak", "time",
+                            {"over_threshold": 1, "threshold_ms": threshold, "statuses": statuses})
+    return OracleResult(False, "none", "time", {"statuses": statuses})
 
 
 def _diff(spec, baseline, responses, marker) -> OracleResult:

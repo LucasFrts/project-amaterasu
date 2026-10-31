@@ -63,11 +63,23 @@ from .param_patterns import classify as _classify_param
 PROBE_CAP_PER_HOST: int = 300
 
 # Statuses that mean "this URL is not worth a second (baseline) request" for a
-# record probed on its real verb/auth level — a clean dead end, a rate limit,
-# or a bad-request response. 5xx is handled separately (any 500-599). A 403
-# WAF/edge block is detected via content (see is_waf_block_response below),
-# not status, because a plain app-level 403 is real reached surface.
-_DEAD_STATUSES_BASE = frozenset({400, 404, 410, 429})
+# record probed on its real verb/auth level — a clean dead end or a
+# not-found. 400/429/5xx are handled separately as INCONCLUSIVE (R4(b)),
+# never flatly dead: a typed param rejecting the probe marker with 400, a
+# rate-limited host answering 429, and a 500 from type confusion are all
+# themselves evidence of real surface, not absence of it. A 403 WAF/edge
+# block is detected via content (see is_waf_block_response below), not
+# status, because a plain app-level 403 is real reached surface.
+_DEAD_STATUSES_BASE = frozenset({404, 410})
+# R4(a): is_waf_block_response is a bare substring search over the body --
+# consulting it at ANY status (the pre-fix behavior) meant a live 200 page
+# carrying an ordinary Cloudflare beacon or a /cdn-cgi/ script URL (i.e.
+# most pages of most Cloudflare-fronted targets) was marked dead and deleted
+# from the corpus. Only consult it for a status that plausibly carries an
+# actual block/challenge page -- the same status-anchoring
+# `agent/battery/oracle.py`'s judgeability gate already applies, and this
+# call site did not (precision audit P1, the worst defect in the branch).
+_WAF_CHECK_STATUSES = frozenset({403, 406, 429, 503})
 
 # Harmless, non-payload-shaped marker substituted for every query param value
 # on the liveness probe (never the record's archived value — see module
@@ -118,6 +130,27 @@ def _probe_url(record: RequestRecord, *, drop_query: bool = False) -> str:
     return f"{record.url}?{urlencode(marker_params)}"
 
 
+_REDACTED_SENTINEL = "<redacted>"  # must match corpus.py's _redact_query_value
+
+
+def _unmutated_probe_url(record: RequestRecord) -> str:
+    """Same shape as `_probe_url`, but replays the record's own REAL query
+    values instead of the marker -- R4(b)'s one-shot 400 fallback. Safe to
+    replay: `record.query_params` is already redaction-filtered at ingestion
+    (`corpus.py`'s `_redact_query_value`/`_looks_secret`), EXCEPT a value
+    that WAS secret-shaped is stored as the literal sentinel
+    `_REDACTED_SENTINEL`, never the real value -- replaying that literal
+    string would not help liveness and must never be sent, so it falls back
+    to the marker for that one param instead."""
+    if not record.query_params:
+        return record.url
+    real_params = {
+        str(name): (_PROBE_MARKER if value == _REDACTED_SENTINEL else value)
+        for name, value in record.query_params.items()
+    }
+    return f"{record.url}?{urlencode(real_params)}"
+
+
 def _safe_send(send_fn: Callable, url: str) -> dict:
     """GET `url` through `send_fn`. A transport exception (timeout, refused
     connection, DNS failure) degrades to an explicit `refused` marker rather
@@ -150,9 +183,32 @@ def _dead_statuses_for(record: RequestRecord) -> frozenset:
 
 
 def _is_dead_status(status: int, record: RequestRecord) -> bool:
-    if status in _dead_statuses_for(record):
-        return True
-    return 500 <= status < 600
+    return status in _dead_statuses_for(record)
+
+
+def _classify_status(status_int: int, body, record: RequestRecord) -> str:
+    """Classify one raw (status, body) pair, before any retry logic -- the
+    single source of truth both the primary probe and the 400/429 one-shot
+    retries (R4(b)) use, so a retry's own response is judged by exactly the
+    same rule as the first attempt.
+
+    Returns one of: "waf" (a block/challenge page at a status that
+    plausibly carries one), "inconclusive_400"/"inconclusive_429"/
+    "inconclusive_5xx" (R4(b) -- real surface evidence, not absence of it;
+    the caller decides whether/how to retry), "dead" (404/410, with the
+    anonymous-GET exemption `_dead_statuses_for` already applies), or
+    "live"."""
+    if status_int in _WAF_CHECK_STATUSES and is_waf_block_response(body):
+        return "waf"
+    if status_int == 400:
+        return "inconclusive_400"
+    if status_int == 429:
+        return "inconclusive_429"
+    if 500 <= status_int < 600:
+        return "inconclusive_5xx"
+    if _is_dead_status(status_int, record):
+        return "dead"
+    return "live"
 
 
 def _echoes(value, baseline_value) -> bool:
@@ -241,6 +297,18 @@ def _probe_one(record: RequestRecord, *, send_fn, scope_gate, pacer) -> dict:
         "record": record, "live": False, "status": None, "len": None,
         "baseline_status": None, "baseline_len": None, "param_echo": False,
         "refused": None,
+        # R4(b): a third liveness verdict alongside "live"/"dead" --
+        # "inconclusive" for 400/429/5xx, each of which is itself evidence
+        # of real surface (a typed param rejecting the probe marker, a
+        # rate-limited host, a type-confusion 500), never flatly absence of
+        # it. `live` stays True ONLY for "live", for every existing reader
+        # of that boolean (corpus_rank, orchestrator telemetry) --
+        # `verdict` is the new, more precise field.
+        "verdict": "dead",
+        # Set True only for an inconclusive 5xx -- a real error-disclosure
+        # candidate (SQLi, deserialization, a stack trace), never treated
+        # as a confirmed-dead absence of surface.
+        "type_confusion": False,
         # `sent`/`baseline_sent`: set True at the ONE place each leg's real
         # wire send is attempted, never inferred afterward from a `refused`
         # string. A consumer (orchestrator telemetry) that classified
@@ -284,17 +352,73 @@ def _probe_one(record: RequestRecord, *, send_fn, scope_gate, pacer) -> dict:
         # send_fn that returns status 0/None without explaining why).
         row["refused"] = "no-response"
         return row
-    if is_waf_block_response(body):
-        row["status"] = _status_int(status)
-        row["refused"] = "waf-block"
-        return row
 
     status_int = _status_int(status)
     row["status"] = status_int
-    if status_int is None or _is_dead_status(status_int, record):
-        return row  # dead (or unparseable status) -> no second probe
+    if status_int is None:
+        return row  # unparseable status -> dead, no second probe
+
+    verdict = _classify_status(status_int, body, record)
+
+    if verdict in ("inconclusive_400", "inconclusive_429"):
+        # R4(b): one-shot retry before declaring anything. 400 retries with
+        # the record's own REAL (already redaction-filtered) query values,
+        # in case the probe MARKER itself -- not the endpoint -- was what
+        # provoked the 400 (a typed param, e.g. `?id=`, rejecting an
+        # alnum token). 429 backs off through the pacer (an extra
+        # `acquire`) and retries the SAME marker URL, since the problem is
+        # rate, not value shape.
+        if verdict == "inconclusive_400" and not record.query_params:
+            # Nothing a value-shape retry could change -- declare
+            # inconclusive directly, no retry to attempt.
+            row["verdict"] = "inconclusive"
+            return row
+        if verdict == "inconclusive_429" and pacer is not None:
+            pacer.acquire(host)  # backoff, same host bucket
+        retry_url = (_unmutated_probe_url(record) if verdict == "inconclusive_400"
+                     else probe_url)
+        if pacer is not None:
+            pacer.acquire(host)
+        row["sent"] = True
+        resp2 = _safe_send(send_fn, retry_url)
+        refused2 = resp2.get("refused")
+        if refused2:
+            row["verdict"] = "inconclusive"
+            return row
+        status2 = _status_int(resp2.get("status"))
+        if status2 is None or status2 == 0:
+            row["verdict"] = "inconclusive"
+            return row
+        body2 = resp2.get("body")
+        row["status"] = status2
+        row["len"] = len(body2) if isinstance(body2, str) else row["len"]
+        verdict2 = _classify_status(status2, body2, record)
+        if verdict2 == "live":
+            # The retry resolved it -- adopt the retry's own response for
+            # everything downstream (baseline/param_echo), never a mix of
+            # the first attempt's body with the second attempt's status.
+            resp, body, verdict = resp2, body2, "live"
+        else:
+            # Still not live after the one-shot retry (another 400/429/5xx,
+            # a WAF block, or a genuine dead status) -- inconclusive, never
+            # silently promoted to flatly dead.
+            row["verdict"] = "inconclusive"
+            if verdict2 == "waf":
+                row["refused"] = "waf-block"
+            return row
+
+    if verdict == "inconclusive_5xx":
+        row["verdict"] = "inconclusive"
+        row["type_confusion"] = True
+        return row  # no retry, no baseline -- keep the record, flag it
+    if verdict == "waf":
+        row["refused"] = "waf-block"
+        return row
+    if verdict == "dead":
+        return row  # verdict already defaults to "dead"
 
     row["live"] = True
+    row["verdict"] = "live"
     if not record.query_params:
         return row  # nothing a baseline could differ on -> skip it entirely
 

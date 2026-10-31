@@ -227,7 +227,7 @@ def test_send_fn_raising_still_yields_a_row_per_record_before_and_after():
 
 # --- Finding 3 / 9: 403-WAF / 429 / 5xx / non-int status must not be "live" ---
 
-def test_waf_block_body_is_not_live_even_on_a_200_or_403():
+def test_waf_block_body_is_not_live_even_on_a_403():
     def send_fn(method, url, headers, body):
         return {"status": 403, "headers": {}, "body": "Request blocked by Cloudflare"}
 
@@ -246,8 +246,105 @@ def test_plain_app_403_without_waf_signature_stays_live():
     assert rows[0]["live"] is True
 
 
+# --- R4(a): is_waf_block_response must be status-gated. CONFIRMED worst
+# defect in the branch (precision audit P1). A live 200 page carrying a
+# Cloudflare Insights beacon or a /cdn-cgi/ script URL -- i.e. most pages of
+# most Cloudflare-fronted targets -- was marked refused="waf-block" and
+# deleted from the corpus, on the most common target shape.
+
+def test_a_200_carrying_a_waf_signature_stays_live_not_waf_block():
+    def send_fn(method, url, headers, body):
+        return {"status": 200, "headers": {},
+                "body": "<html><script src='/cdn-cgi/scripts/rocket-loader.min.js'>"
+                        "cloudflare</script>real app content here</html>"}
+
+    rec = from_url("https://h/x?id=1", source="gau")
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate())
+    assert rows[0]["live"] is True
+    assert rows[0]["refused"] != "waf-block"
+
+
+def test_a_406_carrying_a_waf_signature_is_still_refused():
+    def send_fn(method, url, headers, body):
+        return {"status": 406, "headers": {}, "body": "Request blocked by Akamai"}
+
+    rec = from_url("https://h/x?id=1", source="gau")
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate())
+    assert rows[0]["live"] is False
+    assert rows[0]["refused"] == "waf-block"
+
+
+# --- R4(b): 400/429/5xx become "inconclusive", never flatly "dead" ---------
+
+def test_400_is_re_probed_with_the_records_own_unmutated_values():
+    """A typed param (?id=) rejecting the alnum marker with 400 must not be
+    discarded outright -- the module re-probes once with the record's own
+    (already-redaction-filtered) real query value before declaring
+    anything. Here the real value succeeds -> the record ends up live."""
+    calls = []
+
+    def send_fn(method, url, headers, body):
+        calls.append(url)
+        if _PROBE_MARKER in url:
+            return {"status": 400, "headers": {}, "body": "bad request"}
+        return {"status": 200, "headers": {}, "body": "ok, real id accepted"}
+
+    rec = from_url("https://h/x?id=42", source="gau")
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate())
+    # marker probe (400) + unmutated retry (200, now live) + baseline (the
+    # record has query params, so a live result still gets its baseline leg).
+    assert len(calls) == 3, calls
+    assert rows[0]["live"] is True
+    assert rows[0]["verdict"] == "live"
+
+
+def test_400_that_stays_400_on_retry_is_inconclusive_not_dead():
+    def send_fn(method, url, headers, body):
+        return {"status": 400, "headers": {}, "body": "always bad"}
+
+    rec = from_url("https://h/x?id=42", source="gau")
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate())
+    assert rows[0]["live"] is False
+    assert rows[0]["verdict"] == "inconclusive"
+
+
+def test_429_backs_off_through_the_pacer_and_re_probes_once():
+    from amaterasu.agent.pacer import Pacer
+
+    calls = []
+
+    def send_fn(method, url, headers, body):
+        calls.append(url)
+        return {"status": 429, "headers": {}, "body": "rate limited"}
+
+    waits = []
+    pacer = Pacer(per_host_rps=1000, per_apex_rps=1000,
+                  sleep_fn=lambda s: waits.append(s))
+    rec = from_url("https://h/x?id=1", source="gau")
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate(), pacer=pacer)
+    assert len(calls) == 2, "429 must trigger exactly one re-probe"
+    assert rows[0]["live"] is False
+    assert rows[0]["verdict"] == "inconclusive"
+
+
+def test_5xx_keeps_the_record_with_a_type_confusion_marker():
+    calls = []
+
+    def send_fn(method, url, headers, body):
+        calls.append(url)
+        return {"status": 500, "headers": {}, "body": "SQL syntax error near..."}
+
+    rec = from_url("https://h/x?id=1", source="gau")
+    rows = probe_corpus([rec], send_fn=send_fn, scope_gate=_AllowGate())
+    assert len(calls) == 1, "5xx gets no retry"
+    assert rows[0]["live"] is False
+    assert rows[0]["verdict"] == "inconclusive"
+    assert rows[0]["type_confusion"] is True
+
+
 def test_429_and_5xx_do_not_spend_a_baseline_request():
-    for status in (429, 500, 503):
+    cases = {429: 2, 500: 1, 503: 1}  # 429 retries once; 5xx never retries
+    for status, expected_sends in cases.items():
         def send_fn(method, url, headers, body, _status=status):
             return {"status": _status, "headers": {}, "body": "whatever"}
 
@@ -259,7 +356,9 @@ def test_429_and_5xx_do_not_spend_a_baseline_request():
 
         rows = probe_corpus([rec], send_fn=wrapped, scope_gate=_AllowGate())
         assert rows[0]["live"] is False, status
-        assert len(recorder_sent) == 1, status
+        # No baseline request is ever sent -- only the liveness leg (+ one
+        # 429 retry), never a 3rd (baseline) request.
+        assert len(recorder_sent) == expected_sends, (status, recorder_sent)
 
 
 def test_non_int_status_is_treated_as_not_live():

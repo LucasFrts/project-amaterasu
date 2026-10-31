@@ -54,7 +54,13 @@ def _expand(rows: list[dict]) -> tuple[list[tuple[tuple, dict]], list[tuple[tupl
     generic: list[tuple[tuple, dict]] = []
     idx = 0
     for row in rows:
-        if not row.get("live"):
+        # R4(b): an "inconclusive" row (400/429/5xx -- real surface
+        # evidence, not absence of it) stays in the corpus alongside a
+        # confirmed-live one, just ranked below it (see the `inconclusive`
+        # priority component below) -- only a genuinely dead/refused row
+        # (verdict neither "live" nor "inconclusive") is dropped here.
+        inconclusive = row.get("verdict") == "inconclusive"
+        if not row.get("live") and not inconclusive:
             continue
         record = row.get("record")
         if record is None:
@@ -68,7 +74,8 @@ def _expand(rows: list[dict]) -> tuple[list[tuple[tuple, dict]], list[tuple[tupl
             else:
                 vuln_class = "generic"
                 tier = _GENERIC_TIER
-            priority = (tier, 0 if param_echo else 1, rank_key(param, url=record.url), idx)
+            priority = (tier, 1 if inconclusive else 0, 0 if param_echo else 1,
+                       rank_key(param, url=record.url), idx)
             item = {
                 "record": record,
                 "inject_at": inject_at,

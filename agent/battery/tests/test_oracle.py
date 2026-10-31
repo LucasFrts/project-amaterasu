@@ -186,6 +186,19 @@ def test_waf_signature_word_in_live_200_body_still_scores():
     assert r.hit is True
 
 
+def test_time_oracle_evidence_carries_the_observed_statuses():
+    # R4(d): a reviewer judging a time-based finding needs to know whether
+    # the slow responses were ordinary 200s or e.g. 500 timeouts/edge
+    # blocks, without re-reading the raw responses list by hand.
+    base = _resp(elapsed_ms=40, status=200)
+    slow_ok = _resp(elapsed_ms=5200, status=200)
+    slow_blocked = _resp(elapsed_ms=5300, status=403)
+    spec = OracleSpec(type="time", expect="5000")
+    r = evaluate(spec, baseline=base, responses=[slow_ok, slow_blocked], marker=None)
+    assert r.hit and r.tier == "strong"
+    assert r.evidence["statuses"] == [200, 403]
+
+
 def test_time_oracle_scores_even_when_status_is_blocked():
     # Pins the time-oracle exemption against an actually-blocked status (not
     # just the default status=200 every other time test uses) — a blocked
