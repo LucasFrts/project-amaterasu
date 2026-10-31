@@ -143,7 +143,25 @@ def render_list_text(
     on every render, so it genuinely differs between a `TERM=dumb`/
     `NO_COLOR` environment (always the static resting frame) and a
     motion-enabled one (varies with the clock), with no staged/mount-
-    relative state to go stale."""
+    relative state to go stale.
+
+    A row whose apex is `picker.is_sandbox_apex` carries a leading
+    `SANDBOX` marker (Task 8 survivor 3) -- a live apex never does.
+    Deliberately plain text, no brackets/markup punctuation, and not a
+    colored badge: the whole list is one `Static` widget rendered from a
+    single multi-line string, and `_render_list` escapes the WHOLE result
+    as one blob (`rich.markup.escape`, guarding an operator-controlled
+    apex name from corrupting the render -- see
+    `test_markup_in_apex_name_does_not_break_render`) -- a marker built
+    from `[`/`]` would come back out of that escape as a literal
+    backslash-bracket pair.
+    Styling just this marker would need either a per-row widget (a real
+    layout change this task does not make) or switching the whole return
+    type to `rich.text.Text` with per-substring escaping, which the audit
+    flagged as the other valid shape but a larger blast radius for the
+    same requirement ("a sandbox apex is visibly marked"). A plain
+    `SANDBOX` word next to the glyph is legible without color; revisit if
+    an operator reports it is not."""
     lines: list[str] = []
     for i, row in enumerate(rows):
         apex = str(row.get("apex", ""))
@@ -154,7 +172,8 @@ def render_list_text(
         )
         phase = str(row.get("phase") or "?")
         marker = ">" if i == selected_index else " "
-        line = f"{marker} {glyph} {apex}  fase:{phase}  {status_label}"
+        sandbox_tag = "SANDBOX " if picker.is_sandbox_apex(apex) else ""
+        line = f"{marker} {glyph} {sandbox_tag}{apex}  fase:{phase}  {status_label}"
         if b is not None and b.status in _LIVE_STATUSES:
             line += f"  {motion.spinner_frame(now, env=env)}"
         lines.append(line)

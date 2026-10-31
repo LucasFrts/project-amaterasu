@@ -16,13 +16,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
-from rich.text import Text
-
 from amaterasu.agent import config, telemetry
 from amaterasu.agent.fs_safe import exists_safe, is_dir_safe
 from amaterasu.agent.tui.home import brief as home_brief
-
-_COLUMNS = ("apex", "mode", "phase", "subdomains", "findings", "last activity")
 
 # Apex name markers for a local sandbox/benchmark (no real egress cover
 # needed — it's not a live program). Task 8 survivor 4 (re-adjudicated, C6):
@@ -227,33 +223,6 @@ def tool_log_path(argv: Sequence[str], *, ts: str | None = None) -> Path | None:
         return None
     stamp = ts if ts is not None else datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return Path(scope) / "evidence" / f"tool-{tool}-{stamp}.log"
-
-
-def _subdomain_cell(row: dict) -> str:
-    total = int(row.get("subdomain_count") or 0)
-    if not total:
-        return "0"
-    live = int(row.get("live_count") or 0)
-    tiers = row.get("tier_counts") or {}
-    tier_part = " ".join(f"{k}:{v}" for k, v in sorted(tiers.items()))
-    return f"{total} ({live} live" + (f" · {tier_part}" if tier_part else "") + ")"
-
-
-def _mode_cell(apex: str) -> Text:
-    """A loud, impossible-to-miss badge — a text prefix on the apex column
-    wasn't visible enough (operator feedback), so this is its own column with
-    an inverted-color background instead of relying on color alone."""
-    if is_sandbox_apex(apex):
-        return Text(" SANDBOX ", style="bold white on red3")
-    return Text("live", style="dim")
-
-
-def format_row(row: dict) -> tuple:
-    """Cells for DataTable.add_row, in _COLUMNS order. All plain strings
-    except `mode`, which is a styled rich.text.Text badge."""
-    apex = str(row.get("apex", ""))
-    return (apex, _mode_cell(apex), str(row.get("phase", "?")), _subdomain_cell(row),
-            str(row.get("finding_count", 0)), str(row.get("last_activity", "")))
 
 
 def launch_argv_for(apex: str, *, targets_dir=None, egress: str | None = None) -> list[str]:

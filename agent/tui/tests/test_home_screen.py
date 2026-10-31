@@ -70,6 +70,27 @@ def _live_brief(status="active"):
     )
 
 
+# ---------------------------------------------------------------------------
+# Task 8 survivor 3 -- a sandbox apex must carry a visible marker in the
+# rendered list; a live apex must not.
+# ---------------------------------------------------------------------------
+
+def test_render_list_text_marks_a_sandbox_apex_but_not_a_live_one():
+    rows = [{"apex": "juiceshop", "phase": "hunt"}, {"apex": "acme.com", "phase": "hunt"}]
+    briefs = {
+        "juiceshop": _live_brief("inactive"),
+        "acme.com": home_brief.Brief(apex="acme.com", headline="x", facts=(),
+                                      next_move="x", blockers=(), status="inactive",
+                                      glyph="■"),
+    }
+    text = render_list_text(rows, briefs, 0, now=0.0, env={})
+    lines = text.split("\n")
+    sandbox_line = next(l for l in lines if "juiceshop" in l)
+    live_line = next(l for l in lines if "acme.com" in l)
+    assert "SANDBOX" in sandbox_line
+    assert "SANDBOX" not in live_line
+
+
 def test_live_row_spinner_is_static_resting_frame_under_term_dumb():
     """Finding 4/5: `env` must actually be consulted. Without the wiring,
     this is indistinguishable from `motion.spinner_frame` never being

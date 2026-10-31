@@ -113,46 +113,12 @@ def test_scan_targets_row_carries_spawn_anchor(tmp_path):
     assert row["spawn_anchor"] == pytest.approx(now - 5.0, abs=1.0)
 
 
-def test_format_row_is_a_tuple_with_a_styled_mode_badge():
-    row = {"apex": "a.com", "phase": "hunt", "subdomain_count": 3, "live_count": 2,
-           "tier_counts": {"core": 3}, "finding_count": 1,
-           "last_activity": "2026-10-21T00:00:00Z"}
-    formatted = P.format_row(row)
-    assert formatted[0] == "a.com"
-    assert all(isinstance(c, str) for i, c in enumerate(formatted) if i != 1)
-    assert formatted[1].plain == "live"
-
-
-def test_format_row_subdomain_cell_shows_live_and_tier_breakdown():
-    cell = P.format_row({"apex": "a", "subdomain_count": 3, "live_count": 2,
-                         "tier_counts": {"core": 2, "wide": 1}})[3]
-    assert cell.startswith("3 (2 live")
-    assert "core:2" in cell and "wide:1" in cell
-
-
-def test_format_row_zero_subdomains_is_plain_zero():
-    assert P.format_row({"apex": "a", "subdomain_count": 0})[3] == "0"
-
-
 def test_launch_argv_for():
     argv = P.launch_argv_for("a.com")
     assert argv[:2] == ["python3", "-m"]
     assert "amaterasu.agent.orchestrator" in argv
     assert "a.com" in argv
     assert "--egress" not in argv
-
-
-def test_format_row_badges_sandbox_apex_in_mode_column():
-    row = {"apex": "juiceshop", "phase": "hunt", "subdomain_count": 0}
-    cell = P.format_row(row)[1]
-    assert cell.plain.strip() == "SANDBOX"
-    assert cell.style == "bold white on red3"
-
-
-def test_format_row_leaves_real_apex_as_live():
-    row = {"apex": "acme.com", "phase": "hunt", "subdomain_count": 0}
-    assert P.format_row(row)[0] == "acme.com"
-    assert P.format_row(row)[1].plain == "live"
 
 
 def test_is_sandbox_apex_matches_known_markers():

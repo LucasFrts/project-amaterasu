@@ -66,10 +66,15 @@ correct cwd/import root) and exits with `launched` set to that plan;
 same argv a second time. See `home/screen.py`'s module docstring and
 `home/launch.py` for the preflight itself.
 
-`picker.py` now holds only the pure `scan_targets`/`scan_never_run`/
-`has_run_history`/`tool_log_path`/`format_row`/`launch_argv_for`/
+`picker.py` now holds only the pure `scan_all`/`scan_targets`/
+`scan_never_run`/`has_run_history`/`tool_log_path`/`launch_argv_for`/
 `is_sandbox_apex` helpers Home's scan and launch cards consume — no app
 class, no Textual import; the interactive shell lives in `home/screen.py`.
+(`format_row`/`_mode_cell`/`_subdomain_cell` were the retired grid's
+per-column formatters; Home renders the whole list as one multi-line
+string via `screen.render_list_text`, which never called them, so they
+were deleted rather than kept unwired — a SANDBOX apex's marker now comes
+from `render_list_text` itself, not a styled table cell.)
 
 **Tool evidence (Finding 8):** a confirmed `t` (tool) launch's detached
 child has its stdout/stderr redirected into
