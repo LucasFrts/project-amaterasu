@@ -309,6 +309,83 @@ def test_q_also_closes_an_open_card_matching_readme(tmp_path):
     _run(go())
 
 
+# ---------------------------------------------------------------------------
+# Task 9 -- the one `launch._extra_opts` flag reachable from Home: `c` on
+# an open hunt/phases card toggles `--crawl`. Pins the decision (option a)
+# so it cannot drift back to "built, unreachable".
+# ---------------------------------------------------------------------------
+
+def test_c_toggles_crawl_flag_on_hunt_card_and_argv_updates(tmp_path):
+    _seed_target(tmp_path, "a.com")
+
+    async def go():
+        spawn, calls = _spawn_recorder()
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            from textual.widgets import Static
+            card_text = str(app.query_one("#confirm-card", Static).render())
+            assert "--crawl: desativado" in card_text
+            assert "--crawl" not in app._card_plan.argv
+
+            await pilot.press("c")
+            await pilot.pause()
+            card_text = str(app.query_one("#confirm-card", Static).render())
+            assert "--crawl: ativado" in card_text
+            assert "--crawl" in app._card_plan.argv
+
+            await pilot.press("enter")
+            await pilot.pause()
+            assert len(calls) == 1
+            assert "--crawl" in calls[0]
+
+    _run(go())
+
+
+def test_c_toggles_crawl_flag_off_again(tmp_path):
+    _seed_target(tmp_path, "a.com")
+
+    async def go():
+        spawn, calls = _spawn_recorder()
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            await pilot.press("c")
+            await pilot.pause()
+            await pilot.press("c")
+            await pilot.pause()
+            assert "--crawl" not in app._card_plan.argv
+
+    _run(go())
+
+
+def test_crawl_flag_resets_fresh_on_each_card_open(tmp_path):
+    """A stale toggle from a previous visit must never silently carry over
+    onto a launch the operator did not just choose."""
+    _seed_target(tmp_path, "a.com")
+
+    async def go():
+        spawn, calls = _spawn_recorder()
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            await pilot.press("c")
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            assert "--crawl" not in app._card_plan.argv
+
+    _run(go())
+
+
 def test_tool_card_shows_warning_for_a_requires_confirmation_tool(tmp_path):
     _seed_target(tmp_path, "a.com")
 

@@ -52,7 +52,10 @@ card for it (a never-run target always takes this second branch) · `n`
 open a confirm card for a fresh hunt on the selected target regardless of
 its history · `p` open a card to pick a subset of `config.PHASES` to run ·
 `t` open a card to run one arsenal tool · `r` rescan · `q`/`escape` close an
-open card (one layer), or quit with none open.
+open card (one layer), or quit with none open. On an open `n`/`p` (hunt or
+phases) card, `c` toggles `--crawl` (deep authenticated endpoint harvest —
+the single highest-impact flag `launch._extra_opts` validates; it is the
+only one of that allowlist reachable from Home today).
 
 **Confirm-before-spawn rule:** every launch path (`n`/`p`/`t`, and `↵` on a
 not-yet-running target) opens a card built by `home.launch`'s fail-closed

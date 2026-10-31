@@ -215,6 +215,13 @@ def render_card_text(
         lines.append(f"recusado: {plan.refusal}")
     else:
         lines.append("argv: " + " ".join(plan.argv))
+    if plan.kind in ("hunt", "phases"):
+        # Task 9: the one `launch._extra_opts` flag this screen reaches.
+        # "--crawl" in plan.argv (not a separate self._extra read) so this
+        # line can never say something the argv above does not already
+        # show.
+        crawl_state = "ativado" if "--crawl" in plan.argv else "desativado"
+        lines.append(f"--crawl: {crawl_state} (c alterna)")
     if plan.kind == "phases":
         chosen = ", ".join(phase_selection) if phase_selection else "nenhuma fase selecionada"
         lines.append(f"fases selecionadas: {chosen}")
@@ -324,6 +331,10 @@ class HomeApp(App):
         self._card_kind: str | None = None
         self._card_plan: LaunchPlan | None = None
         self._phase_selection: list[str] = []
+        # Task 9: the one `launch._extra_opts` flag reachable from this
+        # screen -- see `_toggle_crawl`. Reset fresh on every hunt/phases
+        # card open, same discipline as `_phase_selection`.
+        self._extra: dict = {}
         self._tool_rows: list[dict] = []
         self._tool_index = 0
         self._tool_name: str | None = None
@@ -509,9 +520,14 @@ class HomeApp(App):
                 ),
             ))
             return
+        # Opening fresh each time: a stale flag from a previous visit to
+        # this card must never silently carry over onto a launch the
+        # operator did not just choose (same discipline as
+        # `_phase_selection` below).
+        self._extra = {}
         apex_dir = Path(self.targets_dir) / apex
         plan = home_launch.plan_hunt(
-            apex, targets_dir=self.targets_dir,
+            apex, targets_dir=self.targets_dir, extra=self._extra,
             is_running=self.is_running_fn(apex_dir),
         )
         self._open_card(plan)
@@ -524,10 +540,11 @@ class HomeApp(App):
         # to this card must never silently carry over and spawn phases the
         # operator did not just choose.
         self._phase_selection = []
+        self._extra = {}
         apex_dir = Path(self.targets_dir) / apex
         plan = home_launch.plan_phases(
             apex, self._phase_selection, targets_dir=self.targets_dir,
-            is_running=self.is_running_fn(apex_dir),
+            extra=self._extra, is_running=self.is_running_fn(apex_dir),
         )
         self._open_card(plan)
 
@@ -546,8 +563,38 @@ class HomeApp(App):
         apex_dir = Path(self.targets_dir) / apex
         plan = home_launch.plan_phases(
             apex, self._phase_selection, targets_dir=self.targets_dir,
-            is_running=self.is_running_fn(apex_dir),
+            extra=self._extra, is_running=self.is_running_fn(apex_dir),
         )
+        self._open_card(plan)
+
+    def _toggle_crawl(self) -> None:
+        """Task 9: the single reachable flag off `launch._extra_opts`'
+        allowlist -- `--crawl` is the highest-impact flag per the
+        operator's own notes (deep authenticated endpoint harvest; a bare
+        apex with no `--crawl` routinely surfaces zero auth_hunt work).
+        `c` on an open `hunt`/`phases` card toggles it; the rebuilt plan's
+        argv on screen is always exactly what would be spawned, same
+        invariant `_refresh_tool_plan` already holds for a tool card."""
+        if self._card_kind not in ("hunt", "phases"):
+            return
+        apex = self._selected_apex()
+        if apex is None:
+            return
+        if self._extra.get("crawl"):
+            self._extra = {k: v for k, v in self._extra.items() if k != "crawl"}
+        else:
+            self._extra = {**self._extra, "crawl": True}
+        apex_dir = Path(self.targets_dir) / apex
+        if self._card_kind == "hunt":
+            plan = home_launch.plan_hunt(
+                apex, targets_dir=self.targets_dir, extra=self._extra,
+                is_running=self.is_running_fn(apex_dir),
+            )
+        else:
+            plan = home_launch.plan_phases(
+                apex, self._phase_selection, targets_dir=self.targets_dir,
+                extra=self._extra, is_running=self.is_running_fn(apex_dir),
+            )
         self._open_card(plan)
 
     def _default_tool_index(self, rows: Sequence[dict]) -> int:
@@ -624,10 +671,12 @@ class HomeApp(App):
         if not self.is_running_fn(apex_dir):
             return plan  # nothing changed -- the plan already on screen still holds
         if plan.kind == "hunt":
-            return home_launch.plan_hunt(apex, targets_dir=self.targets_dir, is_running=True)
+            return home_launch.plan_hunt(
+                apex, targets_dir=self.targets_dir, extra=self._extra, is_running=True)
         if plan.kind == "phases":
             return home_launch.plan_phases(
-                apex, self._phase_selection, targets_dir=self.targets_dir, is_running=True)
+                apex, self._phase_selection, targets_dir=self.targets_dir,
+                extra=self._extra, is_running=True)
         # kind == "tool"
         name = self._tool_name or ""
         return home_launch.plan_tool(
@@ -707,6 +756,11 @@ class HomeApp(App):
                 # `config.PHASES` growth past 26 letters that makes "q" a
                 # real phase key keeps that meaning instead of this one.
                 self._close_card()
+            elif key == "c" and self._card_kind in ("hunt", "phases"):
+                # Task 9: same future-growth precedence as "q" above -- only
+                # reached once the phase-letter check already had first
+                # refusal of "c" (today, out of range for 11 phases).
+                self._toggle_crawl()
             return
 
         if key in ("up", "down"):
