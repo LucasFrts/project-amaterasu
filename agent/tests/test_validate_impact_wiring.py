@@ -156,7 +156,11 @@ class _Res:
         self.stdout = out
 
 
-def _fake_run_battery(sd, *, base_url, in_scope, send_fn, budget=None):
+def _fake_run_battery(sd, *, base_url, in_scope, send_fn, budget=None, **_kwargs):
+    # **_kwargs absorbs `pacer`/`corpus_items` (request-corpus-pipeline's own
+    # additions to the real `_run_battery` signature, post-dating this
+    # fixture) so this fake stays a drop-in replacement regardless of which
+    # optional kwargs the real call site threads through.
     brief = {
         "confirmed_classes": ["lfi"],
         "signals": [],
