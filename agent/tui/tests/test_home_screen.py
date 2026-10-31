@@ -742,3 +742,69 @@ def test_markup_in_apex_name_does_not_break_render(tmp_path):
             assert weird in brief_text
 
     _run(go())
+
+
+# ---------------------------------------------------------------------------
+# Task 1 (C5) -- confirm-time `is_running` TOCTOU. The "already running"
+# refusal was only ever evaluated at card-OPEN time; a second orchestrator
+# could slip in and grab the apex's runlock in the gap between the card
+# opening and the operator's `enter`. Two concurrent orchestrators on one
+# apex is doubled live attack traffic at a third party plus two writers on
+# state.json/events.jsonl -- `_confirm_card` must re-read `is_running_fn`
+# immediately before spawning, not trust the plan it built minutes earlier.
+# ---------------------------------------------------------------------------
+
+def test_confirm_time_toctou_a_run_that_starts_after_card_open_blocks_the_spawn(tmp_path):
+    _seed_target(tmp_path, "a.com")
+
+    async def go():
+        spawn, calls = _spawn_recorder()
+        box = {"running": False}
+
+        def is_running_fn(_apex_dir):
+            return box["running"]
+
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=is_running_fn)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            from textual.widgets import Static
+            card_text = str(app.query_one("#confirm-card", Static).render())
+            assert "recusado" not in card_text  # not running yet -- plan is launchable
+            # A second launcher (another TUI, another operator, a cron) grabs
+            # the runlock in the gap between card-open and this keypress.
+            box["running"] = True
+            await pilot.press("enter")
+            await pilot.pause()
+            assert calls == []  # the confirm-time re-check must have refused
+            assert app.launched is None
+            card = app.query_one("#confirm-card", Static)
+            assert "hidden" not in card.classes
+            card_text = str(card.render())
+            assert "recusado" in card_text
+            assert "run in progress" in card_text or "em andamento" in card_text or \
+                "already has a run" in card_text
+
+    _run(go())
+
+
+def test_confirm_time_toctou_does_not_false_positive_when_still_not_running(tmp_path):
+    """The re-check must not itself become a second source of refusal --
+    when nothing changed between card-open and confirm, the spawn proceeds
+    exactly as before (regression guard for the fix above)."""
+    _seed_target(tmp_path, "a.com")
+
+    async def go():
+        spawn, calls = _spawn_recorder()
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=spawn, is_running_fn=_never_running)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert len(calls) == 1
+            assert app.launched is not None
+
+    _run(go())

@@ -550,13 +550,49 @@ class HomeApp(App):
         self._tool_index = (self._tool_index + delta) % len(self._tool_rows)
         self._refresh_tool_plan(apex)
 
+    def _rebuild_card_plan_if_now_running(self, plan: LaunchPlan) -> LaunchPlan:
+        """Close the confirm-time `is_running` TOCTOU (C5): the "already
+        running" refusal was previously evaluated only at card-OPEN time
+        (`_open_hunt_card`/`_open_phase_card`/`_refresh_tool_plan`) and never
+        re-read here, at the single `spawn_fn` call site -- so a second
+        orchestrator/tool could grab the apex's runlock in the gap between
+        the card opening and the operator's `enter`, and nothing downstream
+        would refuse it (`runlock.write` overwrites unconditionally). That
+        is two concurrent orchestrators on one apex: doubled live attack
+        traffic at a third party, plus two writers on the same
+        `state.json`/`events.jsonl`. Re-derive the plan through the SAME
+        `home_launch.plan_*` builder that produced it, with a FRESH
+        `is_running_fn` read, so a newly-running apex gets `launch`'s own
+        refusal text rather than a hand-rolled string here -- never spawns
+        a stale plan built against a world that has since changed."""
+        apex = self._selected_apex()
+        if apex is None or plan.kind not in ("hunt", "phases", "tool"):
+            return plan
+        apex_dir = Path(self.targets_dir) / apex
+        if not self.is_running_fn(apex_dir):
+            return plan  # nothing changed -- the plan already on screen still holds
+        if plan.kind == "hunt":
+            return home_launch.plan_hunt(apex, targets_dir=self.targets_dir, is_running=True)
+        if plan.kind == "phases":
+            return home_launch.plan_phases(
+                apex, self._phase_selection, targets_dir=self.targets_dir, is_running=True)
+        # kind == "tool"
+        name = self._tool_name or ""
+        return home_launch.plan_tool(
+            name, apex=apex, target=None, targets_dir=self.targets_dir,
+            registry_fn=self.registry_fn, confirm=True, is_running=True)
+
     def _confirm_card(self) -> None:
         plan = self._card_plan
         if plan is None:
             return
+        plan = self._rebuild_card_plan_if_now_running(plan)
         if not home_launch.is_launchable(plan):
-            # The card already names the refusal; nothing to spawn. Stays
-            # open so the operator can see why (e.g. select a phase first).
+            # Either the card already named a refusal, or the re-check above
+            # just discovered one -- either way, nothing to spawn. Show the
+            # (possibly just-rebuilt) refusal and stay open.
+            self._card_plan = plan
+            self._render_card()
             return
         proc = self.spawn_fn(list(plan.argv))
         self.tool_log_path = getattr(proc, "tool_log_path", None)

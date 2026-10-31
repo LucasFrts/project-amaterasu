@@ -1850,6 +1850,20 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     gate = ScopeGate(in_scope, out_scope or [])
     apex_host = resolve_apex_dir(apex_host, base)
     apex = Apex(Path(base) / apex_host)
+    # C5 belt-and-braces: refuse outright when another run already holds this
+    # apex's runlock. `agent/tui/home/screen.py`'s confirm-time re-check is
+    # the ONLY thing keeping a second concurrent orchestrator off one apex
+    # for a Home-screen-launched run -- any OTHER caller (a second TUI
+    # process, a cron, a human invoking the CLI directly) bypasses the TUI
+    # entirely and would previously have clobbered `runlock.write`'s
+    # unconditional overwrite with no refusal anywhere. Checked before any
+    # state mutation below (session_start, scope assignment, env export) so
+    # a refused run leaves the survivor's own state/lock untouched.
+    if runlock.is_running(apex.dir):
+        raise SystemExit(
+            f"'{apex_host}' already has a run in progress (pid {runlock.read(apex.dir)}) "
+            "-- refusing a second concurrent orchestrator against the same apex "
+            "(doubled attack traffic, interleaved state.json/events.jsonl writers)")
     apex.state["scope"] = {"in": in_scope, "out": out_scope or []}
     # Stash the program's ROE prose on the apex so a resumed run (which may not
     # re-read the scope dir) still has it for the policy gate.
