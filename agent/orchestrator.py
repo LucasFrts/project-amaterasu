@@ -1368,14 +1368,15 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
     scenarios = assemble(host=base_url, fingerprint=fp, endpoints=endpoints,
                          suspected=suspected, in_scope=in_scope, forge_ctx=None,
                          budget=budget, stats=stats)
-    # The assembly budget (up to config.BATTERY_SCENARIO_BUDGET=400) and the
-    # executor's own send cap (DEFAULT_MAX_SCENARIOS=100) were previously
-    # unrelated — assemble() could hand the executor 4x what it will ever send,
-    # with no visible relationship between the two numbers. Pass the lower of
-    # the two explicitly so today's effective bound is unchanged but the
-    # relationship is visible in code, not accidental. This does NOT raise the
-    # executor's cap — it is the only per-host pacing control that exists
-    # until the spec's §9 cross-cutting pacer is built.
+    # T3: the assembly budget (config.BATTERY_SCENARIO_BUDGET) now EQUALS the
+    # executor's own send cap (DEFAULT_MAX_SCENARIOS) — they used to be two
+    # unrelated numbers (400 vs 100), so assemble() could hand the executor
+    # 4x what it would ever send with no visible relationship between them.
+    # One number, passed straight through: `min()` is still applied as a
+    # belt-and-suspenders guard against a caller explicitly passing a larger
+    # `budget=`/`cap=` override, never as the normal path (if it ever
+    # actually clips something here, the two constants have drifted apart —
+    # see test_assembled_budget_equals_executor_send_cap).
     eff_budget = stats.get("budget") or DEFAULT_MAX_SCENARIOS
     max_scenarios = min(eff_budget, DEFAULT_MAX_SCENARIOS)
     results = battery_run(scenarios, send_fn=send_fn, in_scope=in_scope,

@@ -57,13 +57,53 @@ def test_battery_subsystem_event_carries_budget_counters(tmp_path):
     assert ev["budget"] == config.BATTERY_SCENARIO_BUDGET
 
 
+def test_assembled_budget_equals_executor_send_cap():
+    """T3: the assembly budget must not describe a number the executor cannot
+    reach. Before the fix, BATTERY_SCENARIO_BUDGET=400 vs a 100-send executor
+    cap meant ~300 ranked scenarios were ALWAYS silently never attempted. The
+    assembly budget now derives from (equals) the executor's own send cap, so
+    a reader of `budget`/`scenarios_assembled` can no longer conclude 400
+    scenarios cleared a host when only ~100 sends ever went out."""
+    assert config.BATTERY_SCENARIO_BUDGET == DEFAULT_MAX_SCENARIOS
+
+
+def test_scenarios_never_sent_is_zero_when_assembled_set_fits_the_send_cap(tmp_path):
+    """T3: once the assembly budget equals the executor's send cap, a host
+    whose assembled set is small relative to the cap — signature/header
+    oracles need neither a baseline nor a confirm send, so each scenario
+    costs exactly one send — must show NO gap at all: scenarios_never_sent
+    == 0, not a standing, budget-contradicting waste."""
+    apex = Apex(tmp_path / "apex")
+    apex.add_subdomain("h", live=True, tech=[])
+    sd = apex.subdomain("h")
+    sd.state["fingerprint"] = {"server": "nginx"}
+    sd.state["surface"] = [{"url": "http://h/", "param": "", "vuln_class": "info-disclosure"}]
+    sd.state["suspected"] = [{"vuln_class": "info-disclosure", "confidence": 0.8}]
+    sd.save()
+    elog = _RecElog()
+
+    def _plain_200(method, url, headers, body):
+        return {"status": 200, "headers": {}, "body": "ok"}
+
+    orch._battery_phase(apex, in_scope=["h"], send_fn=_plain_200, elog=elog)
+    subsystem_calls = [kw for (etype, kw) in elog.events
+                       if etype == "subsystem" and kw.get("name") == "battery"]
+    ev = subsystem_calls[-1]
+    assert ev["scenarios_assembled"] > 0
+    assert ev["scenarios_executed"] == ev["scenarios_assembled"]
+    assert ev["scenarios_never_sent"] == 0
+
+
 def test_large_corpus_telemetry_reflects_what_actually_ran(tmp_path):
-    """I3: assemble() can admit far more scenarios (up to BATTERY_SCENARIO_BUDGET=
-    400) than the executor's own send cap (DEFAULT_MAX_SCENARIOS=100) will ever
-    send. Before the fix, scenarios_assembled=400 was reported with no sign that
-    only a fraction of those ever sent — scenarios_executed must reflect the real
-    send count, and scenarios_never_sent must be the (assembled - executed) gap,
-    non-zero once the corpus exceeds the send cap."""
+    """I3 (post-T3): scenarios_assembled is now capped at the same 100-scenario
+    budget as the executor's send cap, so the gap this test pins is no longer
+    the old budget-vs-cap contradiction (400 vs 100) — it is the legitimate,
+    still-real cost of a baseline-needing oracle (reflection: 1 baseline send
+    PER DISTINCT URL + 1 primary send), which can still exhaust the 100-send
+    cap before every one of the 100 assembled scenarios gets sent.
+    scenarios_executed must reflect the real send count, and
+    scenarios_never_sent must be the (assembled - executed) gap — now an
+    alarm that the send cap bit mid-list, not a standing expectation."""
     apex = Apex(tmp_path / "apex")
     apex.add_subdomain("h", live=True, tech=[])
     sd = apex.subdomain("h")

@@ -144,13 +144,24 @@ PARAM_DISCOVERY_ENDPOINT_CAP = 20   # max endpoints arjun probes per host per ru
 PARAM_DISCOVERY_HOST_CAP = 25       # max hosts param-discovery runs on per run
 
 # --- Battery scenario budget (per host, 2026-10-23 corpus-absorption task) --
-# 400 is the per-host seed-only budget: large enough that a real corpus (hundreds
-# of endpoints) stays meaningful after rank_scenarios' round-robin-by-url sampling,
-# while still bounding request volume under the run's rate ceiling. The forge path
-# keeps the OLD 24 cap: every forged scenario costs LLM budget (payload_smith), not
-# just send-traffic budget, so it stays tight regardless of how big the seed-only
-# budget grows.
-BATTERY_SCENARIO_BUDGET = 400
+# T3 (slice-0 fix wave, 2026-10-31): this used to be 400 while the executor's
+# own send cap (agent.battery.executor.DEFAULT_MAX_SCENARIOS) stayed 100 — the
+# assembly budget described a number the executor could never reach, so
+# ~300 ranked scenarios were ALWAYS silently never attempted on any host
+# whose corpus cleared 100 candidates, and a test pinned that waste as
+# expected. The assembly budget now EQUALS the executor's send cap (kept as
+# a literal, not an import, to avoid a config<->battery.executor import
+# cycle — executor.py already imports from config; see
+# test_assembled_budget_equals_executor_send_cap for the drift guard) so
+# `budget`/`scenarios_assembled` in the emitted telemetry can no longer
+# mislead a reader into thinking more scenarios cleared a host than the
+# send cap allowed. This is NOT a rate-limit raise: the real per-host send
+# ceiling (DEFAULT_MAX_SCENARIOS) is unchanged. It rises only once the
+# spec's §9 cross-cutting pacer lands and the send cap itself can safely
+# rise. The forge path keeps the OLD 24 cap: every forged scenario costs
+# LLM budget (payload_smith), not just send-traffic budget, so it stays
+# tight regardless of how big the seed-only budget grows.
+BATTERY_SCENARIO_BUDGET = 100
 BATTERY_SCENARIO_BUDGET_FORGE = 24
 
 
