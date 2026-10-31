@@ -154,7 +154,46 @@ HARVEST_TOOLS = frozenset({"gau", "katana", "waybackurls"})
 # paths the harvest already found (never a blind root brute) and only on the
 # first FFUF_PAGE_CAP of them per host, so a dense host can't turn one harvest
 # pass into an unbounded number of active-fuzz tool calls.
-FFUF_PAGE_CAP: int = 25
+#
+# R1 (2026-10-31 ffuf-flood fix): this was 25 while the pacer took ONE token
+# per DISPATCH, not per request -- FFUF_PAGE_CAP=25 x a ~2.5k-word wordlist at
+# `-rate 60 -t 30` could put ~62,500 requests/host on the wire at >100rps
+# against this repo's own RATE_PER_HOST_RPS=2.0, with `paced_waits_s`
+# reporting it as 25 acquires. Three things now hold this down together:
+# FFUF_PAGE_CAP itself (3, not 25); FFUF_REQUEST_BUDGET_PER_HOST (below),
+# charged to the pacer via Pacer.acquire_many BEFORE each dispatch is
+# launched, so the pacer's aggregate ceiling actually binds the volume a
+# dispatch is ABOUT to put on the wire, not just the one dispatch call; and
+# ffuf's own `-rate`/`-t` flags, derived from RATE_PER_HOST_RPS and passed as
+# extra_args, so even a process the pacer never saw (a bug, a bypass) is
+# still self-throttled near the per-host ceiling. Do not raise this back
+# without re-deriving the worst-case math against RATE_PER_APEX_RPS.
+FFUF_PAGE_CAP: int = 3
+# The pacer-enforced ceiling on ffuf's TOTAL expected request volume against
+# one destination host, for the whole harvest call -- charged via
+# Pacer.acquire_many, split evenly across however many dispatches that host
+# actually gets (up to FFUF_PAGE_CAP). Derived from ffuf's own `-rate`/`-t`
+# flags (see FFUF_RATE_RPS below) times the tool's `timeout: 300` in
+# arsenal/tools.yaml: a process self-throttled to ~2rps for up to 300s can
+# make at most ~600 requests regardless of wordlist size, so 600 is the real
+# worst case a dispatch can put on the wire -- this constant makes the pacer
+# agree with that number instead of trusting an un-provable "it probably
+# stopped early."
+FFUF_REQUEST_BUDGET_PER_HOST: int = 600
+# The requests/sec ffuf's OWN `-rate`/`-t` flags are set to (extra_args,
+# derived from RATE_PER_HOST_RPS so the flag and the pacer agree) -- belt and
+# suspenders: even a dispatch that somehow never reaches the pacer is still
+# self-limited near the per-host ceiling by the tool itself. Kept as its own
+# constant rather than re-reading RATE_PER_HOST_RPS at the call site so the
+# two can be told apart in a diff if they're ever deliberately split.
+FFUF_RATE_RPS: int = 2
+# Caps how many DISTINCT destination hosts ffuf fires against in one harvest
+# call (R1 point v) -- independent of the apex-wide pacer ceiling, this is an
+# explicit, visible limit on blast radius: a wide-scope apex with hundreds of
+# subdomains naming dozens of distinct third-party hosts in their archive
+# history must not turn into dozens of parallel active-fuzz campaigns just
+# because each one individually fits under FFUF_REQUEST_BUDGET_PER_HOST.
+FFUF_DEST_HOST_CAP: int = 5
 
 # --- Battery scenario budget (per host, 2026-10-23 corpus-absorption task) --
 # T3 (slice-0 fix wave, 2026-10-31): this used to be 400 while the executor's

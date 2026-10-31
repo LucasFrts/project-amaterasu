@@ -363,6 +363,126 @@ def test_ffuf_pass_is_paced_through_a_given_pacer(tmp_path):
     assert pacer.stats()["acquired"] > 0
 
 
+# --- R1: the ffuf flood fix -------------------------------------------------
+# fuzz_ok=True used to mean "one pacer token per DISPATCH", so
+# FFUF_PAGE_CAP(25) x a ~2.5k-word wordlist at `-rate 60 -t 30` could put
+# ~62,500 requests/host on the wire while `paced_waits_s` reported 25
+# acquires. These tests pin the three independent controls that replace it:
+# acquire_many charges the real expected volume (not 1), the tool's own
+# -rate/-t are derived from RATE_PER_HOST_RPS, and distinct destination hosts
+# are capped per harvest call.
+
+def test_ffuf_dispatch_charges_the_pacer_the_real_request_budget_not_one_token(tmp_path):
+    """R1(iii): each ffuf dispatch must charge Pacer.acquire_many with its
+    share of FFUF_REQUEST_BUDGET_PER_HOST, not the single token acquire()
+    would give it -- otherwise the pacer's own telemetry undercounts the
+    volume about to hit the wire by 2-4 orders of magnitude (the exact
+    defect this task fixes)."""
+    from amaterasu.agent import config as config_mod
+    from amaterasu.agent.pacer import Pacer
+
+    pacer = Pacer(per_host_rps=10_000, per_apex_rps=10_000, sleep_fn=lambda s: None)
+
+    def runner_fn(tool, target, **kwargs):
+        return _fake_runner(tool, target, **kwargs)
+
+    harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                     runner_fn=runner_fn, capture_rows=None, fuzz_ok=True, pacer=pacer)
+    # example.com is the only ffuf destination -- the pacer must have been
+    # charged close to the FULL per-host budget (split across <=
+    # FFUF_PAGE_CAP dispatches, so some rounding loss is fine), never just 1
+    # token per dispatch (which would read << FFUF_REQUEST_BUDGET_PER_HOST).
+    acquired_for_host = pacer.stats()["per_host"].get("example.com", 0)
+    assert acquired_for_host > config_mod.FFUF_PAGE_CAP * 2, (
+        f"only {acquired_for_host} tokens charged -- looks like 1-per-dispatch, "
+        f"not the real request budget")
+    assert acquired_for_host <= config_mod.FFUF_REQUEST_BUDGET_PER_HOST
+
+
+def test_ffuf_dispatch_passes_rate_and_threads_derived_from_the_host_ceiling(tmp_path):
+    """R1(ii): belt-and-suspenders -- even if a dispatch somehow never
+    reaches the pacer, the tool's OWN -rate/-t must already be throttled
+    near RATE_PER_HOST_RPS, derived from config, never the tools.yaml
+    default (-rate 60 -t 30, which alone is >>RATE_PER_HOST_RPS=2.0)."""
+    from amaterasu.agent import config as config_mod
+
+    seen_extra_args = []
+
+    def runner_fn(tool, target, extra_args=(), **kwargs):
+        if tool == "ffuf":
+            seen_extra_args.append(list(extra_args))
+            return _Res(stdout="")
+        return _fake_runner(tool, target, **kwargs)
+
+    harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                     runner_fn=runner_fn, capture_rows=None, fuzz_ok=True)
+    assert seen_extra_args, "no ffuf dispatch reached the runner"
+    for extra in seen_extra_args:
+        assert "-rate" in extra
+        rate_idx = extra.index("-rate")
+        assert int(extra[rate_idx + 1]) == config_mod.FFUF_RATE_RPS
+        assert "-t" in extra
+
+
+def test_ffuf_is_capped_to_a_bounded_number_of_destination_hosts(tmp_path):
+    """R1(v): a wide-scope apex whose archive history names many distinct
+    third-party hosts must not turn into one active-fuzz campaign per host
+    -- only FFUF_DEST_HOST_CAP distinct destinations get an ffuf pass at
+    all, regardless of how many the archive harvest found."""
+    from amaterasu.agent import config as config_mod
+
+    n_dests = config_mod.FFUF_DEST_HOST_CAP + 10
+
+    def runner_fn(tool, target, **kwargs):
+        if tool == "gau":
+            lines = "\n".join(f"https://dest{i}.example.com/a?x=1" for i in range(n_dests))
+            return _Res(stdout=lines)
+        return _Res(stdout="")
+
+    hit_dests = set()
+
+    def counting_runner(tool, target, **kwargs):
+        if tool == "ffuf":
+            hit_dests.add(target.split("/")[2])
+            return _Res(stdout="")
+        return runner_fn(tool, target, **kwargs)
+
+    harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                     runner_fn=counting_runner, capture_rows=None, fuzz_ok=True)
+    assert len(hit_dests) <= config_mod.FFUF_DEST_HOST_CAP
+
+
+def test_ffuf_worst_case_request_volume_is_bounded_by_apex_rate_times_walltime(tmp_path):
+    """R1 acceptance: a harvest over hosts whose archive history names many
+    distinct parameterised URLs must be provably boundable -- the total
+    tokens the pacer was charged for ffuf traffic across the whole call
+    never exceeds FFUF_DEST_HOST_CAP x FFUF_REQUEST_BUDGET_PER_HOST, so a
+    reviewer can derive a real wall-clock bound (that total / RATE_PER_APEX_RPS)
+    without reading request counts off a live run."""
+    from amaterasu.agent import config as config_mod
+    from amaterasu.agent.pacer import Pacer
+
+    pacer = Pacer(per_host_rps=10_000, per_apex_rps=10_000, sleep_fn=lambda s: None)
+    n_dests = config_mod.FFUF_DEST_HOST_CAP + 10
+
+    def runner_fn(tool, target, **kwargs):
+        if tool == "gau":
+            urls = []
+            for i in range(n_dests):
+                for j in range(20):  # 200+ parameterised URLs total
+                    urls.append(f"https://dest{i}.example.com/p{j}?x=1")
+            return _Res(stdout="\n".join(urls))
+        return _Res(stdout="")
+
+    harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                     runner_fn=runner_fn, capture_rows=None, fuzz_ok=True, pacer=pacer)
+    total_charged = sum(pacer.stats()["per_host"].values())
+    worst_case = config_mod.FFUF_DEST_HOST_CAP * config_mod.FFUF_REQUEST_BUDGET_PER_HOST
+    assert total_charged <= worst_case
+    wall_clock_bound_s = worst_case / config_mod.RATE_PER_APEX_RPS
+    assert wall_clock_bound_s < 3000, "worst case no longer provably bounded under an hour"
+
+
 def test_stats_out_param_reports_zero_for_a_tool_that_ran_empty(tmp_path):
     """Finding 5: `by_source` must show a tool that dispatched and found
     nothing as 0, not leave it absent -- the only way a consumer (Task 8's

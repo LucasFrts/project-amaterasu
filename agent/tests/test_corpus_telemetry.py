@@ -38,13 +38,14 @@ class _FakeRunState:
     """Minimal duck-typed stand-in for `orchestrator.RunState` -- same shape
     `test_battery_corpus_wiring.py` uses, plus a real `elog`."""
 
-    def __init__(self, apex, *, runner_fn, send_fn, elog):
+    def __init__(self, apex, *, runner_fn, send_fn, elog, content_discovery_enabled=False):
         self.apex = apex
         self.gate = _AllowAllGate()
         self.runner_fn = runner_fn
         self.in_scope = ["example.com"]
         self.elog = elog
         self.battery_send_fn = send_fn
+        self.content_discovery_enabled = content_discovery_enabled
 
     def set_phase(self, phase):
         pass
@@ -249,6 +250,50 @@ def test_merge_stats_are_surfaced_in_the_event(tmp_path, monkeypatch):
     ev = _corpus_event_detail(tmp_path, monkeypatch=monkeypatch)
     assert "merge_skipped" in ev and "merge_collapsed" in ev
     assert ev["merge_skipped"] >= 0 and ev["merge_collapsed"] >= 0
+
+
+def test_content_discovery_defaults_off_no_ffuf_dispatch_at_all(tmp_path, monkeypatch):
+    """R1(i): fuzz_ok used to be hardcoded True for every core host, with no
+    operator opt-in -- an autonomous run fired ffuf's active wordlist brute
+    at a third-party target with no CLI flag able to stop it. The default
+    (`content_discovery_enabled=False`, as `run()`'s own CLI default is
+    `--content-discovery off`) must mean ffuf never dispatches, regardless
+    of how many core-tier hosts exist."""
+    ffuf_calls = []
+
+    def runner_fn(tool, target, **kwargs):
+        if tool == "ffuf":
+            ffuf_calls.append(target)
+        return _runner_fn(tool, target, **kwargs)
+
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(apex.dir)
+    rs = _FakeRunState(apex, runner_fn=runner_fn, send_fn=_send_fn, elog=elog,
+                       content_discovery_enabled=False)
+    from amaterasu.agent.pacer import Pacer
+    pacer = Pacer(per_host_rps=1000, per_apex_rps=1000, sleep_fn=lambda s: None)
+    orch._build_corpus_items_by_host(rs, pacer=pacer, send_fn=_send_fn)
+    assert ffuf_calls == []
+
+
+def test_content_discovery_on_enables_ffuf_for_core_hosts(tmp_path, monkeypatch):
+    """The flip side of the above -- with the flag explicitly on, the
+    core-tier ffuf pass still fires (unchanged behavior once opted in)."""
+    ffuf_calls = []
+
+    def runner_fn(tool, target, **kwargs):
+        if tool == "ffuf":
+            ffuf_calls.append(target)
+        return _runner_fn(tool, target, **kwargs)
+
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(apex.dir)
+    rs = _FakeRunState(apex, runner_fn=runner_fn, send_fn=_send_fn, elog=elog,
+                       content_discovery_enabled=True)
+    from amaterasu.agent.pacer import Pacer
+    pacer = Pacer(per_host_rps=1000, per_apex_rps=1000, sleep_fn=lambda s: None)
+    orch._build_corpus_items_by_host(rs, pacer=pacer, send_fn=_send_fn)
+    assert ffuf_calls != []
 
 
 def test_dispatch_failed_and_ffuf_calls_in_event(tmp_path, monkeypatch):

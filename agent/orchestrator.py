@@ -152,6 +152,11 @@ class RunState:
     max_hunts: int | None = 0              # input budget in; computed budget after hunt setup
     hunts: int = 0
     unhunted: int = 0
+    # R1 (ffuf-flood fix): the ONLY thing that may set harvest_requests'
+    # `fuzz_ok=True` for core-tier hosts -- off by default (`--content-discovery
+    # off`), so an autonomous run never fires ffuf's active wordlist brute at a
+    # third-party target without an explicit operator opt-in.
+    content_discovery_enabled: bool = False
 
     def set_phase(self, phase: str) -> None:
         old = self.apex.state.get("phase")
@@ -1782,6 +1787,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # operator-chosen escape hatch; default off keeps R3's "a resume costs
         # zero battery requests" behavior unchanged.
         battery_refresh: bool = False,
+        # R1 (ffuf-flood fix, request-corpus-pipeline plan): off by default --
+        # the corpus harvest's ffuf pass against core-tier hosts only fires
+        # when an operator explicitly opts in (main()'s --content-discovery
+        # on|off CLI flag; tests/--mock stay off unless they pass True).
+        content_discovery: bool = False,
         # dead_tools: the SAME set object main()'s preflight arsenal-health gate
         # (Task 6) built from `disabled_tools(gate)`. Shared by reference with
         # _instrument_runner's runtime gate so a preflight-disabled tool and a
@@ -1899,6 +1909,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         battery_enabled=battery, battery_send_fn=battery_send_fn,
         battery_refresh=battery_refresh,
         reachability_send_fn=reachability_send_fn, verify_fn=verify_fn,
+        content_discovery_enabled=content_discovery,
         gate=gate, elog=elog, run_ctx=run_ctx, memory_writer=memory_writer,
         mem_drain=mem_drain, heavy=model if model else MODEL_HEAVY,
         strategist=strategist, mock=mock, unattended=unattended, max_hunts=max_hunts,
@@ -2289,7 +2300,8 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
                 _batch_stats: dict = {}
                 records += recon_dispatch_mod.harvest_requests(
                     core_list, apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn,
-                    fuzz_ok=True, pacer=pacer, stats=_batch_stats)
+                    fuzz_ok=getattr(rs, "content_discovery_enabled", False),
+                    pacer=pacer, stats=_batch_stats)
                 _merge_harvest_stats(_batch_stats)
             if other_hosts:
                 _batch_stats = {}
@@ -4879,6 +4891,13 @@ def _build_parser() -> argparse.ArgumentParser:
                         "(e.g. a resume where the host's surface grew since its "
                         "last battery pass), instead of skipping it (default off, "
                         "matching the normal zero-cost resume)")
+    p.add_argument("--content-discovery", default="off", choices=["on", "off"],
+                   help="opt the request-corpus harvest's ffuf pass into active "
+                        "wordlist content discovery against core-tier hosts (OFF "
+                        "by default -- ffuf is a high-volume active brute; this "
+                        "flag is the only way it ever fires, and even then its "
+                        "volume is pacer-bounded, see config.FFUF_REQUEST_BUDGET_"
+                        "PER_HOST/FFUF_DEST_HOST_CAP)")
     p.add_argument("--auth-hunt-compact", default="off", choices=["on", "off"],
                    help="lower per-item turn cap (AUTH_HUNT_MAX_TURNS) for "
                         "NON-impact-class authed items in the auth_hunt dispatch; "
@@ -5170,6 +5189,7 @@ def main(argv: list[str] | None = None) -> int:
                    payload_forge=(args.payload_forge == "on"),
                    battery=(getattr(args, "battery", "on") == "on"),
                    battery_refresh=(getattr(args, "battery_refresh", "off") == "on"),
+                   content_discovery=(getattr(args, "content_discovery", "off") == "on"),
                    auth_hunt_compact=(getattr(args, "auth_hunt_compact", "off") == "on"),
                    sandbox=bool(getattr(args, "sandbox", False)),
                    mock=bool(getattr(args, "mock", False)),

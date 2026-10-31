@@ -12,7 +12,8 @@ from urllib.parse import urlparse
 
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.config import (
-    FFUF_PAGE_CAP, HARVEST_TOOLS, RECON_DISPATCH_WAVE_WALL_S, RECON_DISPATCH_WAVE_WIDTH)
+    FFUF_DEST_HOST_CAP, FFUF_PAGE_CAP, FFUF_RATE_RPS, FFUF_REQUEST_BUDGET_PER_HOST,
+    HARVEST_TOOLS, RECON_DISPATCH_WAVE_WALL_S, RECON_DISPATCH_WAVE_WIDTH)
 from amaterasu.agent.corpus import RequestRecord, from_capture, from_url, merge
 from amaterasu.agent.endpoint_matrix import (
     _is_static, endpoint_vuln_classes, is_sensitive, url_to_endpoint)
@@ -628,14 +629,25 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
     `fingerprint.collect`'s own `fuzz_ok` gates its single ffuf call --
     ffuf is `safety: active` in `arsenal/tools.yaml` (high-volume wordlist
     brute), so it never fires unless the caller explicitly opts a run into
-    active content discovery (fix-round finding 6). When it does, each
-    dispatch is routed through `pacer.acquire(dest_host)` (when a `pacer` is
-    given) so this stage's active traffic is counted by the same cross-
-    cutting rate ceiling as `probe_corpus` and the battery executor
-    (finding 3/9/10/18), and through `_dispatch_targets` (the same
-    `RECON_DISPATCH_WAVE_WALL_S`-bounded wave every other stage in this
-    module uses) so one slow/hanging host cannot stall the whole harvest
-    (finding 3/10/18) -- never a bare serial loop.
+    active content discovery (fix-round finding 6; the orchestrator only
+    ever sets this True behind its own `--content-discovery on` CLI flag,
+    off by default -- R1). When it does, each dispatch is charged via
+    `pacer.acquire_many(dest_host, n)` (when a `pacer` is given) BEFORE it
+    is launched, where `n` is that dispatch's share of
+    `config.FFUF_REQUEST_BUDGET_PER_HOST` -- NOT one token per dispatch
+    (that was the R1 defect: a 2,500-word ffuf process could put ~62,500
+    requests/host on the wire at >100rps while `paced_waits_s` reported it
+    as 25 acquires). `config.FFUF_DEST_HOST_CAP` additionally bounds how
+    many distinct destination hosts get any ffuf pass at all, and each
+    dispatch's own `-rate`/`-t` flags are derived from
+    `config.FFUF_RATE_RPS` (== `RATE_PER_HOST_RPS`) so the tool is
+    self-throttled near the per-host ceiling even on a path that somehow
+    never reaches the pacer. This stage's active traffic now genuinely
+    shares the cross-cutting rate ceiling with `probe_corpus` and the
+    battery executor (finding 3/9/10/18, R1), through `_dispatch_targets`
+    (the same `RECON_DISPATCH_WAVE_WALL_S`-bounded wave every other stage
+    in this module uses) so one slow/hanging host cannot stall the whole
+    harvest (finding 3/10/18) -- never a bare serial loop.
 
     Every URL passes the scope gate before it can become a record: the
     archive-tool pass is gated at dispatch (same as every other stage here)
@@ -719,19 +731,48 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
     # caller opted into active fuzzing (finding 6), through the same
     # wave-wall-bounded dispatch (finding 3/10/18) and seeded from the
     # query-stripped directory base (finding 2/7/11/17).
+    #
+    # R1 (ffuf-flood fix, 2026-10-31): the pacer used to take ONE token per
+    # DISPATCH (a whole wordlist-sized ffuf process), not per request the
+    # process would actually fire -- so FFUF_PAGE_CAP x a ~2.5k-word wordlist
+    # at `-rate 60 -t 30` could put tens of thousands of requests/host on the
+    # wire while `paced_waits_s` reported one acquire per dispatch. Three
+    # independent controls now hold this down together: (1) FFUF_DEST_HOST_CAP
+    # bounds how many distinct destination hosts get an ffuf pass at all this
+    # call; (2) each destination's FFUF_REQUEST_BUDGET_PER_HOST is charged to
+    # the pacer via acquire_many BEFORE its dispatches run (split evenly
+    # across however many dispatches that host actually gets), so the pacer's
+    # aggregate ceiling binds the volume about to hit the wire, not just the
+    # one dispatch call; (3) ffuf's own `-rate`/`-t` are derived from
+    # FFUF_RATE_RPS (== RATE_PER_HOST_RPS) and passed as extra_args, so even a
+    # dispatch the pacer never saw is still self-throttled near the per-host
+    # ceiling by the tool itself.
     ffuf_calls = 0
     ffuf_found = 0
+    ffuf_requests_launched = 0
     if fuzz_ok:
         seeds_by_dest = _harvest_ffuf_seeds(all_urls)
+        dest_hosts = sorted(seeds_by_dest)[:FFUF_DEST_HOST_CAP]
         ffuf_pairs: list[tuple[dict, str]] = []
-        for dest in sorted(seeds_by_dest):
-            for base in seeds_by_dest[dest][:FFUF_PAGE_CAP]:
+        per_dispatch_budget: dict[str, int] = {}
+        for dest in dest_hosts:
+            bases = seeds_by_dest[dest][:FFUF_PAGE_CAP]
+            if not bases:
+                continue
+            per_dispatch_budget[dest] = FFUF_REQUEST_BUDGET_PER_HOST // len(bases)
+            for base in bases:
                 ffuf_pairs.append(({"tool": "ffuf", "host": dest, "base": base}, base))
 
+        _ffuf_extra_args = ["-rate", str(FFUF_RATE_RPS), "-t", str(FFUF_RATE_RPS)]
+
         def _paced_runner(tool, target, **kwargs):
+            nonlocal ffuf_requests_launched
+            dest = urlparse(target).netloc or target
             if pacer is not None:
-                pacer.acquire(urlparse(target).netloc or target)
-            return runner_fn(tool, target, **kwargs)
+                n = per_dispatch_budget.get(dest, 0)
+                pacer.acquire_many(dest, n)
+                ffuf_requests_launched += n
+            return runner_fn(tool, target, extra_args=_ffuf_extra_args, **kwargs)
 
         for pair, res in _dispatch_targets(ffuf_pairs, runner_fn=_paced_runner):
             if res is None:
@@ -769,6 +810,12 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
         stats["dispatch_failed"] = dispatch_failed
         stats["dispatch_refused"] = dispatch_refused
         stats["ffuf_calls"] = ffuf_calls
+        # R1 point vi: the real volume ffuf's own dispatches were charged
+        # against the pacer (not just the dispatch count) -- the number an
+        # operator should check to confirm the flood is actually bounded,
+        # kept distinct from `paced_waits_s` (the TIME spent waiting, not
+        # the volume that caused the wait).
+        stats["ffuf_requests_launched"] = ffuf_requests_launched
         stats["harvested"] = harvested
         stats["gate_denied"] = len(denied_urls)
         stats["hosts_gate_denied"] = _archive_stats.get("hosts_gate_denied", 0)
