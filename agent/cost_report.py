@@ -21,7 +21,21 @@ def analyze_run(events: list[dict]) -> dict:
     flows_recorded = 0
     flows_cost = 0.0
     flows_stalled = 0
-    battery = {"sent": 0, "strong": 0, "weak": 0, "confirmed_via_gate": 0, "escalations": 0}
+    battery = {"sent": 0, "strong": 0, "weak": 0, "confirmed_via_gate": 0, "escalations": 0,
+              # T8 / Acceptance 5: the per-host battery subsystem counters
+              # (orchestrator.py's `elog.subsystem("battery", ...)`) were
+              # written to events.jsonl with no reader anywhere — summed
+              # here across every host that ran, so a reader can tell
+              # "the corpus cleared" from "the send cap bit mid-list"
+              # without grepping raw events.
+              "scenarios_assembled": 0, "scenarios_dropped_over_budget": 0,
+              "scenarios_executed": 0, "scenarios_never_sent": 0,
+              "not_judgeable": 0, "budget": 0}
+    # T8: battery_skipped was loud in the stream (reason-tagged) but had no
+    # run-summary reader — a run where every host was skipped (the stage
+    # never really ran) was indistinguishable from "no bugs". reason -> the
+    # list of hosts skipped for that reason, so the summary names every one.
+    battery_skipped: dict[str, list[str]] = defaultdict(list)
 
     for ev in events:
         t = ev.get("type")
@@ -34,6 +48,17 @@ def analyze_run(events: list[dict]) -> dict:
                 battery["weak"] += 1
         elif t == "subsystem" and d.get("name") == "battery_bridge":
             battery["confirmed_via_gate"] += d.get("confirmed") or 0
+        elif t == "subsystem" and d.get("name") == "battery":
+            battery["scenarios_assembled"] += d.get("scenarios_assembled") or 0
+            battery["scenarios_dropped_over_budget"] += d.get("scenarios_dropped_over_budget") or 0
+            battery["scenarios_executed"] += d.get("scenarios_executed") or 0
+            battery["scenarios_never_sent"] += d.get("scenarios_never_sent") or 0
+            battery["not_judgeable"] += d.get("not_judgeable") or 0
+            # the budget is a config constant, not a per-host accumulator —
+            # take the last value seen rather than summing it across hosts.
+            battery["budget"] = d.get("budget") or battery["budget"]
+        elif t == "battery_skipped":
+            battery_skipped[d.get("reason") or "unknown"].append(ev.get("host") or "—")
         # count_battery_escalations' own predicate (orchestrator.py), inlined
         # here rather than imported so this module stays a pure one-pass
         # aggregator over `events` — this was previously a number that only
@@ -69,6 +94,7 @@ def analyze_run(events: list[dict]) -> dict:
             flows_cost += d.get("cost_usd") or 0.0
             if d.get("status") in ("stalled", "unavailable"):
                 flows_stalled += 1
+    battery["skipped"] = dict(battery_skipped)
 
     top_calls = sorted(llm_calls,
                        key=lambda e: ((e.get("detail") or {}).get("cost_usd") or 0.0,
@@ -150,11 +176,26 @@ def _format(report: dict, records: list[dict] | None = None) -> str:
     for ph, c in sorted(report["phase_fanout"].items(), key=lambda kv: kv[1], reverse=True):
         lines.append(f"  {str(ph):14} {c}")
     b = report.get("battery") or {}
-    if b.get("sent"):
-        lines.append(f"== battery: {b['sent']} sent | strong {b.get('strong', 0)} "
+    skipped = b.get("skipped") or {}
+    # T8 / Acceptance 5: print whenever battery did ANYTHING — sent oracle
+    # probes OR skipped a host — not just on `sent`. Before this, a run where
+    # every host was skipped (the stage never really ran) rendered the
+    # section byte-identical to a run that never touched battery at all,
+    # which is exactly the "no bugs" vs "stage never ran" ambiguity
+    # Acceptance 5 asks to resolve.
+    if b.get("sent") or b.get("scenarios_assembled") or skipped:
+        lines.append(f"== battery: {b.get('sent', 0)} sent | strong {b.get('strong', 0)} "
                      f"| weak {b.get('weak', 0)} | confirmed-via-gate "
                      f"{b.get('confirmed_via_gate', 0)} | escalations "
                      f"{b.get('escalations', 0)} ==")
+        lines.append(f"  scenarios: assembled={b.get('scenarios_assembled', 0)} "
+                     f"dropped_over_budget={b.get('scenarios_dropped_over_budget', 0)} "
+                     f"executed={b.get('scenarios_executed', 0)} "
+                     f"never_sent={b.get('scenarios_never_sent', 0)} "
+                     f"not_judgeable={b.get('not_judgeable', 0)} "
+                     f"budget={b.get('budget', 0)}")
+        for reason, hosts in sorted(skipped.items()):
+            lines.append(f"  skipped ({reason}): {len(hosts)} host(s) — {', '.join(hosts)}")
     lines.append(f"== leads without verdict: {report['leads_without_verdict']} ==")
     lines.append(f"== capped mid-investigation: {len(report['capped_mid_investigation'])} ==")
     for lk in report["capped_mid_investigation"]:

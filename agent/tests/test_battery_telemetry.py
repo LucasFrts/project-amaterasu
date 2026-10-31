@@ -179,7 +179,13 @@ def test_cost_report_counts_battery():
         {"type": "subsystem", "detail": {"name": "battery_bridge", "confirmed": 2}},
     ]
     out = cost_report.analyze_run(events)
-    assert out["battery"] == {"sent": 3, "strong": 1, "weak": 1, "confirmed_via_gate": 2,
-                              "escalations": 0}
+    # T8 added more battery keys (scenario counters + skip breakdown) to this
+    # dict — assert the fields this test actually cares about rather than
+    # pin exact equality against the whole (now larger) shape.
+    assert out["battery"]["sent"] == 3
+    assert out["battery"]["strong"] == 1
+    assert out["battery"]["weak"] == 1
+    assert out["battery"]["confirmed_via_gate"] == 2
+    assert out["battery"]["escalations"] == 0
     text = cost_report._format(out)
     assert "battery:" in text

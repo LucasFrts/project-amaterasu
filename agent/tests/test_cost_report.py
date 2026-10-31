@@ -54,3 +54,68 @@ def test_cost_report_folds_battery_escalations_into_the_battery_line():
     assert report["battery"]["escalations"] == 2
     formatted = _format(report)
     assert "escalations 2" in formatted
+
+
+def test_cost_report_aggregates_battery_scenario_counters():
+    """T8 / Acceptance 5: the battery subsystem's per-host scenario counters
+    (assembled/dropped/executed/never_sent/not_judgeable/budget) were written
+    to events.jsonl with no reader anywhere -- fold them into the report this
+    module already owns, summed across every host that ran."""
+    events = [
+        {"type": "subsystem", "detail": {
+            "name": "battery", "confirmed": 0, "signals": 0, "cleared": 0, "staged": 0,
+            "scenarios_assembled": 40, "scenarios_dropped_over_budget": 5,
+            "scenarios_executed": 30, "scenarios_never_sent": 10,
+            "budget": 100, "not_judgeable": 3}},
+        {"type": "subsystem", "detail": {
+            "name": "battery", "confirmed": 0, "signals": 0, "cleared": 0, "staged": 0,
+            "scenarios_assembled": 20, "scenarios_dropped_over_budget": 0,
+            "scenarios_executed": 20, "scenarios_never_sent": 0,
+            "budget": 100, "not_judgeable": 1}},
+    ]
+    report = analyze_run(events)
+    b = report["battery"]
+    assert b["scenarios_assembled"] == 60
+    assert b["scenarios_dropped_over_budget"] == 5
+    assert b["scenarios_executed"] == 50
+    assert b["scenarios_never_sent"] == 10
+    assert b["not_judgeable"] == 4
+    assert b["budget"] == 100
+    text = _format(report)
+    assert "assembled=60" in text
+    assert "executed=50" in text
+    assert "never_sent=10" in text
+
+
+def test_cost_report_names_every_skipped_battery_host_and_reason():
+    """T8 / Acceptance 5: a run summary must distinguish 'battery ran and
+    found nothing' from 'the stage never ran' -- battery_skipped was loud in
+    the event stream but had no run-summary reader. One line per reason,
+    naming every skipped host."""
+    events = [
+        {"type": "battery_skipped", "host": "a.t.com", "detail": {"reason": "already-battered"}},
+        {"type": "battery_skipped", "host": "b.t.com", "detail": {"reason": "already-battered"}},
+        {"type": "battery_skipped", "host": "c.t.com", "detail": {"reason": "error"}},
+    ]
+    report = analyze_run(events)
+    assert report["battery"]["skipped"] == {
+        "already-battered": ["a.t.com", "b.t.com"],
+        "error": ["c.t.com"],
+    }
+    text = _format(report)
+    assert "already-battered" in text and "a.t.com" in text and "b.t.com" in text
+    assert "error" in text and "c.t.com" in text
+
+
+def test_cost_report_battery_section_prints_even_when_nothing_was_sent():
+    """Before T8, the battery section only printed when `sent` was truthy --
+    a run where EVERY host was skipped (the stage never really ran) rendered
+    byte-identical to a run where battery ran everywhere and found nothing.
+    A skip alone must still surface the section."""
+    events = [
+        {"type": "battery_skipped", "host": "a.t.com", "detail": {"reason": "error"}},
+    ]
+    report = analyze_run(events)
+    text = _format(report)
+    assert "battery" in text.lower()
+    assert "error" in text and "a.t.com" in text

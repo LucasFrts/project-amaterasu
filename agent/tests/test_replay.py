@@ -149,6 +149,77 @@ def test_probe_many_truncates_at_cap():
     assert len(rows) == config.PROBE_MANY_MAX_REQUESTS
 
 
+# --- T9: minimal pacing for probe_many -- spec item 6 says the sweep "must
+# respect the §Rate ceiling"; before this there was none (50 sequential
+# unpaced requests).
+
+
+def test_probe_many_truncation_is_reported_on_every_row():
+    """I7 residual: the 50-cap was a silent truncation (no row said so). An
+    over-cap call must now report it so a reader doesn't mistake 50 results
+    for "that's everything"."""
+    from amaterasu.agent import config
+    n = config.PROBE_MANY_MAX_REQUESTS + 25
+    rows = replay.probe_many([{"url": f"https://x.test/{i}"} for i in range(n)],
+                             scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send)
+    assert len(rows) == config.PROBE_MANY_MAX_REQUESTS
+    assert all(r.get("truncated") is True for r in rows)
+
+
+def test_probe_many_not_truncated_when_under_cap():
+    rows = replay.probe_many([{"url": "https://x.test/a"}, {"url": "https://x.test/b"}],
+                             scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send)
+    assert all(r.get("truncated") is False for r in rows)
+
+
+def test_probe_many_calls_sleep_fn_n_minus_1_times():
+    """Pacing seam: sleep_fn is called BETWEEN entries (n-1 times for n
+    entries), never before the first or after the last -- injectable so
+    --mock/tests stay instant (no real jitter_fn passed -> no real sleep)."""
+    calls = {"n": 0}
+
+    def sleep_fn():
+        calls["n"] += 1
+
+    replay.probe_many(
+        [{"url": f"https://x.test/{i}"} for i in range(5)],
+        scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send, sleep_fn=sleep_fn)
+    assert calls["n"] == 4
+
+
+def test_probe_many_default_sleep_fn_is_a_bounded_jitter_from_config():
+    """No sleep_fn injected -> the default pacer is a small, bounded,
+    config-driven jitter (not a hardcoded sleep, not zero, not unbounded) --
+    this is the hook plan 2's full §9 pacer replaces."""
+    from amaterasu.agent import config
+    assert config.PROBE_MANY_JITTER_MIN_S >= 0
+    assert config.PROBE_MANY_JITTER_MAX_S >= config.PROBE_MANY_JITTER_MIN_S
+    assert config.PROBE_MANY_JITTER_MAX_S < 2.0   # a "minimal" pacer, not a real throttle
+    sleeps: list[float] = []
+    import time as _time
+    orig_sleep = _time.sleep
+    _time.sleep = lambda s: sleeps.append(s)
+    try:
+        replay.probe_many(
+            [{"url": "https://x.test/a"}, {"url": "https://x.test/b"},
+             {"url": "https://x.test/c"}],
+            scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send)
+    finally:
+        _time.sleep = orig_sleep
+    assert len(sleeps) == 2
+    assert all(config.PROBE_MANY_JITTER_MIN_S <= s <= config.PROBE_MANY_JITTER_MAX_S
+              for s in sleeps)
+
+
+def test_probe_many_existing_refusal_tests_unaffected_by_sleep_fn():
+    """No sleep_fn passed and no real time.sleep patched -- existing per-entry
+    refusal behavior must stay byte-identical (this just re-runs one of the
+    pre-T9 refusal tests through the new code path, instantly)."""
+    rows = replay.probe_many([{"url": "https://x.test/a", "method": "POST"}],
+                             scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send)
+    assert "method" in rows[0]["refused"]
+
+
 def test_probe_many_refuses_out_of_scope_host_header_without_sending():
     send_fn, sent = _sent_urls_recorder()
     rows = replay.probe_many(

@@ -324,6 +324,13 @@ REPLAY_MAX_CONCURRENCY = RACE_BURST_N   # MUST be >= RACE_BURST_N: a race needs 
                                         # throttles the window -> race false negatives.
 PROBE_MANY_MAX_REQUESTS = 50    # hard cap on probe_many's input list (read-only
                                  # multi-URL probe) — bounds one MCP call's egress fanout
+# T9 (minimal pacing, slice-0 fix wave): spec item 6 says probe_many "must
+# respect the §Rate ceiling" — there was none (50 sequential unpaced sends).
+# The real cross-cutting pacer is spec §9, not yet built; this is the minimal
+# stopgap seam it will replace — a small, bounded, injectable jitter between
+# entries, not a real throttle.
+PROBE_MANY_JITTER_MIN_S = 0.05
+PROBE_MANY_JITTER_MAX_S = 0.2
 
 # ── SP3 §4.8 authenticated-hunt budget ────────────────────────────────────────
 AUTH_HUNT_PER_CONTEXT = 4       # authed hunts allotted per live AuthContext

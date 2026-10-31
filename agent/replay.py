@@ -10,6 +10,7 @@ from pathlib import Path
 
 from amaterasu.agent import crawl as crawl_mod, diff as diff_mod, roe as roe_mod, session as session_mod
 from amaterasu.agent.config import (MAX_REPLAY_INSTANCES, NON_IDEMPOTENT_METHODS,
+                                     PROBE_MANY_JITTER_MAX_S, PROBE_MANY_JITTER_MIN_S,
                                      PROBE_MANY_MAX_REQUESTS, RACE_BURST_N, RACE_TIMEOUT,
                                      REPLAY_EXPECTED_MAX_SUCCESS, REPLAY_HTTP_TIMEOUT,
                                      REPLAY_MAX_CONCURRENCY, SEQUENCE_MAX_STEPS)
@@ -76,7 +77,19 @@ def replay_matrix(instance: dict, *, owner_identity, other_identity, scope_gate,
     }
 
 
-def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -> list[dict]:
+def _default_probe_sleep() -> None:
+    """T9 default pacer: a small, bounded, config-driven jitter between
+    probe_many entries — the minimal stopgap for spec item 6's "must respect
+    the §Rate ceiling" until the real cross-cutting §9 pacer lands. Not a
+    real throttle, just enough to stop a 50-request fanout from firing
+    back-to-back with zero delay."""
+    import random
+    import time
+    time.sleep(random.uniform(PROBE_MANY_JITTER_MIN_S, PROBE_MANY_JITTER_MAX_S))
+
+
+def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None,
+               sleep_fn=None) -> list[dict]:
     """Bounded, read-only multi-URL probe: send up to `cap` GET/HEAD/OPTIONS
     requests in one call and return one row per request with status/length/timing
     only (no bodies — a big fanout must never flood the hunt's context). Each
@@ -103,11 +116,24 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -
     scope/egress-gated transport burst() also sends through) — no new HTTP
     path. Sequential by design, NOT a race/flood primitive — repeating one
     URL several times in a call is a crude way to approximate a timing probe,
-    not a substitute for burst()/cross_burst()."""
+    not a substitute for burst()/cross_burst().
+
+    T9: `sleep_fn` (default `_default_probe_sleep`, a small bounded jitter —
+    injectable so --mock/tests stay instant) is called BETWEEN entries
+    (n-1 times for n entries, never before the first or after the last) —
+    the minimal stopgap pacer spec item 6 asked for, until the real §9
+    cross-cutting pacer lands. Every returned row also carries
+    `truncated: bool` — true when the input exceeded `cap` — so a 50-row
+    result is never silently mistaken for "that's everything"."""
+    sleep = sleep_fn or _default_probe_sleep
     import time
     cap = PROBE_MANY_MAX_REQUESTS if cap is None else cap
+    entries = (requests or [])[:cap]
+    truncated = len(requests or []) > cap
     out: list[dict] = []
-    for entry in (requests or [])[:cap]:
+    for i, entry in enumerate(entries):
+        if i > 0:
+            sleep()
         if not isinstance(entry, dict):
             out.append({"url": str(entry), "status": None, "len": None,
                        "elapsed_ms": None, "refused": "malformed-entry"})
@@ -167,6 +193,8 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None) -
             row["status"] = resp.get("status")
             row["len"] = len(str(resp.get("body", "") or ""))
         out.append(row)
+    for row in out:
+        row["truncated"] = truncated
     return out
 
 
