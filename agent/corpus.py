@@ -238,29 +238,19 @@ def _body_shape_for(content_type: str | None, body) -> dict | None:
         return None
 
 
-def skeleton_value(type_name: str):
-    """A harmless, type-appropriate filler value for `type_name` — used to
-    rebuild a body skeleton for injection (never the captured value, which
-    was never stored in the first place)."""
-    return {
-        "dict": {}, "list": [], "str": "", "int": 0, "float": 0.0,
-        "bool": False, "NoneType": None,
-    }.get(type_name, "")
-
-
-def build_body_skeleton(body_shape: dict | None) -> dict:
-    """Rebuild a nested skeleton from a flat/dotted `body_shape`, filled with
-    typed filler values (never real data) — what a consumer (the battery
-    executor) substitutes one field of, to send a well-formed body instead of
-    replacing the whole thing."""
-    skeleton: dict = {}
-    for dotted, type_name in (body_shape or {}).items():
-        parts = dotted.split(".")
-        node = skeleton
-        for p in parts[:-1]:
-            node = node.setdefault(p, {})
-        node[parts[-1]] = skeleton_value(type_name)
-    return skeleton
+# R8 (request-corpus-pipeline plan, KILL): `skeleton_value`/
+# `build_body_skeleton` were deleted here -- feature-complete, their own
+# tests, but zero callers reachable from `run()`/the CLI. They exist to
+# rebuild a captured body for an `inject_at: body` battery scenario, which
+# is structurally unreachable today: the corpus stage runs inside
+# `_phase_battery`, which the phase machine executes BEFORE
+# `crawl`/`auth_hunt`/`replay` ever capture a real request body, so there is
+# nothing for `from_capture` to carry a `body_shape` from in production (see
+# docs/superpowers/plans/2026-10-24-request-corpus-pipeline.md's R8 section
+# for the full deferral -- moving the corpus build past capture is a later
+# plan's decision, not this one's). `from_capture`/`body_shape`/the header
+# allowlist stay: they are the record abstraction itself and cost nothing to
+# keep, even unreachable.
 
 
 # ── header vetting: allowlisted names only, never a captured value ──────────

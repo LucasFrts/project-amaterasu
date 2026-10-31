@@ -143,34 +143,23 @@ def _waf(tokens: list[str]) -> str:
     return ""
 
 
-def _scope_lines(text: str, in_scope_fn, *, denied: list[int] | None = None) -> list[str]:
-    """`denied`, when given, is a 1-element mutable counter (`[0]`) bumped once
-    per line that parsed as a candidate URL but was dropped by `in_scope_fn` --
-    the caller's only way to tell "the gate denied everything" apart from "the
-    tool found nothing" (request-corpus-pipeline Task 9 fix-round-2 finding 4).
-    Optional and back-compat: every existing call site that doesn't pass it
-    behaves exactly as before."""
+def _scope_lines(text: str, in_scope_fn) -> list[str]:
     out: list[str] = []
     for ln in (text or "").splitlines():
         u = ln.strip()
         if not u.startswith("http"):
             continue
         if not in_scope_fn(u):
-            if denied is not None:
-                denied[0] += 1
             continue
         if u not in out:
             out.append(u)
     return out
 
 
-def _ffuf_urls(target: str, text: str, in_scope_fn, *, denied: list[int] | None = None) -> list[str]:
+def _ffuf_urls(target: str, text: str, in_scope_fn) -> list[str]:
     """ffuf -s prints one matched path (the FUZZ word) per line. Turn each into a
     full, scope-filtered URL under target. Lines that already look like URLs
-    (defensive — ffuf without -s) are passed through scope_lines instead.
-
-    `denied` -- see `_scope_lines`: same optional, back-compat gate-denied
-    counter."""
+    (defensive — ffuf without -s) are passed through scope_lines instead."""
     base = target.rstrip("/")
     out: list[str] = []
     for ln in (text or "").splitlines():
@@ -179,8 +168,6 @@ def _ffuf_urls(target: str, text: str, in_scope_fn, *, denied: list[int] | None 
             continue
         url = p if p.startswith("http") else base + "/" + p.lstrip("/")
         if not in_scope_fn(url):
-            if denied is not None:
-                denied[0] += 1
             continue
         if url not in out:
             out.append(url)

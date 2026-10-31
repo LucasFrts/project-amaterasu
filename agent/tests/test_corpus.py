@@ -7,9 +7,8 @@ findings on this task."""
 from __future__ import annotations
 
 from amaterasu.agent.corpus import (AUTH_AUTHED, AUTH_UNAUTH,
-                                    build_body_skeleton, from_capture,
-                                    from_url, injection_points, merge,
-                                    record_key)
+                                    from_capture, from_url, injection_points,
+                                    merge, record_key)
 
 
 def test_from_url_splits_query_params():
@@ -240,8 +239,18 @@ def test_merge_tolerates_none_entries_and_counts_them():
     assert stats["skipped"] == 2
 
 
-def test_build_body_skeleton_rebuilds_nested_structure_with_filler_values():
-    # Finding #1/#20: the battery executor needs a well-formed body to
-    # substitute one named field into — never the captured values.
-    skeleton = build_body_skeleton({"user.id": "int", "user.name": "str", "role": "str"})
-    assert skeleton == {"user": {"id": 0, "name": ""}, "role": ""}
+# test_build_body_skeleton_rebuilds_nested_structure_with_filler_values
+# removed with build_body_skeleton/skeleton_value (R8, request-corpus-
+# pipeline plan, KILL) -- zero callers reachable from run()/the CLI; see
+# the deferral note in agent/corpus.py.
+
+def test_no_unreachable_capture_helpers():
+    """R8: `build_body_skeleton`/`skeleton_value` were feature-complete,
+    their own tests, zero callers reachable from `run()`/the CLI -- deleted
+    rather than wired (the `inject_at: body` consumer they existed for is
+    structurally unreachable while the corpus build runs before
+    crawl/auth_hunt/replay ever capture a body). Pinned here so a future
+    change doesn't quietly re-add them without a caller."""
+    import amaterasu.agent.corpus as corpus_mod
+    assert not hasattr(corpus_mod, "build_body_skeleton")
+    assert not hasattr(corpus_mod, "skeleton_value")

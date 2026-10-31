@@ -2302,7 +2302,6 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn,
 
     try:
         from amaterasu.agent import recon_dispatch as recon_dispatch_mod
-        from amaterasu.agent.corpus import injection_points as _corpus_injection_points
         from amaterasu.agent.corpus import merge as _corpus_merge
         from amaterasu.agent.corpus_probe import probe_corpus
         from amaterasu.agent.corpus_probe import _host_of as _corpus_host_of
