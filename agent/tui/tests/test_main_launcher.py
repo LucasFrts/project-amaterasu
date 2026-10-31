@@ -405,7 +405,9 @@ def test_main_with_apex_arg_really_spawns_when_launchable(tmp_path, monkeypatch)
     the real `_ensure_running` -> `home_launch.plan_hunt` and asserts the
     exact argv that reaches `subprocess.Popen` (patched here, not via the
     `_default_spawn` fixture, specifically so this path's own behavior is
-    pinned rather than assumed)."""
+    pinned rather than assumed). `Popen` is patched on `home_spawn` (Task 8
+    survivor 1 dedup: `M._default_spawn` is now a thin re-export of
+    `home.spawn.default_spawn`, which owns the real `Popen` call)."""
     from amaterasu.agent import config
     monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
     d = tmp_path / "acme.com"
@@ -422,7 +424,7 @@ def test_main_with_apex_arg_really_spawns_when_launchable(tmp_path, monkeypatch)
         def __init__(self, argv, **kwargs):
             popen_calls.append((list(argv), kwargs))
 
-    monkeypatch.setattr(M.subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(M.home_spawn.subprocess, "Popen", _FakePopen)
     monkeypatch.setattr(M, "CockpitApp",
                          lambda apex: type("A", (), {"run": lambda self: None})())
 

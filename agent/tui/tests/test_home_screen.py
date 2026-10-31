@@ -808,3 +808,46 @@ def test_confirm_time_toctou_does_not_false_positive_when_still_not_running(tmp_
             assert app.launched is not None
 
     _run(go())
+
+
+# ---------------------------------------------------------------------------
+# Task 8 survivor 1 -- a `spawn_fn` failure (home.spawn's own log-path
+# setup, or `Popen` itself) must not unwind out of `on_key` and kill the
+# whole TUI. The card must stay open naming the failure, with exactly one
+# spawn attempt, and `launched` must stay `None` (so `__main__.main` never
+# attaches a cockpit to a run that never started).
+# ---------------------------------------------------------------------------
+
+def test_spawn_fn_raising_oserror_leaves_the_app_alive_card_open_launched_unset(tmp_path):
+    _seed_target(tmp_path, "a.com")
+    calls: list[list[str]] = []
+
+    def _raising_spawn(argv):
+        calls.append(list(argv))
+        raise OSError("disk full")
+
+    async def go():
+        app = HomeApp(targets_dir=tmp_path, spawn_fn=_raising_spawn, is_running_fn=_never_running)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("n")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert len(calls) == 1  # exactly one spawn attempt
+            assert app.launched is None
+            assert app.selected_apex is None
+            from textual.widgets import Static
+            card = app.query_one("#confirm-card", Static)
+            assert "hidden" not in card.classes
+            card_text = str(card.render())
+            assert "disk full" in card_text
+            # The app itself is still alive and responsive -- a second
+            # escape (first closes the card) then quits cleanly.
+            await pilot.press("escape")
+            await pilot.pause()
+            assert "hidden" in card.classes
+            await pilot.press("escape")
+            await pilot.pause()
+
+    _run(go())

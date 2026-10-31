@@ -73,6 +73,7 @@ from amaterasu.agent.tui import liveness, picker, theme
 from amaterasu.agent.tui.home import brief as home_brief
 from amaterasu.agent.tui.home import launch as home_launch
 from amaterasu.agent.tui.home import motion
+from amaterasu.agent.tui.home import spawn as home_spawn
 from amaterasu.agent.tui.home.launch import LaunchPlan
 
 # Keys that select one of `home_launch.selectable_phases()` while the
@@ -227,35 +228,6 @@ _HINT_BAR_TEXT = (
 )
 
 
-# parents[4] of this file is the import root (the directory holding the
-# package) -- same derivation as `agent/tui/__main__.py`'s `_IMPORT_ROOT`,
-# one level deeper since this module lives in `agent/tui/home/`. Only used
-# when a caller constructs `HomeApp` without injecting its own `spawn_fn`;
-# `agent/tui/__main__.py:main` always injects `_default_spawn` from THAT
-# module, so this fallback exists only to fail loudly with the right cwd
-# rather than silently misfiring with the operator's shell cwd (Finding 8).
-_IMPORT_ROOT = Path(__file__).resolve().parents[4]
-
-
-def _default_spawn(argv: list[str]):  # pragma: no cover - real detached process
-    import subprocess
-
-    log_path = picker.tool_log_path(argv)
-    if log_path is not None:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_file = open(log_path, "wb")
-        proc = subprocess.Popen(argv, start_new_session=True, cwd=str(_IMPORT_ROOT),
-                                 stdout=log_file, stderr=log_file)
-    else:
-        proc = subprocess.Popen(argv, start_new_session=True, cwd=str(_IMPORT_ROOT))
-    # Attached, never relied on by any caller that doesn't check for it
-    # (`getattr(proc, "tool_log_path", None)`) -- a fake `spawn_fn` in a
-    # test, or a real `Popen` from before this attribute existed, degrades
-    # to `None` rather than raising (Finding 8).
-    proc.tool_log_path = log_path
-    return proc
-
-
 class HomeApp(App):
     """The Home screen. `selected_apex`/`launched` are read by `__main__`
     after `run()` returns, the same contract shape
@@ -282,7 +254,7 @@ class HomeApp(App):
     ) -> None:
         super().__init__()
         self.targets_dir = Path(targets_dir) if targets_dir else config.TARGETS_DIR
-        self.spawn_fn = spawn_fn or _default_spawn
+        self.spawn_fn = spawn_fn or home_spawn.default_spawn
         self.is_running_fn = is_running_fn or runlock.is_running
         self.clock = clock or time.time
         self.env = env
@@ -296,6 +268,13 @@ class HomeApp(App):
         # (a test double, or a pre-Finding-8 caller). `__main__.main` reads
         # this back to tell the operator where the tool's output landed.
         self.tool_log_path: Path | None = None
+        # The reason the log above is `None` (or landed at a FALLBACK path,
+        # not the one the card showed) when `self.spawn_fn` is
+        # `home_spawn.default_spawn` and its own log setup degraded --
+        # `None` means either no log was ever wanted (a hunt/phases launch)
+        # or it was opened exactly where expected. `__main__.main` surfaces
+        # this to the operator rather than silently losing it.
+        self.tool_log_error: str | None = None
 
         self._rows: list[dict] = []
         self._briefs: dict[str, home_brief.Brief] = {}
@@ -594,8 +573,22 @@ class HomeApp(App):
             self._card_plan = plan
             self._render_card()
             return
-        proc = self.spawn_fn(list(plan.argv))
+        try:
+            proc = self.spawn_fn(list(plan.argv))
+        except OSError as exc:
+            # Task 8 survivor 1: a spawn failure (log-path setup inside
+            # `home.spawn.default_spawn`, or `Popen` itself) must never
+            # unwind out of `on_key` and kill the whole TUI. The card stays
+            # open naming the failure; `launched`/`selected_apex` stay
+            # UNSET so `__main__.main` can never attach a cockpit to a run
+            # that never started.
+            self._card_plan = LaunchPlan(
+                kind=plan.kind, argv=(), summary=plan.summary, warnings=plan.warnings,
+                refusal=f"spawn falhou: {exc}")
+            self._render_card()
+            return
         self.tool_log_path = getattr(proc, "tool_log_path", None)
+        self.tool_log_error = getattr(proc, "log_setup_error", None)
         self.launched = plan
         self.selected_apex = self._selected_apex()
         self._close_card()

@@ -32,7 +32,6 @@ Run from the PARENT of this repo checkout (the import root) -- see CLAUDE.md
 "Package Rooting"."""
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 
@@ -40,28 +39,17 @@ from amaterasu.agent import config, runlock
 from amaterasu.agent.tui import picker
 from amaterasu.agent.tui.app import CockpitApp
 from amaterasu.agent.tui.home import launch as home_launch
+from amaterasu.agent.tui.home import spawn as home_spawn
 from amaterasu.agent.tui.home.launch import LaunchPlan
 from amaterasu.agent.tui.home.screen import HomeApp
 
-# parents[3] of this file is the import root (the directory holding the package).
-_IMPORT_ROOT = Path(__file__).resolve().parents[3]
-
-
-def _default_spawn(argv: list[str]):  # pragma: no cover - real detached process
-    log_path = picker.tool_log_path(argv)
-    if log_path is not None:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_file = open(log_path, "wb")
-        proc = subprocess.Popen(argv, start_new_session=True, cwd=str(_IMPORT_ROOT),
-                                 stdout=log_file, stderr=log_file)
-    else:
-        proc = subprocess.Popen(argv, start_new_session=True, cwd=str(_IMPORT_ROOT))
-    # See `home.screen._default_spawn`'s identical attribute -- both
-    # fallbacks exist for the same reason (a caller that built `HomeApp`/
-    # called `_ensure_running` without injecting its own `spawn_fn`) and
-    # must agree on this contract (Finding 8).
-    proc.tool_log_path = log_path
-    return proc
+# Thin re-export of the ONE real spawn implementation (Task 8 survivor 1:
+# this module and `home/screen.py` used to each carry a byte-similar copy,
+# kept in sync only by comment -- `home.spawn.default_spawn` is now the
+# single implementation). Kept as a module-level name, not inlined at each
+# call site, so a test can still monkeypatch `M._default_spawn` to pin this
+# path's own behavior without touching the real process-spawning module.
+_default_spawn = home_spawn.default_spawn
 
 
 def _ensure_running(apex: str, apex_dir: Path, *, spawn_fn=None, is_running_fn=None,
@@ -96,7 +84,15 @@ def _ensure_running(apex: str, apex_dir: Path, *, spawn_fn=None, is_running_fn=N
     plan = home_launch.plan_hunt(apex, targets_dir=base, is_running=False)
     if not home_launch.is_launchable(plan):
         return plan
-    (spawn_fn or _default_spawn)(list(plan.argv))
+    try:
+        (spawn_fn or _default_spawn)(list(plan.argv))
+    except OSError as exc:
+        # Task 8 survivor 1: a spawn failure (home.spawn's own log-path
+        # setup, or Popen itself) must not crash this one-arg CLI path with
+        # a raw traceback -- report it the same way every other preflight
+        # refusal above is reported (`main` prints `refusal.refusal`).
+        return LaunchPlan(kind="hunt", argv=(), summary=plan.summary,
+                           refusal=f"spawn falhou: {exc}")
     return None
 
 
@@ -172,8 +168,15 @@ def main(argv: list[str] | None = None) -> int:
         # existing on whatever terminal happened to still be open when the
         # detached child wrote to it.
         tool_log_path = getattr(home_app, "tool_log_path", None)
+        tool_log_error = getattr(home_app, "tool_log_error", None)
         if tool_log_path is not None:
             print(f"spawned: {' '.join(plan.argv)} -- output: {tool_log_path}")
+        elif tool_log_error is not None:
+            # `home.spawn.default_spawn` degraded all the way to an
+            # un-redirected launch -- tell the operator the truth about
+            # where the output is (nowhere) rather than staying silent
+            # about it, which is exactly the Finding-8 failure mode.
+            print(f"spawned: {' '.join(plan.argv)} -- {tool_log_error}")
         else:
             print(f"spawned: {' '.join(plan.argv)}")
         return 0
