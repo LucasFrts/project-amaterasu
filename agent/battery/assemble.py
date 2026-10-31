@@ -240,5 +240,19 @@ def assemble(*, host: str, fingerprint: dict, endpoints: list[dict],
         stats["budget"] = eff_budget
         stats["assembled_total"] = len(out)    # what assemble() actually returns
         stats["dropped_total"] = len(deduped) - len(out)  # cut by the budget
+        # R7: the one pair of numbers that would have surfaced R5/R6 being
+        # broken on the first real run (bound>0, sent==0 reads as "we
+        # harvested/ranked/probed real surface and then sent none of it"),
+        # instead of `ranked=1200` alone reading as a triumph.
+        # `corpus_bound` -- distinct corpus-sourced endpoints (by their own
+        # `corpus_rank`) that bound AT LEAST ONE template, pre-dedup/budget.
+        stats["corpus_bound"] = len({
+            ep.get("corpus_rank") for (_t, ep) in matched
+            if ep.get("corpus_rank") is not None
+        })
+        # `corpus_sent` -- corpus-sourced scenarios that survived dedup AND
+        # the budget truncation into assemble()'s actual output -- what the
+        # executor will really attempt, not merely what matched.
+        stats["corpus_sent"] = sum(1 for s in out if s.corpus_rank is not None)
 
     return out

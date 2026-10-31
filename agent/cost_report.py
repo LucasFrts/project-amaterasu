@@ -313,6 +313,7 @@ def _format(report: dict, records: list[dict] | None = None) -> str:
                      f"(not_sent {_c('not_sent')}, probe_cap_dropped "
                      f"{_c('probe_cap_dropped')}) | live {_c('live')} | "
                      f"dead {_c('dead')} | ranked {_c('ranked')} | "
+                     f"bound {_c('bound')} | sent {_c('sent')} | "
                      f"generic_tail {_c('generic_tail')} | "
                      f"dropped_over_budget {_c('dropped_over_budget')} | "
                      f"probe_refused {_c('probe_refused')} | paced_waits_s "

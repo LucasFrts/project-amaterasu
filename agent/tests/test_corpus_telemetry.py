@@ -353,6 +353,48 @@ def test_resume_corpus_event_names_the_all_hosts_battered_reason(tmp_path, monke
     assert corpus_events[0].get("reason") == "all_hosts_battered"
 
 
+# --- R7: bound/sent, and the narrowed live>0-bound==0 error condition -----
+
+def test_corpus_event_carries_bound_and_sent(tmp_path, monkeypatch):
+    """R7: the event must carry bound/sent, computed from assemble()'s own
+    corpus_bound/corpus_sent stats (read back from each battered host's
+    scenario_stats) -- the one pair of numbers that would have surfaced
+    R5/R6 being broken (bound>0, sent==0), instead of ranked=1200 alone
+    reading as a triumph. _runner_fn's endpoints carry 'id'/'x'/'y'/etc,
+    several of which match real seed templates -- both must be > 0."""
+    ev = _corpus_event_detail(tmp_path, monkeypatch=monkeypatch)
+    # "bound" counts DISTINCT corpus endpoints that matched >=1 template;
+    # "sent" counts the resulting SCENARIOS (one endpoint can produce many,
+    # across templates and payload/encoding variants), so sent can exceed
+    # bound -- both just need to be genuinely non-zero here.
+    assert ev["bound"] > 0
+    assert ev["sent"] > 0
+
+
+def test_live_surface_that_binds_nothing_stamps_an_error(tmp_path, monkeypatch):
+    """R7's new, sharper defect signal: live>0 and bound==0 -- real,
+    reachable surface existed and NOT ONE item bound a battery template.
+    Unlike plain `ranked==0`/`harvested>0` (now degraded, not error), this
+    is unambiguous evidence of a broken corpus->battery seam (R5/R6),
+    independent of dispatch_failed/dispatch_refused/gate_denied."""
+    monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
+    monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
+
+    def _unbindable_runner(tool, target, **kwargs):
+        if tool == "gau":
+            return _Res(stdout="http://example.com/a?zzzzz=1\n")
+        return _Res(stdout="")
+
+    apex, _sd = _apex(tmp_path)
+    elog = EventLog(tmp_path / "run")
+    rs = _FakeRunState(apex, runner_fn=_unbindable_runner, send_fn=_send_fn, elog=elog)
+    orch._phase_battery(rs)
+    ev = _corpus_events(tmp_path, elog)[0]
+    assert ev["live"] > 0
+    assert ev["bound"] == 0
+    assert "error" in ev and "bound" in ev["error"]
+
+
 def test_dispatch_failed_and_ffuf_calls_in_event(tmp_path, monkeypatch):
     """Finding 3/10: both counters are accumulated in `harvest_stats` but the
     pre-fix emit dict omitted them entirely."""
@@ -510,7 +552,10 @@ def test_no_records_with_dispatch_failed_stamps_an_error_for_health_report(tmp_p
     ev = _corpus_events(tmp_path, elog)[0]
     assert ev["reason"] == "no_records"
     assert ev["ranked"] == 0
-    assert "error" in ev and "ranked" in ev["error"]
+    # R7: the message wording narrowed from "corpus produced zero ranked
+    # items" to naming the actual stage-own defect (dispatch_failed) --
+    # still an escalating `error`, just a more honest one.
+    assert "error" in ev and "harvest call(s) failed" in ev["error"]
 
 
 def test_no_hosts_does_not_stamp_an_error(tmp_path, monkeypatch):
@@ -698,11 +743,16 @@ def test_clean_empty_harvest_grades_fired_not_error(tmp_path, monkeypatch):
     assert graded["corpus"]["status"] == health_report.FIRED
 
 
-def test_harvested_but_zero_ranked_still_stamps_error(tmp_path, monkeypatch):
-    """Ruling 1, positive case retained: hosts existed, harvest produced
-    records, but every probed record came back dead -- `ranked == 0` is
-    corpus's OWN defect (not an absent-input case), so `error` must still
-    be stamped."""
+def test_harvested_but_zero_ranked_is_degraded_not_error(tmp_path, monkeypatch):
+    """R7 supersedes Ruling 1's "positive case retained": hosts existed,
+    harvest produced records, every probed record came back dead (the
+    ordinary mostly-dead-archive-history outcome -- indistinguishable here
+    from a genuine break without a sharper signal) -- `ranked == 0` alone,
+    with no dispatch failure/refusal/gate-denial and no live surface that
+    failed to bind, is no longer escalating on its own (that was Ruling 1's
+    exact false-alarm shape, just narrowed to the harvested/ranked pair
+    instead of harvested alone). It is now a non-escalating `degraded`
+    note with the counters still visible."""
     import amaterasu.agent.corpus_probe as corpus_probe_mod
     monkeypatch.setattr(config_mod, "RATE_PER_HOST_RPS", 10_000.0)
     monkeypatch.setattr(config_mod, "RATE_PER_APEX_RPS", 10_000.0)
@@ -719,7 +769,8 @@ def test_harvested_but_zero_ranked_still_stamps_error(tmp_path, monkeypatch):
     ev = _corpus_events(tmp_path, elog)[0]
     assert ev["ranked"] == 0
     assert ev["harvested"] > 0
-    assert "error" in ev
+    assert "error" not in ev
+    assert "degraded" in ev and "ranked" in ev["degraded"]
 
 
 def test_rank_corpus_raising_on_second_host_leaves_ranked_matching_out(tmp_path, monkeypatch):

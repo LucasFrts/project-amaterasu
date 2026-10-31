@@ -156,6 +156,36 @@ def test_rank_scenarios_merges_corpus_scenarios_ahead_of_mined_surface_ones():
     assert out[1] is mined_scn
 
 
+# --- R7: assemble() reports bound/sent for corpus-sourced endpoints -------
+
+def test_assemble_stats_report_corpus_bound_and_sent():
+    """R7: assemble()'s stats must carry how many DISTINCT corpus-sourced
+    endpoints bound a template at all ('corpus_bound') and how many
+    corpus-sourced scenarios survived dedup/budget into the final output
+    ('corpus_sent') -- the one pair of numbers that would have surfaced
+    R5/R6 being broken (bound>0, sent==0) instead of reading ranked=1200
+    as a triumph."""
+    eps = [{"method": "GET", "path": f"/c{i}", "params": ["id"],
+           "url": f"http://h/c{i}?id=1", "param": "id",
+           "inject_at": "param", "vuln_class": "sqli", "corpus_rank": i}
+          for i in range(3)]
+    stats: dict = {}
+    out = asm.assemble(host="https://h", fingerprint={}, endpoints=eps,
+                       suspected=["sqli"], in_scope=["h"], forge_ctx=None, stats=stats)
+    assert stats["corpus_bound"] == 3
+    assert stats["corpus_sent"] == sum(1 for s in out if s.corpus_rank is not None)
+    assert stats["corpus_sent"] > 0
+
+
+def test_assemble_stats_corpus_bound_is_zero_for_a_mined_surface_only_run():
+    eps = [{"method": "GET", "path": "/a", "params": ["id"], "url": "https://h/a?id=1"}]
+    stats: dict = {}
+    asm.assemble(host="https://h", fingerprint={}, endpoints=eps,
+                suspected=["sqli"], in_scope=["h"], forge_ctx=None, stats=stats)
+    assert stats["corpus_bound"] == 0
+    assert stats["corpus_sent"] == 0
+
+
 def test_the_generic_tail_reservation_survives_truncation_in_the_send_log():
     """At a tight budget over a large corpus with a reserved generic tail
     (corpus_rank's own §1.5 interleaving), at least one low-tier/generic

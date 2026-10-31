@@ -2173,7 +2173,8 @@ def _phase_fingerprint(rs: RunState) -> None:
                           f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
 
 
-def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, list[dict]]:
+def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn,
+                                _capture: dict | None = None) -> dict[str, list[dict]]:
     """Harvest -> probe -> rank the request corpus (Tasks 6/4/5,
     request-corpus-pipeline plan) for every subdomain this run has already
     enumerated, producing the per-host ranked rows `_battery_phase`'s
@@ -2255,7 +2256,23 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
     computation `try`, so a telemetry fault (a bad `elog.emit` stub, a
     `_scrub_session` bug, a `pacer.stats()` shape drift) can never discard
     the already-computed `out` -- fix-round findings 2/5/8, mirroring the
-    same discipline `EventLog.emit` already applies to its own notifier."""
+    same discipline `EventLog.emit` already applies to its own notifier.
+
+    `_capture` (R7, request-corpus-pipeline plan): this function runs
+    BEFORE the battery itself (`_battery_phase`) ever sends a request, so
+    it genuinely cannot know how many corpus items actually bound a
+    template or were sent -- that is only knowable once `assemble()`/the
+    executor run, moments later. By default (`_capture=None`, every
+    existing direct caller) this function still emits its own "corpus"
+    event immediately, with no `bound`/`sent` fields -- an honest answer
+    for "what did harvest/probe/rank alone produce". `_phase_battery`
+    (the one production caller) passes a dict here instead: this function
+    fills it with the computed `detail`/`harvest_stats`/`reason`/`error`
+    and SKIPS its own emit, so `_phase_battery` can add the real
+    `bound`/`sent` (read back from each battered host's own
+    `scenario_stats`, which `agent/battery/assemble.py`'s `corpus_bound`/
+    `corpus_sent` counters now carry) and emit ONE final, complete event
+    after battery has actually run."""
     harvest_stats: dict = {
         "harvested": 0, "dispatch_failed": 0, "dispatch_refused": 0,
         "ffuf_calls": 0, "by_source": {}, "merge_skipped": 0,
@@ -2266,6 +2283,7 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
     detail: dict = {}
     reason: str | None = None
     error: str | None = None
+    _except_error: str | None = None
     total_hosts = 0
 
     def _merge_harvest_stats(batch_stats: dict) -> None:
@@ -2471,6 +2489,13 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
         # ("leaves `out` at its already-computed value") instead of
         # contradicting it.
         error = repr(exc)
+        # R7: captured separately from the alarm-condition `error` below
+        # (which never overwrites this -- the alarm block is gated on
+        # `error is None`) so `_phase_battery`'s deferred re-derivation
+        # can tell "the pipeline itself crashed" (always an error,
+        # regardless of ranked/bound) from "the alarm's own broad rule
+        # fired" (which R7 replaces with a narrower one).
+        _except_error = error
 
     # The stage genuinely ran (hosts existed) but shipped nothing rankable --
     # every harvest tool raised/overran (`dispatch_failed`), every harvest
@@ -2593,10 +2618,20 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn) -> dict[str, li
             full_detail["reason"] = reason
         if error is not None:
             full_detail["error"] = error
-        try:
-            rs.elog.emit("subsystem", phase="battery", detail=full_detail)
-        except Exception:  # noqa: BLE001 - telemetry must never raise
-            pass
+        if _capture is not None:
+            # R7: defer to `_phase_battery`, which adds bound/sent (only
+            # knowable once battery has actually run) and emits once.
+            _capture["detail"] = full_detail
+            _capture["harvest_stats"] = dict(harvest_stats)
+            _capture["reason"] = reason
+            _capture["error"] = error
+            _capture["except_error"] = _except_error
+            _capture["total_hosts"] = total_hosts
+        else:
+            try:
+                rs.elog.emit("subsystem", phase="battery", detail=full_detail)
+            except Exception:  # noqa: BLE001 - telemetry must never raise
+                pass
 
     return out
 
@@ -2631,11 +2666,127 @@ def _phase_battery(rs: RunState) -> None:
     pacer = Pacer(per_host_rps=config_mod.RATE_PER_HOST_RPS,
                   per_apex_rps=config_mod.RATE_PER_APEX_RPS,
                   sleep_fn=(lambda _s: None) if _offline else time.sleep)
-    corpus_items_by_host = _build_corpus_items_by_host(rs, pacer=pacer, send_fn=bsend)
+    _capture: dict = {}
+    corpus_items_by_host = _build_corpus_items_by_host(rs, pacer=pacer, send_fn=bsend,
+                                                        _capture=_capture)
     n_battery = _battery_phase(rs.apex, in_scope=rs.in_scope, send_fn=bsend, elog=rs.elog,
                                 refresh=rs.battery_refresh, pacer=pacer,
                                 corpus_items_by_host=corpus_items_by_host)
     print(f"battery: ran on {n_battery} host(s)")
+    _emit_corpus_event_with_bound_sent(rs, _capture, corpus_items_by_host)
+
+
+def _emit_corpus_event_with_bound_sent(rs: RunState, capture: dict,
+                                        corpus_items_by_host: dict) -> None:
+    """R7 (request-corpus-pipeline plan): finishes the "corpus" subsystem
+    event `_build_corpus_items_by_host` deferred (via `_capture`) once
+    battery has actually run, adding `bound`/`sent` -- the one pair of
+    numbers that would have surfaced R5/R6 being broken on the first real
+    run (`bound>0, sent==0` reads as "we harvested/ranked/probed real
+    surface and then sent none of it", instead of `ranked=1200` alone
+    reading as a triumph) -- and re-deriving the error/degraded split on
+    the narrower, stage's-own-defect rule this task fixes:
+
+    error (escalating) iff reason is a genuine mid-run defect (not an
+    early, legitimate "nothing to do" exit) AND one of: a harvest-tool
+    dispatch itself failed/was refused, every host was scope-gate-denied
+    pre-dispatch, OR (`live > 0 and bound == 0`) -- the stage genuinely
+    had live surface and bound none of it to a template, the signature a
+    broken R5/R6 seam would leave. `harvested > 0 and ranked == 0` (the
+    ordinary mostly-dead-archive-history outcome) and `live == 0` are no
+    longer escalating on their own -- they become a non-escalating
+    `degraded` note with the counters still visible, never `error`
+    (Ruling 1's false-alarm problem, which `harvested > 0` alone used to
+    re-create here)."""
+    detail = capture.get("detail")
+    if detail is None or rs.elog is None:
+        return  # rs.elog was None at build time -- nothing was captured to finish
+    harvest_stats = capture.get("harvest_stats") or {}
+    reason = capture.get("reason")
+    total_hosts = capture.get("total_hosts", 0)
+    # A genuine mid-pipeline CRASH (harvest/probe/rank itself raised) is
+    # always a real defect, independent of the ranked/bound counters below
+    # -- captured separately from the alarm-condition `error`
+    # (`_build_corpus_items_by_host`'s own `except_error`, set ONLY inside
+    # its except block, never by the old broad alarm rule) so it is never
+    # discarded by the narrower re-derivation here.
+    except_error = capture.get("except_error")
+
+    bound = 0
+    sent = 0
+    for host in corpus_items_by_host or {}:
+        sd = rs.apex.subdomain(host)
+        scenario_stats = (sd.state.get("battery") or {}).get("scenario_stats") or {}
+        bound += scenario_stats.get("corpus_bound", 0)
+        sent += scenario_stats.get("corpus_sent", 0)
+    detail["bound"] = bound
+    detail["sent"] = sent
+
+    if except_error is not None:
+        detail["error"] = except_error
+        detail.pop("degraded", None)
+        try:
+            rs.elog.emit("subsystem", phase="battery", detail=detail)
+        except Exception:  # noqa: BLE001 - telemetry must never raise
+            pass
+        return
+
+    # Below here the pipeline ran to completion (no crash) -- the OLD
+    # (pre-R7) alarm-condition `error`, if any, is cleared: it used a
+    # broader rule (ORing in `harvested > 0` alone, Ruling 1's exact
+    # false-alarm shape) that this task replaces. Any `degraded` string
+    # `_build_corpus_items_by_host` already computed (partial, non-
+    # escalating faults alongside a healthy corpus: a single dispatch
+    # failure, a gate-denied URL, a host that failed to rank -- all still
+    # correct and unchanged by R7) is KEPT and appended to, never wiped.
+    detail.pop("error", None)
+    existing_degraded = detail.get("degraded")
+
+    all_hosts_gate_denied = (total_hosts > 0
+                             and harvest_stats.get("hosts_gate_denied", 0) == total_hosts)
+    live = detail.get("live", 0)
+    ranked = detail.get("ranked", 0)
+    harvested = harvest_stats.get("harvested", 0)
+    # A legitimate, fully-completed early exit (no subdomains yet at all,
+    # or every host already battered -- R3) is never this stage's OWN
+    # defect -- it is upstream absence of input, or not even an attempt
+    # this call. "no_records" (a real but empty harvest) is NOT in this
+    # set -- a dispatch failure that produced zero records is still this
+    # stage's own defect, same as before R7.
+    _legitimate_early_exit = reason in ("no_hosts", "all_hosts_battered")
+
+    error = None
+    degraded_bits: list[str] = [existing_degraded] if existing_degraded else []
+    if not _legitimate_early_exit:
+        _why = []
+        if ranked == 0 and harvest_stats.get("dispatch_failed", 0) > 0:
+            _why.append(f"{harvest_stats['dispatch_failed']} harvest call(s) failed")
+        if ranked == 0 and harvest_stats.get("dispatch_refused", 0) > 0:
+            _why.append(f"{harvest_stats['dispatch_refused']} harvest call(s) returned "
+                        f"without running")
+        if ranked == 0 and all_hosts_gate_denied:
+            _why.append(f"scope gate denied all {total_hosts} host(s) pre-dispatch")
+        if live > 0 and bound == 0:
+            _why.append(f"{live} live record(s) but 0 bound a battery template")
+        if _why:
+            error = "corpus stage defect (" + ", ".join(_why) + ")"
+        else:
+            if harvested > 0 and ranked == 0:
+                degraded_bits.append(
+                    f"{harvested} harvested but 0 ranked (likely all-dead archive history)")
+            if live == 0 and harvested > 0:
+                degraded_bits.append("0 live records")
+    if error is not None:
+        detail["error"] = error
+        detail.pop("degraded", None)
+    elif degraded_bits:
+        detail["degraded"] = "; ".join(degraded_bits)
+    else:
+        detail.pop("degraded", None)
+    try:
+        rs.elog.emit("subsystem", phase="battery", detail=detail)
+    except Exception:  # noqa: BLE001 - telemetry must never raise
+        pass
 
 
 def _phase_explore_bot(rs: RunState) -> None:
