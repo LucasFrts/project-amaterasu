@@ -826,3 +826,87 @@ branch.
    connecting in a fresh interactive Claude Code session rooted at the repo — needs a
    session restart and is the operator's to confirm. Do not claim it from a passing
    test.
+
+---
+
+## Implementer note, 2026-10-31 (Finish task 2 — partial, see redesign-mcproot.md)
+
+**What I verified live, and why it was inconclusive.** Task 2's own spec names an
+"unverified premise, must be settled first: that Claude Code (a) expands
+`${CLAUDE_PLUGIN_ROOT:-default}` in a repo-root `.mcp.json` where the var is unset,
+and (b) launches MCP servers with cwd = the project directory... Step 1 of this task
+is a 5-minute live check with `claude mcp list`, not an implementation."
+
+I ran that check in an isolated scratch dir (`/tmp/.../scratchpad/mcp_probe`), not this
+worktree, with a minimal stdio echo server:
+- `claude mcp list` from that dir (plain project `.mcp.json`, no `--mcp-config`) showed
+  my new entry as `⏸ Pending approval (run 'claude' to approve)` with the token left
+  **unexpanded** in the displayed command string (`${CLAUDE_PLUGIN_ROOT}/echo_mcp.py`,
+  no `:-.` default shown either) — Claude Code gates ANY new/changed project-level
+  `.mcp.json` server behind an interactive approval step before it will even attempt a
+  spawn, independent of whether the token would resolve. That approval gate meant I
+  could not observe premise (a) actually being exercised.
+- `claude --mcp-config <file> --strict-mcp-config mcp list` does not load the passed
+  file at all for the `mcp list` subcommand (`--mcp-config` is a top-level session flag,
+  not accepted after `mcp list`, and prefixing it before the subcommand was silently
+  ignored — the output showed only the normal globally-registered plugin servers).
+- `claude --mcp-config <file> --strict-mcp-config -p "..."` (the form that DOES load an
+  explicit config, matching how `ClaudeCodeProvider` actually invokes `claude`) ran but
+  reported "No MCP tools available this session" for a bare relative-path entry
+  (`./echo_mcp.py`, no token) — inconclusive, because my probe server's own `tools/list`
+  stub deliberately returns an empty tool array, so "no tools" does not distinguish
+  "server never connected" from "server connected and correctly reported zero tools".
+  I designed the probe to test connection via `mcp list`'s per-server status line, not
+  via `-p`'s tool-availability framing, and did not have budget left to re-probe with a
+  server that advertises ≥1 tool.
+- I then hit this session's 5-hour `claude` usage limit before I could run a corrected
+  probe (a stub with ≥1 real tool, checked via `mcp list` under `--mcp-config`).
+
+**Decision: the registry-rewiring half of Task 2 is NOT implemented.** I built and
+tested `agent/mcp/launch.py` (the self-rooting shim itself — derives the import root
+from its own `__file__`, inserts it onto `sys.path`, `runpy.run_module`s the target;
+proven via subprocess from repo/parent/`/tmp` cwds with `PYTHONPATH`/
+`AMATERASU_IMPORT_ROOT` cleared). I did **not** point either registry's python entries
+at it, and did **not** touch `plugin/assemble.py`'s Step 0 recipe body or `install.sh`'s
+export-printing path, for two reasons:
+
+1. **The premise is genuinely unverified**, not just undocumented — I could not confirm
+   either (a) or (b) live within this session, and guessing wrong silently ships a
+   registry that is broken in a DIFFERENT, possibly worse way (a wrong-code success if
+   cwd/token assumptions differ between the bridge's spawn path and Claude Code's own,
+   per the cwd-asymmetry below), not a loud `CONNECTION_CLOSED`.
+2. **The blast radius on already-adjudicated, pinned safety/correctness tests is large.**
+   `agent/tests/test_mcp_registry_rooting.py` currently pins, across Tasks 3/7/9/11:
+   every amaterasu-importing python3 server must carry
+   `env.PYTHONPATH=${AMATERASU_IMPORT_ROOT}`; `cve` must carry **no** `env` block at all
+   (a real, live-probed regression if it does — see that test's own docstring);
+   `hackerone`'s script path must route through `${AMATERASU_IMPORT_ROOT}` and resolve to
+   an existing file; neither registry may bake an absolute path; `.mcp.json` and
+   `agent/mcp/amaterasu-mcp.json` must be byte-identical token-for-token; `chrome` must
+   keep its `--proxyServer`/WebRTC-off flags. Routing every python entry through
+   `launch.py` as specified (`${CLAUDE_PLUGIN_ROOT:-.}/agent/mcp/launch.py`) requires
+   rewriting essentially all of these pins, and I found a real design gap the audit did
+   not flag: the bridge's own child processes inherit the **import root** (one level
+   above the repo) as cwd today (no `cwd=` is passed to `Popen`), while Claude Code's
+   own project-`.mcp.json` convention almost certainly uses the **repo root** (where
+   `.mcp.json` lives) as cwd — a literal relative path like `agent/mcp/launch.py` cannot
+   be correct for both consumers at once without either (i) giving the bridge an
+   explicit `cwd=` (new code, new risk, untested here) or (ii) keeping per-consumer
+   token forms that break the byte-identical invariant. Resolving that cleanly needs the
+   live check this session could not complete, not a guess.
+
+**What IS shipped from Task 2:** `agent/mcp/launch.py` + its own hermetic test
+(`agent/tests/test_mcp_launch_shim.py` — see commit). It is currently unreferenced by
+either registry, so it changes no runtime behavior and risks none of the pins above; a
+follow-up session with a clean `claude` usage window should (1) redo the live
+`claude mcp list` probe with a tool-bearing stub server, confirming both premises, then
+(2) either wire the registries through the shim (updating the pins named above
+deliberately, one at a time, same spirit as Task 7's content-keyed guards) or close this
+out as KILLed per the audit's own stated fallback ("if (b) also fails, this task is
+KILLed and the export stays — in which case do task 3's CLAUDE.md documentation
+properly").
+
+**Tasks 3 and 6 were done on the assumption Task 2 does NOT land** (the export stays
+documented, Step 0's recipe gets the cwd-independence fix rather than being deleted).
+If a follow-up session completes the registry rewiring, Step 0 and the CLAUDE.md
+paragraph should be revisited per the plan's own "if task 2 lands" branches.
