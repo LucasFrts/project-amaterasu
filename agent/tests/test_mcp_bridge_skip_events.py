@@ -357,6 +357,10 @@ def test_registry_pythonpath_prepends_to_inherited_pythonpath():
     }}
     bridge = McpBridge(registry=registry, env={"PYTHONPATH": "/opt/custom"},
                        spawn=_EnvCapturingSession)
+    # Finish task 1 (lazy pool fill): construction's own list_tools() call
+    # spawns a disposable PROBE (not added to `_members`); the real pool
+    # member fills lazily on the first real call_tool.
+    bridge.call("mcp__rag__noop", {})
     session = bridge._sessions["rag"]._members[0]
     pp = session.env.get("PYTHONPATH", "")
     parts = pp.split(os.pathsep)

@@ -51,7 +51,14 @@ def test_respawn_picks_up_a_var_exported_after_construction_live_env(monkeypatch
     """env=None (live/production default): a fault respawn must see a var
     exported to os.environ AFTER McpBridge.__init__ already ran — this is
     exactly orchestrator.run()'s AMATERASU_RUN_ID export landing after
-    _make_provider built the bridge."""
+    _make_provider built the bridge.
+
+    Finish task 1 (lazy pool fill, redesign-mcproot.md): construction now
+    spawns exactly ONE disposable PROBE session (tool-schema discovery,
+    closed immediately, never added to the pool) -- spawn #1 below. The
+    pool's first REAL member fills lazily on the first real `call_tool`
+    (spawn #2), and the fault on that member's first call triggers one
+    respawn (spawn #3) -- three spawns total, not the pre-lazy-fill two."""
     monkeypatch.delenv("AMATERASU_RUN_ID", raising=False)
     spawned_envs: list[dict] = []
     registry = {"mcpServers": {"x": {"command": "python3", "args": ["-m", "x"]}}}
@@ -59,16 +66,17 @@ def test_respawn_picks_up_a_var_exported_after_construction_live_env(monkeypatch
     bridge = McpBridge(registry=registry,
                        spawn=_spawn_factory(spawned_envs, fail_first_n_calls=1))
     assert "x" in bridge._sessions
-    assert len(spawned_envs) == 1
+    assert len(spawned_envs) == 1, "construction spawns exactly one disposable probe"
     assert spawned_envs[0].get("AMATERASU_RUN_ID") is None
 
     monkeypatch.setenv("AMATERASU_RUN_ID", "run-live-123")
     try:
-        bridge._sessions["x"].call_tool("noop", {})  # faults -> triggers _replace
+        bridge._sessions["x"].call_tool("noop", {})  # lazy real spawn, faults, respawns
     except RuntimeError:
         pass
 
-    assert len(spawned_envs) == 2, "fault must have triggered exactly one respawn"
+    assert len(spawned_envs) == 3, (
+        "expected probe + first real member + its one fault respawn")
     assert spawned_envs[-1].get("AMATERASU_RUN_ID") == "run-live-123", (
         "respawned child did not see AMATERASU_RUN_ID exported after construction "
         "-- the spawn env is still frozen"
@@ -79,14 +87,16 @@ def test_explicit_caller_env_stays_frozen_across_respawn(monkeypatch):
     """A caller-supplied `env` (every test's own usage, e.g. env={}) must stay
     frozen/deterministic across a respawn -- this is the counterpart to the
     live-env test above and guards against over-correcting into always
-    re-reading os.environ even when a test explicitly pinned the env."""
+    re-reading os.environ even when a test explicitly pinned the env.
+
+    Finish task 1 (lazy pool fill): same +1 probe-spawn accounting as above."""
     monkeypatch.delenv("AMATERASU_RUN_ID", raising=False)
     spawned_envs: list[dict] = []
     registry = {"mcpServers": {"x": {"command": "python3", "args": ["-m", "x"]}}}
 
     bridge = McpBridge(registry=registry, env={},
                        spawn=_spawn_factory(spawned_envs, fail_first_n_calls=1))
-    assert len(spawned_envs) == 1
+    assert len(spawned_envs) == 1, "construction spawns exactly one disposable probe"
     assert spawned_envs[0].get("AMATERASU_RUN_ID") is None
 
     monkeypatch.setenv("AMATERASU_RUN_ID", "should-not-leak-in")
@@ -95,7 +105,8 @@ def test_explicit_caller_env_stays_frozen_across_respawn(monkeypatch):
     except RuntimeError:
         pass
 
-    assert len(spawned_envs) == 2
+    assert len(spawned_envs) == 3, (
+        "expected probe + first real member + its one fault respawn")
     assert spawned_envs[-1].get("AMATERASU_RUN_ID") is None, (
         "an explicitly-supplied env must stay frozen/deterministic across a "
         "respawn, not pick up a live os.environ change"
