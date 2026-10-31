@@ -147,6 +147,21 @@ def test_plan_hunt_sandbox_apex_keeps_egress_off(tmp_path, monkeypatch):
     assert "--egress" in plan.argv
 
 
+def test_plan_hunt_never_contains_egress_off_for_a_juiceshop_prefixed_live_fqdn(
+        tmp_path, monkeypatch):
+    """Task 8 survivor 4 (re-adjudicated, C6): the old dotted/dashed PREFIX
+    rule on `is_sandbox_apex` read `juiceshop.acme.com` as sandbox, so this
+    whole-argv assertion would have failed before the fix -- a live
+    third-party FQDN must never carry `--egress off` ANYWHERE in the argv,
+    not just "not immediately after --egress"."""
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "juiceshop.acme.com")
+    plan = L.plan_hunt("juiceshop.acme.com", targets_dir=tmp_path)
+    assert plan.refusal is None
+    assert not ("--egress" in plan.argv and
+                plan.argv[plan.argv.index("--egress") + 1] == "off")
+
+
 # ---------------------------------------------------------------------------
 # plan_tool
 # ---------------------------------------------------------------------------

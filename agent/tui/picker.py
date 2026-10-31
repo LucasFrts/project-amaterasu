@@ -9,6 +9,7 @@ hold was retired in favor of Home (Task 5,
 `docs/superpowers/plans/2026-10-24-tui-home-screen.md`)."""
 from __future__ import annotations
 
+import ipaddress
 import json
 from collections import Counter
 from datetime import datetime, timezone
@@ -23,39 +24,39 @@ from amaterasu.agent.tui.home import brief as home_brief
 _COLUMNS = ("apex", "mode", "phase", "subdomains", "findings", "last activity")
 
 # Apex name markers for a local sandbox/benchmark (no real egress cover
-# needed — it's not a live program). Anchored, not a bare substring match: a
-# naive "marker in name" check previously flagged real live apexes that merely
-# *contain* "localhost"/"127.0.0.1" as a sub-label of an unrelated domain
-# (e.g. "api.localhost.acme.com", "LOCALHOST.corp.net", "my-localhost-tools.com",
-# "127.0.0.1.nip.io") — which would silently hand them `--egress off` (BARE
-# real IP) as though they were the sandbox benchmark itself.
-#
-# - juiceshop/juice-shop: these are deliberately-chosen benchmark app names, so
-#   a leading-label match (the apex IS the marker, or starts with it followed
-#   by "." or "-", e.g. "juice-shop.local") is intentional and low-risk.
-# - localhost/127.0.0.1: these are real DNS/IP constructs that can legitimately
-#   appear as a SUB-label of a live domain the operator does not control, so
-#   they are matched only in the TLD/own-address position: the apex equals the
-#   marker outright, or (for "localhost") ends with ".localhost" — never as a
-#   prefix or a bare substring.
-_SANDBOX_PREFIX_MARKERS = ("juiceshop", "juice-shop")
+# needed — it's not a live program). Task 8 survivor 4 (re-adjudicated, C6):
+# an earlier dotted/dashed PREFIX rule here ("juiceshop." / "juice-shop-")
+# read `juiceshop.acme.com` AND `juice-shop-staging.acme.com` -- live
+# third-party FQDNs that merely START WITH a benchmark name -- as sandbox,
+# silently handing them `--egress off` (BARE real IP, no host VPN). The fix
+# is an ALLOWLIST, not a repaired prefix rule: a name is sandbox iff it is
+# exactly one of the two benchmark names, or it resolves to a real loopback
+# address (`ipaddress.*.is_loopback`, which also covers "::1" and the whole
+# 127.0.0.0/8 block), or it is "localhost"/"*.localhost". Nothing here is
+# matched as a PREFIX of anything else — a live apex that merely contains
+# "localhost"/"127.0.0.1"/"juiceshop" as a sub-label or superstring of an
+# unrelated domain (e.g. "api.localhost.acme.com", "127.0.0.1.nip.io",
+# "juiceshop.acme.com") must read as live, never sandbox.
+_SANDBOX_EXACT_NAMES = frozenset({"juiceshop", "juice-shop"})
 _SANDBOX_LOCALHOST_SUFFIX = "localhost"
-_SANDBOX_LOOPBACK_EXACT = "127.0.0.1"
 
 # Back-compat name some callers/tests may still reference.
-SANDBOX_APEX_MARKERS = _SANDBOX_PREFIX_MARKERS + (_SANDBOX_LOCALHOST_SUFFIX, _SANDBOX_LOOPBACK_EXACT)
+SANDBOX_APEX_MARKERS = tuple(_SANDBOX_EXACT_NAMES) + (_SANDBOX_LOCALHOST_SUFFIX,)
 
 
 def is_sandbox_apex(apex: str) -> bool:
     name = apex.lower().rstrip(".")
-    if name == _SANDBOX_LOOPBACK_EXACT:
+    if name in _SANDBOX_EXACT_NAMES:
         return True
     if name == _SANDBOX_LOCALHOST_SUFFIX or name.endswith("." + _SANDBOX_LOCALHOST_SUFFIX):
         return True
-    for marker in _SANDBOX_PREFIX_MARKERS:
-        if name == marker or name.startswith(marker + ".") or name.startswith(marker + "-"):
-            return True
-    return False
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        # Not a valid IPv4/IPv6 literal at all (the overwhelmingly common
+        # case: a real hostname) -- never partially parse a loopback prefix
+        # out of a longer string like "127.0.0.1.nip.io".
+        return False
 
 
 def _read_state(state_path: Path) -> dict | None:

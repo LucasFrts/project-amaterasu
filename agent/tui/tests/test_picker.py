@@ -157,7 +157,7 @@ def test_format_row_leaves_real_apex_as_live():
 
 def test_is_sandbox_apex_matches_known_markers():
     assert P.is_sandbox_apex("juiceshop")
-    assert P.is_sandbox_apex("juice-shop.local")
+    assert P.is_sandbox_apex("juice-shop")
     assert P.is_sandbox_apex("JuiceShop")
     assert not P.is_sandbox_apex("acme.com")
 
@@ -190,6 +190,42 @@ def test_is_sandbox_apex_matches_localhost_suffix_form():
     assert P.is_sandbox_apex("localhost")
     assert P.is_sandbox_apex("foo.localhost")
     assert P.is_sandbox_apex("127.0.0.1")
+
+
+# ---------------------------------------------------------------------------
+# Task 8 survivor 4 (re-adjudicated, C6) -- the old dotted/dashed PREFIX
+# rule ("juiceshop." / "juice-shop-") read `juiceshop.acme.com` AND
+# `juice-shop-staging.acme.com` as sandbox, handing a LIVE third-party FQDN
+# `--egress off` (bare real IP, no host VPN). The fix is an
+# `ipaddress.*.is_loopback` allowlist plus the two benchmark names matched
+# EXACTLY, never as a prefix.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("live_apex", [
+    "juiceshop.acme.com",
+    "juice-shop-staging.acme.com",
+    "juice-shop.local",       # old prefix rule's own test case -- now live
+])
+def test_is_sandbox_apex_rejects_juiceshop_prefixed_live_fqdns(live_apex):
+    assert not P.is_sandbox_apex(live_apex)
+
+
+@pytest.mark.parametrize("sandbox_apex", [
+    "juiceshop.localhost",
+    "juiceshop",
+    "juice-shop",
+    "127.0.0.1",
+    "::1",
+])
+def test_is_sandbox_apex_accepts_the_loopback_allowlist(sandbox_apex):
+    assert P.is_sandbox_apex(sandbox_apex)
+
+
+def test_is_sandbox_apex_rejects_a_non_loopback_ip_shaped_name():
+    """`127.0.0.1.nip.io` is not a valid IPv4/IPv6 literal (5 dotted
+    segments) -- `ipaddress.ip_address` must refuse it (ValueError), not
+    partially parse a loopback prefix out of it."""
+    assert not P.is_sandbox_apex("127.0.0.1.nip.io")
 
 
 def test_launch_argv_for_targets_dir_override(tmp_path):
