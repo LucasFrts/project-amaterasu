@@ -10,9 +10,11 @@ second arithmetic confirm; `oob` is strong only on a real callback.
 
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass, field
 from typing import Protocol
+from urllib.parse import unquote
 
 from .. import evidence
 from .schema import OracleSpec
@@ -67,20 +69,32 @@ _SQL_ERRORS = re.compile(
     re.IGNORECASE,
 )
 
-_DANGEROUS = ("<", ">", '"', "'", "/")
+# Breakout-qualifying chars: a tag-breakout claim is only ever anchored to a
+# context-changing char (open/close a tag), never a quote or slash — those
+# are the two most common BENIGN reflection contexts there are (an HTML
+# attribute value, a URL path segment) and both legitimately contain `"`/
+# `'`/`/` as part of the page's own markup, not as evidence of an injected
+# breakout. See T2 / R3.
+_DANGEROUS = ("<", ">")
 
 # Soft-404 / generic-block TITLE-OR-HEADING signatures, case-insensitive. A dead
 # archive URL (web-archive corpus is mostly these) returns 200 with a
-# human-readable "not found"/"access denied" page that still echoes whatever
-# marker we injected in the request path/query. This is anchored to <title>/<h1>
-# text only (via `_heading_text` below), never a bare whole-body substring
-# search — "404" or "not found" is common, legitimate copy on a live page
-# (a JSON `{"id": 404}`, a "your session has not found a match" message), and
-# an unanchored search over the whole body silently erases those real hits.
+# human-readable "not found" page that still echoes whatever marker we
+# injected in the request path/query. This is anchored to <title>/<h1> text
+# only (via `_heading_text` below), never a bare whole-body substring search —
+# "404" or "not found" is common, legitimate copy on a live page (a JSON
+# `{"id": 404}`, a "your session has not found a match" message), and an
+# unanchored search over the whole body silently erases those real hits.
 # Soft-404 pages announce themselves in the page title/heading, which is why
 # the brief's own fixtures all wrap the signature in <title>/<h1>.
+#
+# Deliberately does NOT match "access denied" (T1 / R2): an authorization-
+# error page is live application surface, not a dead URL — it is a common,
+# real XSS surface (an authz-error page very often echoes the resource the
+# user asked for), and conflating it with a soft-404 silently erased that
+# whole class of finding.
 _SOFT_404 = re.compile(
-    r"(page\s+not\s+found|not\s+found|\b404\b|access\s+denied)",
+    r"(page\s+not\s+found|not\s+found|\b404\b)",
     re.IGNORECASE,
 )
 
@@ -107,10 +121,19 @@ def _heading_text(body: str) -> str:
 
 def response_is_judgeable(resp: dict | None) -> tuple[bool, str]:
     """True + "" when `resp` is real application surface an oracle may score on;
-    False + a reason when it is a dead/blocked response (404/410, a WAF/edge
-    block page, a soft-404 title/heading signature, or a near-empty
-    blocked-status page) whose body, if it echoes our marker, is doing so by
-    accident — never a real reflection/signature/error finding.
+    False + a reason when it is a dead/blocked response (404/410 WITH a
+    corroborating dead-page signal, a WAF/edge block page, a soft-404
+    title/heading signature, or a near-empty blocked-status page) whose body,
+    if it echoes our marker, is doing so by accident — never a real
+    reflection/signature/error finding.
+
+    404/410 is NOT refused on status alone (T1 / R1): a 404 for a resource
+    can carry a real, live app body (an SPA client router, an API error page
+    that still echoes the request) — the status code says nothing about
+    whether the browser executes a script in that body. The same
+    corroborating-signal bar as the 401/403/405/429/5xx branch applies: a
+    WAF/edge block page, a near-empty boilerplate body, or a soft-404
+    title/heading. Absent all three, a 404/410 is judged, not refused.
 
     Both the WAF-block check and the soft-404 check are status-gated (not
     applied to an arbitrary status) so a genuinely live 200 response is never
@@ -129,7 +152,14 @@ def response_is_judgeable(resp: dict | None) -> tuple[bool, str]:
         status = 0
     body = resp.get("body") or ""
     if status in (404, 410):
-        return False, "404"
+        if evidence.is_waf_block_response(body):
+            return False, "404-waf-block"
+        stripped = re.sub(r"<[^>]+>", "", body).strip()
+        if len(stripped) < _MIN_APP_CONTENT_CHARS:
+            return False, "404-empty"
+        if _SOFT_404.search(_heading_text(body)):
+            return False, "404-soft"
+        return True, ""
     if status in (401, 403, 405, 429) or status >= 500:
         if evidence.is_waf_block_response(body):
             return False, "waf-block"
@@ -172,6 +202,72 @@ def _script_spans(body: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _executable_context(body: str, marker: str | None) -> bool:
+    """True when `marker`'s (first) occurrence in `body` lands inside a
+    <script> element — proof regardless of HTTP status, since the browser
+    executes a script in a 404/410/"access denied" body exactly as it would
+    in a 200. Shared by `_reflection` and `evaluate`'s not-judgeable gate
+    (T1 / R1, R2): the gate must check this BEFORE refusing on status, not
+    after."""
+    if not marker or marker not in body:
+        return False
+    idx = body.index(marker)
+    return any(s <= idx < e for (s, e) in _script_spans(body))
+
+
+def _decode(s: str, *, max_rounds: int = 3) -> str:
+    """Best-effort, bounded URL+HTML decode. `payload_mutate` expands encoding
+    variants of a payload, and a server that decodes-then-reflects turns a
+    dangerous char invisible to a raw-string scan (R4) — decode first so the
+    breakout check sees what the browser will actually see. Bounded (not a
+    while-True) so a pathological payload can't spin; most payloads need 0-1
+    rounds, two independent encoding layers need 2."""
+    out = s or ""
+    for _ in range(max_rounds):
+        nxt = html.unescape(unquote(out))
+        if nxt == out:
+            break
+        out = nxt
+    return out
+
+
+def _adjacent_chars(s: str, idx: int, span_len: int, *, radius: int = 2) -> dict[int, str]:
+    """Map relative offset -> char for up to `radius` chars immediately
+    before (negative offsets) and after (positive offsets, +1 = the char
+    right after the span) a span of length `span_len` starting at `idx`."""
+    out: dict[int, str] = {}
+    for off in range(1, radius + 1):
+        pos = idx - off
+        if 0 <= pos < len(s):
+            out[-off] = s[pos]
+    end = idx + span_len
+    for off in range(1, radius + 1):
+        pos = end + off - 1
+        if 0 <= pos < len(s):
+            out[off] = s[pos]
+    return out
+
+
+def _positional_breakout(payload: str, marker: str, body: str, idx: int) -> list[str]:
+    """Claim a tag-breakout char only when the (decoded) PAYLOAD placed a
+    context-changing char (`<`/`>`) at a given offset next to the marker, AND
+    the response window reproduces that same char, unencoded, at that exact
+    offset (T2 / R3, R4). Set-membership over a ±2 window (main's prior
+    fix) cannot tell an injected quote/slash from the page's own markup —
+    positional, char-identical matching can.
+    """
+    if not payload:
+        return []
+    p_idx = payload.find(marker)
+    if p_idx < 0:
+        return []
+    payload_adj = _adjacent_chars(payload, p_idx, len(marker))
+    body_adj = _adjacent_chars(body, idx, len(marker))
+    survived = [c for off, c in payload_adj.items()
+                if c in _DANGEROUS and body_adj.get(off) == c]
+    return sorted(set(survived))
+
+
 def _reflection(spec: OracleSpec, baseline, responses, marker, payload: str = "") -> OracleResult:
     if not marker:
         return OracleResult(False, "none", "reflection", {"why": "no marker"})
@@ -182,18 +278,16 @@ def _reflection(spec: OracleSpec, baseline, responses, marker, payload: str = ""
         return OracleResult(False, "none", "reflection", {"why": "marker not reflected"})
 
     # strong if any occurrence lands in an executable (script) context, or a
-    # breakout char that the INJECTED PAYLOAD itself contained survives
-    # unencoded adjacent to the marker. Proximity alone is not enough — real
-    # page markup around a harmless, HTML-encoded reflection (e.g.
-    # "&lt;/x MARKER&gt;") also puts '<'/'>' within the window, so the
-    # breakout claim must be anchored to a dangerous char the payload
-    # actually sent, not to whatever punctuation the template happens to
-    # wrap the marker in.
-    executable = any(s <= body.index(marker) < e for (s, e) in _script_spans(body))
+    # breakout char the INJECTED PAYLOAD itself placed next to the marker
+    # survives unencoded at that exact position. Proximity/set-membership
+    # alone is not enough — real page markup around a harmless reflection
+    # (an attribute value, a URL path segment, an HTML-encoded breakout) also
+    # puts '<'/'>'/'"'/'/' within a ±2 window without being an injected
+    # breakout — see `_positional_breakout`.
+    executable = _executable_context(body, marker)
     idx = body.index(marker)
-    window = body[max(0, idx - 2): idx + len(marker) + 2]
-    payload_chars = {c for c in _DANGEROUS if c in (payload or "")}
-    survived = sorted(c for c in payload_chars if c in window)
+    decoded_payload = _decode(payload or "")
+    survived = _positional_breakout(decoded_payload, marker, body, idx)
     breakout = bool(survived)
     if executable or breakout:
         return OracleResult(True, "strong", "reflection",
@@ -332,6 +426,12 @@ def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
     # oob is exempt too: the proof lives in the collaborator callback, not the
     # in-band response — a blind SSRF to a metadata URL very often comes back
     # 403/404/500 in-band even when the OOB side-channel fired clean.
+    # reflection is exempt whenever the marker already lands in an executable
+    # (script) context (T1 / R1, R2): the gate must be evaluated BEFORE
+    # `_reflection`'s own executable-context branch, not after it — a 404/410
+    # page or a 200 "access denied" page that reflects the marker inside a
+    # <script> is proof regardless of status, so the dead/archive-URL gate
+    # must never get a chance to discard it.
     # Only responses[0] (the primary send) is gated, and only once: every
     # single-response oracle (_reflection/_sql_error/_signature/_header) reads
     # responses[0] exclusively, and _diff reads secondaries itself to compute
@@ -339,9 +439,12 @@ def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
     # itself the positive boolean-SQLi/SSTI differential) must not discard a
     # live primary finding or get gated out of its own differential.
     if otype not in ("time", "oob") and responses:
-        judgeable, reason = response_is_judgeable(responses[0])
-        if not judgeable:
-            return OracleResult(False, "none", otype, {"why": f"not-judgeable:{reason}"})
+        primary = responses[0]
+        exempt = otype == "reflection" and _executable_context(_body(primary), marker)
+        if not exempt:
+            judgeable, reason = response_is_judgeable(primary)
+            if not judgeable:
+                return OracleResult(False, "none", otype, {"why": f"not-judgeable:{reason}"})
     if otype == "oob":
         return _oob(spec, baseline, responses, marker, collaborator)
     if otype == "reflection":

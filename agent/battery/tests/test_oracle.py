@@ -256,3 +256,69 @@ def test_boolean_sqli_len_differs_scores_when_false_branch_is_a_404():
     r = evaluate(spec, baseline=None, responses=[true_branch, false_branch], marker=None)
     assert r.hit is True and r.tier == "strong"
     assert r.evidence["mode"] == "bool-len"
+
+
+# --- T1 (R1/R2): the judgeability gate must not refuse a real executable-context
+# reflection just because the status is 404/410 or the heading says "access
+# denied" — the gate must exempt an in-<script> reflection entirely, and must
+# not treat an authorization page as a dead/archive URL.
+
+
+def test_marker_in_script_on_404_is_strong_not_refused():
+    body = "<h1>Not Found</h1><script>var p='/x?q=MARK123'</script>"
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 404, "body": "<h1>Not Found</h1>"},
+                 responses=[{"status": 404, "body": body}], marker="MARK123")
+    assert r.hit is True and r.tier == "strong"
+    assert r.evidence["context"] == "executable"
+
+
+def test_access_denied_heading_with_executable_reflection_is_strong():
+    body = '<h1>Access denied</h1><script>var x="MARK123"</script>'
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<h1>Access denied</h1>"},
+                 responses=[{"status": 200, "body": body}], marker="MARK123")
+    assert r.hit is True and r.tier == "strong"
+    assert r.evidence["context"] == "executable"
+
+
+def test_bare_404_body_text_echo_without_executable_context_still_refused():
+    # Same shape as test_marker_echoed_by_404_is_not_a_reflection above: a dead
+    # archive URL whose 404 page echoes the marker in plain body text (not
+    # inside a script) must still be refused — the executable-context
+    # exemption must not blanket-exempt every 404.
+    resp = {"status": 404, "body": "<h1>Not Found</h1> plain text echo MARK123 more boilerplate copy here"}
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 404, "body": "<h1>Not Found</h1>"},
+                 responses=[resp], marker="MARK123")
+    assert r.hit is False
+    assert "not-judgeable" in r.evidence["why"]
+
+
+# --- T2 (R3/R4): reflection breakout must be positional, not set-membership —
+# a benign attribute/path reflection must not score `strong`, and a payload the
+# server decodes and reflects raw must not lose `strong`.
+
+
+def test_attribute_value_reflection_is_not_a_tag_breakout():
+    body = '<input value="MARK123" />'
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": '<input value="" />'},
+                 responses=[{"status": 200, "body": body}], marker="MARK123",
+                 payload="'\"></x{marker}>".replace("{marker}", "MARK123"))
+    assert r.hit is True and r.tier == "weak"
+    assert r.evidence["context"] == "inert"
+
+
+def test_url_path_reflection_is_not_a_tag_breakout():
+    body = '<img src="/u/MARK123/avatar">'
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": '<img src="/u/avatar">'},
+                 responses=[{"status": 200, "body": body}], marker="MARK123",
+                 payload="'\"></x{marker}>".replace("{marker}", "MARK123"))
+    assert r.hit is True and r.tier == "weak"
+    assert r.evidence["context"] == "inert"
+
+
+def test_url_encoded_payload_decoded_and_reflected_raw_is_strong():
+    body = "<div></xMARK123></div>"
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<div></div>"},
+                 responses=[{"status": 200, "body": body}], marker="MARK123",
+                 payload="%27%22%3E%3C%2FxMARK123%3E")
+    assert r.hit is True and r.tier == "strong"
+    assert r.evidence["context"] == "tag-breakout"
