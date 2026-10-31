@@ -2713,7 +2713,8 @@ def _phase_strix_exploit(rs: RunState) -> None:
                                     provider=_judgment_provider(rs.senior_provider, rs.provider),
                                     pick=rs.pick, think=think, elog=rs.elog, sd=_sd,
                                     strategist=rs.strategist, identities=[],
-                                    replay_send_fn=None))
+                                    replay_send_fn=None,
+                                    battery_evidence=_item.get("battery_evidence")))
                             return _sp.promote_hunt_result(
                                 _hres, _item, sd=_sd, gate_fn=_gate_fn,
                                 validate_fn=(_validate_fn if "validate" in rs.phases else None),
@@ -2989,10 +2990,16 @@ class _LeadProcessor:
                           detail={"vuln_class": cand.get("vuln_class"),
                                   "real": (cand.get("verify") or {}).get("real")})
             rs.set_phase("validate")
+            # T5: item (the orchestrator-held lead, never the LLM-authored cand)
+            # carries real battery_evidence when _battery_escalation fired for
+            # this lead's class -- thread it into the gate so the escalation's
+            # deterministic proof actually reaches the 7-Q gate instead of
+            # being told to the hunter and then dropped.
             promoted = _validate_candidate(
                 cand, sub=sub, parent=rid, in_scope=in_scope, gate=gate,
                 provider=_judgment_provider(senior_provider, provider), pick=pick, think=think, elog=elog, sd=sd,
-                strategist=strategist, identities=_iv_ids, replay_send_fn=_iv_send_fn)
+                strategist=strategist, identities=_iv_ids, replay_send_fn=_iv_send_fn,
+                battery_evidence=item.get("battery_evidence"))
             if not promoted and _is_impact(cand.get("vuln_class")):
                 # Safety net: an impact-class candidate the validator rejected earns
                 # one forced senior consult before we discard it.
@@ -3043,7 +3050,8 @@ class _LeadProcessor:
                                 rc, sub=sub, parent=None, in_scope=in_scope, gate=gate,
                                 provider=_judgment_provider(senior_provider, provider), pick=pick, think=think, elog=elog,
                                 sd=sd, strategist=strategist, identities=_iv_ids,
-                                replay_send_fn=_iv_send_fn)
+                                replay_send_fn=_iv_send_fn,
+                                battery_evidence=item.get("battery_evidence"))
         # Enqueue pivots from the hunt reply and from probe response signals.
         new_leads = pivots_mod.merge(
             pivots_mod.from_agent(data, lead),
@@ -3104,7 +3112,8 @@ class _LeadProcessor:
                     provider=_judgment_provider(senior_provider, provider),
                     pick=pick, think=think, elog=elog, sd=sd,
                     strategist=strategist, identities=_iv_ids,
-                    replay_send_fn=_iv_send_fn)
+                    replay_send_fn=_iv_send_fn,
+                    battery_evidence=item.get("battery_evidence"))
         outcome, cut = _lead_outcome(data, made_progress,
                                      cands_after=len(sd.state.get("candidates", [])),
                                      cands_before=cands_before,
