@@ -274,6 +274,12 @@ class _FakeRunState:
         self.in_scope = ["h"]
         self.elog = None
         self.battery_send_fn = send_fn
+        # R2: `_phase_battery` builds its own Pacer with a real clock/sleep
+        # unless `rs.mock` -- this test sends no real traffic (fake
+        # runner_fn/send_fn), so it is exactly the offline case `mock=True`
+        # exists for; without it, R2's archive-crawl pacing would burn real
+        # wall-clock seconds for a pure wiring unit test.
+        self.mock = True
 
     def set_phase(self, phase):
         pass

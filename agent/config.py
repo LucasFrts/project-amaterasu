@@ -195,6 +195,37 @@ FFUF_RATE_RPS: int = 2
 # because each one individually fits under FFUF_REQUEST_BUDGET_PER_HOST.
 FFUF_DEST_HOST_CAP: int = 5
 
+# R2 (2026-10-31, same fix round as R1): the archive/crawl pass
+# (gau/katana/waybackurls, HARVEST_TOOLS above) was dispatched through a BARE
+# `runner_fn` -- no pacer at all, for any of the three tools, on every
+# subdomain the harvest touches (including the non-core `other_hosts` batch).
+# `katana` is an ACTIVE CRAWLER against the live target (it walks real links/
+# forms/JS-referenced endpoints, unlike gau/waybackurls which only query
+# third-party archive APIs -- `arsenal/tools.yaml`'s own `avoid_when` says so:
+# "Crawls the live app (sends requests)... respect rate limits"), so it is the
+# one HARVEST_TOOLS member that needs the same acquire_many-style budget ffuf
+# got in R1, not just a single acquire() token.
+#
+# ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST is charged to the pacer (via
+# Pacer.acquire_many) before each katana dispatch -- a crawl ceiling, not a
+# per-page accounting: katana's own `-d 2` depth + its process timeout
+# already bound how far it can walk, this just makes the PACER agree with
+# that bound instead of trusting an un-provable "it probably stopped early."
+# KATANA_RATE_RPS is passed as katana's own `-rl` (rate-limit, requests/sec)
+# extra_args flag, matching RATE_PER_HOST_RPS -- belt and suspenders, same
+# reasoning as FFUF_RATE_RPS in R1.
+ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST: int = 120
+KATANA_RATE_RPS: int = 2
+# gau/waybackurls hit a third-party archive API (Wayback/CDX/gau's own
+# providers), not the target -- they still go through the pacer (so a
+# degenerate/malicious archive provider can't be used to flood a target
+# indirectly, and so `stats()` has one honest ledger of every dispatch this
+# stage makes), but at ONE token each, the ordinary acquire() cost, since
+# there is no live-target request volume behind a single archive-API query
+# the way there is behind one ffuf or katana dispatch. This asymmetry is
+# deliberate -- see harvest_requests' own docstring.
+ARCHIVE_API_TOOLS = frozenset({"gau", "waybackurls"})
+
 # --- Battery scenario budget (per host, 2026-10-23 corpus-absorption task) --
 # T3 (slice-0 fix wave, 2026-10-31): this used to be 400 while the executor's
 # own send cap (agent.battery.executor.DEFAULT_MAX_SCENARIOS) stayed 100 — the

@@ -2594,8 +2594,21 @@ def _phase_battery(rs: RunState) -> None:
     bsend = rs.battery_send_fn or replay_mod.build_send_fn()
     from amaterasu.agent import config as config_mod
     from amaterasu.agent.pacer import Pacer
+    from amaterasu.agent.provider import FakeProvider
+    # Offline-run detection: `rs.mock` (set directly, or re-derived from
+    # isinstance(provider, FakeProvider) at `_phase_triage` -- but triage
+    # does not run in every `phases=` list, e.g. a battery-only test) OR the
+    # provider being a FakeProvider directly, checked again here so a
+    # battery-only phase list still gets it right. Either signal means no
+    # real traffic is being sent (fake runner_fn/send_fn), so the real
+    # clock/sleep here would only burn WALL-CLOCK time for no safety
+    # benefit -- R2's archive-crawl budget alone is ~60s/host of real sleep
+    # at the repo-default rate. A genuinely real run (real provider, real
+    # runner_fn) keeps the real clock/sleep -- the whole point of the pacer.
+    _offline = bool(getattr(rs, "mock", False)) or isinstance(getattr(rs, "provider", None), FakeProvider)
     pacer = Pacer(per_host_rps=config_mod.RATE_PER_HOST_RPS,
-                  per_apex_rps=config_mod.RATE_PER_APEX_RPS)
+                  per_apex_rps=config_mod.RATE_PER_APEX_RPS,
+                  sleep_fn=(lambda _s: None) if _offline else time.sleep)
     corpus_items_by_host = _build_corpus_items_by_host(rs, pacer=pacer, send_fn=bsend)
     n_battery = _battery_phase(rs.apex, in_scope=rs.in_scope, send_fn=bsend, elog=rs.elog,
                                 refresh=rs.battery_refresh, pacer=pacer,

@@ -12,8 +12,9 @@ from urllib.parse import urlparse
 
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.config import (
-    FFUF_DEST_HOST_CAP, FFUF_PAGE_CAP, FFUF_RATE_RPS, FFUF_REQUEST_BUDGET_PER_HOST,
-    HARVEST_TOOLS, RECON_DISPATCH_WAVE_WALL_S, RECON_DISPATCH_WAVE_WIDTH)
+    ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST, FFUF_DEST_HOST_CAP, FFUF_PAGE_CAP,
+    FFUF_RATE_RPS, FFUF_REQUEST_BUDGET_PER_HOST, HARVEST_TOOLS, KATANA_RATE_RPS,
+    RECON_DISPATCH_WAVE_WALL_S, RECON_DISPATCH_WAVE_WIDTH)
 from amaterasu.agent.corpus import RequestRecord, from_capture, from_url, merge
 from amaterasu.agent.endpoint_matrix import (
     _is_static, endpoint_vuln_classes, is_sensitive, url_to_endpoint)
@@ -705,7 +706,31 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
         denied_urls.add(url)
         return False
 
-    for pair, res in _dispatch_targets(pairs, runner_fn=runner_fn):
+    # R2: gau/katana/waybackurls used to reach `runner_fn` bare -- no pacer
+    # at all. `katana` is an ACTIVE CRAWLER against the live target (unlike
+    # gau/waybackurls, which only query a third-party archive API), so it is
+    # charged `ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST` via `acquire_many` (the
+    # same style as R1's ffuf fix) before each dispatch, plus its own `-rl`
+    # rate-limit flag derived from `KATANA_RATE_RPS`. gau/waybackurls still
+    # go through the pacer (so a degenerate archive provider can't be used
+    # to flood a target indirectly, and so `stats()` is one honest ledger of
+    # every dispatch this stage makes) but at the ordinary one-token
+    # `acquire()` cost -- there is no live-target request volume behind a
+    # single archive-API query the way there is behind a katana crawl.
+    _katana_extra_args = ["-rl", str(KATANA_RATE_RPS)]
+
+    def _paced_archive_runner(tool, target, **kwargs):
+        if pacer is not None:
+            host = urlparse(target).netloc or target
+            if tool == "katana":
+                pacer.acquire_many(host, ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST)
+            else:
+                pacer.acquire(host)
+        if tool == "katana":
+            return runner_fn(tool, target, extra_args=_katana_extra_args, **kwargs)
+        return runner_fn(tool, target, **kwargs)
+
+    for pair, res in _dispatch_targets(pairs, runner_fn=_paced_archive_runner):
         stage, _dispatch_target = pair
         tool = stage["tool"]
         if res is None:
