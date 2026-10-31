@@ -30,11 +30,6 @@ from typing import Mapping
 
 from amaterasu.agent.tui.theme import colors_enabled
 
-# Number of steps in the dim<->bright breathing ramp `breathe()` indexes
-# into. Four steps is enough to read as a pulse without being so fine-
-# grained that adjacent frames are indistinguishable on a real terminal.
-BREATHE_STEPS = 4
-
 # The spinner's own frame vocabulary -- deliberately NOT `liveness.GLYPHS`.
 # GLYPHS is a *meaning-bearing* status map (active/thinking/starting/
 # stalled/inactive); cycling a spinner through it would mean a perfectly
@@ -88,26 +83,6 @@ def motion_enabled(env: Mapping[str, str] | None = None) -> bool:
     return True
 
 
-def breathe(t: float, *, period: float = 2.0, env: Mapping[str, str] | None = None) -> int:
-    """A 0..BREATHE_STEPS-1 index into a dim/bright ramp for a "live run"
-    pulse. Pure function of `t` and `env`: a triangle wave (dim -> bright
-    -> dim) over `period` seconds, bounded for any `t` (including negative
-    or huge) and for a degenerate `period` (<= 0, which falls back to the
-    default rather than dividing by zero).
-
-    Static (brightest frame) when `motion_enabled(env)` is False. `env`
-    defaults to the real process environment when omitted.
-    """
-    if not motion_enabled(env):
-        return BREATHE_STEPS - 1
-    if period <= 0:
-        period = 2.0
-    phase = (t % period) / period  # always in [0, 1), even for negative t
-    triangle = 1.0 - abs(2.0 * phase - 1.0)  # 0..1, peak at phase == 0.5
-    idx = int(triangle * (BREATHE_STEPS - 1) + 0.5)
-    return max(0, min(BREATHE_STEPS - 1, idx))
-
-
 def spinner_frame(t: float, *, fps: float = 6.0, env: Mapping[str, str] | None = None) -> str:
     """The spinner frame for time `t`, cycling through a dedicated,
     ASCII-safe, status-free frame set (`_SPINNER_FRAMES`) at `fps`
@@ -124,27 +99,3 @@ def spinner_frame(t: float, *, fps: float = 6.0, env: Mapping[str, str] | None =
         fps = 6.0
     idx = int(t * fps) % len(_SPINNER_FRAMES)
     return _SPINNER_FRAMES[idx]
-
-
-def reveal_rows(
-    n: int, t: float, *, stagger: float = 0.04, env: Mapping[str, str] | None = None
-) -> int:
-    """How many of `n` rows are revealed at time `t`: monotonic in `t`,
-    `0` at or before `t == 0`, and saturating at `n` once
-    `t >= n * stagger`.
-
-    `n` immediately (no staged reveal) when `motion_enabled(env)` is
-    False, or when `n`/`stagger` are degenerate (`n <= 0` or
-    `stagger <= 0`). `env` defaults to the real process environment when
-    omitted.
-    """
-    if n <= 0:
-        return 0
-    if not motion_enabled(env):
-        return n
-    if stagger <= 0:
-        return n
-    if t <= 0:
-        return 0
-    revealed = int(t / stagger)
-    return max(0, min(n, revealed))

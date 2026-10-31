@@ -19,41 +19,43 @@ than discover them:**
 
 - Every row's status/glyph/headline comes from a full
   `brief.brief_for_target()` call (one real read of that target's
-  `state.json`/`events.jsonl`), computed once per `apex` on mount/rescan
-  and cached in `self._briefs`. `brief.py`'s own docstring describes a
+  `state.json`/`events.jsonl`), computed per `apex` on mount, on `r`, AND
+  on a periodic background tick (`_tick_brief`, Task 6 -- see
+  `_recompute_briefs`) so a run that wedges while Home stays open does not
+  freeze at its last-known status. `brief.py`'s own docstring describes a
   leaner "bulk path" (`build_brief` called directly per
   `picker.scan_targets` row, skipping the second read `brief_for_target`
   does) for a caller that renders every row on every tick; this screen
-  does neither -- it re-scans only on mount and on `r`, so the full,
-  provably-correct wrapper is used throughout rather than hand-rolling a
-  second, partial-information read path (which would have no `events`
-  list to classify health/blockers from, and would misreport "nunca
-  executado" for a target `scan_targets` already proved has a real
+  uses the full, provably-correct wrapper throughout rather than
+  hand-rolling a second, partial-information read path (which would have
+  no `events` list to classify health/blockers from, and would misreport
+  "nunca executado" for a target `scan_targets` already proved has a real
   `state.json`). Fine for the handful of local targets this screen lists;
   worth revisiting if that count grows large.
-- `home.motion`'s staged `reveal_rows` is deliberately NOT wired here: with
-  an injected, frozen `clock` (the hermetic-test discipline every other
-  module here uses), elapsed time never advances, so a reveal gated on it
-  would never leave 0 rows shown -- exactly the "stale/blank" failure this
-  plan's own tests forbid -- and wiring it safely needs a wall-clock-
-  independent timer loop this task does not add. What IS wired is
-  `motion.spinner_frame`: every row whose `Brief.status` is live
-  (`_LIVE_STATUSES`) gets a trailing frame computed fresh on every render
-  from `self.clock()` and `self.env`, with no staged/mount-relative state
-  to go stale -- a `TERM=dumb`/`NO_COLOR`/`AMATERASU_TUI_REDUCED_MOTION`
-  environment always gets the static resting frame (see `render_list_text`),
-  a motion-enabled one varies with the clock. This is the "minimum honest"
-  level the injected `env`/`clock` dependencies exist for, without the
-  timer loop `reveal_rows` would need.
+- `home.motion.spinner_frame` is the one piece of real motion this screen
+  wires in: every row whose `Brief.status` is live (`_LIVE_STATUSES`) gets
+  a trailing frame computed fresh on every render from `self.clock()` and
+  `self.env`, with no staged/mount-relative state to go stale -- a
+  `TERM=dumb`/`NO_COLOR`/`AMATERASU_TUI_REDUCED_MOTION` environment always
+  gets the static resting frame (see `render_list_text`), a
+  motion-enabled one varies with the clock. `motion.breathe` and
+  `motion.reveal_rows` (a staged row-reveal animation) were deleted
+  (Task 8 KILL) rather than kept unwired: with an injected, frozen `clock`
+  (the hermetic-test discipline every other module here uses), elapsed
+  time never advances, so a reveal gated on it would never leave 0 rows
+  shown -- exactly the "stale/blank" failure this plan's own tests
+  forbid -- and wiring either safely would need a timer loop whose only
+  real justification (the staged reveal) is invisible at this screen's
+  typical 2-10 row scale.
 
 Every operator key is handled by a single `on_key` -- there is no
 Textual-focusable input anywhere on this screen (no `OptionList`/`Input`),
 so nothing else can steal a keypress before this method sees it. A
 confirm card, once open, swallows every key itself (`enter` confirms,
-`escape` closes it, a key from `_phase_key`'s vocabulary toggles a phase
-while the `phases` card is open, up/down cycles the highlighted row while
-the `tool` card is open) -- this is the "one layer" `esc` closes per the
-plan; a second `esc` with no card open quits the app.
+`escape`/`q` closes it, a key from `_phase_key`'s vocabulary toggles a
+phase while the `phases` card is open, up/down cycles the highlighted row
+while the `tool` card is open) -- this is the "one layer" `esc`/`q` closes
+per README.md; a second `esc`/`q` with no card open quits the app.
 """
 from __future__ import annotations
 
@@ -138,12 +140,11 @@ def render_list_text(
     A row whose status is "live" (`_LIVE_STATUSES`) also gets a trailing
     `motion.spinner_frame(now, env=env)` -- the one piece of real motion
     this screen wires in (see the module docstring for why a staged
-    `reveal_rows` animation is NOT wired: it needs a timer loop this task
-    does not add). The frame is a pure function of `now`/`env` read fresh
-    on every render, so it genuinely differs between a `TERM=dumb`/
-    `NO_COLOR` environment (always the static resting frame) and a
-    motion-enabled one (varies with the clock), with no staged/mount-
-    relative state to go stale.
+    row-reveal animation was deleted rather than left unwired). The frame
+    is a pure function of `now`/`env` read fresh on every render, so it
+    genuinely differs between a `TERM=dumb`/`NO_COLOR` environment (always
+    the static resting frame) and a motion-enabled one (varies with the
+    clock), with no staged/mount-relative state to go stale.
 
     A row whose apex is `picker.is_sandbox_apex` carries a leading
     `SANDBOX` marker (Task 8 survivor 3) -- a live apex never does.
