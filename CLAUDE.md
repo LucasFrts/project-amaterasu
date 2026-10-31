@@ -30,6 +30,41 @@ never via a hardcoded path — so a clone works anywhere:
   import root). `install.sh` reflects this (`REPO_ROOT` = parent, `PLUGIN_DIR` =
   `REPO_ROOT/amaterasu`).
 
+**Interactive Claude Code session (`.mcp.json`'s python servers):** these are
+spawned by Claude Code itself, before any amaterasu code runs, so the import
+root cannot be derived from `__file__` the way `agent/mcp/rooting.py`'s
+`import_root()` does for the autonomous/DeepSeek-bridge path (`${AMATERASU_IMPORT_ROOT}`
+in `agent/mcp/amaterasu-mcp.json`'s `env` blocks — `McpBridge` resolves that
+token itself, always correctly, regardless of this var). For the interactive
+path there is currently no mechanism in the repo that exports it — the one
+step proven to work (`install.sh`'s own comment, confirmed live via
+`claude mcp list`) is exporting it by hand in the shell that launches
+`claude`, before every session:
+
+    export AMATERASU_IMPORT_ROOT="<parent dir of this checkout>"
+
+Unset or wrong, every python MCP server in an interactive session is
+`CONNECTION_CLOSED` with a "missing environment variable" message (not a
+silent hang). `agent/mcp/launch.py` is a self-rooting shim (derives the root
+from its own `__file__`, no env var needed) built to remove this manual step
+entirely, but it is **not yet wired into either registry** — see
+`docs/superpowers/plans/2026-10-24-mcp-import-rooting.md`'s 2026-10-31
+implementer note for why (an unverified assumption about how Claude Code
+resolves a project-level `.mcp.json`'s command paths, and a real risk to the
+invariant below). A stale `AMATERASU_IMPORT_ROOT` left in a shell profile
+from a DIFFERENT checkout (e.g. another git worktree of this same repo) is
+the dangerous failure mode to avoid — it makes a session silently load that
+OTHER checkout's code instead of failing loudly, so re-export it fresh any
+time you switch which checkout you're working in.
+
+**Registry-identity invariant:** the repo-root `.mcp.json` and
+`agent/mcp/amaterasu-mcp.json` must always carry byte-identical
+`mcpServers` content, token-for-token (`agent/tests/test_mcp_registry_rooting.py::
+test_root_mcp_json_matches_tracked_registry_with_no_substitution` pins
+this) — one is what an interactive Claude Code session reads, the other is
+what the DeepSeek bridge resolves for the autonomous path; they must never
+drift into two different server lists.
+
 Secrets/config live in a gitignored `.env` at the repo root (copy `.env.example`).
 `DEEPSEEK_API_KEY` is read from there automatically — do not export it in your shell
 profile.
