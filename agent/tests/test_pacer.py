@@ -224,21 +224,49 @@ def test_wrap_stats_per_host_holds_hostnames_not_methods(fake):
     assert "GET" not in per_host and "POST" not in per_host
 
 
-def test_wrap_uses_host_header_as_the_real_destination(fake):
-    # scope_gate.py already treats a Host: header as the real destination
-    # for SSRF / host-header pivots (_HOSTHDR_RE); wrap() must pace the same
-    # way, not by the URL's own authority.
+# --- G1: wrap() buckets on the URL's own host (the real TCP destination),
+# never the Host: header -- a host-header/xfh-reflect or cors/reflect-origin
+# template sends many DIFFERENT header values to one real destination; keying
+# the rate bucket on the header fragmented one destination's ceiling into one
+# bucket per header value (up to a 4x per-host overshoot before the apex
+# bucket caught it). scope_gate.py's own SSRF reasoning (a Host: header IS
+# the real destination for a request-smuggling/SSRF-via-host-header payload)
+# is about SCOPE, not RATE -- the TCP connection (and therefore the real
+# wire load) always lands on the URL's own authority regardless of what
+# Host: header rides along in it.
+
+def test_wrap_paces_by_url_host_even_with_different_host_headers(fake):
+    # Same URL, three DIFFERENT Host: header values (the host-header-
+    # injection/xfh-reflect template shape) -- must all share ONE bucket,
+    # not three, since they are the same real TCP destination.
     p = Pacer(per_host_rps=1.0, per_apex_rps=99.0, clock=fake.now, sleep_fn=fake.sleep)
 
     def real_send_fn(method, url, headers, body):
         return {"status": 200}
 
     wrapped = p.wrap(real_send_fn)
-    wrapped("GET", "https://api.example.com/x", {"Host": "victim.example.com"}, None)
+    wrapped("GET", "https://api.example.com/x", {"Host": "victim1.example.com"}, None)
     before = fake.now_s
-    wrapped("GET", "https://api.example.com/x", {"Host": "victim.example.com"}, None)
-    assert fake.now_s > before
-    assert p.stats()["per_host"] == {"victim.example.com": 2}
+    wrapped("GET", "https://api.example.com/x", {"Host": "victim2.example.com"}, None)
+    assert fake.now_s > before, "a different Host: header must not escape the same URL's bucket"
+    assert set(p.stats()["per_host"]) == {"api.example.com"}
+
+
+def test_wrap_does_not_let_a_host_header_escape_its_url_bucket(fake):
+    # The flip side: the SAME Host: header value sent to two DIFFERENT real
+    # URLs must NOT share a bucket -- they are two distinct TCP
+    # destinations, so one must not pace the other.
+    p = Pacer(per_host_rps=1.0, per_apex_rps=99.0, clock=fake.now, sleep_fn=fake.sleep)
+
+    def real_send_fn(method, url, headers, body):
+        return {"status": 200}
+
+    wrapped = p.wrap(real_send_fn)
+    wrapped("GET", "https://api-a.example.com/x", {"Host": "victim.example.com"}, None)
+    before = fake.now_s
+    wrapped("GET", "https://api-b.example.com/x", {"Host": "victim.example.com"}, None)
+    assert fake.now_s == before, "two different real destinations must not share a bucket"
+    assert set(p.stats()["per_host"]) == {"api-a.example.com", "api-b.example.com"}
 
 
 def test_wrap_passes_the_response_through_unchanged(fake):

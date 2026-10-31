@@ -62,13 +62,22 @@ def _normalize_host(host: str) -> str:
 
 def _default_host_of(method, url, headers=None, body=None) -> str:
     """The repo-canonical destination for a `send_fn(method, url, headers,
-    body)` call: a `Host:` header when present (scope_gate.py already treats
-    a Host header as the real destination for SSRF / host-header pivots —
-    `_HOSTHDR_RE` in `agent/scope_gate.py`), otherwise the URL's own host."""
-    headers = headers or {}
-    for key in ("Host", "host"):
-        if headers.get(key):
-            return headers[key]
+    body)` call, for RATE-ceiling purposes: the URL's own host -- the real
+    TCP destination every send lands on, regardless of what `Host:` header
+    rides along in it.
+
+    G1 (2026-10-31): this used to prefer a `Host:` header over the URL
+    (by analogy to `scope_gate.py`'s `_HOSTHDR_RE`, which is right for
+    SCOPE -- a Host-header SSRF/request-smuggling payload's real target IS
+    the header value, and scope must audit it). But for a RATE ceiling the
+    header is the wrong key: a host-header/xfh-reflect or cors/reflect-
+    origin template sends many DIFFERENT header values to one real
+    destination, and bucketing on the header fragmented that one
+    destination's ceiling into one bucket per header value -- up to a 4x
+    per-host overshoot before the shared apex bucket caught it. The TCP
+    connection, and therefore the real wire load, always lands on the
+    URL's own authority no matter what header the payload carries."""
+    del headers, body  # kept in the signature for host_of= override compatibility
     try:
         return urlsplit(url).hostname or ""
     except ValueError:
@@ -236,11 +245,12 @@ class Pacer:
         body)` shape (the one `agent/replay.py`'s `build_send_fn` and
         `agent/battery/executor.py` both use) that paces by DESTINATION HOST
         — not by the first positional argument — before delegating to the
-        inner `send_fn`. The destination is a `Host:` header when one is
-        present, else the URL's own host (see `_default_host_of`); pass
-        `host_of=` to override extraction for a differently-shaped sender.
-        The inner function's return value and exceptions both pass through
-        unchanged — pacing never swallows a failure."""
+        inner `send_fn`. The destination is the URL's own host (G1: never a
+        `Host:` header — see `_default_host_of`'s docstring for why rate and
+        scope want different keys here); pass `host_of=` to override
+        extraction for a differently-shaped sender. The inner function's
+        return value and exceptions both pass through unchanged — pacing
+        never swallows a failure."""
         extractor = host_of or _default_host_of
 
         def paced_send_fn(method, url, headers=None, body=None, *args, **kwargs):
