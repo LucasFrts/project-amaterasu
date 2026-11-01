@@ -133,6 +133,7 @@ class RunState:
     context_text: str
     battery_enabled: bool        # run()'s `battery:` flag (renamed to avoid sd.state["battery"])
     battery_send_fn: object
+    battery_refresh: bool        # F4: wire the orphaned refresh=True re-battering path
     reachability_send_fn: object
     verify_fn: object
     # --- shared services built in the run() prologue ---
@@ -1629,6 +1630,14 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # seam so --mock/tests run it offline; None -> the real egress send_fn.
         battery: bool = True,
         battery_send_fn=None,
+        # F4 (Stage-5 correction round): `_battery_phase`'s `refresh=True` re-
+        # batters an already-battered host instead of skipping it, but had no
+        # production caller — a resume could never apply a newly-harvested
+        # corpus (or any other post-battery surface growth) to a host the
+        # battery already touched. `--battery-refresh on` is the explicit,
+        # operator-chosen escape hatch; default off keeps R3's "a resume costs
+        # zero battery requests" behavior unchanged.
+        battery_refresh: bool = False,
         # dead_tools: the SAME set object main()'s preflight arsenal-health gate
         # (Task 6) built from `disabled_tools(gate)`. Shared by reference with
         # _instrument_runner's runtime gate so a preflight-disabled tool and a
@@ -1744,6 +1753,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         scanner_drive_enabled=scanner_drive_enabled, payload_forge=payload_forge,
         sandbox=sandbox, context_text=context_text,
         battery_enabled=battery, battery_send_fn=battery_send_fn,
+        battery_refresh=battery_refresh,
         reachability_send_fn=reachability_send_fn, verify_fn=verify_fn,
         gate=gate, elog=elog, run_ctx=run_ctx, memory_writer=memory_writer,
         mem_drain=mem_drain, heavy=model if model else MODEL_HEAVY,
@@ -2007,7 +2017,8 @@ def _phase_battery(rs: RunState) -> None:
     """battery: the deterministic pre-hunt exploit battery (seed-only, zero-LLM)."""
     rs.set_phase("battery")
     bsend = rs.battery_send_fn or replay_mod.build_send_fn()
-    n_battery = _battery_phase(rs.apex, in_scope=rs.in_scope, send_fn=bsend, elog=rs.elog)
+    n_battery = _battery_phase(rs.apex, in_scope=rs.in_scope, send_fn=bsend, elog=rs.elog,
+                               refresh=rs.battery_refresh)
     print(f"battery: ran on {n_battery} host(s)")
 
 
@@ -3650,9 +3661,25 @@ def _phase_hunt(rs: RunState) -> None:
                 if sd.is_tested(key) or "hunt" not in phases:
                     continue
                 _esc_cls = normalize_vuln_class(lead.vuln_class or "")
-                _esc_evidence = (
-                    _battery_escalation(lead.vuln_class, _battery_capped, _battery_brief)
-                    if _esc_cls not in _escalated_classes else None)
+                if _esc_cls in _escalated_classes:
+                    # F5 (Stage-5 correction round): the one-escalation-per-
+                    # (host,class) cap (T6) bounds ESCALATIONS, not HUNTS — a
+                    # second (or third, ...) lead of an already-escalated
+                    # class used to fall through into a full LLM hunt with no
+                    # escalation brief and no battery_evidence, where `main`
+                    # skipped every lead of a battery-confirmed class
+                    # (`_battery_capped_skip`) and reclaimed the budget. The
+                    # first lead already converted the class to a chained
+                    # candidate (strictly better than main's blanket skip);
+                    # leads 2..N of the SAME class now get main's old skip
+                    # back, instead of spending unbriefed hunt budget
+                    # re-treading proven ground.
+                    elog.emit("lead_skipped", host=sub["host"], phase="hunt",
+                              detail={"lead_key": key, "reason": "battery_escalated_class",
+                                      "vuln_class": _esc_cls})
+                    sd.mark_tested(key)
+                    continue
+                _esc_evidence = _battery_escalation(lead.vuln_class, _battery_capped, _battery_brief)
                 if _esc_evidence is not None:
                     _escalated_classes.add(_esc_cls)
                     elog.emit("lead_escalated", host=sub["host"], phase="hunt",
@@ -4278,6 +4305,11 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="deterministic seed-only exploit battery pre-hunt: sends "
                         "ready attack scenarios, confirms via code oracles, briefs "
                         "the hunt (default on)")
+    p.add_argument("--battery-refresh", default="off", choices=["on", "off"],
+                   help="re-run the battery on a host that already has a brief "
+                        "(e.g. a resume where the host's surface grew since its "
+                        "last battery pass), instead of skipping it (default off, "
+                        "matching the normal zero-cost resume)")
     p.add_argument("--auth-hunt-compact", default="off", choices=["on", "off"],
                    help="lower per-item turn cap (AUTH_HUNT_MAX_TURNS) for "
                         "NON-impact-class authed items in the auth_hunt dispatch; "
@@ -4568,6 +4600,7 @@ def main(argv: list[str] | None = None) -> int:
                    scanner_drive_enabled=(getattr(args, "scanner_drive", "on") == "on"),
                    payload_forge=(args.payload_forge == "on"),
                    battery=(getattr(args, "battery", "on") == "on"),
+                   battery_refresh=(getattr(args, "battery_refresh", "off") == "on"),
                    auth_hunt_compact=(getattr(args, "auth_hunt_compact", "off") == "on"),
                    sandbox=bool(getattr(args, "sandbox", False)),
                    mock=bool(getattr(args, "mock", False)),
