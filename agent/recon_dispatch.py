@@ -12,7 +12,8 @@ from urllib.parse import urlparse
 
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.config import (
-    ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST, FFUF_DEST_HOST_CAP, FFUF_PAGE_CAP,
+    ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST, CONTENT_DISCOVERY_RATE_RPS,
+    CONTENT_DISCOVERY_REQUEST_BUDGET_PER_HOST, FFUF_DEST_HOST_CAP, FFUF_PAGE_CAP,
     FFUF_RATE_RPS, FFUF_REQUEST_BUDGET_PER_HOST, HARVEST_TOOLS, KATANA_RATE_RPS,
     RECON_DISPATCH_WAVE_WALL_S, RECON_DISPATCH_WAVE_WIDTH)
 from amaterasu.agent.corpus import RequestRecord, from_capture, from_url, merge
@@ -25,6 +26,12 @@ from amaterasu.agent.targeturl import target_url
 
 HOST_ENUM_TOOLS = frozenset({"amass", "assetfinder", "findomain", "shuffledns", "dnsx"})
 CONTENT_DISCOVERY_TOOLS = frozenset({"waybackurls", "gobuster", "dirsearch"})
+# D5 (Stage-5 correction round): the ACTIVE subset of CONTENT_DISCOVERY_TOOLS
+# -- an unpaced wordlist brute against the live target, unlike waybackurls
+# (a third-party archive-API query). Gated behind the operator's own
+# `--content-discovery` opt-in, same flag `harvest_requests`' ffuf pass uses,
+# and paced through the run's Pacer exactly like ffuf/katana (R1/R2).
+ACTIVE_CONTENT_DISCOVERY_TOOLS = frozenset({"gobuster", "dirsearch"})
 PORT_SCAN_TOOLS = frozenset({"naabu"})
 SCREENSHOT_TOOLS = frozenset({"gowitness"})
 PARAM_DISCOVERY_TOOLS = frozenset({"arjun"})
@@ -80,11 +87,33 @@ def dispatch_host_enum_stages(stages: list[dict], *, gate, runner_fn) -> list[tu
     return out
 
 
-def dispatch_content_discovery_stages(stages: list[dict], *, gate, runner_fn) -> list[dict]:
+def dispatch_content_discovery_stages(stages: list[dict], *, gate, runner_fn,
+                                       content_discovery_enabled: bool = False,
+                                       pacer=None) -> list[dict]:
+    """D5 (Stage-5 correction round): `gobuster`/`dirsearch`
+    (ACTIVE_CONTENT_DISCOVERY_TOOLS) used to dispatch with a bare
+    `runner_fn` -- no pacer, no rate/thread cap, and reachable from the
+    DEFAULT-ON recon strategist during triage with NO opt-in at all, giving
+    a plain-defaults run ~9,000-36,000 requests/host at 50-200rps (their own
+    default thread counts against a 180s tool timeout, no rate flag). They
+    now get the SAME treatment `harvest_requests`' ffuf pass already got in
+    R1: gated behind `content_discovery_enabled` (default False, the same
+    flag that gates ffuf -- one opt-in for every active content-discovery
+    tool in the repo), charged to the pacer via `acquire_many` BEFORE each
+    dispatch (`CONTENT_DISCOVERY_REQUEST_BUDGET_PER_HOST`, derived from
+    CONTENT_DISCOVERY_RATE_RPS x the tools' own arsenal/tools.yaml timeout --
+    the real worst case either tool can put on the wire, never an arbitrary
+    smaller number, per D7's honesty rule), and self-throttled by their own
+    `-t`/`--delay`/`--max-rate` flags as belt-and-suspenders. `waybackurls`
+    (the one CONTENT_DISCOVERY_TOOLS member that only queries a third-party
+    archive API, not the live target) is UNAFFECTED by this gate -- it keeps
+    dispatching regardless, same as gau/waybackurls in `harvest_requests`."""
     pairs: list[tuple[dict, str]] = []
     for stage in stages or []:
         tool = (stage or {}).get("tool")
         if tool not in CONTENT_DISCOVERY_TOOLS:
+            continue
+        if tool in ACTIVE_CONTENT_DISCOVERY_TOOLS and not content_discovery_enabled:
             continue
         host = stage.get("host")
         if not host:
@@ -98,9 +127,28 @@ def dispatch_content_discovery_stages(stages: list[dict], *, gate, runner_fn) ->
         dispatch_target = h if tool == "waybackurls" else target_url(h)
         pairs.append((stage, dispatch_target))
 
+    # D5: gobuster's `-t`/`--delay` and dirsearch's `-t`/`--max-rate`, derived
+    # from CONTENT_DISCOVERY_RATE_RPS so the flag and the pacer agree -- the
+    # same belt-and-suspenders discipline R1/R2 apply to ffuf/katana.
+    _delay_ms = max(1, round(1000 / CONTENT_DISCOVERY_RATE_RPS))
+    _cd_extra_args = {
+        "gobuster": ["-t", str(CONTENT_DISCOVERY_RATE_RPS), "--delay", f"{_delay_ms}ms"],
+        "dirsearch": ["-t", str(CONTENT_DISCOVERY_RATE_RPS),
+                       "--max-rate", str(CONTENT_DISCOVERY_RATE_RPS)],
+    }
+
+    def _paced_runner(tool, target):
+        if pacer is not None and tool in ACTIVE_CONTENT_DISCOVERY_TOOLS:
+            host = urlparse(target).netloc or target
+            pacer.acquire_many(host, CONTENT_DISCOVERY_REQUEST_BUDGET_PER_HOST)
+        extra = _cd_extra_args.get(tool)
+        if extra is not None:
+            return runner_fn(tool, target, extra_args=extra)
+        return runner_fn(tool, target)
+
     out: list[dict] = []
     seen: set[tuple] = set()
-    for pair, res in _dispatch_targets(pairs, runner_fn=runner_fn):
+    for pair, res in _dispatch_targets(pairs, runner_fn=_paced_runner):
         if res is None:
             continue
         stage, dispatch_target = pair

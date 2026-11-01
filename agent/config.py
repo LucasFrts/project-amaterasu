@@ -202,6 +202,26 @@ FFUF_REQUEST_BUDGET_PER_HOST: int = FFUF_RATE_RPS * FFUF_TIMEOUT_S * FFUF_PAGE_C
 # because each one individually fits under FFUF_REQUEST_BUDGET_PER_HOST.
 FFUF_DEST_HOST_CAP: int = 5
 
+# D5 (Stage-5 correction round): `recon_dispatch.dispatch_content_discovery_
+# stages`' two ACTIVE tools (gobuster, dirsearch -- waybackurls in the same
+# CONTENT_DISCOVERY_TOOLS set is a passive archive-API query, not an active
+# brute, and stays ungated) were dispatched through a bare `runner_fn` with
+# no pacer, no rate/thread cap, and no opt-in gate at all -- reachable from
+# the DEFAULT-ON recon strategist during triage, giving a plain-defaults run
+# ~9,000-36,000 requests/host at 50-200rps against a third-party target
+# (gobuster/dirsearch's own default thread counts, 10/25, with a 180s tool
+# timeout and no rate flag). Same treatment ffuf already got in R1: gated
+# behind the operator's own `--content-discovery` flag (default off, the
+# SAME flag that gates harvest_requests' ffuf pass -- one opt-in for every
+# active content-discovery tool in the repo, not two), charged to the pacer
+# via `acquire_many` BEFORE each dispatch, and self-throttled by its own
+# thread/delay flags derived from RATE_PER_HOST_RPS as belt-and-suspenders.
+CONTENT_DISCOVERY_RATE_RPS: int = 2
+CONTENT_DISCOVERY_TIMEOUT_S: int = 180   # matches gobuster's AND dirsearch's
+                                          # arsenal/tools.yaml `timeout:`
+CONTENT_DISCOVERY_REQUEST_BUDGET_PER_HOST: int = (
+    CONTENT_DISCOVERY_RATE_RPS * CONTENT_DISCOVERY_TIMEOUT_S)  # 360
+
 # R2 (2026-10-31, same fix round as R1): the archive/crawl pass
 # (gau/katana/waybackurls, HARVEST_TOOLS above) was dispatched through a BARE
 # `runner_fn` -- no pacer at all, for any of the three tools, on every

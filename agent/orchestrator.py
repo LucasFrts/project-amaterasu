@@ -2938,6 +2938,16 @@ def _phase_triage(rs: RunState) -> None:
     rs.set_phase("triage")
     from amaterasu.agent.provider import FakeProvider
     rs.mock = isinstance(rs.provider, FakeProvider)
+    # D5 (Stage-5 correction round): a dedicated per-run Pacer for the recon-
+    # strategist's content-discovery dispatch (gobuster/dirsearch) -- the
+    # same offline-detection discipline `_phase_battery` already uses, so
+    # --mock/tests never burn real wall-clock sleep for a stage that sends
+    # no real traffic.
+    from amaterasu.agent import config as config_mod
+    from amaterasu.agent.pacer import Pacer
+    _cd_pacer = Pacer(per_host_rps=config_mod.RATE_PER_HOST_RPS,
+                       per_apex_rps=config_mod.RATE_PER_APEX_RPS,
+                       sleep_fn=(lambda _s: None) if rs.mock else time.sleep)
     # Dedicated opt-in flag, off by default. memory_writer is NOT a usable
     # gate here (unlike the hunt Strategist's own isinstance(memory_writer,
     # MemoryWriter) check): run() auto-builds a real MemoryWriter via
@@ -3151,7 +3161,9 @@ def _phase_triage(rs: RunState) -> None:
                                      detail={"new_hosts": [h for h, _ in new_hosts]})
                     from amaterasu.agent.recon_dispatch import dispatch_content_discovery_stages
                     new_surface = dispatch_content_discovery_stages(
-                        theory.stages, gate=rs.gate, runner_fn=rs.runner_fn)
+                        theory.stages, gate=rs.gate, runner_fn=rs.runner_fn,
+                        content_discovery_enabled=getattr(rs, "content_discovery_enabled", False),
+                        pacer=_cd_pacer)
                     if new_surface:
                         sd.add_surface(new_surface)
                         rs.elog.emit("recon_dispatch", host=sub["host"], phase="triage",

@@ -132,14 +132,146 @@ def test_gobuster_output_becomes_ranked_surface_via_target_url():
     stages = [{"tool": "gobuster", "host": "a.example.com", "reason": "r"}]
     seen_targets = []
 
-    def runner_fn(tool, target):
+    def runner_fn(tool, target, **kwargs):
         seen_targets.append(target)
         return _Res("/admin\n")   # gobuster -q prints bare matched paths
 
-    result = dispatch_content_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    # D5: gobuster is now gated behind content_discovery_enabled (default
+    # off) -- see test_gobuster_dirsearch_default_off_without_content_
+    # discovery_enabled below for the off-by-default case this test used to
+    # exercise unknowingly.
+    result = dispatch_content_discovery_stages(
+        stages, gate=_AllowAll(), runner_fn=runner_fn, content_discovery_enabled=True)
     assert seen_targets == ["https://a.example.com"]   # gobuster needs target_url(), not a bare host
     urls = {r["url"] for r in result}
     assert any(u.endswith("/admin") for u in urls)
+
+
+# --- D5 (Stage-5 correction round): gobuster/dirsearch get the ffuf gate ---
+# Pre-fix, these two were unpaced, uncapped, and reachable with NO opt-in at
+# all (the default-on recon strategist could dispatch either during
+# triage) -- 9,000-36,000 requests/host at 50-200rps, larger and faster than
+# everything R1/R2 bounded for ffuf/katana. Same opt-in flag, same pacer.
+
+def test_gobuster_dirsearch_default_off_without_content_discovery_enabled():
+    """The BOUND, not the call: with content_discovery_enabled left at its
+    default (False/omitted), gobuster/dirsearch stages must dispatch ZERO
+    requests -- not merely 'be marked off', but produce no runner_fn call
+    and no pacer charge at all."""
+    stages = [{"tool": "gobuster", "host": "a.example.com", "reason": "r"},
+              {"tool": "dirsearch", "host": "b.example.com", "reason": "r"}]
+    calls = []
+
+    def runner_fn(tool, target, **kwargs):
+        calls.append((tool, target))
+        return _Res("/admin\n")
+
+    result = dispatch_content_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert calls == [], "gobuster/dirsearch must not dispatch without an explicit opt-in"
+    assert result == []
+
+
+def test_waybackurls_is_unaffected_by_content_discovery_enabled_default_off():
+    """waybackurls is the one CONTENT_DISCOVERY_TOOLS member that only
+    queries a third-party archive API (passive), so it must keep dispatching
+    even when content_discovery_enabled is left at its default."""
+    stages = [{"tool": "waybackurls", "host": "a.example.com", "reason": "r"}]
+    calls = []
+
+    def runner_fn(tool, target, **kwargs):
+        calls.append(tool)
+        return _Res("https://a.example.com/x\n")
+
+    result = dispatch_content_discovery_stages(stages, gate=_AllowAll(), runner_fn=runner_fn)
+    assert calls == ["waybackurls"]
+    assert result
+
+
+def test_gobuster_dispatch_charges_the_pacer_the_real_per_host_budget():
+    """When opted in, each active dispatch must charge the pacer
+    CONTENT_DISCOVERY_REQUEST_BUDGET_PER_HOST BEFORE it is launched -- the
+    same acquire_many-before-dispatch discipline R1/R2 established for
+    ffuf/katana, proven by measuring the pacer's own ledger, not by reading
+    a flag back."""
+    from amaterasu.agent import config as config_mod
+    from amaterasu.agent.pacer import Pacer
+
+    pacer = Pacer(per_host_rps=1_000_000, per_apex_rps=1_000_000, sleep_fn=lambda s: None)
+    stages = [{"tool": "gobuster", "host": "a.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target, **kwargs):
+        return _Res("")
+
+    dispatch_content_discovery_stages(
+        stages, gate=_AllowAll(), runner_fn=runner_fn,
+        content_discovery_enabled=True, pacer=pacer)
+    charged = pacer.stats()["per_host"].get("a.example.com", 0)
+    assert charged == config_mod.CONTENT_DISCOVERY_REQUEST_BUDGET_PER_HOST
+
+
+def test_dirsearch_dispatch_charges_the_pacer_too():
+    from amaterasu.agent import config as config_mod
+    from amaterasu.agent.pacer import Pacer
+
+    pacer = Pacer(per_host_rps=1_000_000, per_apex_rps=1_000_000, sleep_fn=lambda s: None)
+    stages = [{"tool": "dirsearch", "host": "a.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target, **kwargs):
+        return _Res("")
+
+    dispatch_content_discovery_stages(
+        stages, gate=_AllowAll(), runner_fn=runner_fn,
+        content_discovery_enabled=True, pacer=pacer)
+    charged = pacer.stats()["per_host"].get("a.example.com", 0)
+    assert charged == config_mod.CONTENT_DISCOVERY_REQUEST_BUDGET_PER_HOST
+
+
+def test_gobuster_dirsearch_pass_rate_capped_extra_args_derived_from_config():
+    """Belt-and-suspenders: even a dispatch that somehow never reaches the
+    pacer must be self-throttled near RATE_PER_HOST_RPS by its own flags."""
+    from amaterasu.agent import config as config_mod
+
+    seen = {}
+    stages = [{"tool": "gobuster", "host": "a.example.com", "reason": "r"},
+              {"tool": "dirsearch", "host": "b.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target, extra_args=(), **kwargs):
+        seen[tool] = list(extra_args)
+        return _Res("")
+
+    dispatch_content_discovery_stages(
+        stages, gate=_AllowAll(), runner_fn=runner_fn, content_discovery_enabled=True)
+    for tool in ("gobuster", "dirsearch"):
+        assert seen.get(tool), f"no {tool} dispatch reached the runner"
+        extra = seen[tool]
+        assert "-t" in extra
+        t_idx = extra.index("-t")
+        assert int(extra[t_idx + 1]) <= config_mod.CONTENT_DISCOVERY_RATE_RPS
+
+
+def test_gobuster_dirsearch_worst_case_per_host_volume_is_provably_bounded():
+    """Acceptance (mirrors the ffuf R1/R2 acceptance test): the total tokens
+    the pacer is charged for one host across every active content-discovery
+    dispatch on it never exceeds a fixed worst case derived purely from
+    config constants."""
+    from amaterasu.agent import config as config_mod
+    from amaterasu.agent.pacer import Pacer
+
+    pacer = Pacer(per_host_rps=1_000_000, per_apex_rps=1_000_000, sleep_fn=lambda s: None)
+    stages = [{"tool": "gobuster", "host": "a.example.com", "reason": "r"},
+              {"tool": "dirsearch", "host": "a.example.com", "reason": "r"}]
+
+    def runner_fn(tool, target, **kwargs):
+        return _Res("")
+
+    dispatch_content_discovery_stages(
+        stages, gate=_AllowAll(), runner_fn=runner_fn,
+        content_discovery_enabled=True, pacer=pacer)
+    charged = pacer.stats()["per_host"].get("a.example.com", 0)
+    worst_case = 2 * config_mod.CONTENT_DISCOVERY_REQUEST_BUDGET_PER_HOST
+    assert charged <= worst_case
+    wall_clock_bound_s = worst_case / config_mod.RATE_PER_APEX_RPS
+    assert wall_clock_bound_s < 300, "worst case no longer provably bounded under 5 minutes"
 
 
 def test_content_discovery_dispatch_never_calls_runner_on_out_of_scope_target():
