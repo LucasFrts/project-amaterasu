@@ -1850,16 +1850,23 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     gate = ScopeGate(in_scope, out_scope or [])
     apex_host = resolve_apex_dir(apex_host, base)
     apex = Apex(Path(base) / apex_host)
-    # C5 belt-and-braces: refuse outright when another run already holds this
-    # apex's runlock. `agent/tui/home/screen.py`'s confirm-time re-check is
-    # the ONLY thing keeping a second concurrent orchestrator off one apex
-    # for a Home-screen-launched run -- any OTHER caller (a second TUI
-    # process, a cron, a human invoking the CLI directly) bypasses the TUI
-    # entirely and would previously have clobbered `runlock.write`'s
-    # unconditional overwrite with no refusal anywhere. Checked before any
-    # state mutation below (session_start, scope assignment, env export) so
-    # a refused run leaves the survivor's own state/lock untouched.
-    if runlock.is_running(apex.dir):
+    # C5 belt-and-braces, hardened per F13 (Stage 5 correction round):
+    # `runlock.acquire` is an ATOMIC check-and-write (`os.open(O_CREAT |
+    # O_EXCL)`), not the old `is_running()` check followed much later by a
+    # separate `write()` call. The old two-step version left a real race
+    # window between them: two orchestrators started inside that window
+    # both read "not running" and both wrote, the second clobbering the
+    # first's pid, and the loser's later `runlock.clear()` then deleting
+    # the SURVIVOR's still-live lock. `agent/tui/home/screen.py`'s
+    # confirm-time re-check is the only OTHER guard against a second
+    # concurrent orchestrator on one apex for a Home-screen-launched run --
+    # any OTHER caller (a second TUI, a cron, a human invoking the CLI
+    # directly) bypasses the TUI entirely, so this one atomic call is the
+    # only thing standing between it and a doubled, interleaved run.
+    # Acquired before any state mutation below (session_start, scope
+    # assignment, env export) so a refused run leaves the survivor's own
+    # state/lock untouched.
+    if not runlock.acquire(apex.dir):
         raise SystemExit(
             f"'{apex_host}' already has a run in progress (pid {runlock.read(apex.dir)}) "
             "-- refusing a second concurrent orchestrator against the same apex "
@@ -1899,7 +1906,10 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                        "crawl": bool(crawl_anon) or bool(seed_surface),
                                        "egress": egress, "model": model,
                                        "provider": type(provider).__name__})
-    runlock.write(apex.dir)
+    # Lock already written atomically by `runlock.acquire` above -- no
+    # separate `runlock.write` here (that second, later write was exactly
+    # the race window F13 closes: a second call this far into `run()`
+    # could still overwrite a concurrently-acquired lock with no refusal).
     if copilot_control.operator_paused(apex.dir):
         copilot_control.set_holder(apex.dir, "agent")
         elog.emit("pause_cleared", detail={"reason": "stale operator-hold reset at session_start"})

@@ -72,6 +72,22 @@ def test_run_refuses_a_second_concurrent_orchestrator_on_the_same_apex(tmp_path)
         runlock.clear(apex_dir)
 
 
+def test_run_claims_the_lock_atomically_not_via_check_then_write(tmp_path, monkeypatch):
+    """F13 (Stage 5 correction round): `run()` must claim its runlock through
+    the atomic `runlock.acquire` (os.open O_CREAT|O_EXCL), never through the
+    old two-step `is_running()` check followed much later by a separate
+    `write()` call -- that gap between check and write WAS the race (two
+    orchestrators started inside the window both pass the check and both
+    write, the second clobbering the first's pid). Rigging `runlock.write`
+    to raise proves `run()`'s happy path never calls it at all."""
+    def boom(*a, **k):
+        raise AssertionError("run() must claim its lock via runlock.acquire, "
+                              "not a separate runlock.write call")
+    monkeypatch.setattr(runlock, "write", boom)
+    apex = _run(tmp_path, ["recon"])
+    assert runlock.read(apex.dir) is None  # cleared at session_end, never raised en route
+
+
 def test_auth_hunt_wires_pause_gate_with_its_phase_label(tmp_path, monkeypatch):
     seen = []
 

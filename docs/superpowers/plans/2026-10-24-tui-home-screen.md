@@ -505,3 +505,72 @@ and `agent/telemetry.py`'s `compute_health_from`. Produces no new module.
 5. `agent/mcp/arsenal_mcp_server.py` is **unchanged** — the autonomous loop's tool reachability is exactly what it was before this branch.
 6. `agent/tui/picker.py` keeps every pure helper; `TargetPickerApp` is gone and nothing imports it.
 7. CLAUDE.md + `agent/tui/README.md` describe the Home screen, including the confirm-before-spawn rule and the three launch modes.
+
+---
+
+## Stage 5 correction round (2026-10-31) — fixed + deferred
+
+Source: `docs/superpowers/plans/2026-10-31-stage5-correction-round.md`, assignment
+C2 (`tuihome`). Per that plan's D1 ruling, only P0/High items and the four C2-named
+items were in scope this round; every other `agent/tui/*` finding from either
+Stage-4 review is deferred here, named, not silently dropped.
+
+**Fixed, mutation-proven:**
+- **F11 (P0, hunter)** — an unreadable `state.json` no longer renders as
+  "nunca executado, iniciar uma hunt". `brief_for_target` now distinguishes
+  "absent" from "present but unreadable on this read" via `exists_safe`, and
+  `build_brief` gives `state_unreadable` its own `next_move`. See
+  `agent/tui/home/brief.py`.
+- **F16/F5 (pentester Medium + hunter P2)** — `--egress off` is now decided
+  from `picker.is_sandbox_target(apex, apex_dir)` (apex name AND program.txt's
+  own declared scope must BOTH read as sandbox), not the directory name
+  alone. `picker.launch_argv_for`, `launch._egress_refusal`/`_egress_clause`,
+  and `plan_tool`'s default-egress selection all go through it.
+- **F21 (hunter P3) / the pentester's F8 doc-overclaim** — `launch.py`'s
+  module docstring, the confirm card's egress clause, and this plan's own
+  "Egress is fail-closed in the operator's favour" line (above, Review Focus)
+  no longer imply the preflight verifies the egress mesh is live. It verifies
+  only that `--egress off` is safe to request; liveness is verified later,
+  inside the orchestrator.
+- **The runlock pid-liveness residual (pentester property 5)** — `runlock.py`
+  gained `acquire()`, an atomic `os.open(O_CREAT|O_EXCL)` check-and-write that
+  replaces the orchestrator's old two-step `is_running()`-then-`write()`
+  (the real race: two orchestrators inside that window both passed the check
+  and both wrote, the second clobbering the first's pid, and the loser's
+  `clear()` then deleting the survivor's lock). `orchestrator.run()` now calls
+  `runlock.acquire(apex.dir)` once, with no separate `write()` call. Also:
+  `write`/`is_running` now carry a `/proc/<pid>/stat` start-time identity
+  alongside the pid, so a LATER, unrelated process that happens to inherit a
+  crashed run's pid no longer reads as the same run (degrades to the old
+  signal-0-only check when the start time can't be determined, never a new
+  false refusal).
+
+**Deferred (P1/P2/P3, not named in the Stage 5 plan's C2 assignment):**
+- **F13 (hunter, P1)** — `runlock.read`'s own EACCES-on-the-lock-FILE-itself
+  (not pid liveness) still collapses to "no lock" → a second orchestrator is
+  permitted. Distinct from the pid-liveness residual fixed above: this is an
+  unreadable *lock file*, not a live-vs-recycled *pid*. `agent/tests/
+  test_runlock.py`'s existing fail-open-on-permission-denied test already
+  pins today's behavior as intentional for the *directory* case; a dedicated
+  fix (distinguish "no lock" from "lock present, unreadable now", à la the
+  F11 fix) was not in this round's assignment.
+- **F14 (hunter, P1)** — a refused/crashed launch (dying inside the F13
+  window, a missing key, a failed import) is not currently distinguished from
+  a real launch on the Home screen; the TUI can attach the cockpit to the
+  wrong (prior) run. Needs a per-launch log file + a post-spawn liveness
+  check (a fresh `session_start` event, or the pid in the lock matching the
+  child just spawned).
+- **F19 (hunter, P2)** — a crashed run's pidfile can be permanently read as
+  running if its pid is later recycled by an unrelated process with no
+  identity mismatch detectable (the start-time check fixed above narrows
+  this, but a full fix — recording the orchestrator's own argv/cwd in the
+  lock, or an escape-hatch message naming `rm targets/<apex>/orchestrator.pid`
+  — was not done).
+- **F20 (hunter, P3)** — the target list's `fase:` column is only recomputed
+  on `_rescan` (mount/`r`), not on the 3s brief tick, so it can show a stale
+  phase for a long-running target.
+- **F22 (hunter, P3)** — four dead `picker` symbols (`scan_targets`,
+  `scan_never_run`, `SANDBOX_APEX_MARKERS`, the unused `spawn_anchor` row
+  field) plus `events.jsonl` being parsed twice per row (once by the scan,
+  once by `brief_for_target`). Cleanup only, no behavior change; deferred per
+  D1 as low severity.

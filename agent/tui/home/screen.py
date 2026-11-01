@@ -684,11 +684,14 @@ class HomeApp(App):
         (`_open_hunt_card`/`_open_phase_card`/`_refresh_tool_plan`) and never
         re-read here, at the single `spawn_fn` call site -- so a second
         orchestrator/tool could grab the apex's runlock in the gap between
-        the card opening and the operator's `enter`, and nothing downstream
-        would refuse it (`runlock.write` overwrites unconditionally). That
-        is two concurrent orchestrators on one apex: doubled live attack
-        traffic at a third party, plus two writers on the same
-        `state.json`/`events.jsonl`. Re-derive the plan through the SAME
+        the card opening and the operator's `enter`. `agent/runlock.acquire`
+        (F13, Stage 5 correction round) is now the atomic, real backstop
+        inside `orchestrator.run()` itself -- a second spawn that slips past
+        THIS re-check still gets refused there, with no window left for
+        either side to clobber the other's lock. This re-check exists so
+        the operator sees that refusal as the Home screen's own launch-time
+        message, rather than a spawned-but-immediately-dead child whose
+        `SystemExit` the TUI never shows. Re-derive the plan through the SAME
         `home_launch.plan_*` builder that produced it, with a FRESH
         `is_running_fn` read, so a newly-running apex gets `launch`'s own
         refusal text rather than a hand-rolled string here -- never spawns
