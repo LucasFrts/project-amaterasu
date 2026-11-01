@@ -1,3 +1,5 @@
+import pytest
+
 from amaterasu.agent import config
 from amaterasu.agent import cost_report
 from amaterasu.agent import orchestrator as orch
@@ -55,6 +57,28 @@ def test_battery_subsystem_event_carries_budget_counters(tmp_path):
     # that reported assembled=400 while only ~100 scenarios ever sent).
     assert ev["scenarios_assembled"] > 0
     assert ev["budget"] == config.BATTERY_SCENARIO_BUDGET
+
+
+def test_battery_budget_claim_main_24_vs_branch_100_scenarios_per_host():
+    """Stage-5 correction round: review-hunter.md credits "roughly half the
+    total impact lift" to the per-host battery scenario count going 24 (on
+    `main`, `orchestrator._run_battery`'s old `cap: int = 24` default) -> 100
+    (this branch, `config.BATTERY_SCENARIO_BUDGET`) — a verified, already-
+    shipped (T3) 4.2x increase on the EXISTING mined surface, no corpus
+    needed. `forge_ctx` is never non-None from the only production call site
+    (`_run_battery` always passes `forge_ctx=None`), so
+    `BATTERY_SCENARIO_BUDGET_FORGE` (24, kept at the OLD cap on purpose — see
+    config.py's comment) is dead weight on THIS branch today, not a second
+    binding ceiling; it only starts mattering once something wires forge_ctx
+    into the production path. Per ruling K2, this is a FACT CHECK, not a
+    license to raise the number further: 100 (== DEFAULT_MAX_SCENARIOS, the
+    executor's own send cap) is a hard ceiling, not a floor."""
+    MAIN_OLD_DEFAULT_CAP = 24   # orchestrator.py main:1335 `cap: int = 24` — the
+                                 # number this branch's T3 superseded, pinned
+                                 # here as a literal since the old call site no
+                                 # longer exists to read it from.
+    assert config.BATTERY_SCENARIO_BUDGET == 100
+    assert config.BATTERY_SCENARIO_BUDGET / MAIN_OLD_DEFAULT_CAP == pytest.approx(4.1667, rel=1e-3)
 
 
 def test_assembled_budget_equals_executor_send_cap():
