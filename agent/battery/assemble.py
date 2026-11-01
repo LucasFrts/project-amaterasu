@@ -134,6 +134,39 @@ def rank_scenarios(scenarios: list[Scenario], *, host_tech: dict | None = None) 
         key=lambda s: s.corpus_rank)
     mined = [s for s in scenarios if s.corpus_rank is None]
 
+    # D8/F6 (Stage-5 correction round): `corpus_scenarios + mined_result`
+    # (below) put EVERY corpus-sourced scenario ahead of EVERY mined one --
+    # on any host whose corpus produces >=100 scenarios (near-universal with
+    # a corpus), the 100-scenario assembly budget (K2: never raised here)
+    # is spent entirely on corpus before a single mined scenario is even
+    # considered. The mined strong-tier PATH templates (info-disclosure/
+    # {actuator-env,git-config,api-docs} -- disclosure classes that fire on
+    # a known PATH alone, needing no endpoint/param match at all) are the
+    # cheapest, highest-severity deterministic probes in the whole battery,
+    # and together with `--content-discovery` defaulting off this removed
+    # EVERY live path to them -- a strict regression vs `main`, where they
+    # were probed first (tier-strong-first ordering). Reserved ahead of
+    # corpus entirely, rather than competing with it for a budget slot or
+    # raising the budget (K2): there are at most a handful of them per host
+    # (one per path-profile strong template that actually matched), so this
+    # costs corpus a negligible, bounded number of slots. Param-bound
+    # strong-tier templates (sqli/xss/lfi/...) are NOT reserved here -- they
+    # genuinely compete with corpus's own ranked param-based findings for
+    # the same endpoints, which is the intended trade-off, not a regression.
+    # Reserve at most ONE scenario per path-profile template (its own
+    # path_profile may list several fragments, e.g. api-docs' four
+    # swagger/openapi paths -- one representative hit is enough signal that
+    # the class is worth a human look; the reservation's whole point is
+    # "never literally zero", not "send every path_profile variant").
+    _path_strong_by_template: dict[str, Scenario] = {}
+    for s in sorted(mined, key=lambda s: (s.template_id, s.url)):
+        if s.tier == "strong" and s.inject_at == "path":
+            _path_strong_by_template.setdefault(s.template_id, s)
+    path_strong = sorted(_path_strong_by_template.values(),
+                         key=lambda s: (s.template_id, s.url))
+    _path_strong_ids = {id(s) for s in path_strong}
+    mined = [s for s in mined if id(s) not in _path_strong_ids]
+
     def key(s: Scenario) -> tuple:
         return (
             0 if s.tier == "strong" else 1,
@@ -154,7 +187,7 @@ def rank_scenarios(scenarios: list[Scenario], *, host_tech: dict | None = None) 
     mined_result: list[Scenario] = []
     for round_items in itertools.zip_longest(*(groups[u] for u in group_order)):
         mined_result.extend(item for item in round_items if item is not None)
-    return corpus_scenarios + mined_result
+    return path_strong + corpus_scenarios + mined_result
 
 
 def _effective_budget(*, budget: int | None, cap: int | None, forge_ctx: ForgeCtx | None) -> int:

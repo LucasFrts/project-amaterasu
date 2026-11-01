@@ -190,7 +190,15 @@ def test_the_generic_tail_reservation_survives_truncation_in_the_send_log():
     """At a tight budget over a large corpus with a reserved generic tail
     (corpus_rank's own §1.5 interleaving), at least one low-tier/generic
     corpus scenario must still be present in assemble()'s actual output --
-    not merely in rank_corpus's own return value."""
+    not merely in rank_corpus's own return value.
+
+    D8/F6 (Stage-5 correction round): `assemble()` uses the real shipped
+    template library (template_root=None), whose 3 path-profile strong
+    templates (info-disclosure/{actuator-env,git-config,api-docs}) now
+    reserve one scenario each ahead of corpus unconditionally (D8) -- they
+    match ANY host, needing no endpoint at all. At budget=5 that leaves only
+    2 slots for corpus, so this test's assertion is scoped to the corpus
+    scenarios that DID survive, not to every output slot."""
     eps = []
     for i in range(30):
         eps.append({"method": "GET", "path": f"/c{i}", "params": ["id"],
@@ -200,8 +208,9 @@ def test_the_generic_tail_reservation_survives_truncation_in_the_send_log():
     out = asm.assemble(host="https://h", fingerprint={}, endpoints=eps,
                        suspected=["sqli"], in_scope=["h"], forge_ctx=None, budget=5)
     assert len(out) == 5
-    assert all(s.corpus_rank is not None for s in out)
-    assert [s.corpus_rank for s in out] == sorted(s.corpus_rank for s in out)
+    corpus_out = [s for s in out if s.corpus_rank is not None]
+    assert corpus_out, "no corpus scenario survived truncation at all"
+    assert [s.corpus_rank for s in corpus_out] == sorted(s.corpus_rank for s in corpus_out)
 
 
 def test_budget_truncates_by_rank_not_insertion_order():
@@ -250,3 +259,77 @@ def test_budget_default_comes_from_config():
     out = asm.assemble(host="https://h", fingerprint={}, endpoints=_many_id_eps(500),
                        suspected=["sqli"], in_scope=["h"], forge_ctx=None)
     assert len(out) == config.BATTERY_SCENARIO_BUDGET
+
+
+# --- D8/F6 (Stage-5 correction round): corpus-first ordering must not ----
+# --- starve the mined strong-tier PATH templates --------------------------
+
+def test_git_config_and_actuator_env_survive_a_corpus_that_fills_the_whole_budget():
+    """The exact F6 regression: a host whose corpus alone produces >=
+    BATTERY_SCENARIO_BUDGET scenarios must NOT lose its live path to
+    /.git/config or /actuator/env -- before the fix, `corpus_scenarios +
+    mined_result` meant the budget was spent entirely on corpus and every
+    mined scenario (including these two cheap, high-severity, endpoint-free
+    disclosure probes) was silently dropped."""
+    from amaterasu.agent import config as config_mod
+
+    eps = []
+    n = config_mod.BATTERY_SCENARIO_BUDGET + 50   # comfortably fills the budget
+    for i in range(n):
+        eps.append({"method": "GET", "path": f"/c{i}", "params": ["id"],
+                   "url": f"http://h/c{i}?id=1", "param": "id",
+                   "inject_at": "param", "vuln_class": "generic",
+                   "corpus_rank": i})
+    out = asm.assemble(host="https://h", fingerprint={}, endpoints=eps,
+                       suspected=["sqli"], in_scope=["h"], forge_ctx=None)
+    ids = {s.template_id for s in out}
+    assert "disclosure-git-config" in ids, "no live path to /.git/config survived a full corpus"
+    assert "disclosure-actuator-env" in ids, "no live path to /actuator/env survived a full corpus"
+
+
+def test_path_strong_reservation_is_capped_at_one_per_template_not_per_fragment():
+    """api-docs' path_profile lists 4 candidate paths. The RESERVATION
+    (the scenarios placed ahead of corpus, guaranteed to survive truncation)
+    must bind at most ONE of them -- reserving all 4 ahead of corpus would
+    eat 4x the budget for no extra safety margin. (Extra fragments may still
+    appear further back in a generous-budget run via the ordinary mined-tier
+    path, same as before this fix -- the reservation caps the GUARANTEE, not
+    the ceiling.)"""
+    path_tpl_1 = Scenario(
+        template_id="disclosure-api-docs", vuln_class="info-disclosure",
+        tier="strong", method="GET", url="http://h/swagger.json",
+        inject_at="path", oracle=OracleSpec(type="signature", expect='"paths"'))
+    path_tpl_2 = Scenario(
+        template_id="disclosure-api-docs", vuln_class="info-disclosure",
+        tier="strong", method="GET", url="http://h/openapi.json",
+        inject_at="path", oracle=OracleSpec(type="signature", expect='"paths"'))
+    corpus_scns = [
+        Scenario(template_id=f"t{i}", vuln_class="generic", tier="weak",
+                 method="GET", url=f"http://h/c{i}", inject_at="param",
+                 oracle=OracleSpec(type="diff"), param="x", corpus_rank=i)
+        for i in range(150)]
+    out = asm.rank_scenarios([path_tpl_1, path_tpl_2, *corpus_scns])
+    reserved = out[:2]   # the reservation sits at the very front, ahead of corpus
+    api_docs_in_reservation = [s for s in reserved if s.template_id == "disclosure-api-docs"]
+    assert len(api_docs_in_reservation) == 1
+
+
+def test_rank_scenarios_reserves_path_strong_ahead_of_a_full_corpus():
+    """Unit-level proof directly on rank_scenarios (no template library
+    involved): a mined path-profile strong scenario must survive even when
+    there are already >= budget corpus scenarios ahead of it in the naive
+    concatenation."""
+    path_tpl = Scenario(
+        template_id="disclosure-git-config", vuln_class="info-disclosure",
+        tier="strong", method="GET", url="http://h/.git/config",
+        inject_at="path", oracle=OracleSpec(type="signature", expect="[core]"))
+    corpus_scns = [
+        Scenario(template_id=f"t{i}", vuln_class="generic", tier="weak",
+                 method="GET", url=f"http://h/c{i}", inject_at="param",
+                 oracle=OracleSpec(type="diff"), param="x", corpus_rank=i)
+        for i in range(150)]
+    out = asm.rank_scenarios([path_tpl, *corpus_scns])
+    budget_slice = out[:100]
+    assert path_tpl in budget_slice, "the path-profile template was starved out of the budget"
+    # And it survives ahead of corpus, not merely somewhere in a 150-item list.
+    assert out[0] is path_tpl
