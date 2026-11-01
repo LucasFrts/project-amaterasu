@@ -1016,3 +1016,74 @@ coverage loss is this project's stated definition of failure.
 
 ---
 
+
+## Stage 5 correction round (2026-10-31)
+
+Fixed per `docs/superpowers/plans/2026-10-31-stage5-correction-round.md`'s D5,
+D6, D7, D8/F6 rulings (review source:
+`review-pentester.md`/`review-hunter.md`). Re-rebased onto
+`feat/slice0-battery-preconditions`'s new tip first (it fixed the oracle P0s
+F1/F2/F3 + D4's `probe_many` pacing a second time, since its own fix round
+changed again after this branch's own rebase) -- that fix is NOT duplicated
+here, per C1/D2.
+
+**DONE:**
+- **D5** — `gobuster`/`dirsearch` (the two ACTIVE `CONTENT_DISCOVERY_TOOLS`)
+  were unpaced, uncapped, and reachable with no opt-in at all from the
+  default-on recon strategist. Gated behind `content_discovery_enabled` (the
+  same `--content-discovery` flag that gates `harvest_requests`' ffuf pass),
+  paced via `acquire_many` with a new `CONTENT_DISCOVERY_REQUEST_BUDGET_PER_HOST`
+  (honestly derived per D7), and self-throttled by `-t`/`--delay`/`--max-rate`.
+  `waybackurls` (archive-API, passive) is unaffected.
+- **D6** — `Pacer.acquire`/`acquire_many` take an optional `deadline=`: when
+  honoring a reservation would require sleeping past it, they raise
+  `PacerDeadlineExceeded` BEFORE sleeping instead of sleeping past the wave's
+  own wall and launching the real tool late. Threaded into the three
+  wave-wall-bounded pacer call sites in `recon_dispatch.py` (archive pass,
+  ffuf pass, content-discovery pass). `wave.run_wave` needed no change --
+  it already converts any lead exception into the ordinary None/skipped slot.
+- **D7** — `ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST` and
+  `FFUF_REQUEST_BUDGET_PER_HOST` are now derived from the tool's own rate flag
+  times its real `arsenal/tools.yaml` timeout (360 and 1,800 respectively),
+  not arbitrary smaller literals (120 and 600) -- closes the 1.84x aggregate
+  under-charge. `tools.yaml`'s contradictory `ffuf -t 30 -rate 60` default is
+  now `-t 2 -rate 2` (`RATE_PER_HOST_RPS`), closing the undocumented
+  duplicate-flag-precedence dependency for any ffuf dispatch that passes no
+  `extra_args` of its own (`fingerprint.collect`'s single-shot call).
+- **D8/F6** — `rank_scenarios` now reserves at most one scenario per
+  path-profile strong-tier template (`info-disclosure/{actuator-env,
+  git-config,api-docs}`) ahead of `corpus_scenarios` entirely, so it survives
+  `assemble()`'s budget slice regardless of corpus size. `BATTERY_SCENARIO_
+  BUDGET`/the executor cap are untouched (K2).
+
+**DEFERRED (P2/P3/Low, per D1 -- listed, not silently dropped):**
+- Hunter review F7 (P2) — R7's `sent` counts assembly survivors
+  (`assemble`'s `corpus_sent`), not scenarios the executor actually sent
+  (which includes per-URL baselines) -- overstates real judged scenarios by
+  roughly 1.5-2x in `_emit_corpus_event_with_bound_sent`.
+- Hunter review F8 (P2) — the executor spends 3 encoding variants per
+  template before any endpoint breadth (`executor.run` only skips a
+  template's remaining variants after a `strong` hit), costing ~10
+  endpoints/host under the 100-send cap.
+- Hunter review F9 (P2) — `Template.match.class_profile` binding ignores
+  `inject_at`: a corpus item whose real injection point is body/header can
+  still class-bind a `inject_at: param` template, and `to_scenarios` then
+  sends the body/header param name as a query param -- a send that can
+  neither hit nor confirm the real surface.
+- Hunter review F10 (P2) — no host cap on the corpus stage
+  (`_build_corpus_items_by_host` runs over every not-yet-battered subdomain
+  with no analog to `PARAM_DISCOVERY_HOST_CAP`) -- a wide apex can spend
+  1.5-2h inside `_phase_battery` before the first hunt dispatches.
+- Pentester review F9 (Low) — `corpus_probe._unmutated_probe_url`'s 400
+  retry replays the REAL captured query values (not a synthetic marker) back
+  on the wire. No disclosure risk (the target already saw these values from
+  its own user) and nothing is stored/emitted, but some programs' data-
+  handling clauses may care that this is a replay of captured data. No code
+  change; worth one line in run docs / ROE checklist if this branch merges
+  somewhere that matters.
+
+All four DONE items are mutation-proofed (revert -> a specific new test goes
+red) and covered by `agent/tests/test_stage5_d7_charged_matches_wire.py`,
+`agent/tests/test_stage5_d6_wave_wall_vs_pacer.py`, new cases in
+`agent/tests/test_recon_dispatch.py`/`test_pacer.py`, and new cases in
+`agent/battery/tests/test_assemble.py`.
