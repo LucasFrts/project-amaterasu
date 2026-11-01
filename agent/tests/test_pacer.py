@@ -418,3 +418,65 @@ def test_concurrent_acquires_receive_distinct_increasing_waits():
     for i in range(1, n):
         assert waits[i] > waits[i - 1] - 1e-3  # non-decreasing, real spread
     assert waits[-1] >= ((n - 1) / rps) * 0.6
+
+
+# --- D6 (Stage-5 correction round): deadline-bounded acquire/acquire_many --
+# F2: a worker parked inside acquire_many's sleep_fn could wake up and launch
+# the real tool AFTER the wave that reserved its budget had already given up
+# -- unaccounted, outside the phase that reserved it. `deadline=` makes the
+# pacer raise instead of sleeping past it, so the caller skips the dispatch
+# rather than launching it late.
+
+def test_acquire_raises_when_wait_would_exceed_deadline(fake):
+    from amaterasu.agent.pacer import PacerDeadlineExceeded
+
+    p = Pacer(per_host_rps=1.0, per_apex_rps=8.0, clock=fake.now, sleep_fn=fake.sleep)
+    p.acquire("h")   # saturates the host bucket -- the next acquire must wait ~1s
+    with pytest.raises(PacerDeadlineExceeded):
+        p.acquire("h", deadline=fake.now())   # deadline is NOW -- any wait exceeds it
+
+
+def test_acquire_does_not_sleep_when_it_would_raise(fake):
+    """The caller must never observe a sleep immediately followed by a
+    deadline failure -- the exception fires BEFORE sleep_fn is called, so a
+    dispatch that would be skipped costs zero wall-clock time."""
+    from amaterasu.agent.pacer import PacerDeadlineExceeded
+
+    p = Pacer(per_host_rps=1.0, per_apex_rps=8.0, clock=fake.now, sleep_fn=fake.sleep)
+    p.acquire("h")
+    before = fake.now()
+    with pytest.raises(PacerDeadlineExceeded):
+        p.acquire("h", deadline=fake.now())
+    assert fake.now() == before, "sleep_fn ran even though the deadline was exceeded"
+
+
+def test_acquire_succeeds_when_deadline_has_enough_room(fake):
+    p = Pacer(per_host_rps=1.0, per_apex_rps=8.0, clock=fake.now, sleep_fn=fake.sleep)
+    p.acquire("h")
+    # The next acquire needs ~1s; a deadline far in the future must not raise.
+    wait = p.acquire("h", deadline=fake.now() + 100.0)
+    assert wait > 0.0
+
+
+def test_acquire_many_raises_when_the_final_reservation_exceeds_deadline(fake):
+    from amaterasu.agent.pacer import PacerDeadlineExceeded
+
+    p = Pacer(per_host_rps=1.0, per_apex_rps=1000.0, clock=fake.now, sleep_fn=fake.sleep)
+    with pytest.raises(PacerDeadlineExceeded):
+        # 5 tokens at 1 rps needs ~4s of wait for the 5th -- a deadline of 1s
+        # from now cannot be honored.
+        p.acquire_many("h", 5, deadline=fake.now() + 1.0)
+
+
+def test_acquire_many_succeeds_within_a_generous_deadline(fake):
+    p = Pacer(per_host_rps=1.0, per_apex_rps=1000.0, clock=fake.now, sleep_fn=fake.sleep)
+    wait = p.acquire_many("h", 5, deadline=fake.now() + 1000.0)
+    assert wait > 0.0
+
+
+def test_deadline_none_preserves_the_old_unbounded_behavior(fake):
+    """Every existing caller omits `deadline` -- must behave byte-identical
+    to before this change (no raise, however long the wait)."""
+    p = Pacer(per_host_rps=1.0, per_apex_rps=1000.0, clock=fake.now, sleep_fn=fake.sleep)
+    wait = p.acquire_many("h", 50)   # would need ~49s -- must not raise
+    assert wait > 0.0

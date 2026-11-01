@@ -142,6 +142,31 @@ class _TokenBucket:
         self._last = now + wait
 
 
+class PacerDeadlineExceeded(RuntimeError):
+    """Raised by `Pacer.acquire`/`acquire_many` when honoring the rate
+    ceiling would require sleeping past the caller's `deadline` (D6,
+    Stage-5 correction round).
+
+    Before this existed, a wave-bounded dispatch (`agent/wave.py`'s
+    `run_wave`, wall-clocked by e.g. `RECON_DISPATCH_WAVE_WALL_S`) could park
+    a worker thread inside `acquire_many`'s `sleep_fn` for LONGER than the
+    wave's own wall -- `run_wave` gives up on that future at the wall
+    (`f.result(timeout=remaining)` raises `FuturesTimeout`, the slot reads
+    None) and `shutdown(cancel_futures=True)` cancels only QUEUED futures, so
+    the already-running, already-sleeping worker is abandoned rather than
+    stopped. It wakes up anyway, AFTER the wave gave up, and launches the
+    real tool -- unaccounted (the wave's own counters never see a non-None
+    result for that slot) and outside the phase that reserved the budget.
+
+    Raising here, BEFORE the sleep, instead of sleeping past the deadline and
+    launching late, closes that gap: a dispatch that cannot be honored inside
+    the caller's deadline is skipped (fail-closed), never launched late. A
+    caller passes its own `deadline` (an absolute `clock()`-comparable
+    timestamp, e.g. the wave's own `start + wall`) and the pacer either
+    returns a bounded wait or raises -- it never sleeps longer than the
+    caller said it was willing to wait."""
+
+
 class Pacer:
     """Cross-cutting rate ceiling: bounds requests per destination host and
     requests per apex (the sum across every host). Every new stage that
@@ -175,12 +200,21 @@ class Pacer:
             self._host_buckets[host] = bucket
         return bucket
 
-    def acquire(self, host: str) -> float:
+    def acquire(self, host: str, *, deadline: float | None = None) -> float:
         """Block (via `sleep_fn`) until a token is available for `host`
         under BOTH the per-host and per-apex ceilings, then spend one token
         from each. Returns the number of seconds waited (0.0 when
         immediate). A saturated host never blocks a different host — only
         that host's own bucket and the shared apex bucket are consulted.
+
+        `deadline` (D6, Stage-5 correction round): an absolute
+        `clock()`-comparable timestamp the caller is not willing to sleep
+        past (e.g. a wave's own wall-clock deadline). When honoring the
+        ceiling would require sleeping past it, raises
+        `PacerDeadlineExceeded` instead of sleeping — the caller must skip
+        the dispatch, never launch it after its own deadline has passed.
+        `None` (the default) preserves the unbounded-wait behavior every
+        existing caller already relies on.
 
         Thread-safe: the wait computation and the reservation (debiting both
         buckets) happen atomically under one lock, so concurrent callers for
@@ -197,11 +231,15 @@ class Pacer:
             self._acquired += 1
             self._total_wait_s += wait
             self._per_host[host] = self._per_host.get(host, 0) + 1
+        if deadline is not None and self._clock() + wait > deadline:
+            raise PacerDeadlineExceeded(
+                f"{host}: honoring the rate ceiling needs {wait:.3f}s more, "
+                f"past the caller's deadline")
         if wait > 0.0:
             self._sleep_fn(wait)
         return wait
 
-    def acquire_many(self, host: str, n: int) -> float:
+    def acquire_many(self, host: str, n: int, *, deadline: float | None = None) -> float:
         """Reserve `n` tokens for `host` (and the shared apex bucket)
         atomically under one lock, as if `acquire(host)` had been called `n`
         times in a row -- then sleep ONCE for however long the LAST of those
@@ -221,7 +259,14 @@ class Pacer:
 
         `n <= 0` is a no-op (returns 0.0, nothing is charged) -- a caller
         with a zero remaining budget for this host must not round up to a
-        phantom charge."""
+        phantom charge.
+
+        `deadline` (D6, Stage-5 correction round): same contract as
+        `acquire`'s -- when the LAST reservation's wait would push past it,
+        raises `PacerDeadlineExceeded` instead of sleeping. This is the
+        exact gap F2 found: a dispatch charged via `acquire_many` could
+        sleep for LONGER than its caller's own wave-wall deadline, then
+        launch the real tool after the wave had already given up on it."""
         n = int(n)
         if n <= 0:
             return 0.0
@@ -236,6 +281,10 @@ class Pacer:
             self._acquired += n
             self._total_wait_s += wait
             self._per_host[host] = self._per_host.get(host, 0) + n
+        if deadline is not None and self._clock() + wait > deadline:
+            raise PacerDeadlineExceeded(
+                f"{host}: honoring the rate ceiling for {n} tokens needs "
+                f"{wait:.3f}s more, past the caller's deadline")
         if wait > 0.0:
             self._sleep_fn(wait)
         return wait

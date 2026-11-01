@@ -6,6 +6,7 @@ never slip through here either."""
 from __future__ import annotations
 
 import json
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import urlparse
@@ -137,10 +138,16 @@ def dispatch_content_discovery_stages(stages: list[dict], *, gate, runner_fn,
                        "--max-rate", str(CONTENT_DISCOVERY_RATE_RPS)],
     }
 
+    # D6: this wave's own wall-clock deadline, same discipline as the
+    # harvest stage -- a reservation that would sleep past it is skipped,
+    # never launched after the wave has already given up on it.
+    _cd_deadline = time.monotonic() + RECON_DISPATCH_WAVE_WALL_S
+
     def _paced_runner(tool, target):
         if pacer is not None and tool in ACTIVE_CONTENT_DISCOVERY_TOOLS:
             host = urlparse(target).netloc or target
-            pacer.acquire_many(host, CONTENT_DISCOVERY_REQUEST_BUDGET_PER_HOST)
+            pacer.acquire_many(host, CONTENT_DISCOVERY_REQUEST_BUDGET_PER_HOST,
+                               deadline=_cd_deadline)
         extra = _cd_extra_args.get(tool)
         if extra is not None:
             return runner_fn(tool, target, extra_args=extra)
@@ -766,14 +773,28 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
     # `acquire()` cost -- there is no live-target request volume behind a
     # single archive-API query the way there is behind a katana crawl.
     _katana_extra_args = ["-rl", str(KATANA_RATE_RPS)]
+    # D6 (Stage-5 correction round): this wave's own wall-clock deadline --
+    # computed HERE, right before dispatch, same moment `_dispatch_targets`
+    # below hands `RECON_DISPATCH_WAVE_WALL_S` to `wave.run_wave`, so both
+    # agree on when the wave gives up. Threaded into every pacer call this
+    # stage makes so a reservation that would need to sleep PAST this
+    # deadline raises `PacerDeadlineExceeded` instead of sleeping and
+    # launching the real tool after the wave has already abandoned it (F2:
+    # `wave.run_wave`'s `shutdown(cancel_futures=True)` only cancels QUEUED
+    # futures -- a worker already parked in `sleep_fn` wakes up and runs
+    # anyway). `wave.run_wave`'s own per-lead try/except already converts
+    # this raise into the ordinary "skipped" None slot, so no change to
+    # `wave.py` is needed.
+    _archive_deadline = time.monotonic() + RECON_DISPATCH_WAVE_WALL_S
 
     def _paced_archive_runner(tool, target, **kwargs):
         if pacer is not None:
             host = urlparse(target).netloc or target
             if tool == "katana":
-                pacer.acquire_many(host, ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST)
+                pacer.acquire_many(host, ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST,
+                                   deadline=_archive_deadline)
             else:
-                pacer.acquire(host)
+                pacer.acquire(host, deadline=_archive_deadline)
         if tool == "katana":
             return runner_fn(tool, target, extra_args=_katana_extra_args, **kwargs)
         return runner_fn(tool, target, **kwargs)
@@ -837,13 +858,19 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
                 ffuf_pairs.append(({"tool": "ffuf", "host": dest, "base": base}, base))
 
         _ffuf_extra_args = ["-rate", str(FFUF_RATE_RPS), "-t", str(FFUF_RATE_RPS)]
+        # D6: same wave-wall deadline discipline as the archive pass above --
+        # computed fresh here (the ffuf pass is a separate `_dispatch_targets`
+        # call with its own wall-clocked wave), threaded into acquire_many so
+        # a reservation that would sleep past this wave's own deadline is
+        # skipped, never launched after the wave gave up on it.
+        _ffuf_deadline = time.monotonic() + RECON_DISPATCH_WAVE_WALL_S
 
         def _paced_runner(tool, target, **kwargs):
             nonlocal ffuf_requests_launched
             dest = urlparse(target).netloc or target
             if pacer is not None:
                 n = per_dispatch_budget.get(dest, 0)
-                pacer.acquire_many(dest, n)
+                pacer.acquire_many(dest, n, deadline=_ffuf_deadline)
                 ffuf_requests_launched += n
             return runner_fn(tool, target, extra_args=_ffuf_extra_args, **kwargs)
 
