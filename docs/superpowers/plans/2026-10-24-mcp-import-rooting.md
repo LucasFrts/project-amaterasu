@@ -910,3 +910,123 @@ properly").
 documented, Step 0's recipe gets the cwd-independence fix rather than being deleted).
 If a follow-up session completes the registry rewiring, Step 0 and the CLAUDE.md
 paragraph should be revisited per the plan's own "if task 2 lands" branches.
+
+---
+
+## Implementer note, 2026-10-31 round 2 (Stage 5 D9/D10, review-pentester
+property 8 / F7 / F8, review-hunter F12 / F15)
+
+**The premise is now settled, read-only, no interactive approval gate needed.**
+Round 1 could not complete a live `claude mcp list` probe within its session
+budget. This round settled both halves of the premise by reading the
+installed `claude` 2.1.316 binary itself (`strings`-equivalent search over
+its compiled JS, via a small Python byte-scan — hermetic, no spawn, no
+approval prompt):
+
+- `(a)` a project-level `.mcp.json`'s stdio servers resolve relative to the
+  project directory: the binary's own log line is
+  `"stdio MCP server(s) spawned in the launch directory"`, and a `set_cwd`
+  (project-root change mid-session) explicitly "re-dial[s]" those same
+  servers "under the new project root" — i.e. cwd = the directory `claude`
+  was launched from (the repo root, by this file's own convention of `cd`-ing
+  into the repo first), not some other directory, and not fixed at
+  process-start forever (it tracks project-root changes).
+- `(b)` this is NOT the same cwd the DeepSeek bridge's own children were
+  getting: `McpStdioSession.__init__` passed no `cwd=` to `Popen` at all
+  before this round, so bridge children inherited the orchestrator's own cwd
+  — the import root, one level ABOVE the repo (CLAUDE.md: `python3 -m
+  amaterasu.…` runs from the parent dir). The cwd asymmetry round 1 found and
+  declined to guess past was real.
+
+**End state landed: option (a), full wiring — not (b).** The asymmetry is
+resolved by giving `McpStdioSession`/`McpBridge` an explicit cwd
+(`import_root() / "amaterasu"`, i.e. the repo root) at every spawn
+(`agent/deepseek/mcp_bridge.py`: `McpBridge._spawn_cwd`, threaded through
+`_SessionPool`), so both consumers now agree cwd = repo root, and a single
+relative-path registry entry resolves identically under either one. Both
+registries (`.mcp.json`, `agent/mcp/amaterasu-mcp.json`) now point every
+amaterasu-importing python server (`rag`, `arsenal`, `replay`, `memory`) at
+`agent/mcp/launch.py` with no `env` block and no `${AMATERASU_IMPORT_ROOT}`
+token anywhere; `hackerone` (verified: imports no amaterasu code at all —
+`import json/ssl/sys/urllib.*/datetime` only) drops to a bare repo-relative
+script path, needing neither the shim nor a token. `AMATERASU_SCOPE_FILE`
+(`orchestrator.py` — previously `args.scope` unresolved) is now exported as
+`os.path.abspath(args.scope)`, because a relative `--scope` path resolved
+against the orchestrator's old cwd would otherwise be wrong once
+arsenal/replay spawn with cwd = repo root instead.
+
+This closes F12/F15/property-8/F8 by DELETING the hazard's precondition
+(there is no longer any `${AMATERASU_IMPORT_ROOT}` token in either registry
+for a stale env var to poison), rather than by validating the var's value —
+the "permanent fix" F12's own writeup anticipated. `rooting.import_root()`
+already self-validated the checkout directory name (round 1); `launch.py`'s
+own independent, dependency-free `import_root()` duplicate did NOT carry
+that same check until this round — fixed, so a wrongly-named checkout now
+fails loud (`RuntimeError`) from `launch.py` too, not just from `rooting.py`.
+
+**~15 pre-existing pinned registry tests**: satisfied by updating them
+deliberately in place (not relaxed) wherever their literal assertion encoded
+the now-superseded `env.PYTHONPATH=${AMATERASU_IMPORT_ROOT}` shape — each
+updated test keeps its real invariant (no PYTHONPATH env entry; no absolute
+path; `.mcp.json` == `agent/mcp/amaterasu-mcp.json` byte-for-byte; `cve`
+untouched; `chrome`'s leak-protection flags untouched) and gets a docstring
+naming what superseded it. None were deleted outright. A new file,
+`agent/tests/test_mcp_registry_launch_wiring.py`, pins the new shape
+directly. `plugin/tests/test_assemble.py`'s three root-recipe tests (Task
+9/12) and `agent/tests/test_settings_local_json_safety.py`'s export-step
+test are superseded the same way: Step 0 of the `/amaterasu-hunt` command
+and `install.sh` no longer tell the operator to find or export anything —
+there is nothing left to find.
+
+**Stale cross-checkout regression test** (item 3):
+`agent/deepseek/tests/test_mcp_bridge_spawn_cwd.py::
+test_a_stale_cross_checkout_import_root_env_does_not_change_the_spawn_cwd`
+builds `McpBridge` over the REAL tracked registry with a stale
+`AMATERASU_IMPORT_ROOT` pointing at a fabricated other-worktree path in the
+inherited env, and asserts every spawned child's `cwd` is still THIS
+checkout's repo root. Combined with round 1's
+`test_shim_a_stale_env_import_root_is_ignored_not_trusted` (the env-var half,
+unchanged) and this round's
+`test_shim_raises_loud_for_a_wrongly_named_checkout` (the wrong-checkout-name
+half, new), both the registry half and the wrong-checkout-rejection half
+asked for in Stage 5 item 3 are now covered.
+
+**Mutation-proofing performed:** reverted the `McpStdioSession`/`_SessionPool`
+cwd kwarg plumbing and confirmed `test_mcp_bridge_spawn_cwd.py` goes red
+(`cwd=None` instead of the repo root); reverted the registry rewrite and
+confirmed `test_mcp_registry_launch_wiring.py` goes red (old
+`${AMATERASU_IMPORT_ROOT}` shape); reverted `launch.py`'s added
+checkout-name check and confirmed `test_shim_raises_loud_for_a_wrongly_named_checkout`
+goes red (bare `ModuleNotFoundError`, no named error); reverted the
+`AMATERASU_SCOPE_FILE` abspath fix and confirmed
+`test_main_exports_scope_file_as_an_absolute_path_even_when_given_relative`
+goes red. All four restored afterward.
+
+**D10 cherry-pick**: built as commit `32fa6015` on a detached ref
+`d10-capabilities-removal` (not checked out; built via `git read-tree` +
+`git update-index --cacheinfo` + `git commit-tree`, parented directly on
+`main`'s current tip, so it touches only `.mcp.json` and
+`agent/mcp/amaterasu-mcp.json` — 4 deletions each, nothing else). Applies
+cleanly to `main` by construction (its parent IS `main`'s current tip);
+state this holds only until `main` advances past that tip for an unrelated
+reason, at which point a normal `git cherry-pick` re-derivation (not a
+guess) should be redone.
+
+**Deferred (D1 — P2/P3/Low, not touched this round):**
+- Hunter F17 (P2, mcproot) — a lazy-spawn failure emits no event; a dead
+  server is silently absent from telemetry.
+- Hunter F18 (P2, mcproot) — `human_needed_detail` raises `KeyError` at an
+  emit site on an unmapped reason.
+- Pentester F9 (Low, `corpus` branch, not mcproot) — the corpus replays
+  real captured query values on the wire; no code change, a docs/ROE note.
+- Pentester F10 (Low, `tuihome` branch, not mcproot) — the Home screen's
+  egress claim is stronger than its preflight.
+
+**What Stage 6 should re-prove first:** (1) a real `claude mcp list` against
+this checkout, now that the registries carry no env var at all, to replace
+this round's binary-string inference with a live connection — the shim's own
+hermetic tests (`test_mcp_launch_shim.py`) already prove it imports correctly
+from any cwd, but a live session is the final word on premise (a)/(b)
+together; (2) `test_root_mcp_json_matches_tracked_registry_with_no_substitution`
+and the four safety invariants, post-merge-order (D10's cherry-pick landing
+before the other three).
