@@ -220,6 +220,59 @@ def test_escalation_capped_to_one_lead_per_host_class(tmp_path, monkeypatch):
     assert len(escalated) == 1, f"expected exactly 1 escalation, got {len(escalated)}"
 
 
+def test_escalation_cap_skips_subsequent_same_class_leads_not_unbriefed_hunt(tmp_path, monkeypatch):
+    """F5 (Stage-5 correction round): T6's cap bounds ESCALATIONS, not HUNTS.
+    Leads 2 and 3 of the SAME confirmed class, after the first already
+    escalated, must be SKIPPED (budget reclaimed via mark_tested) — not
+    fall through into a full LLM hunt with no escalation brief and no
+    battery_evidence, which is what `main`'s own `_battery_capped_skip`
+    always did and T6 silently dropped for leads after the first."""
+    from amaterasu.agent import orchestrator as O
+    from amaterasu.agent.blackboard import Apex
+    from amaterasu.agent.provider import FakeProvider
+
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("a.t.com", live=True, tech=[])
+    sd = apex.subdomain("a.t.com")
+    sd.state["battery"] = {
+        "staged_candidates": [{"vuln_class": "xss", "url": "https://a.t.com/live",
+                               "battery_evidence": {"tier": "strong", "otype": "reflection"}}],
+        "signals": [], "authz_candidates": [], "confirmed_classes": [],
+        "cleared_classes": [], "results": [],
+    }
+    sd.save()
+
+    monkeypatch.setattr(O, "_validate_candidate", lambda *a, **k: True)
+
+    def runner_fn(tool, target):
+        class _R:
+            stdout = "a.t.com\n" if tool == "subfinder" else ""
+        return _R()
+
+    def send(method, url, headers, body):
+        return {"status": 200, "headers": {}, "body": ""}
+
+    seed = [{"url": f"https://a.t.com/x{i}", "host": "a.t.com", "param": "q",
+             "vuln_class": "xss", "impact_tier": 1} for i in range(3)]
+    provider = FakeProvider(['```json\n[]\n```'] * 12)
+
+    O.run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+          provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+          seed_surface=seed, phases=["recon", "hunt"], max_hunts=20,
+          always_on=False, payload_forge=False, reachability_send_fn=send)
+
+    events = (tmp_path / "t.com" / "events.jsonl").read_text()
+    lines = events.splitlines()
+    skipped = [l for l in lines
+              if '"lead_skipped"' in l and "battery_escalated_class" in l]
+    assert len(skipped) == 2, f"expected the 2 non-escalated same-class leads skipped, got {len(skipped)}"
+    # the two skipped leads must never have reached a hunt prompt
+    hunt_prompts = [c for c in provider.calls if "# THIS LEAD:" in c]
+    hunted_urls = {u for c in hunt_prompts
+                  for u in ("x0", "x1", "x2") if f"/{u}" in c}
+    assert len(hunted_urls) == 1, f"expected exactly 1 of the 3 same-class leads hunted, got {hunted_urls}"
+
+
 def test_bridge_skips_authz_without_identities(tmp_path):
     apex = _apex(tmp_path, staged=[
         {"vuln_class": "idor", "url": "u", "battery_evidence": {}},
