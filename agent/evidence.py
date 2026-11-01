@@ -41,18 +41,51 @@ def has_probe_evidence(cand: dict) -> bool:
 # matched (not a bare status code) so a legitimate app-level denial keeps counting.
 # Observed in production (project_hollow_candidate_promotion memory, 2026-09-02):
 # triage/hunt read a WAF's own 403 block page as "the endpoint exists".
-_WAF_BLOCK_SIGNATURES = (
-    "cloudflare", "akamai", "incapsula", "sucuri", "imperva", "aws waf", "awswaf",
-    "barracuda", "bigip", "envoy waf", "blocked by", "request blocked",
-    "azure front door", "waf-block", "distil", "perimeterx", "datadome",
+#
+# F3 fix (2026-10-31): a bare vendor/CDN NAME is not itself a block signal.
+# Cloudflare auto-injects its own name into ordinary origin HTML (the
+# cloudflareinsights.com analytics beacon, the cdn-cgi email-decode script),
+# so matching "cloudflare" alone flagged the ORIGIN's real 403/404/5xx page —
+# a genuine SQL-error disclosure or a genuine authz-denial page — as a WAF
+# block and erased it. These are vendor-agnostic phrases that essentially
+# never appear in ordinary application content, so they stay bare-matchable;
+# a bare vendor NAME now requires a co-occurring block-specific phrase (see
+# `_WAF_VENDOR_TOKENS`/`_WAF_VENDOR_COMBO_PHRASES` below).
+_WAF_GENERIC_SIGNATURES = (
+    "blocked by", "request blocked", "waf-block",
+    # Cloudflare's own dedicated challenge/error interstitial — markup/copy
+    # only a real challenge page emits, never ordinary origin HTML.
+    "cf-error-details", "cf_chl_", "__cf_chl_", "cdn-cgi/challenge-platform",
+    "attention required!", "checking your browser before accessing",
+    # Sucuri's dedicated block page.
+    "sorry, you have been blocked", "access denied - sucuri website firewall",
+)
+
+# A vendor/CDN brand name alone is never a block signal (see above) — only
+# combined with a real block-specific phrase. "ray id" is included here
+# (not in the generic list) because by itself it is a Cloudflare request-id
+# that can legitimately appear on a live, non-blocked CF-fronted page too.
+_WAF_VENDOR_TOKENS = (
+    "cloudflare", "ray id", "akamai", "incapsula", "imperva", "aws waf",
+    "awswaf", "barracuda", "bigip", "envoy waf", "azure front door",
+    "distil", "perimeterx", "datadome",
+)
+_WAF_VENDOR_COMBO_PHRASES = (
+    "blocked", "denied", "firewall", "security policy", "automated access",
+    "bot detection", "captcha", "challenge",
 )
 
 
 def is_waf_block_response(text) -> bool:
-    """True when a hunter-reported response reads like an edge/WAF block page
-    rather than real application surface."""
+    """True when a hunter-reported (or probed) response reads like a real
+    edge/WAF block/challenge page — never ordinary application surface that
+    merely mentions a CDN/WAF vendor's name in passing (its own analytics
+    beacon, an email-obfuscation snippet, a "protected by X" footer credit)."""
     t = str(text or "").lower()
-    return any(sig in t for sig in _WAF_BLOCK_SIGNATURES)
+    if any(sig in t for sig in _WAF_GENERIC_SIGNATURES):
+        return True
+    return (any(v in t for v in _WAF_VENDOR_TOKENS)
+            and any(p in t for p in _WAF_VENDOR_COMBO_PHRASES))
 
 
 def request_host(cand: dict) -> Optional[str]:

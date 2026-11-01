@@ -98,3 +98,20 @@ def test_is_waf_block_response_false_for_app_level_denial():
     assert evidence.is_waf_block_response("200 OK") is False
     assert evidence.is_waf_block_response("") is False
     assert evidence.is_waf_block_response(None) is False
+
+
+def test_is_waf_block_response_false_for_cf_beacon_in_a_real_origin_error_page():
+    # F3: Cloudflare auto-injects its own name into ordinary origin HTML (the
+    # analytics beacon / email-decode script), so a bare vendor-name match
+    # erased the ORIGIN's real 403/404/5xx page. A mere mention of the
+    # vendor's hostname, with no block-specific phrase, must not match.
+    body = ("You do not have permission to view this resource. Reference: 7f3a. "
+            '<script defer src="https://static.cloudflareinsights.com/beacon.min.js">'
+            "</script>")
+    assert evidence.is_waf_block_response(body) is False
+
+
+def test_is_waf_block_response_true_for_genuine_cloudflare_challenge_page():
+    body = ("Attention Required! | Cloudflare — Ray ID: 7f3a123456 — blocked "
+            "while checking your browser before accessing the website. cf_chl_opt")
+    assert evidence.is_waf_block_response(body) is True
