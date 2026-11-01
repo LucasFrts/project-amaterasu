@@ -11,13 +11,14 @@ from amaterasu.agent.deepseek.mcp_bridge import _SessionPool, McpBridge, McpBusy
 
 class _FakeSession:
     def __init__(self, argv, *, timeout=90, gate: threading.Event | None = None,
-                 env: dict | None = None):
+                 env: dict | None = None, cwd: str | None = None):
         self.argv = argv
         self._timeout = timeout
         self.closed = False
         self._gate = gate
         self.calls = 0
         self.env = env
+        self.cwd = cwd
     def list_tools(self):
         return [{"name": "run", "description": "run", "inputSchema": {}}]
     def call_tool(self, tool, args):

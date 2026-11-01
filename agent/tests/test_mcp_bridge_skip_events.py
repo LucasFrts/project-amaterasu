@@ -16,7 +16,7 @@ from amaterasu.agent.deepseek.mcp_bridge import McpBridge
 
 
 class _FakeSession:
-    def __init__(self, argv, *, timeout, env=None):
+    def __init__(self, argv, *, timeout, env=None, cwd=None):
         self.argv = argv
         self.env = env or {}
 
@@ -33,7 +33,7 @@ class _FakeSession:
 class _ExplodingSession:
     """Spawns fine but list_tools() raises -- exercises the 'spawn-failed'
     skip path (the except Exception branch in McpBridge._build)."""
-    def __init__(self, argv, *, timeout, env=None):
+    def __init__(self, argv, *, timeout, env=None, cwd=None):
         pass
 
     def list_tools(self):
@@ -179,7 +179,7 @@ def test_arsenal_present_raises_no_alarm_even_when_required():
 class _EnvCapturingSession:
     """Spawns fine, records the `env` kwarg it was given -- exercises the
     PYTHONPATH-prepend path without touching a real process."""
-    def __init__(self, argv, *, timeout, env=None):
+    def __init__(self, argv, *, timeout, env=None, cwd=None):
         self.env = env or {}
 
     def list_tools(self):

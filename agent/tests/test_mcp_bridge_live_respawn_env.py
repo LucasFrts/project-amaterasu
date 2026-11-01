@@ -41,7 +41,7 @@ class _RecordingSession:
 
 
 def _spawn_factory(spawned_envs, *, fail_first_n_calls=0):
-    def spawn(argv, *, timeout, env=None):
+    def spawn(argv, *, timeout, env=None, cwd=None):
         spawned_envs.append(dict(env or {}))
         return _RecordingSession(spawned_envs, fail_first_n_calls=fail_first_n_calls)
     return spawn

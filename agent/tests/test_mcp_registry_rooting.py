@@ -42,15 +42,26 @@ def _imports_amaterasu_package(cfg: dict) -> bool:
     return False
 
 
-def test_every_python3_server_has_pythonpath_rooted_via_the_env_var():
+def test_every_python3_server_routes_through_launch_py_with_no_env_var():
+    """Stage 5 D9/F15 superseded the `env.PYTHONPATH=${AMATERASU_IMPORT_ROOT}`
+    shape this test used to pin -- see `test_mcp_registry_launch_wiring.py`
+    for the full rationale. Every amaterasu-importing python3 server now
+    routes through `agent/mcp/launch.py` (self-rooting from its own
+    `__file__`, no env var read at all), so the invariant this test still
+    owns is simply: no such server may carry a PYTHONPATH env entry any
+    more (that would be the stale shape reappearing)."""
     data = _registry()
     python_servers = {name: cfg for name, cfg in data["mcpServers"].items()
                        if _imports_amaterasu_package(cfg)}
     assert python_servers, "expected at least one amaterasu-importing python3 server in the registry"
     for name, cfg in python_servers.items():
         env = cfg.get("env") or {}
-        assert env.get("PYTHONPATH") == "${AMATERASU_IMPORT_ROOT}", (
-            f"server {name!r} must set env.PYTHONPATH to ${{AMATERASU_IMPORT_ROOT}}, got {env!r}"
+        assert "PYTHONPATH" not in env, (
+            f"server {name!r} must not carry env.PYTHONPATH any more -- "
+            f"rooting goes through agent/mcp/launch.py now: {env!r}"
+        )
+        assert cfg["args"][0] == "agent/mcp/launch.py", (
+            f"server {name!r} must route through agent/mcp/launch.py: {cfg['args']!r}"
         )
 
 
@@ -86,16 +97,21 @@ def test_cve_carries_no_env_block_in_the_registry_file():
     )
 
 
-def test_hackerone_script_path_is_cwd_independent_and_resolves():
+def test_hackerone_script_path_is_repo_root_relative_and_resolves():
+    """Stage 5 D9/F15: `hackerone-mcp/server.py` imports no amaterasu code
+    at all (verified: no `import amaterasu`/`from amaterasu...` anywhere in
+    it), so it never needed `${AMATERASU_IMPORT_ROOT}` for PYTHONPATH -- the
+    token only ever existed here to build an absolute path, which the
+    McpBridge/Claude Code cwd fix (repo root) makes unnecessary. Supersedes
+    the old `${AMATERASU_IMPORT_ROOT}`-token assertion."""
     data = _registry()
     args = data["mcpServers"]["hackerone"]["args"]
-    assert any("${AMATERASU_IMPORT_ROOT}" in a for a in args), (
-        "hackerone's script path must route through ${AMATERASU_IMPORT_ROOT}, "
-        f"not a cwd-relative path: {args!r}"
+    assert not any("${" in a for a in args), (
+        f"hackerone must carry no ${{...}} token any more: {args!r}"
     )
-    resolved = [a.replace("${AMATERASU_IMPORT_ROOT}", str(import_root())) for a in args]
-    script = next(a for a in resolved if a.endswith("server.py"))
-    assert Path(script).exists(), f"resolved hackerone script does not exist: {script}"
+    script = next(a for a in args if a.endswith("server.py"))
+    resolved = import_root() / "amaterasu" / script
+    assert resolved.exists(), f"resolved hackerone script does not exist: {resolved}"
 
 
 def test_registry_file_contains_no_absolute_filesystem_path():
@@ -253,9 +269,15 @@ def test_root_mcp_json_is_tracked_source_not_gitignored():
 def test_root_mcp_json_matches_tracked_registry_with_no_substitution():
     """Drift guard (Task 7): the repo-root `.mcp.json` and
     `agent/mcp/amaterasu-mcp.json` must carry the SAME `mcpServers` content,
-    token-for-token -- no substitution at all, both still carrying
-    `${AMATERASU_IMPORT_ROOT}`. Pure file reads, no git needed; green on a
-    bare export."""
+    token-for-token -- no substitution at all. Pure file reads, no git
+    needed; green on a bare export.
+
+    Stage 5 D9/F15 dropped this test's old extra assertion that
+    `${AMATERASU_IMPORT_ROOT}` must still appear in the file -- the whole
+    point of the launch.py wiring is that that token no longer appears
+    anywhere in either registry (see `test_mcp_registry_launch_wiring.py`).
+    The equality check below (the real drift guard) still applies
+    unchanged."""
     repo_root = Path(__file__).resolve().parents[2]
     root_mcp_json = repo_root / ".mcp.json"
     assert root_mcp_json.exists(), f"missing {root_mcp_json}"
@@ -266,17 +288,16 @@ def test_root_mcp_json_matches_tracked_registry_with_no_substitution():
         ".mcp.json has drifted from agent/mcp/amaterasu-mcp.json -- they "
         "must stay identical, token included"
     )
-    # and the token really is still there in both -- a drifted copy that
-    # happened to match post-substitution would slip past the equality
-    # check above if the registry itself had been substituted too.
-    assert "${AMATERASU_IMPORT_ROOT}" in root_mcp_json.read_text(encoding="utf-8")
 
 
-def test_root_mcp_json_every_python_server_carries_the_token_none_absolute():
-    """Every python3 server entry in the repo-root `.mcp.json` must carry
-    `${AMATERASU_IMPORT_ROOT}`, and none may carry a committed absolute
-    path -- the same invariant Task 3 pinned for the registry file, now
-    pinned for the file that is actually read by an interactive session."""
+def test_root_mcp_json_every_python_server_routes_through_launch_py():
+    """Every amaterasu-importing python3 server entry in the repo-root
+    `.mcp.json` must route through `agent/mcp/launch.py` and carry no
+    PYTHONPATH env entry, and none may carry a committed absolute path --
+    same invariant as `test_every_python3_server_routes_through_launch_py_
+    with_no_env_var` above, pinned for the file Claude Code actually reads
+    for an interactive session. Supersedes the old
+    `${AMATERASU_IMPORT_ROOT}`-token assertion (Stage 5 D9/F15)."""
     repo_root = Path(__file__).resolve().parents[2]
     data = json.loads((repo_root / ".mcp.json").read_text(encoding="utf-8"))
     python_servers = {name: cfg for name, cfg in data["mcpServers"].items()
@@ -284,8 +305,11 @@ def test_root_mcp_json_every_python_server_carries_the_token_none_absolute():
     assert python_servers, "expected at least one amaterasu-importing python3 server in .mcp.json"
     for name, cfg in python_servers.items():
         env = cfg.get("env") or {}
-        assert env.get("PYTHONPATH") == "${AMATERASU_IMPORT_ROOT}", (
-            f"server {name!r} must set env.PYTHONPATH to ${{AMATERASU_IMPORT_ROOT}}, got {env!r}"
+        assert "PYTHONPATH" not in env, (
+            f"server {name!r} must not carry env.PYTHONPATH any more: {env!r}"
+        )
+        assert cfg["args"][0] == "agent/mcp/launch.py", (
+            f"server {name!r} must route through agent/mcp/launch.py: {cfg['args']!r}"
         )
     offenders = _mcp_server_absolute_path_offenders(data["mcpServers"])
     assert not offenders, f".mcp.json bakes an absolute path: {offenders!r}"
@@ -385,7 +409,7 @@ class _FakeSession:
     """Spawn-seam stand-in: records the argv + env it was constructed with
     (keyed into `_SPAWNED` by argv) and answers list_tools() so McpBridge can
     index it into _schemas without touching a real subprocess."""
-    def __init__(self, argv, *, timeout, env=None):
+    def __init__(self, argv, *, timeout, env=None, cwd=None):
         self.argv = argv
         self.timeout = timeout
         self.env = env or {}

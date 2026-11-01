@@ -17,7 +17,7 @@ _REGISTRY_PATH = (Path(__file__).resolve().parents[1] / "mcp"
 
 class _FakeSession:
     """Records the env it was spawned with; satisfies the spawn-seam surface."""
-    def __init__(self, argv, *, timeout, env=None):
+    def __init__(self, argv, *, timeout, env=None, cwd=None):
         self.argv = argv
         self.timeout = timeout
         self.env = env or {}
@@ -36,8 +36,8 @@ def _spawn_factory(sessions: dict):
     """Returns a spawn callable that stashes each constructed _FakeSession into
     `sessions` keyed by argv[0]+argv[-1] (unique enough for these tiny registries)
     so the test can inspect the env it actually received."""
-    def spawn(argv, *, timeout, env=None):
-        s = _FakeSession(argv, timeout=timeout, env=env)
+    def spawn(argv, *, timeout, env=None, cwd=None):
+        s = _FakeSession(argv, timeout=timeout, env=env, cwd=cwd)
         sessions.setdefault("last", s)
         sessions[tuple(argv)] = s
         return s

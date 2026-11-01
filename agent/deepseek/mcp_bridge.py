@@ -18,7 +18,7 @@ import queue
 from amaterasu.agent.config import (ARSENAL_MCP_CALL_TIMEOUT, MCP_CALL_BUDGET,
                                      MCP_CALL_TIMEOUT, MCP_LOCK_WAIT,
                                      MCP_RETRY_BACKOFF, ARSENAL_SESSION_POOL_SIZE)
-from amaterasu.agent.mcp.rooting import ensure_import_root_env
+from amaterasu.agent.mcp.rooting import ensure_import_root_env, import_root
 # Finish task 5 (redesign-mcproot.md): HUMAN_NEEDED_REMEDY/human_needed_detail
 # moved to agent/telemetry.py (a provider-agnostic module, where EventLog
 # lives) because two of its four reasons are raised by orchestrator.py and
@@ -109,12 +109,19 @@ class _SessionPool:
 
     def __init__(self, spawn, argv: list[str], *, size: int, timeout: float,
                  event_log=None, name: str = "",
-                 env_fn: Callable[[], dict] | None = None):
+                 env_fn: Callable[[], dict] | None = None,
+                 cwd: str | None = None):
         self._spawn = spawn
         self._argv = argv
         self._timeout = timeout              # per-attempt ceiling the retry-budget reads
         self._event_log = event_log
         self._name = name
+        # Finish task 2 (Stage 5 D9/F15): the cwd every child is spawned with.
+        # None (the default) keeps every pre-existing fake/spawn stub that
+        # doesn't declare a `cwd` parameter working unmodified -- additive,
+        # same convention as `env_fn` below -- and the production call site
+        # (`McpBridge._build`) always passes a real value.
+        self._cwd = cwd
         # A CALLABLE, not a frozen dict: every spawn (including a fault respawn,
         # which can happen hours into a run) re-invokes this to pick up anything
         # that changed in the live process env since the pool was built — e.g.
@@ -144,6 +151,8 @@ class _SessionPool:
         kwargs = {"timeout": self._timeout}
         if self._env_fn is not None:
             kwargs["env"] = self._env_fn()
+        if self._cwd is not None:
+            kwargs["cwd"] = self._cwd
         return self._spawn(self._argv, **kwargs)
 
     def _ensure_filled_one(self) -> None:
@@ -263,10 +272,19 @@ class _SessionPool:
 class McpStdioSession:
     """Newline-delimited JSON-RPC over a spawned process' stdio."""
     def __init__(self, argv: list[str], *, timeout: float = MCP_CALL_TIMEOUT,
-                 env: dict | None = None):
+                 env: dict | None = None, cwd: str | None = None):
+        # Finish task 2 (Stage 5 D9/F15): `cwd` lets a relative-path registry
+        # entry (`agent/mcp/launch.py`) resolve the same way under this
+        # bridge as under Claude Code's own project-`.mcp.json` convention
+        # (cwd = the repo root, confirmed by binary-string analysis of the
+        # installed `claude` CLI -- see
+        # docs/superpowers/plans/2026-10-24-mcp-import-rooting.md's
+        # 2026-10-31 round-2 note). `None` keeps the previous
+        # inherit-the-caller's-cwd behavior for any caller that doesn't pass
+        # one (every pre-existing direct construction of this class).
         self._proc = subprocess.Popen(argv, stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, text=True, bufsize=1,
-                                      env=env)
+                                      env=env, cwd=cwd)
         self._id = 0
         self._timeout = timeout
         self._rbuf = b""                       # unparsed stdout bytes (see _read_line)
@@ -404,6 +422,15 @@ class McpBridge:
         self._env_is_live = env is None
         self._env = ensure_import_root_env(env if env is not None else os.environ)
         self._spawn = spawn or McpStdioSession
+        # Finish task 2 (Stage 5 D9/F15): every child spawns with cwd = the
+        # repo root (<import_root>/amaterasu), derived straight from
+        # `import_root()` -- never from the (possibly stale) env this bridge
+        # was given -- so a relative-path registry entry resolves the same
+        # way here as under Claude Code's own project-`.mcp.json` spawn
+        # (see `McpStdioSession.__init__`'s docstring comment). Computed
+        # once, from this file's own location on disk, immune to whatever
+        # AMATERASU_IMPORT_ROOT happens to be sitting in `env`/`os.environ`.
+        self._spawn_cwd = str(import_root() / "amaterasu")
         self._allowed = allowed_tools
         self._event_log = event_log
         self._sessions: dict[str, object] = {}       # server -> session
@@ -613,7 +640,7 @@ class McpBridge:
                 session = _SessionPool(self._spawn, resolved,
                                        size=pool_size, timeout=timeout,
                                        event_log=self._event_log, name=name,
-                                       env_fn=_env_fn)
+                                       env_fn=_env_fn, cwd=self._spawn_cwd)
                 tools = session.list_tools()
             except Exception as exc:                  # spawn/list failed -> skip
                 _log.warning(f"mcp_bridge: skipping '{name}' ({exc})")
