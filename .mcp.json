@@ -2,13 +2,11 @@
   "mcpServers": {
     "rag": {
       "command": "python3",
-      "args": ["-m", "amaterasu.rag.mcp_server"],
-      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
+      "args": ["agent/mcp/launch.py", "amaterasu.rag.mcp_server"]
     },
     "hackerone": {
       "command": "python3",
-      "args": ["${AMATERASU_IMPORT_ROOT}/amaterasu/dependencies/mcp/hackerone-mcp/server.py"],
-      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
+      "args": ["dependencies/mcp/hackerone-mcp/server.py"]
     },
     "burp": {
       "command": "java",
@@ -16,18 +14,15 @@
     },
     "arsenal": {
       "command": "python3",
-      "args": ["-m", "amaterasu.agent.mcp.arsenal_mcp_server"],
-      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
+      "args": ["agent/mcp/launch.py", "amaterasu.agent.mcp.arsenal_mcp_server"]
     },
     "replay": {
       "command": "python3",
-      "args": ["-m", "amaterasu.agent.mcp.replay_mcp_server"],
-      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
+      "args": ["agent/mcp/launch.py", "amaterasu.agent.mcp.replay_mcp_server"]
     },
     "memory": {
       "command": "python3",
-      "args": ["-m", "amaterasu.agent.mcp.memory_mcp_server"],
-      "env": { "PYTHONPATH": "${AMATERASU_IMPORT_ROOT}" }
+      "args": ["agent/mcp/launch.py", "amaterasu.agent.mcp.memory_mcp_server"]
     },
     "cve": {
       "command": "python3",

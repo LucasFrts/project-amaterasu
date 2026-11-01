@@ -20,9 +20,22 @@ same file depth (`<root>/amaterasu/agent/mcp/launch.py`) as
 Usage: `python3 launch.py <dotted.module.path> [-- module args...]`
 e.g.:  `python3 agent/mcp/launch.py amaterasu.rag.mcp_server`
 
-NOT YET wired into either MCP registry -- see the implementer note above
-for why the registry-rewiring half of this task is deferred, pending a live
-`claude mcp list` check this session could not complete.
+WIRED into both MCP registries (Stage 5 D9/F15, 2026-10-31 round 2): the
+cwd premise named above was settled by binary-string analysis of the
+installed `claude` CLI itself (the log lines "stdio MCP server(s) spawned
+in the launch directory" / "re-dialled under the new project root after
+set_cwd" -- a project `.mcp.json`'s stdio servers spawn with cwd = the repo
+root), and `McpBridge`/`McpStdioSession` now give the DeepSeek-bridge path
+that same cwd (`agent/deepseek/tests/test_mcp_bridge_spawn_cwd.py`), so a
+single relative-path registry entry (`agent/mcp/launch.py`) resolves
+identically under either launcher. Both registries now point every
+amaterasu-importing python server at this file, with no `env` block and
+no `${AMATERASU_IMPORT_ROOT}` token anywhere -- see
+`agent/tests/test_mcp_registry_launch_wiring.py` and the 2026-10-31 round-2
+note in docs/superpowers/plans/2026-10-24-mcp-import-rooting.md for the
+full premise + the (now moot) hackerone case (it imports no amaterasu
+code at all, so it needs neither this shim nor any token -- just the bare
+repo-relative script path).
 """
 from __future__ import annotations
 
@@ -34,8 +47,26 @@ from pathlib import Path
 def import_root() -> Path:
     """Same derivation as `amaterasu.agent.mcp.rooting.import_root()`, kept
     independent (not imported) because `amaterasu` is not yet on `sys.path`
-    at the point this file is executed as a script."""
-    return Path(__file__).resolve().parents[3]
+    at the point this file is executed as a script.
+
+    Self-validates the same way `rooting.import_root()` does (Stage 5 D9
+    item 3): a checkout cloned under any name other than `amaterasu` yields
+    a root under which `import amaterasu` cannot resolve. Without this
+    check that surfaced only as an opaque `ModuleNotFoundError` from
+    `runpy`, with no hint why -- the duplicated check here names the bad
+    directory the same way `rooting.py`'s does."""
+    root = Path(__file__).resolve().parents[3]
+    if not (root / "amaterasu" / "agent" / "mcp" / "launch.py").exists():
+        checkout = Path(__file__).resolve().parents[2]
+        raise RuntimeError(
+            f"amaterasu import root computed as {root}, but "
+            f"{root / 'amaterasu' / 'agent' / 'mcp' / 'launch.py'} does not "
+            f"exist -- the checkout directory ({checkout}) is not named "
+            f"'amaterasu'. CLAUDE.md's \"CRITICAL: Package Rooting\" section "
+            f"requires the checkout dir be named exactly 'amaterasu' (clone "
+            f"with `git clone <url> amaterasu` if needed)."
+        )
+    return root
 
 
 def main(argv: list[str]) -> int:

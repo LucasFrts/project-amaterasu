@@ -60,6 +60,33 @@ def test_shim_with_no_target_module_errors_cleanly():
     assert "usage" in result.stderr.lower()
 
 
+def test_shim_raises_loud_for_a_wrongly_named_checkout(tmp_path):
+    """Stage 5 D9 item 3 (wrong-checkout rejection, launch.py half):
+    `rooting.import_root()` already self-validates the checkout directory
+    name (`test_mcp_rooting.py::
+    test_import_root_raises_when_checkout_dir_is_not_named_amaterasu`), but
+    `launch.py`'s own duplicated `import_root()` -- kept dependency-free on
+    purpose, so it can't just call `rooting.py` -- never carried the same
+    check. Build a real copy of the shim under a WRONG checkout-dir name
+    and confirm it fails loud (non-zero exit, a named error), not a silent
+    wrong-code success or an opaque crash."""
+    import shutil
+
+    wrong_root = tmp_path / "wrong-checkout-name"
+    mcp_dir = wrong_root / "agent" / "mcp"
+    mcp_dir.mkdir(parents=True)
+    shutil.copy(_LAUNCH, mcp_dir / "launch.py")
+
+    result = subprocess.run(
+        [sys.executable, str(mcp_dir / "launch.py"), "amaterasu.agent.mcp.rooting"],
+        cwd=str(wrong_root), env={"PATH": "/usr/bin:/bin"},
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode != 0, "expected launch.py to refuse a wrongly-named checkout"
+    assert "RuntimeError" in result.stderr
+    assert "wrong-checkout-name" in result.stderr or str(wrong_root) in result.stderr
+
+
 def test_shim_a_stale_env_import_root_is_ignored_not_trusted():
     """The newly-created stale-cross-checkout-root hazard (Rooting proof,
     'Newly-created hazard' section): a leftover AMATERASU_IMPORT_ROOT in the
