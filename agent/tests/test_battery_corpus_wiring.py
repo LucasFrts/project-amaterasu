@@ -305,6 +305,9 @@ class _FakeRunState:
         # exists for; without it, R2's archive-crawl pacing would burn real
         # wall-clock seconds for a pure wiring unit test.
         self.mock = True
+        # F4 (Stage-5 correction round, slice0): `_phase_battery` now reads
+        # `rs.battery_refresh` to thread into `_battery_phase`'s `refresh=`.
+        self.battery_refresh = False
 
     def set_phase(self, phase):
         pass

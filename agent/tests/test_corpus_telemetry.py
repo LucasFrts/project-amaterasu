@@ -48,6 +48,9 @@ class _FakeRunState:
         self.content_discovery_enabled = content_discovery_enabled
         self.provider = None
         self.mock = True  # this fixture sends no real traffic; see _phase_battery's offline check
+        # F4 (Stage-5 correction round, slice0): `_phase_battery` now reads
+        # `rs.battery_refresh` to thread into `_battery_phase`'s `refresh=`.
+        self.battery_refresh = False
 
     def set_phase(self, phase):
         pass
