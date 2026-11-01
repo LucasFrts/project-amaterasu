@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 from amaterasu.agent import config, telemetry
 from amaterasu.agent.fs_safe import exists_safe, is_dir_safe
@@ -54,6 +55,78 @@ def is_sandbox_apex(apex: str) -> bool:
         # case: a real hostname) -- never partially parse a loopback prefix
         # out of a longer string like "127.0.0.1.nip.io".
         return False
+
+
+# A line that looks like a host/wildcard scope pattern -- a minimal,
+# deliberately duplicated subset of `orchestrator._is_scope_pattern`'s own
+# check (avoiding an import of the whole orchestrator module into the TUI's
+# import graph just for this one predicate). Good enough to reject policy
+# prose and keep only things that look like a hostname/IP.
+_SCOPE_HOST_RE = re.compile(r"^\*?\.?([A-Za-z0-9-]+\.)+[A-Za-z0-9-]+$|^[A-Za-z0-9.:-]+$")
+
+
+def _program_scope_hosts(
+    apex_dir: Path, *, read_fn: Callable[[Path], str | None] | None = None,
+) -> list[str]:
+    """The in-scope host patterns `program.txt` declares (deny lines, i.e.
+    a leading `!`, and comment/blank lines excluded) -- read through an
+    injectable `read_fn` (default: a real, permission-safe text read) so
+    `is_sandbox_scope` degrades to 'no hosts' rather than raising on an
+    EACCES-unreadable program.txt, the same fail-closed discipline the rest
+    of this module applies to `state.json`."""
+    p = Path(apex_dir) / "program.txt"
+    if read_fn is not None:
+        raw = read_fn(p)
+    else:
+        if not exists_safe(p):
+            return []
+        try:
+            raw = p.read_text(encoding="utf-8")
+        except OSError:
+            return []
+    if raw is None:
+        return []
+    out = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#") or s.startswith("!"):
+            continue
+        if _SCOPE_HOST_RE.match(s):
+            out.append(s)
+    return out
+
+
+def is_sandbox_scope(
+    apex_dir: Path, *, read_fn: Callable[[Path], str | None] | None = None,
+) -> bool:
+    """True iff `program.txt` is readable, names at least one host pattern,
+    and EVERY named host is itself sandbox per `is_sandbox_apex`'s own
+    loopback/localhost rule. Fail-closed: no `program.txt`, an unreadable
+    one, or one naming zero real host patterns reads as NOT sandbox --
+    'unknown scope' must never be treated as 'safe to go bare'.
+
+    F16/F5 (Stage 5 correction round): `--egress off` used to be decided
+    from the target DIRECTORY NAME alone (`is_sandbox_apex`) -- a program
+    folder named exactly 'juiceshop'/'localhost' whose `program.txt` lists
+    a real routable host got handed `--egress off` (BARE real IP, the host
+    runs no VPN). The scope file is now the signal that actually matters;
+    the name allowlist (`is_sandbox_target` below) stays a second,
+    narrowing condition, never a replacement for reading program.txt."""
+    hosts = _program_scope_hosts(apex_dir, read_fn=read_fn)
+    if not hosts:
+        return False
+    return all(is_sandbox_apex(h) for h in hosts)
+
+
+def is_sandbox_target(
+    apex: str, apex_dir: Path, *, read_fn: Callable[[Path], str | None] | None = None,
+) -> bool:
+    """The combined predicate every `--egress off` decision must use: BOTH
+    the apex name AND program.txt's own declared scope must read as
+    sandbox. A disagreement between them -- either direction -- refuses
+    sandbox, which fails toward egress proxy/direct (real IP cover), never
+    toward `off` (bare IP)."""
+    return is_sandbox_apex(apex) and is_sandbox_scope(apex_dir, read_fn=read_fn)
 
 
 def _read_state(state_path: Path) -> dict | None:
@@ -234,14 +307,17 @@ def launch_argv_for(apex: str, *, targets_dir=None, egress: str | None = None) -
     is exactly the scope-divergence bug this keyword closes.
 
     `egress`, when given, overrides the default tier outright (used by a caller
-    honoring an explicit operator choice). Left `None`, a sandbox apex
-    (`is_sandbox_apex`) still gets `--egress off` (a local benchmark target has
-    no real-world IP cover to protect) and a live apex gets no flag at all,
-    inheriting the orchestrator CLI's own `--egress proxy` default."""
+    honoring an explicit operator choice). Left `None`, a sandbox target
+    (`is_sandbox_target` -- F16/F5: the apex name AND program.txt's own
+    declared scope must BOTH read as sandbox, never the name alone) still
+    gets `--egress off` (a local benchmark target has no real-world IP
+    cover to protect) and a live apex gets no flag at all, inheriting the
+    orchestrator CLI's own `--egress proxy` default."""
     base = Path(targets_dir) if targets_dir is not None else config.TARGETS_DIR
+    apex_dir = base / apex
     argv = ["python3", "-m", "amaterasu.agent.orchestrator", apex,
-            "--scope", str(base / apex)]
-    eff_egress = egress if egress is not None else ("off" if is_sandbox_apex(apex) else None)
+            "--scope", str(apex_dir)]
+    eff_egress = egress if egress is not None else ("off" if is_sandbox_target(apex, apex_dir) else None)
     if eff_egress is not None:
         argv += ["--egress", eff_egress]
     return argv

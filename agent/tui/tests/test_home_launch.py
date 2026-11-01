@@ -165,7 +165,7 @@ def test_plan_tool_egress_off_refused_for_live_apex(tmp_path, monkeypatch):
 
 def test_plan_tool_egress_off_allowed_for_sandbox_apex(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
-    _seed_target(tmp_path, "juiceshop")
+    _seed_target(tmp_path, "juiceshop", scope_lines=("127.0.0.1",))
     reg = _registry([_tool_row("subfinder")])
     plan = L.plan_tool("subfinder", apex="juiceshop", target=None,
                         targets_dir=tmp_path, registry_fn=reg, egress="off")
@@ -177,11 +177,56 @@ def test_plan_tool_egress_off_allowed_for_sandbox_apex(tmp_path, monkeypatch):
 
 def test_plan_hunt_sandbox_apex_keeps_egress_off(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
-    _seed_target(tmp_path, "juiceshop")
+    _seed_target(tmp_path, "juiceshop", scope_lines=("127.0.0.1",))
     plan = L.plan_hunt("juiceshop", targets_dir=tmp_path)
     assert plan.refusal is None
     assert tuple(plan.argv) == tuple(picker.launch_argv_for("juiceshop"))
     assert "--egress" in plan.argv
+
+
+# ---------------------------------------------------------------------------
+# F16/F5 (Stage 5 correction round): '--egress off' must be decided from
+# program.txt's own declared scope, not the directory name alone. A folder
+# named exactly like the sandbox allowlist whose program.txt lists a real
+# routable host must never get bare-IP egress, whether the operator asks
+# for it explicitly (plan_tool) or it would be the silent default
+# (plan_hunt/plan_phases).
+# ---------------------------------------------------------------------------
+
+def test_plan_tool_egress_off_refused_when_name_sandbox_but_scope_is_live(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "juiceshop", scope_lines=("example.com",))
+    reg = _registry([_tool_row("subfinder")])
+    plan = L.plan_tool("subfinder", apex="juiceshop", target=None,
+                        targets_dir=tmp_path, registry_fn=reg, egress="off")
+    assert plan.refusal is not None
+    assert "egress" in plan.refusal.lower()
+    assert plan.argv == ()
+
+
+def test_plan_hunt_never_contains_egress_off_when_name_sandbox_but_scope_is_live(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "juiceshop", scope_lines=("example.com",))
+    plan = L.plan_hunt("juiceshop", targets_dir=tmp_path)
+    assert plan.refusal is None
+    assert not ("--egress" in plan.argv and
+                plan.argv[plan.argv.index("--egress") + 1] == "off")
+
+
+def test_plan_tool_default_egress_is_not_off_when_name_sandbox_but_scope_is_live(
+        tmp_path, monkeypatch):
+    """plan_tool's own default-egress selection (no explicit `egress=`
+    kwarg at all) must go through the same combined name+scope predicate,
+    not just the explicit-request path above."""
+    monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
+    _seed_target(tmp_path, "juiceshop", scope_lines=("example.com",))
+    reg = _registry([_tool_row("subfinder")])
+    plan = L.plan_tool("subfinder", apex="juiceshop", target=None,
+                        targets_dir=tmp_path, registry_fn=reg)
+    assert plan.refusal is None
+    i = plan.argv.index("--egress")
+    assert plan.argv[i + 1] != "off"
 
 
 def test_plan_hunt_never_contains_egress_off_for_a_juiceshop_prefixed_live_fqdn(
@@ -411,7 +456,7 @@ def test_plan_tool_default_egress_is_proxy_for_live_apex_and_named_in_summary(tm
 
 def test_plan_tool_default_egress_is_off_for_sandbox_apex(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "TARGETS_DIR", tmp_path)
-    _seed_target(tmp_path, "juiceshop")
+    _seed_target(tmp_path, "juiceshop", scope_lines=("127.0.0.1",))
     reg = _registry([_tool_row("subfinder")])
     plan = L.plan_tool("subfinder", apex="juiceshop", target=None,
                         targets_dir=tmp_path, registry_fn=reg)

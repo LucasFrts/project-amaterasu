@@ -7,10 +7,23 @@ caller could spawn by mistake. `is_launchable(plan)` is the single predicate a
 caller needs to consult before spawning `plan.argv`.
 
 Fail-closed, same spirit as `agent/scope_gate.py`: a target with no readable
-`program.txt` is refused, not assumed in-scope. The egress rule mirrors
-`agent/config.py`'s "host has no VPN" invariant — `--egress off` is only ever
-emitted for a sandbox apex (`picker.is_sandbox_apex`); for a live apex it is a
-refusal, never a silently-dropped flag.
+`program.txt` is refused, not assumed in-scope. `--egress off` is only ever
+emitted for a sandbox TARGET -- the apex name AND program.txt's own declared
+scope must BOTH read as sandbox (`picker.is_sandbox_target`, F16/F5 of the
+Stage 5 correction round: deciding this from the directory name alone let a
+folder merely NAMED like the sandbox allowlist through to bare-IP egress even
+when its program.txt listed a real routable host); for a live target, or a
+disagreement between name and scope, it is a refusal, never a
+silently-dropped flag.
+
+This module's own preflight is NOT an egress-liveness check -- it decides
+only whether `--egress off` is SAFE to request (the sandbox/off rule above).
+It never calls `egress_guard`/`vpn_check`, and it cannot: whether the egress
+mesh (`arsenal/docker/egress-up.sh`) is actually up, and the operator's real
+IP is actually covered, is verified later, inside the orchestrator itself
+(`orchestrator.py:1768`, which fails closed). The confirm card's egress
+clause is worded to match ("verificado pelo orquestrador no início da run"),
+not as a claim that this screen already proved the mesh is live.
 
 `--scope` ALWAYS comes from the same `targets_dir` the fail-closed preflight
 (`_apex_dir_and_refusal`) validated — threaded into `picker.launch_argv_for`
@@ -135,11 +148,16 @@ def _apex_dir_and_refusal(apex: str, targets_dir) -> tuple[Path | None, str | No
     return apex_dir, None
 
 
-def _egress_refusal(apex: str, egress: str | None) -> str | None:
-    """`--egress off` is only ever safe for a sandbox apex (no real-world IP to
-    protect). For a live apex it is a refusal naming the egress layer, never a
-    silently-dropped flag."""
-    if egress == "off" and not picker.is_sandbox_apex(apex):
+def _egress_refusal(apex: str, apex_dir: Path, egress: str | None) -> str | None:
+    """`--egress off` is only ever safe for a sandbox TARGET -- the apex name
+    AND program.txt's own declared scope must BOTH read as sandbox
+    (`picker.is_sandbox_target`). F16/F5 (Stage 5 correction round): deciding
+    this from the directory name alone let a folder named exactly like the
+    sandbox allowlist (whose program.txt lists a real routable host) through
+    to bare-IP egress. For a live target (by name, by scope, or a
+    disagreement between the two) this is a refusal naming the egress layer,
+    never a silently-dropped flag."""
+    if egress == "off" and not picker.is_sandbox_target(apex, apex_dir):
         return (f"'{apex}' is a live target — refusing --egress off; "
                 "the egress layer is the only IP cover a live hunt has")
     return None
@@ -159,7 +177,8 @@ def _valid_egress_or_refusal(egress) -> tuple[str | None, str | None]:
     return egress, None
 
 
-def _extra_opts(apex: str, extra: dict | None) -> tuple[str | None, str | None, list[str]]:
+def _extra_opts(apex: str, apex_dir: Path,
+                 extra: dict | None) -> tuple[str | None, str | None, list[str]]:
     """Validate operator-chosen `extra` options for plan_hunt/plan_phases.
     Returns (refusal, egress_override, trailing_flags). An unsupported key, or
     a malformed value for a supported one, is a named refusal — `extra` is
@@ -179,7 +198,7 @@ def _extra_opts(apex: str, extra: dict | None) -> tuple[str | None, str | None, 
         egress, egress_err = _valid_egress_or_refusal(extra["egress"])
         if egress_err:
             return egress_err, None, []
-        refusal = _egress_refusal(apex, egress)
+        refusal = _egress_refusal(apex, apex_dir, egress)
         if refusal:
             return refusal, None, []
         egress_override = egress
@@ -203,13 +222,14 @@ def _extra_opts(apex: str, extra: dict | None) -> tuple[str | None, str | None, 
     return None, egress_override, flags
 
 
-def _egress_clause(apex: str, egress_override: str | None) -> str:
+def _egress_clause(apex: str, apex_dir: Path, egress_override: str | None) -> str:
     """The egress tier actually in effect for a summary line — named
     explicitly so the confirm card never hides the one decision that governs
     IP cover (proxy vs direct vs bare)."""
     if egress_override is not None:
         return egress_override
-    return "off (sandbox)" if picker.is_sandbox_apex(apex) else "proxy (orchestrator default)"
+    return ("off (sandbox)" if picker.is_sandbox_target(apex, apex_dir)
+            else "egress proxy (verificado pelo orquestrador no início da run)")
 
 
 def selectable_phases() -> tuple[str, ...]:
@@ -229,14 +249,14 @@ def plan_hunt(apex: str, *, targets_dir, extra: dict | None = None,
         return _refused("hunt", refusal)
     if is_running:
         return _refused("hunt", _running_refusal(apex))
-    extra_refusal, egress_override, extra_flags = _extra_opts(apex, extra)
+    extra_refusal, egress_override, extra_flags = _extra_opts(apex, apex_dir, extra)
     if extra_refusal:
         return _refused("hunt", extra_refusal)
     # --scope comes from the SAME targets_dir just validated above, threaded
     # through rather than picker re-deriving it from config.TARGETS_DIR.
     argv = tuple(picker.launch_argv_for(apex, targets_dir=targets_dir, egress=egress_override))
     argv += tuple(extra_flags)
-    summary = f"full hunt on {apex} — scope {apex_dir} — egress {_egress_clause(apex, egress_override)}"
+    summary = f"full hunt on {apex} — scope {apex_dir} — egress {_egress_clause(apex, apex_dir, egress_override)}"
     return LaunchPlan(kind="hunt", argv=argv, summary=summary)
 
 
@@ -260,7 +280,7 @@ def plan_phases(apex: str, phases: Sequence[str], *, targets_dir,
     if non_str:
         shown = ", ".join(repr(p) for p in non_str[:5])
         return _refused("phases", f"phase list contains non-string entries: {shown}")
-    extra_refusal, egress_override, extra_flags = _extra_opts(apex, extra)
+    extra_refusal, egress_override, extra_flags = _extra_opts(apex, apex_dir, extra)
     if extra_refusal:
         return _refused("phases", extra_refusal)
     unknown = sorted(p for p in phases if p not in config.PHASES)
@@ -271,7 +291,7 @@ def plan_phases(apex: str, phases: Sequence[str], *, targets_dir,
     argv = tuple(picker.launch_argv_for(apex, targets_dir=targets_dir, egress=egress_override))
     argv += ("--phases", ",".join(canonical)) + tuple(extra_flags)
     summary = (f"{','.join(canonical)} on {apex} — scope {apex_dir} — "
-               f"egress {_egress_clause(apex, egress_override)}")
+               f"egress {_egress_clause(apex, apex_dir, egress_override)}")
     return LaunchPlan(kind="phases", argv=argv, summary=summary)
 
 
@@ -346,11 +366,14 @@ def plan_tool(tool: str, *, apex: str, target: str | None, targets_dir,
         # runner (arsenal/runner.py:resolve_egress) back-compat-defaults a
         # missing --egress to 'off' and then refuses a non-loopback target
         # outright ("would leak the BARE real IP") — so "no flag" was a
-        # silent no-op for every live apex. A sandbox apex still defaults to
-        # off (no real IP to protect); a live apex defaults to proxy.
-        egress = "off" if picker.is_sandbox_apex(apex) else "proxy"
+        # silent no-op for every live apex. A sandbox TARGET (name AND
+        # program.txt's own declared scope both read as sandbox --
+        # `is_sandbox_target`, F16/F5) still defaults to off (no real IP to
+        # protect); a live apex, or a disagreement between name and scope,
+        # defaults to proxy.
+        egress = "off" if picker.is_sandbox_target(apex, apex_dir) else "proxy"
 
-    egress_refusal = _egress_refusal(apex, egress)
+    egress_refusal = _egress_refusal(apex, apex_dir, egress)
     if egress_refusal:
         return _refused("tool", egress_refusal)
 

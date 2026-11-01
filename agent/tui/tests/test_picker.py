@@ -128,10 +128,97 @@ def test_is_sandbox_apex_matches_known_markers():
     assert not P.is_sandbox_apex("acme.com")
 
 
-def test_launch_argv_for_sandbox_apex_forces_egress_off():
-    argv = P.launch_argv_for("juiceshop")
+def test_launch_argv_for_sandbox_apex_forces_egress_off(tmp_path):
+    """F16/F5 (Stage 5 correction round): `--egress off` must be decided
+    from BOTH the apex name AND program.txt's own declared scope, never the
+    name alone -- a folder named 'juiceshop' whose program.txt lists a real
+    routable host must not get bare-IP egress. This test seeds a genuinely
+    loopback-only program.txt so the sandbox-off path is still exercised."""
+    d = tmp_path / "juiceshop"
+    d.mkdir()
+    (d / "program.txt").write_text("127.0.0.1\n", encoding="utf-8")
+    argv = P.launch_argv_for("juiceshop", targets_dir=tmp_path)
     assert argv[argv.index("--egress") + 1] == "off"
     assert "--scope" in argv
+
+
+def test_launch_argv_for_sandbox_name_without_scope_confirmation_does_not_force_off(tmp_path):
+    """The gap this round closes: an apex NAMED like the sandbox allowlist
+    but whose program.txt names a real routable host (or has no program.txt
+    at all) must never get `--egress off` just because of its directory
+    name. Fails toward the orchestrator CLI's own `--egress proxy` default
+    (no flag emitted here), never toward bare IP."""
+    d = tmp_path / "juiceshop"
+    d.mkdir()
+    (d / "program.txt").write_text("example.com\n", encoding="utf-8")
+    argv = P.launch_argv_for("juiceshop", targets_dir=tmp_path)
+    assert "--egress" not in argv
+
+
+def test_launch_argv_for_sandbox_name_with_no_program_txt_does_not_force_off(tmp_path):
+    """No program.txt at all is 'unknown scope' -- must fail closed (not
+    sandbox), the same discipline `launch.py`'s own fail-closed preflight
+    already applies to launchability."""
+    d = tmp_path / "juiceshop"
+    d.mkdir()
+    argv = P.launch_argv_for("juiceshop", targets_dir=tmp_path)
+    assert "--egress" not in argv
+
+
+# ---------------------------------------------------------------------------
+# is_sandbox_scope / is_sandbox_target -- F16/F5: egress-off sandbox-ness
+# must be confirmed by program.txt's own declared hosts, not inferred from
+# the directory name alone.
+# ---------------------------------------------------------------------------
+
+def test_is_sandbox_scope_true_when_every_host_is_loopback(tmp_path):
+    d = tmp_path / "x"
+    d.mkdir()
+    (d / "program.txt").write_text("127.0.0.1\nlocalhost\n", encoding="utf-8")
+    assert P.is_sandbox_scope(d)
+
+
+def test_is_sandbox_scope_false_when_a_host_is_real(tmp_path):
+    d = tmp_path / "x"
+    d.mkdir()
+    (d / "program.txt").write_text("example.com\n", encoding="utf-8")
+    assert not P.is_sandbox_scope(d)
+
+
+def test_is_sandbox_scope_false_when_program_txt_missing(tmp_path):
+    """Fail-closed: unknown scope is never treated as sandbox-safe."""
+    d = tmp_path / "x"
+    d.mkdir()
+    assert not P.is_sandbox_scope(d)
+
+
+def test_is_sandbox_scope_false_when_program_txt_unreadable(tmp_path):
+    d = tmp_path / "x"
+    d.mkdir()
+    assert not P.is_sandbox_scope(d, read_fn=lambda p: None)
+
+
+def test_is_sandbox_target_requires_both_name_and_scope_to_agree(tmp_path):
+    # Name on the allowlist, scope lists a real host -> must refuse (the
+    # exact F16/F5 gap: a folder named 'juiceshop' is not proof of sandbox
+    # when program.txt says otherwise).
+    live_scope = tmp_path / "juiceshop"
+    live_scope.mkdir()
+    (live_scope / "program.txt").write_text("example.com\n", encoding="utf-8")
+    assert P.is_sandbox_target("juiceshop", live_scope) is False
+
+    # Scope is loopback-only, but the name is NOT on the allowlist -> the
+    # name allowlist stays a real, narrowing second condition.
+    unnamed = tmp_path / "acme-local"
+    unnamed.mkdir()
+    (unnamed / "program.txt").write_text("127.0.0.1\n", encoding="utf-8")
+    assert P.is_sandbox_target("acme-local", unnamed) is False
+
+    # Both agree -> sandbox.
+    both_agree = tmp_path / "juiceshop4"
+    both_agree.mkdir()
+    (both_agree / "program.txt").write_text("127.0.0.1\n", encoding="utf-8")
+    assert P.is_sandbox_target("juiceshop", both_agree) is True
 
 
 # ---------------------------------------------------------------------------
