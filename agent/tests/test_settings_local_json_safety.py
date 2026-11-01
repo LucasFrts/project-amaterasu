@@ -37,12 +37,15 @@ def test_install_sh_does_not_write_settings_local_json():
     assert ".claude\" / \"settings.local.json\"" not in text
 
 
-def test_install_sh_still_documents_the_export_step():
-    """The write is gone, but the operator must still be told how to get
-    AMATERASU_IMPORT_ROOT into an interactive session -- don't silently drop
-    both the write AND the guidance."""
+def test_install_sh_no_longer_needs_the_export_step():
+    """Stage 5 D9/F15 supersedes this test's old premise: the write is gone
+    AND the guidance is gone too, deliberately -- the registries route
+    through `agent/mcp/launch.py` now (self-rooting from its own file
+    location), so there is nothing left for install.sh to tell the
+    operator to export. Fails red if the stale export instruction
+    reappears (that would mean the launch.py wiring regressed)."""
     text = _INSTALL_SH.read_text(encoding="utf-8")
-    assert "export AMATERASU_IMPORT_ROOT=" in text
+    assert "export AMATERASU_IMPORT_ROOT=" not in text
 
 
 def test_settings_local_json_is_gitignored_by_the_repo_itself():

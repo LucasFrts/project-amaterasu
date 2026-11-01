@@ -23,28 +23,15 @@ done
 
 python3 -m amaterasu.plugin.assemble
 
-# Interactive Claude Code sessions spawn every MCP server directly from
-# .mcp.json with no chance for amaterasu's own code to export anything
-# first (CLAUDE.md package rooting + Task 7 ruling 4: .mcp.json stays
-# TRACKED, token-rooted source — the absolute value must live in untracked,
-# per-machine config instead).
-#
-# A prior version of this step wrote AMATERASU_IMPORT_ROOT into this
-# checkout's .claude/settings.local.json `env` block. Round-1 review
-# (findings 1/3/4) killed that: on any read/parse failure of an existing
-# hand-edited settings.local.json (a stray comment, a trailing comma, a
-# momentarily unreadable file) the snippet silently fell back to `data = {}`
-# and then unconditionally overwrote the file, wiping the operator's
-# permissions allowlist/deny rules and enabledMcpjsonServers with no warning
-# and exit 0. It was also PROVEN LIVE (2026-10-24, `claude mcp list` against
-# this exact checkout) to be ineffective at its own stated purpose: with the
-# env block written and nothing exported in the shell, every python MCP
-# server still showed "Missing environment variables: AMATERASU_IMPORT_ROOT"
-# / CONNECTION_CLOSED. Only exporting the var in the invoking shell connected
-# them. A write that is both destructive and provably unnecessary is not
-# worth keeping -- the operator step below (export in the shell that starts
-# Claude Code) is the only step that is proven to work, so it is now the
-# only step this installer takes.
+# Stage 5 D9/F15 (2026-10-24-mcp-import-rooting.md, 2026-10-31 round 2):
+# .mcp.json's python servers no longer need AMATERASU_IMPORT_ROOT exported
+# anywhere. They route through agent/mcp/launch.py, which derives the
+# import root from its OWN file location (same shape as
+# rooting.import_root()) -- no env var, no settings.local.json write, no
+# operator shell step. The history below (a settings.local.json write that
+# round-1 review killed, then an operator-exported-var step that was the
+# only thing proven to work at the time) is kept only as the paper trail
+# for why this installer does neither any more.
 
 if [ "$WITH_EGRESS" = "1" ]; then
     echo ""
@@ -68,24 +55,18 @@ servers (rag/hackerone/burp/arsenal/replay/memory/chrome) are wired via
 .mcp.json at the plugin root. 'capabilities' (agent/mcp/capabilities_mcp_server.py)
 is deliberately NOT one of them -- see CLAUDE.md's Layout Notes for why.
 
-AMATERASU_IMPORT_ROOT, which .mcp.json's python servers need to resolve
-\${AMATERASU_IMPORT_ROOT}, is NOT written anywhere by this installer (a
-settings.local.json write was tried and reverted — see the comment above
-this block in install.sh). The one step proven to work ('claude mcp list'
-against this exact checkout): export it in the shell that starts Claude Code
-(e.g. in your shell profile, or right before launching):
+No AMATERASU_IMPORT_ROOT export is needed any more -- .mcp.json's python
+servers (rag/arsenal/replay/memory) route through agent/mcp/launch.py,
+which roots itself from its own file location. Nothing to set, nothing to
+re-check with 'claude mcp list' beyond the servers simply connecting.
 
-    export AMATERASU_IMPORT_ROOT="${REPO_ROOT}"
-
-Then relaunch Claude Code from that shell and re-check with 'claude mcp list'.
-
-NOTE: that export alone does not unlock 'mcp__arsenal__*' / 'mcp__replay__*'
-tool calls in an interactive session. Those two servers additionally
-fail-closed on AMATERASU_SCOPE_FILE (every call denied, scope_ok=False, when
-unset) and AMATERASU_APEX_DIR (replay falls back to an empty, deny-all scope
-gate) — both are set today only by the autonomous orchestrator/CLI paths,
-never by an interactive session, so those two tools stay scope-denied for
-every call in that flow.
+NOTE: 'mcp__arsenal__*' / 'mcp__replay__*' tool calls still fail-closed in
+an interactive session on AMATERASU_SCOPE_FILE (every call denied,
+scope_ok=False, when unset) and AMATERASU_APEX_DIR (replay falls back to an
+empty, deny-all scope gate) — both are set today only by the autonomous
+orchestrator/CLI paths, never by an interactive session, so those two tools
+stay scope-denied for every call in that flow. That gap is unrelated to
+import rooting and is unchanged by this fix.
 
 =============================================================================
 REQUIRED BEFORE HUNTING — egress/VPN layer (the host runs NO VPN; this layer

@@ -83,16 +83,16 @@ def test_assemble_leaves_an_existing_mcp_json_untouched(tmp_path):
     assert existing.read_text() == before
 
 
-def test_amaterasu_hunt_command_documents_the_import_root_export():
-    """Finding 5 (Task 7 round 1): an interactive session's MCP servers spawn
-    straight from the tracked .mcp.json before any amaterasu code runs, so
-    the only reachable mitigation is documentation at the point of use.
-    Fails red if the export prerequisite is ever dropped from the command
-    body again."""
+def test_amaterasu_hunt_command_documents_rooting_is_automatic():
+    """Stage 5 D9/F15 superseded Finding 5 (Task 7 round 1): the registries
+    no longer carry an `${AMATERASU_IMPORT_ROOT}` token at all (both route
+    through `agent/mcp/launch.py`, self-rooting from its own file
+    location), so there is nothing left for an operator to export. Fails
+    red if the command body ever asks an operator to export that var again
+    -- that would mean the launch.py wiring regressed."""
     body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
-    assert "AMATERASU_IMPORT_ROOT" in body
-    assert "export AMATERASU_IMPORT_ROOT" in body
-    assert "CONNECTION_CLOSED" in body
+    assert "export AMATERASU_IMPORT_ROOT" not in body
+    assert "launch.py" in body
 
 
 def test_amaterasu_hunt_command_does_not_print_the_wrong_cwd_relative_recipe():
@@ -165,80 +165,23 @@ def test_amaterasu_hunt_command_never_recommends_the_runner_bash_workaround():
     assert "from amaterasu." not in step0
 
 
-def test_amaterasu_hunt_command_root_recipe_actually_runs(tmp_path):
-    """Task 9, Ruling 9: the broken recipe this reverts
-    (`from amaterasu.agent.mcp.rooting import import_root; print(import_root())`
-    run "from inside this checkout") raises `ModuleNotFoundError` when
-    actually executed from inside the checkout with `PYTHONPATH`/
-    `AMATERASU_IMPORT_ROOT` unset -- proven live by the controller. Extract
-    whatever `python3 -c "..."` root recipe the Step 0 section of the body
-    contains and run it FOR REAL as a subprocess (not a string assertion),
-    from inside this checkout, with both env vars cleared, and require it
-    to succeed with stdout equal to `str(import_root())`."""
-    import os
+def test_amaterasu_hunt_command_step0_carries_no_root_finding_recipe():
+    """Stage 5 D9/F15 supersedes Task 9/Task 12's root-recipe tests: Step 0
+    used to hand the operator a `python3 -c "..."` recipe to find and
+    export the import root by hand, because the registries could only
+    resolve `${AMATERASU_IMPORT_ROOT}` from the environment. Both registries
+    now route through `agent/mcp/launch.py` (self-rooting from its own
+    file location), so there is nothing left to find or export -- Step 0
+    must carry no such recipe at all any more. (`agent/mcp/rooting.py`'s
+    own `import_root()` is proven cwd-independent directly in
+    `agent/tests/test_mcp_rooting.py`; nothing here needs to re-prove that
+    via a hand-built shell recipe.)"""
     import re
-    import subprocess
-
-    from amaterasu.agent.mcp.rooting import import_root
 
     body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
     step0 = body.split("## Step 1", 1)[0]
-    match = re.search(r'python3 -c "([^"]*)"', step0)
-    assert match, f"no `python3 -c \"...\"` root recipe found in Step 0: {step0!r}"
-    recipe = match.group(1)
-
-    env = {k: v for k, v in os.environ.items()
-            if k not in ("PYTHONPATH", "AMATERASU_IMPORT_ROOT")}
-    result = subprocess.run(
-        ["python3", "-c", recipe], cwd=str(_REPO_ROOT),
-        capture_output=True, text=True, env=env, timeout=10,
-    )
-    assert result.returncode == 0, (
-        f"root recipe failed (rc={result.returncode}): "
-        f"stdout={result.stdout!r} stderr={result.stderr!r}"
-    )
-    assert result.stdout.strip() == str(import_root()), (
-        f"root recipe printed {result.stdout!r}, expected {str(import_root())!r}"
-    )
-
-
-@pytest.mark.parametrize("cwd_name,cwd", [
-    ("inside_the_checkout", _REPO_ROOT),
-    ("the_parent_directory", _REPO_ROOT.parent),
-])
-def test_amaterasu_hunt_command_root_recipe_is_cwd_independent(cwd_name, cwd):
-    """Task 12 blocking-1 re-adjudication (redesign-mcproot.md): the Step 0
-    body used to open with "run from the PARENT directory" and then offer a
-    root recipe that only gives the right answer run from INSIDE the
-    checkout -- probe F in the audit showed that combination prints the
-    GRANDPARENT when actually followed in order. The fixed recipe must give
-    the correct import root from EITHER cwd, with no need to first work out
-    which one you're in."""
-    import os
-    import re
-    import subprocess
-
-    from amaterasu.agent.mcp.rooting import import_root
-
-    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
-    step0 = body.split("## Step 1", 1)[0]
-    match = re.search(r'python3 -c "([^"]*)"', step0)
-    assert match, f"no `python3 -c \"...\"` root recipe found in Step 0: {step0!r}"
-    recipe = match.group(1)
-
-    env = {k: v for k, v in os.environ.items()
-            if k not in ("PYTHONPATH", "AMATERASU_IMPORT_ROOT")}
-    result = subprocess.run(
-        ["python3", "-c", recipe], cwd=str(cwd),
-        capture_output=True, text=True, env=env, timeout=10,
-    )
-    assert result.returncode == 0, (
-        f"root recipe failed from cwd={cwd_name} ({cwd}): "
-        f"stdout={result.stdout!r} stderr={result.stderr!r}"
-    )
-    assert result.stdout.strip() == str(import_root()), (
-        f"root recipe run from cwd={cwd_name} printed {result.stdout!r}, "
-        f"expected {str(import_root())!r}"
+    assert not re.search(r'python3 -c "', step0), (
+        f"Step 0 still carries an operator-run root-finding recipe: {step0!r}"
     )
 
 
