@@ -324,13 +324,24 @@ REPLAY_MAX_CONCURRENCY = RACE_BURST_N   # MUST be >= RACE_BURST_N: a race needs 
                                         # throttles the window -> race false negatives.
 PROBE_MANY_MAX_REQUESTS = 50    # hard cap on probe_many's input list (read-only
                                  # multi-URL probe) — bounds one MCP call's egress fanout
-# T9 (minimal pacing, slice-0 fix wave): spec item 6 says probe_many "must
-# respect the §Rate ceiling" — there was none (50 sequential unpaced sends).
-# The real cross-cutting pacer is spec §9, not yet built; this is the minimal
-# stopgap seam it will replace — a small, bounded, injectable jitter between
-# entries, not a real throttle.
-PROBE_MANY_JITTER_MIN_S = 0.05
-PROBE_MANY_JITTER_MAX_S = 0.2
+# D4 (Stage-5 correction round, 2026-10-31): T9's jitter (0.05-0.2s between
+# entries, ~8 rps, never before the first entry) was reviewed as "minimal
+# pacing" but review-pentester.md F3/D4 measured the real cost: with no
+# per-run budget, HUNT_SUSPECTED_HI_MAX_TURNS(26) x HUNT_WAVE_WIDTH(4) x
+# PROBE_MANY_MAX_REQUESTS(50) is ~5,200 requests/wave at ~32 rps aggregate —
+# 4x this repo's other paced tools' per-host ceiling, and the apex-wide
+# bucket never saw it at all. The real cross-cutting Pacer lives on the
+# sibling `corpus` branch (not importable from here); until that branch
+# rebases onto this fix, probe_many gets its OWN conservative interval floor
+# (not jitter: a real minimum spacing, enforced process-wide, before EVERY
+# send including the first) plus a per-run call budget — both exposed as an
+# injectable seam (`probe_many(..., pacer=, budget=)`) so `corpus` can wire
+# the real Pacer/budget in at rebase time without another call-site change.
+PROBE_MANY_MIN_INTERVAL_S = 0.5   # 2 req/s — matches this repo's other single-
+                                   # host tool ceilings (katana/ffuf's -rl/-rate 2)
+PROBE_MANY_RUN_BUDGET = 400        # total probe_many sends admitted per
+                                   # orchestrator run (process-wide), regardless
+                                   # of how many MCP calls/hunt turns spend it
 
 # ── SP3 §4.8 authenticated-hunt budget ────────────────────────────────────────
 AUTH_HUNT_PER_CONTEXT = 4       # authed hunts allotted per live AuthContext

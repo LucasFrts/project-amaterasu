@@ -145,7 +145,8 @@ def test_probe_many_refuses_write_method_per_entry():
 def test_probe_many_truncates_at_cap():
     from amaterasu.agent import config
     rows = replay.probe_many([{"url": f"https://x.test/{i}"} for i in range(500)],
-                             scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send)
+                             scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send,
+                             sleep_fn=lambda: None)   # cap logic, not pacing -- stay instant
     assert len(rows) == config.PROBE_MANY_MAX_REQUESTS
 
 
@@ -161,7 +162,8 @@ def test_probe_many_truncation_is_reported_on_every_row():
     from amaterasu.agent import config
     n = config.PROBE_MANY_MAX_REQUESTS + 25
     rows = replay.probe_many([{"url": f"https://x.test/{i}"} for i in range(n)],
-                             scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send)
+                             scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send,
+                             sleep_fn=lambda: None)   # truncation logic, not pacing -- stay instant
     assert len(rows) == config.PROBE_MANY_MAX_REQUESTS
     assert all(r.get("truncated") is True for r in rows)
 
@@ -187,14 +189,13 @@ def test_probe_many_calls_sleep_fn_n_minus_1_times():
     assert calls["n"] == 4
 
 
-def test_probe_many_default_sleep_fn_is_a_bounded_jitter_from_config():
-    """No sleep_fn injected -> the default pacer is a small, bounded,
-    config-driven jitter (not a hardcoded sleep, not zero, not unbounded) --
-    this is the hook plan 2's full §9 pacer replaces."""
+def test_probe_many_default_sleep_fn_is_a_fixed_interval_from_config():
+    """No sleep_fn/pacer injected -> the legacy intra-call spacing is a fixed
+    interval from config (not jitter, not zero, not unbounded) -- the D4
+    fix's no-seam-injected fallback."""
     from amaterasu.agent import config
-    assert config.PROBE_MANY_JITTER_MIN_S >= 0
-    assert config.PROBE_MANY_JITTER_MAX_S >= config.PROBE_MANY_JITTER_MIN_S
-    assert config.PROBE_MANY_JITTER_MAX_S < 2.0   # a "minimal" pacer, not a real throttle
+    assert config.PROBE_MANY_MIN_INTERVAL_S > 0
+    assert config.PROBE_MANY_MIN_INTERVAL_S < 2.0   # not a real throttle on its own
     sleeps: list[float] = []
     import time as _time
     orig_sleep = _time.sleep
@@ -207,8 +208,71 @@ def test_probe_many_default_sleep_fn_is_a_bounded_jitter_from_config():
     finally:
         _time.sleep = orig_sleep
     assert len(sleeps) == 2
-    assert all(config.PROBE_MANY_JITTER_MIN_S <= s <= config.PROBE_MANY_JITTER_MAX_S
-              for s in sleeps)
+    assert all(s == config.PROBE_MANY_MIN_INTERVAL_S for s in sleeps)
+
+
+# --- D4 (Stage-5 correction round): probe_many must be routable through a
+# real pacer + a per-run call budget, not just the T9 intra-call jitter. ---
+
+
+def test_probe_many_pacer_seam_acquires_before_every_send_including_first():
+    """A real pacer (unlike sleep_fn) is a process-wide rate gate, not
+    intra-call spacing -- it must be consulted before EVERY send, including
+    the first, since another concurrent caller may have just spent the
+    interval."""
+    calls = {"n": 0}
+
+    class _FakePacer:
+        def acquire(self):
+            calls["n"] += 1
+
+    replay.probe_many(
+        [{"url": f"https://x.test/{i}"} for i in range(5)],
+        scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send, pacer=_FakePacer())
+    assert calls["n"] == 5
+
+
+def test_probe_many_run_budget_refuses_the_excess_without_sending():
+    send_fn, sent = _sent_urls_recorder()
+    rows = replay.probe_many(
+        [{"url": f"https://x.test/{i}"} for i in range(5)],
+        scope_gate=ScopeGate(["x.test"]), send_fn=send_fn,
+        budget=replay.RunBudget(total=3))
+    assert len(sent) == 3   # only the admitted 3 ever reached send_fn
+    assert len(rows) == 5
+    assert sum(1 for r in rows if r["refused"] == "run-budget-exhausted") == 2
+    assert all(r["run_budget_exhausted"] for r in rows)
+
+
+def test_probe_many_run_budget_not_exhausted_flag_false_when_budget_covers_call():
+    rows = replay.probe_many(
+        [{"url": "https://x.test/a"}, {"url": "https://x.test/b"}],
+        scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send,
+        budget=replay.RunBudget(total=10))
+    assert all(r["run_budget_exhausted"] is False for r in rows)
+
+
+def test_run_budget_is_shared_and_thread_safe_across_calls():
+    """The same RunBudget instance spends down across MULTIPLE probe_many
+    calls -- the "per-run", not "per-call", guarantee D4 asked for."""
+    budget = replay.RunBudget(total=4)
+    rows1 = replay.probe_many([{"url": "https://x.test/a"}, {"url": "https://x.test/b"}],
+                              scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send, budget=budget)
+    rows2 = replay.probe_many([{"url": "https://x.test/c"}, {"url": "https://x.test/d"},
+                               {"url": "https://x.test/e"}],
+                              scope_gate=ScopeGate(["x.test"]), send_fn=_fake_send, budget=budget)
+    assert all(r["refused"] != "run-budget-exhausted" for r in rows1)
+    assert sum(1 for r in rows2 if r["refused"] == "run-budget-exhausted") == 1
+    assert budget.remaining == 0
+
+
+def test_process_min_interval_pacer_blocks_for_at_least_the_floor():
+    pacer = replay.ProcessMinIntervalPacer(min_interval=0.05)
+    import time
+    pacer.acquire()
+    start = time.monotonic()
+    pacer.acquire()
+    assert time.monotonic() - start >= 0.04   # allow a little scheduler slack
 
 
 def test_probe_many_existing_refusal_tests_unaffected_by_sleep_fn():

@@ -10,8 +10,8 @@ from pathlib import Path
 
 from amaterasu.agent import crawl as crawl_mod, diff as diff_mod, roe as roe_mod, session as session_mod
 from amaterasu.agent.config import (MAX_REPLAY_INSTANCES, NON_IDEMPOTENT_METHODS,
-                                     PROBE_MANY_JITTER_MAX_S, PROBE_MANY_JITTER_MIN_S,
-                                     PROBE_MANY_MAX_REQUESTS, RACE_BURST_N, RACE_TIMEOUT,
+                                     PROBE_MANY_MAX_REQUESTS, PROBE_MANY_MIN_INTERVAL_S,
+                                     PROBE_MANY_RUN_BUDGET, RACE_BURST_N, RACE_TIMEOUT,
                                      REPLAY_EXPECTED_MAX_SUCCESS, REPLAY_HTTP_TIMEOUT,
                                      REPLAY_MAX_CONCURRENCY, SEQUENCE_MAX_STEPS)
 
@@ -77,19 +77,67 @@ def replay_matrix(instance: dict, *, owner_identity, other_identity, scope_gate,
     }
 
 
+class ProcessMinIntervalPacer:
+    """D4 stopgap default pacer for `probe_many`: a real, process-wide MINIMUM
+    SPACING between sends (not jitter) — thread-safe, so concurrent hunt-wave
+    callers in the same orchestrator process all share one clock. This is the
+    local seam the real cross-cutting Pacer (sibling `corpus` branch) will
+    replace: swap any object exposing the same `.acquire()` shape in via
+    `probe_many(..., pacer=...)`."""
+
+    def __init__(self, min_interval: float = PROBE_MANY_MIN_INTERVAL_S):
+        self._min_interval = max(0.0, float(min_interval))
+        self._lock = threading.Lock()
+        self._last = 0.0
+
+    def acquire(self) -> None:
+        import time
+        with self._lock:
+            now = time.monotonic()
+            wait = self._min_interval - (now - self._last)
+            if wait > 0:
+                time.sleep(wait)
+            self._last = time.monotonic()
+
+
+class RunBudget:
+    """D4 stopgap per-run call budget for `probe_many`: a thread-safe counter
+    shared process-wide (one orchestrator run = one process), decremented by
+    every ADMITTED send regardless of how many separate MCP calls or hunt
+    turns spend it — the "no per-run call budget, only a turn budget" gap
+    the pentester review flagged (~5,200 requests/wave at ~32 rps with no
+    cap). Swap for a real budget backed by the cross-cutting Pacer's own
+    accounting at `corpus` rebase time; same `.take()` shape."""
+
+    def __init__(self, total: int = PROBE_MANY_RUN_BUDGET):
+        self._remaining = max(0, int(total))
+        self._lock = threading.Lock()
+
+    def take(self, n: int) -> int:
+        """Admit up to `n` of the next sends; returns how many were admitted
+        (0 when the run budget is already exhausted)."""
+        with self._lock:
+            admit = max(0, min(n, self._remaining))
+            self._remaining -= admit
+            return admit
+
+    @property
+    def remaining(self) -> int:
+        with self._lock:
+            return self._remaining
+
+
 def _default_probe_sleep() -> None:
-    """T9 default pacer: a small, bounded, config-driven jitter between
-    probe_many entries — the minimal stopgap for spec item 6's "must respect
-    the §Rate ceiling" until the real cross-cutting §9 pacer lands. Not a
-    real throttle, just enough to stop a 50-request fanout from firing
-    back-to-back with zero delay."""
-    import random
+    """Legacy no-pacer-injected fallback spacing between probe_many entries —
+    kept only for a caller that passes neither `pacer=` nor `sleep_fn=`;
+    `probe_many`'s real default is now `pacer=` (see `ProcessMinIntervalPacer`
+    above), which paces every send, not just the gaps between entries."""
     import time
-    time.sleep(random.uniform(PROBE_MANY_JITTER_MIN_S, PROBE_MANY_JITTER_MAX_S))
+    time.sleep(PROBE_MANY_MIN_INTERVAL_S)
 
 
 def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None,
-               sleep_fn=None) -> list[dict]:
+               sleep_fn=None, pacer=None, budget=None) -> list[dict]:
     """Bounded, read-only multi-URL probe: send up to `cap` GET/HEAD/OPTIONS
     requests in one call and return one row per request with status/length/timing
     only (no bodies — a big fanout must never flood the hunt's context). Each
@@ -118,21 +166,41 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None,
     URL several times in a call is a crude way to approximate a timing probe,
     not a substitute for burst()/cross_burst().
 
-    T9: `sleep_fn` (default `_default_probe_sleep`, a small bounded jitter —
-    injectable so --mock/tests stay instant) is called BETWEEN entries
-    (n-1 times for n entries, never before the first or after the last) —
-    the minimal stopgap pacer spec item 6 asked for, until the real §9
-    cross-cutting pacer lands. Every returned row also carries
-    `truncated: bool` — true when the input exceeded `cap` — so a 50-row
-    result is never silently mistaken for "that's everything"."""
+    T9/D4 pacing: with no `pacer=` injected, `sleep_fn` (default
+    `_default_probe_sleep`, a fixed interval — injectable so --mock/tests
+    stay instant) is called BETWEEN entries (n-1 times for n entries, never
+    before the first or after the last) — unchanged legacy behavior for a
+    caller that wants only intra-call spacing. `pacer=` (D4, Stage-5
+    correction round) is the REAL per-send gate: when given, `pacer.acquire()`
+    is called before EVERY send, including the first — this is what makes it
+    a process-wide rate ceiling rather than a per-call jitter, since other
+    concurrent probe_many calls (or any other tool sharing the same pacer)
+    may have already spent the interval. `budget=` (D4) is an injectable
+    per-run call budget (`.take(n) -> int`, see `RunBudget`): when given,
+    at most `budget.take(len(entries))` of the (post-cap) entries are
+    actually sent — the rest are refused as "run-budget-exhausted" rather
+    than silently dropped, same discipline as `truncated` below. Every
+    returned row also carries `truncated: bool` — true when the input
+    exceeded `cap` — so a 50-row result is never silently mistaken for
+    "that's everything"."""
     sleep = sleep_fn or _default_probe_sleep
     import time
     cap = PROBE_MANY_MAX_REQUESTS if cap is None else cap
     entries = (requests or [])[:cap]
     truncated = len(requests or []) > cap
+    budget_exhausted = False
+    deferred_entries: list = []
+    if budget is not None:
+        admitted = budget.take(len(entries))
+        if admitted < len(entries):
+            budget_exhausted = True
+            deferred_entries = entries[admitted:]
+        entries = entries[:admitted]
     out: list[dict] = []
     for i, entry in enumerate(entries):
-        if i > 0:
+        if pacer is not None:
+            pacer.acquire()
+        elif i > 0:
             sleep()
         if not isinstance(entry, dict):
             out.append({"url": str(entry), "status": None, "len": None,
@@ -193,8 +261,16 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None,
             row["status"] = resp.get("status")
             row["len"] = len(str(resp.get("body", "") or ""))
         out.append(row)
+    # Entries the run budget refused before send — reported as real rows
+    # (never silently dropped) so a reader can tell "ran out of budget" from
+    # "every entry here was sent and scored".
+    for entry in deferred_entries:
+        u = entry.get("url") if isinstance(entry, dict) else entry
+        out.append({"url": str(u or ""), "status": None, "len": None,
+                   "elapsed_ms": None, "refused": "run-budget-exhausted"})
     for row in out:
         row["truncated"] = truncated
+        row["run_budget_exhausted"] = budget_exhausted
     return out
 
 
