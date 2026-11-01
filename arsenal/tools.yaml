@@ -315,7 +315,18 @@ tools:
   - name: ffuf
     category: fuzz
     engine: kali
-    invoke: "ffuf -u {target}/FUZZ -w /root/wordlists/SecLists/Discovery/Web-Content/quickhits.txt -mc 200,301,302,401,403 -t 30 -rate 60 -ac -s"
+    # D7 (Stage-5 correction round): the template's own default used to be
+    # `-t 30 -rate 60` -- 15-30x this repo's RATE_PER_HOST_RPS=2.0. Harmless
+    # ONLY because every pacer-aware call site (recon_dispatch.harvest_requests)
+    # appends its own `-rate 2 -t 2` as extra_args, and ffuf's duplicate-flag
+    # precedence is last-wins (verified against ffuf 2.1.0-dev). But a dispatch
+    # that reaches this template WITHOUT passing extra_args (fingerprint.collect's
+    # own single-shot ffuf call, agent/fingerprint.py:264) got the bare 60rps
+    # default with no belt-and-suspenders at all. The template's own default is
+    # now RATE_PER_HOST_RPS-derived so every ffuf dispatch is safe even if it
+    # never passes extra_args, and the "declared ceiling" can no longer disagree
+    # with the number baked into the template it's supposed to describe.
+    invoke: "ffuf -u {target}/FUZZ -w /root/wordlists/SecLists/Discovery/Web-Content/quickhits.txt -mc 200,301,302,401,403 -t 2 -rate 2 -ac -s"
     timeout: 300
     target_arg: target
     scope_required: true

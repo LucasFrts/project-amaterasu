@@ -169,17 +169,6 @@ HARVEST_TOOLS = frozenset({"gau", "katana", "waybackurls"})
 # still self-throttled near the per-host ceiling. Do not raise this back
 # without re-deriving the worst-case math against RATE_PER_APEX_RPS.
 FFUF_PAGE_CAP: int = 3
-# The pacer-enforced ceiling on ffuf's TOTAL expected request volume against
-# one destination host, for the whole harvest call -- charged via
-# Pacer.acquire_many, split evenly across however many dispatches that host
-# actually gets (up to FFUF_PAGE_CAP). Derived from ffuf's own `-rate`/`-t`
-# flags (see FFUF_RATE_RPS below) times the tool's `timeout: 300` in
-# arsenal/tools.yaml: a process self-throttled to ~2rps for up to 300s can
-# make at most ~600 requests regardless of wordlist size, so 600 is the real
-# worst case a dispatch can put on the wire -- this constant makes the pacer
-# agree with that number instead of trusting an un-provable "it probably
-# stopped early."
-FFUF_REQUEST_BUDGET_PER_HOST: int = 600
 # The requests/sec ffuf's OWN `-rate`/`-t` flags are set to (extra_args,
 # derived from RATE_PER_HOST_RPS so the flag and the pacer agree) -- belt and
 # suspenders: even a dispatch that somehow never reaches the pacer is still
@@ -187,6 +176,24 @@ FFUF_REQUEST_BUDGET_PER_HOST: int = 600
 # constant rather than re-reading RATE_PER_HOST_RPS at the call site so the
 # two can be told apart in a diff if they're ever deliberately split.
 FFUF_RATE_RPS: int = 2
+FFUF_TIMEOUT_S: int = 300   # must match arsenal/tools.yaml's ffuf `timeout:`
+# The pacer-enforced ceiling on ffuf's TOTAL expected request volume against
+# one destination host, for the whole harvest call -- charged via
+# Pacer.acquire_many, split evenly across however many dispatches that host
+# actually gets (up to FFUF_PAGE_CAP).
+#
+# D7 (Stage-5 correction round): this used to be a flat 600 -- "the real
+# worst case A DISPATCH can put on the wire" by its own (correct) comment --
+# and was then DIVIDED across up to FFUF_PAGE_CAP dispatches
+# (recon_dispatch.py's `per_dispatch_budget`), so the per-HOST total the
+# pacer was actually charged was only 600, while FFUF_PAGE_CAP dispatches
+# each self-throttled to FFUF_RATE_RPS x FFUF_TIMEOUT_S could really put
+# FFUF_PAGE_CAP x 600 = 1,800 requests on the wire -- a 3x under-charge
+# (part of the review's measured 1.84x aggregate under-charge, F4/D7).
+# The constant now IS the true per-host total across every dispatch that
+# host gets, so `// len(bases)` at the call site divides the truth, not a
+# single dispatch's figure, back down to a correct per-dispatch share.
+FFUF_REQUEST_BUDGET_PER_HOST: int = FFUF_RATE_RPS * FFUF_TIMEOUT_S * FFUF_PAGE_CAP  # 1800
 # Caps how many DISTINCT destination hosts ffuf fires against in one harvest
 # call (R1 point v) -- independent of the apex-wide pacer ceiling, this is an
 # explicit, visible limit on blast radius: a wide-scope apex with hundreds of
@@ -214,8 +221,17 @@ FFUF_DEST_HOST_CAP: int = 5
 # KATANA_RATE_RPS is passed as katana's own `-rl` (rate-limit, requests/sec)
 # extra_args flag, matching RATE_PER_HOST_RPS -- belt and suspenders, same
 # reasoning as FFUF_RATE_RPS in R1.
-ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST: int = 120
+# D7 (Stage-5 correction round): this was 120 -- less than
+# `KATANA_RATE_RPS(2) x katana's own tool timeout (180s, arsenal/tools.yaml)
+# = 360`, the real worst-case volume one katana dispatch can put on the wire.
+# The pacer must be charged what the tool is actually permitted to send, or
+# the "declared ceiling" is dishonest by the same gap (F4/D7's review math:
+# charged 1,722 vs real 3,160 per host, a 1.84x under-charge). Derived from
+# the same two constants the belt-and-suspenders `-rl` flag below already
+# uses, so the two can never drift apart again.
+KATANA_TIMEOUT_S: int = 180   # must match arsenal/tools.yaml's katana `timeout:`
 KATANA_RATE_RPS: int = 2
+ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST: int = KATANA_RATE_RPS * KATANA_TIMEOUT_S  # 360
 # gau/waybackurls hit a third-party archive API (Wayback/CDX/gau's own
 # providers), not the target -- they still go through the pacer (so a
 # degenerate/malicious archive provider can't be used to flood a target
