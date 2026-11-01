@@ -628,3 +628,104 @@ on its own:
 - Lead tiers, cold-hunt floor, dark-class CI gate — plan 3.
 - Phase-level run control, TUI launcher, freshness UI, resource leases — plan 4.
   Task 5 only adds the `refresh` parameter those will call.
+
+---
+
+## Stage 5 — Correction round (2026-10-31)
+
+Closes the Stage-4 bug-bounty-hunter + pentester reviews of the four-branch
+convergence. See `docs/superpowers/plans/2026-10-31-stage5-correction-round.md`
+(rulings D1-D4, global constraints) for the authoritative scope.
+
+### Fixed (mutation-proven: reverted, confirmed red, restored)
+
+- **F1 (P0, fabricated evidence)** — `oracle._executable_context` granted
+  `strong` for any marker inside ANY `<script>` span (incl. non-executable
+  JSON-LD) with no check the quote survived, and `_positional_breakout`'s
+  ±2-isolated-offset window could only ever see `>` for two of the three
+  shipped XSS payloads. Fixed: a backslash-escape-aware quote-state scanner
+  (`_in_unclosed_js_string`) now requires the marker to have escaped its
+  surrounding string literal before the executable branch counts as proof;
+  `_positional_breakout` now requires the payload's CONTIGUOUS neighborhood
+  (sized to its nearest `<`) to reproduce verbatim, with `<` — never a bare
+  `>` — among the survived chars.
+- **F2 (P0, real finding refused)** — the judgeability gate's old exemption
+  covered only the executable branch, so a genuine surviving tag-breakout on
+  a 404/410 page, a "... not found"/"access denied" heading, or a sparse
+  boilerplate-stripped body was refused before `_reflection` ever ran. Fixed:
+  `evaluate()` computes the reflection verdict FIRST and bypasses the gate
+  for any `strong` result, not just the executable one.
+- **F3 (P0, pre-existing)** — `evidence.is_waf_block_response` matched a bare
+  vendor name (e.g. "cloudflare"), which CF auto-injects into ordinary origin
+  HTML (analytics beacon, email-decode script) — erasing the origin's own
+  real 403/404/5xx page. Fixed: vendor-agnostic block phrases stay
+  bare-matchable; a bare vendor/CDN name now requires a co-occurring
+  block-specific phrase.
+- **D4 (High, ROE)** — `replay.probe_many` was reachable from the hunt loop
+  with only a per-call jitter (never a real rate gate, no per-run budget).
+  The real cross-cutting `Pacer` lives on the sibling `corpus` branch and is
+  not importable from here, so this adds the fallback the task's
+  instructions call for: an injectable local seam —
+  `ProcessMinIntervalPacer` (real process-wide minimum spacing, consulted
+  before every send including the first) and `RunBudget` (thread-safe
+  per-run call budget) — wired into `replay_mcp_server.py` as one
+  module-level instance of each (one server process = one run). `corpus`
+  can swap both for the real Pacer at rebase time via the same
+  `.acquire()`/`.take()` shape; no other call-site change needed.
+- **F4 (P1)** — `_battery_phase(refresh=True)` had no production caller, so
+  a resume could never re-batter an already-battered host. Wired an explicit
+  `--battery-refresh on` CLI flag through `run()` -> `RunState` ->
+  `_phase_battery` -> `_battery_phase(refresh=...)`. Default off keeps R3's
+  zero-cost-resume behavior unchanged.
+- **F5 (P1)** — T6's one-escalation-per-(host,class) cap bounded
+  ESCALATIONS, not HUNTS: leads 2..N of an already-escalated class fell
+  through into a full, unbriefed LLM hunt (no `battery_evidence`), where
+  `main`'s `_battery_capped_skip` skipped every lead of a confirmed class.
+  Fixed: a lead whose class is already in `_escalated_classes` is now
+  skipped (`lead_skipped`, reason `battery_escalated_class`) and
+  `mark_tested` — but only for leads AFTER the first, since the first
+  lead's escalation (chaining a confirmed fact to real impact) is strictly
+  better than `main`'s blanket skip and must keep running.
+
+### Battery-budget claim — verified, no code change
+
+review-hunter.md credited "roughly half the total impact lift" to the
+per-host battery scenario count going 24 (`main`'s old
+`_run_battery(cap: int = 24)` default) -> 100
+(`config.BATTERY_SCENARIO_BUDGET`, this branch's T3). Verified against the
+code: the only production call site (`_run_battery`) always passes
+`forge_ctx=None`, so `_effective_budget` always resolves
+`config.BATTERY_SCENARIO_BUDGET` (100) — `BATTERY_SCENARIO_BUDGET_FORGE`
+(24, deliberately held at the OLD cap) never binds today, because nothing
+wires `forge_ctx` into the production battery path. The claim holds as
+stated: the effective per-host scenario count really did go 24 -> 100, a
+genuine 4.2x increase on the EXISTING mined surface, already shipped by T3
+before this round started. Per ruling K2 this is a fact-check, not
+license to raise anything further — pinned by
+`test_battery_budget_claim_main_24_vs_branch_100_scenarios_per_host` in
+`agent/tests/test_battery_telemetry.py`; `BATTERY_SCENARIO_BUDGET` (100,
+== `executor.DEFAULT_MAX_SCENARIOS`) stays a ceiling, not a floor.
+
+### Deferred (per D1: everything except P0/High and the evidence-path P1s)
+
+Not touched this round — scoped to `agent/battery/*`/`agent/replay.py`/
+`agent/config.py` findings only (the rest of review-hunter.md's P2/P3 set
+belongs to `corpus`/`tuihome`/`mcproot`, not this branch):
+
+- **A3 (P1, oracle)** — `response_is_judgeable`'s `404-empty` boilerplate
+  length test strips tags before measuring, so a sparse 404 whose ONLY real
+  content is the injected breakout tag can still read as empty. In
+  practice this is subsumed by F2's fix for any `strong` reflection (which
+  now bypasses the gate entirely before this check runs), so the residual
+  exposure is narrow: a `weak` reflection (no payload supplied, so no
+  breakout provable) on a genuinely sparse 404. Left as-is — fixing it
+  would mean skipping the length test whenever the marker is merely
+  *present*, which reopens the exact false-strong-from-presence-alone shape
+  F1 just closed for the executable branch. Needs its own careful design,
+  not a quick follow-on to this round.
+- **F17/F18 (P2, mcproot-scoped)**, **F6/F7/F8/F9/F10 (P2, corpus-scoped)**,
+  **F13/F14/F15/F16/F19 (P1/P2, tuihome/mcproot-scoped)**, **F20/F21/F22
+  (P3, tuihome-scoped)** — none of these touch `agent/battery/*`,
+  `agent/replay.py` or `agent/config.py`; they belong to the sibling
+  branches named in each finding and are listed here only so the deferred
+  set is not silently dropped, per D1.
