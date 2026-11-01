@@ -3,6 +3,7 @@ from amaterasu.agent.battery.oracle import (
     OracleResult,
     evaluate,
     normalize_type,
+    response_is_judgeable,
 )
 from amaterasu.agent.battery.schema import OracleSpec
 
@@ -12,9 +13,15 @@ def _resp(body="", status=200, headers=None, elapsed_ms=10):
 
 
 def test_reflection_strong_in_executable_context():
+    # F1 fix: landing inside a <script> is not itself proof — the marker must
+    # have escaped the quoted JS string it reflected into. Here the payload's
+    # own leading quote closes the empty string and the marker lands as bare
+    # (unquoted) script code, which IS proof (nothing left to escape).
     spec = OracleSpec(type="reflection", expect="unencoded", marker="ab12cd34")
-    resp = _resp(body='<div><script>var x="ab12cd34</script>"</script></div>')
-    r = evaluate(spec, baseline=_resp(body="<div></div>"), responses=[resp], marker="ab12cd34")
+    payload = '";ab12cd34//'
+    resp = _resp(body='<div><script>var x="' + payload + '"</script></div>')
+    r = evaluate(spec, baseline=_resp(body="<div></div>"), responses=[resp], marker="ab12cd34",
+                payload=payload)
     assert isinstance(r, OracleResult)
     assert r.hit and r.tier == "strong"
 
@@ -132,10 +139,10 @@ def test_marker_echoed_by_waf_block_is_not_a_reflection():
 
 
 def test_judgeable_200_still_scores():
-    resp = {"status": 200, "body": "<script>var a='MARK123'</script>"}
-    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<script></script>"},
+    resp = {"status": 200, "body": "<div>MARK123</div>"}
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<div></div>"},
                  responses=[resp], marker="MARK123")
-    assert r.hit is True and r.tier == "strong"
+    assert r.hit is True
 
 
 def test_soft_404_body_signature_is_not_judgeable():
@@ -207,11 +214,26 @@ def test_unencoded_breakout_is_strong():
     assert r.hit is True and r.tier == "strong"
 
 
-def test_executable_context_still_strong_without_payload_arg():
-    body = "<script>var a='MARK123'</script>"
+def test_executable_context_strong_without_payload_when_not_trapped_in_a_string():
+    # F1 fix: without a payload we cannot evaluate a quote breakout, but a
+    # marker that lands as BARE script code (no surrounding quote at all)
+    # needs no breakout evidence — there's no string to have escaped.
+    body = "<script>MARK123=1</script>"
     r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<script></script>"},
                  responses=[{"status": 200, "body": body}], marker="MARK123")
     assert r.tier == "strong"
+    assert r.evidence["context"] == "executable"
+
+
+def test_executable_context_trapped_in_quoted_string_without_payload_is_weak_not_strong():
+    # F1a mutation-proof case: the exact bug this fix closes — landing inside
+    # ANY <script> used to be unconditionally strong with no check that the
+    # marker ever escaped its surrounding quoted string literal.
+    body = "<script>var a='MARK123'</script>"
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<script></script>"},
+                 responses=[{"status": 200, "body": body}], marker="MARK123")
+    assert r.hit is True and r.tier == "weak"
+    assert r.evidence["context"] == "executable"
 
 
 # --- I1: oob is exempt from the not-judgeable gate — proof lives in the
@@ -241,11 +263,12 @@ def test_oob_strong_behind_a_404_in_band_response():
 
 
 def test_live_primary_reflection_survives_a_dead_confirm_response():
-    live = {"status": 200, "body": "<script>var a='MARK123'</script>"}
+    payload = "';MARK123//"
+    live = {"status": 200, "body": "<script>var a='" + payload + "'</script>"}
     dead_confirm = {"status": 404, "body": "<h1>Not Found</h1>"}
     r = evaluate(OracleSpec(type="reflection"),
                  baseline={"status": 200, "body": "<script></script>"},
-                 responses=[live, dead_confirm], marker="MARK123")
+                 responses=[live, dead_confirm], marker="MARK123", payload=payload)
     assert r.hit is True and r.tier == "strong"
 
 
@@ -265,17 +288,19 @@ def test_boolean_sqli_len_differs_scores_when_false_branch_is_a_404():
 
 
 def test_marker_in_script_on_404_is_strong_not_refused():
-    body = "<h1>Not Found</h1><script>var p='/x?q=MARK123'</script>"
+    payload = "';MARK123//"
+    body = "<h1>Not Found</h1><script>var p='" + payload + "'</script>"
     r = evaluate(OracleSpec(type="reflection"), baseline={"status": 404, "body": "<h1>Not Found</h1>"},
-                 responses=[{"status": 404, "body": body}], marker="MARK123")
+                 responses=[{"status": 404, "body": body}], marker="MARK123", payload=payload)
     assert r.hit is True and r.tier == "strong"
     assert r.evidence["context"] == "executable"
 
 
 def test_access_denied_heading_with_executable_reflection_is_strong():
-    body = '<h1>Access denied</h1><script>var x="MARK123"</script>'
+    payload = '";MARK123//'
+    body = '<h1>Access denied</h1><script>var x="' + payload + '"</script>'
     r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<h1>Access denied</h1>"},
-                 responses=[{"status": 200, "body": body}], marker="MARK123")
+                 responses=[{"status": 200, "body": body}], marker="MARK123", payload=payload)
     assert r.hit is True and r.tier == "strong"
     assert r.evidence["context"] == "executable"
 
@@ -322,3 +347,115 @@ def test_url_encoded_payload_decoded_and_reflected_raw_is_strong():
                  payload="%27%22%3E%3C%2FxMARK123%3E")
     assert r.hit is True and r.tier == "strong"
     assert r.evidence["context"] == "tag-breakout"
+
+
+# --- F1 mutation-proof: review-hunter.md's exact breaking examples ----------
+
+
+def test_F1a_escaped_quote_in_script_is_weak_not_fabricated_strong():
+    # Review's exact breaking pair: js-string-breakout's payload contains no
+    # </> at all, so landing in a <script> used to be its ONLY path to
+    # `strong` — with no check that the quote survived. Here the server
+    # escapes the payload's quote with a backslash: the string was never
+    # actually broken out of.
+    marker = "xab12cd34"
+    payload = "\\';x" + marker + "//"  # server-escaped: \\' before ;x<marker>//
+    body = "<html><head><script>window.__Q__ = '" + payload + "';</script></head></html>"
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<html></html>"},
+                 responses=[{"status": 200, "body": body}], marker=marker, payload=payload)
+    assert r.hit is True and r.tier == "weak"
+
+
+def test_F1a_json_ld_script_reflection_is_weak_not_strong():
+    # Review's second F1a example: ANY <script> element (including
+    # non-executable JSON-LD) used to unconditionally promote to strong.
+    marker = "MARKER"
+    body = '<script type="application/ld+json">{"query":"' + marker + '"}</script>'
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<script></script>"},
+                 responses=[{"status": 200, "body": body}], marker=marker)
+    assert r.hit is True and r.tier == "weak"
+    assert r.evidence["context"] == "executable"
+
+
+def test_F1b_lone_survived_gt_in_text_node_is_not_a_tag_breakout():
+    # Review's exact F1b breaking pair: a filter that encodes '<' and quotes
+    # but passes '>' through used to satisfy the old ±2-isolated-offset
+    # check on a lone, inert '>' with no '<' anywhere nearby.
+    marker = "xab12cd34"
+    payload = '"><' + marker + ">"
+    body = '<div class="hdr">&quot;&gt;&lt;' + marker + "></div>"
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": '<div class="hdr"></div>'},
+                 responses=[{"status": 200, "body": body}], marker=marker, payload=payload)
+    assert r.hit is True and r.tier == "weak"
+
+
+# --- F2 mutation-proof: a real breakout must not be refused by the gate ----
+
+
+def test_F2_breakout_on_404_not_found_is_not_refused():
+    # Review's A1 scenario: a surviving tag-breakout on a 404/410 page used
+    # to be refused by the not-judgeable gate before `_reflection` got a
+    # chance to score it, because the OLD exemption covered only the
+    # executable branch.
+    marker = "xab12cd34"
+    payload = '"><' + marker + ">"
+    body = ('<html><head><title>404 Not Found</title></head><body>'
+            '<h1>Not Found</h1><p>No page for "><' + marker + '></p></body></html>')
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 404, "body": "<h1>Not Found</h1>"},
+                 responses=[{"status": 404, "body": body}], marker=marker, payload=payload)
+    assert r.hit is True and r.tier == "strong"
+
+
+def test_F2_breakout_on_200_user_not_found_heading_is_not_refused():
+    # Review's A2 scenario: the exact "not found" twin of the "access
+    # denied" mistake T1 removed — a live 200 page whose <h1> itself says
+    # "... not found" must not override a positive breakout signal.
+    marker = "xab12cd34"
+    payload = '"><' + marker + ">"
+    body = '<html><body><h1>User "><' + marker + '> not found</h1></body></html>'
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 200, "body": "<h1>Account</h1>"},
+                 responses=[{"status": 200, "body": body}], marker=marker, payload=payload)
+    assert r.hit is True and r.tier == "strong"
+
+
+def test_F2_breakout_on_sparse_404_boilerplate_is_not_refused():
+    # Review's A3 scenario: the 404-empty boilerplate-length test strips
+    # tags before measuring, so a sparse 404 whose ONLY real content is the
+    # reflected breakout tag used to read as empty and get refused.
+    marker = "xab12cd34"
+    payload = '"><' + marker + ">"
+    body = "<h1>Not found</h1>" + payload
+    r = evaluate(OracleSpec(type="reflection"), baseline={"status": 404, "body": "<h1>Not found</h1>"},
+                 responses=[{"status": 404, "body": body}], marker=marker, payload=payload)
+    assert r.hit is True and r.tier == "strong"
+
+
+# --- F3 mutation-proof: a CF-fronted real error page must still be judged --
+
+
+def test_F3_cf_fronted_sql_error_500_is_judged_not_refused_as_waf():
+    body = ("<html><body><h1>Internal Server Error</h1>"
+            "<p>You have an error in your SQL syntax near 'OR 1=1'</p>"
+            '<script defer src="https://static.cloudflareinsights.com/beacon.min.js"></script>'
+            "</body></html>")
+    r = evaluate(OracleSpec(type="sql-error"), baseline=None,
+                 responses=[{"status": 500, "body": body}], marker=None)
+    assert r.hit is True and r.tier == "strong"
+
+
+def test_F3_cf_fronted_403_authz_page_is_judgeable():
+    body = ("<html><body><h1>You do not have permission to view this resource.</h1>"
+            "<p>Reference: 7f3a123456</p>"
+            '<script defer src="https://static.cloudflareinsights.com/beacon.min.js"></script>'
+            "</body></html>")
+    judgeable, reason = response_is_judgeable({"status": 403, "body": body})
+    assert judgeable is True
+
+
+def test_F3_genuine_cloudflare_challenge_page_still_refused():
+    body = ("<html><head><title>Attention Required! | Cloudflare</title></head>"
+            "<body>Ray ID: 7f3a123456 blocked — checking your browser before accessing "
+            "the website. cf_chl_opt = {};</body></html>")
+    judgeable, reason = response_is_judgeable({"status": 403, "body": body})
+    assert judgeable is False
+    assert reason == "waf-block"

@@ -231,41 +231,79 @@ def _decode(s: str, *, max_rounds: int = 3) -> str:
     return out
 
 
-def _adjacent_chars(s: str, idx: int, span_len: int, *, radius: int = 2) -> dict[int, str]:
-    """Map relative offset -> char for up to `radius` chars immediately
-    before (negative offsets) and after (positive offsets, +1 = the char
-    right after the span) a span of length `span_len` starting at `idx`."""
-    out: dict[int, str] = {}
-    for off in range(1, radius + 1):
-        pos = idx - off
-        if 0 <= pos < len(s):
-            out[-off] = s[pos]
-    end = idx + span_len
-    for off in range(1, radius + 1):
-        pos = end + off - 1
-        if 0 <= pos < len(s):
-            out[off] = s[pos]
-    return out
-
-
 def _positional_breakout(payload: str, marker: str, body: str, idx: int) -> list[str]:
-    """Claim a tag-breakout char only when the (decoded) PAYLOAD placed a
-    context-changing char (`<`/`>`) at a given offset next to the marker, AND
-    the response window reproduces that same char, unencoded, at that exact
-    offset (T2 / R3, R4). Set-membership over a ±2 window (main's prior
-    fix) cannot tell an injected quote/slash from the page's own markup —
-    positional, char-identical matching can.
+    """Claim a tag-breakout only when the (decoded) PAYLOAD's CONTIGUOUS
+    neighborhood around the marker reproduces byte-for-byte in the response
+    at the marker's actual position, AND that neighborhood contains an
+    unescaped `<` (F1b / T2 follow-up).
+
+    Two defects in the prior ±2-isolated-offset check (T2/R3/R4):
+    (a) a fixed radius=2 window only ever captured `>` for two of the three
+    shipped XSS payloads (`reflect-unique-marker`'s own `<` sits at offset
+    -3, `attr-breakout`'s at -2 so it scraped by) — a filter that encodes
+    `<` but passes `>` through (a common hand-rolled or WAF shape) then
+    satisfied the OLD check on a lone, inert `>` in a text node. (b)
+    checking isolated offsets independently (not a contiguous run) let the
+    page's OWN markup char at the same offset satisfy the check without the
+    payload's neighborhood actually reproducing.
+
+    Fix: widen the window to the payload's own nearest `<` on either side
+    of the marker (so the window is exactly as large as it needs to be,
+    not a magic constant), require the WHOLE window to match verbatim, and
+    require `<` — never a bare `>` — to be among the survived chars.
     """
     if not payload:
         return []
     p_idx = payload.find(marker)
     if p_idx < 0:
         return []
-    payload_adj = _adjacent_chars(payload, p_idx, len(marker))
-    body_adj = _adjacent_chars(body, idx, len(marker))
-    survived = [c for off, c in payload_adj.items()
-                if c in _DANGEROUS and body_adj.get(off) == c]
-    return sorted(set(survived))
+    span = len(marker)
+    left_lt = payload.rfind("<", 0, p_idx)
+    right_lt = payload.find("<", p_idx + span)
+    left = (p_idx - left_lt) if left_lt >= 0 else 2
+    right = (right_lt - (p_idx + span) + 1) if right_lt >= 0 else 2
+    left, right = max(left, 2), max(right, 2)
+    p_start = max(0, p_idx - left)
+    p_end = min(len(payload), p_idx + span + right)
+    payload_window = payload[p_start:p_end]
+    rel_left = p_idx - p_start
+    rel_right = p_end - (p_idx + span)
+    b_start, b_end = idx - rel_left, idx + span + rel_right
+    if b_start < 0 or b_end > len(body):
+        return []
+    if body[b_start:b_end] != payload_window:
+        return []
+    survived = sorted(set(c for c in payload_window if c in _DANGEROUS))
+    if "<" not in survived:
+        return []
+    return survived
+
+
+def _in_unclosed_js_string(text: str, idx: int) -> str | None:
+    """Naive single/double-quoted JS string-literal state scanner
+    (backslash-escape aware; no comment/regex/template-literal handling —
+    adequate to tell "idx is still trapped inside an open quoted string
+    literal" from "every quote before idx already paired off, so idx sits
+    in bare script code"). Returns the still-open quote char, or None.
+
+    This is what F1a's fix is built on: a marker landing inside a <script>
+    element is NOT by itself proof of a breakout — only a marker that has
+    escaped out of its surrounding string literal (quote state None at
+    idx: either never quoted, or a quote the payload itself closed) is."""
+    quote: str | None = None
+    i, n = 0, min(idx, len(text))
+    while i < n:
+        c = text[i]
+        if quote:
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+        elif c in ("'", '"'):
+            quote = c
+        i += 1
+    return quote
 
 
 def _reflection(spec: OracleSpec, baseline, responses, marker, payload: str = "") -> OracleResult:
@@ -277,22 +315,35 @@ def _reflection(spec: OracleSpec, baseline, responses, marker, payload: str = ""
     if marker not in body:
         return OracleResult(False, "none", "reflection", {"why": "marker not reflected"})
 
-    # strong if any occurrence lands in an executable (script) context, or a
-    # breakout char the INJECTED PAYLOAD itself placed next to the marker
-    # survives unencoded at that exact position. Proximity/set-membership
-    # alone is not enough — real page markup around a harmless reflection
-    # (an attribute value, a URL path segment, an HTML-encoded breakout) also
-    # puts '<'/'>'/'"'/'/' within a ±2 window without being an injected
-    # breakout — see `_positional_breakout`.
+    # strong if EITHER: (a) the marker lands in a <script> element AND is not
+    # still trapped inside an open quoted JS string literal at that point
+    # (F1a — merely landing inside ANY <script>, including a non-executable
+    # JSON-LD block, used to be unconditionally strong with no check that a
+    # surrounding quote was ever actually broken out of); or (b) a breakout
+    # char the INJECTED PAYLOAD itself placed next to the marker survives,
+    # contiguous and unencoded, at that exact position (F1b —
+    # `_positional_breakout`). Proximity/set-membership alone is not enough —
+    # real page markup around a harmless reflection (an attribute value, a
+    # URL path segment, an HTML-encoded breakout) also puts '<'/'>' near the
+    # marker without being an injected breakout.
     executable = _executable_context(body, marker)
     idx = body.index(marker)
     decoded_payload = _decode(payload or "")
     survived = _positional_breakout(decoded_payload, marker, body, idx)
     breakout = bool(survived)
-    if executable or breakout:
+    exec_proof = False
+    if executable:
+        span = next(((s, e) for (s, e) in _script_spans(body) if s <= idx < e), None)
+        quote_state = _in_unclosed_js_string(body[span[0]:span[1]], idx - span[0]) if span else None
+        exec_proof = quote_state is None
+    if exec_proof or breakout:
         return OracleResult(True, "strong", "reflection",
-                            {"context": "executable" if executable else "tag-breakout",
+                            {"context": "executable" if exec_proof else "tag-breakout",
                              "survived_chars": survived})
+    if executable:
+        return OracleResult(True, "weak", "reflection",
+                            {"context": "executable", "survived_chars": survived,
+                             "why": "reflection-still-trapped-in-quoted-js-string"})
     return OracleResult(True, "weak", "reflection", {"context": "inert", "survived_chars": survived})
 
 
@@ -426,29 +477,40 @@ def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
     # oob is exempt too: the proof lives in the collaborator callback, not the
     # in-band response — a blind SSRF to a metadata URL very often comes back
     # 403/404/500 in-band even when the OOB side-channel fired clean.
-    # reflection is exempt whenever the marker already lands in an executable
-    # (script) context (T1 / R1, R2): the gate must be evaluated BEFORE
-    # `_reflection`'s own executable-context branch, not after it — a 404/410
-    # page or a 200 "access denied" page that reflects the marker inside a
-    # <script> is proof regardless of status, so the dead/archive-URL gate
-    # must never get a chance to discard it.
-    # Only responses[0] (the primary send) is gated, and only once: every
-    # single-response oracle (_reflection/_sql_error/_signature/_header) reads
-    # responses[0] exclusively, and _diff reads secondaries itself to compute
-    # its differential — a dead CONFIRM send (e.g. a false-branch 404 that is
-    # itself the positive boolean-SQLi/SSTI differential) must not discard a
-    # live primary finding or get gated out of its own differential.
-    if otype not in ("time", "oob") and responses:
-        primary = responses[0]
-        exempt = otype == "reflection" and _executable_context(_body(primary), marker)
-        if not exempt:
-            judgeable, reason = response_is_judgeable(primary)
-            if not judgeable:
-                return OracleResult(False, "none", otype, {"why": f"not-judgeable:{reason}"})
     if otype == "oob":
         return _oob(spec, baseline, responses, marker, collaborator)
     if otype == "reflection":
-        return _reflection(spec, baseline, responses, marker, payload=payload)
+        # F2 (A1/A2/A3): the gate's old exemption covered ONLY the executable
+        # branch, so a genuine, PROVEN breakout (a surviving tag-breakout, or
+        # an executable-context escape — see `_reflection`'s own proof logic,
+        # fixed under F1) on a 404/410 page, a 200 "not found"/"access
+        # denied" heading, or a sparse boilerplate-stripped body was refused
+        # before `_reflection` ever got a chance to say so — not even a WEAK
+        # lead. Fix: compute the reflection verdict FIRST, and bypass the
+        # not-judgeable gate for ANY `strong` result (both branches), not
+        # just the executable one. A `strong` reflection is proof regardless
+        # of status/boilerplate: the browser renders this EXACT body.
+        result = _reflection(spec, baseline, responses, marker, payload=payload)
+        if result.tier == "strong":
+            return result
+        if responses:
+            judgeable, reason = response_is_judgeable(responses[0])
+            if not judgeable:
+                return OracleResult(False, "none", "reflection", {"why": f"not-judgeable:{reason}"})
+        return result
+    # Only responses[0] (the primary send) is gated, and only once: every
+    # single-response oracle (_sql_error/_signature/_header) reads
+    # responses[0] exclusively, and _diff reads secondaries itself to compute
+    # its differential — a dead CONFIRM send (e.g. a false-branch 404 that is
+    # itself the positive boolean-SQLi/SSTI differential) must not discard a
+    # live primary finding or get gated out of its own differential. `time`
+    # stays exempt here too: a blocked/404/WAF response still carries real
+    # latency, so a timing signal is meaningful even when the body itself is
+    # dead-end boilerplate the gate would otherwise refuse to score.
+    if otype != "time" and responses:
+        judgeable, reason = response_is_judgeable(responses[0])
+        if not judgeable:
+            return OracleResult(False, "none", otype, {"why": f"not-judgeable:{reason}"})
     fn = _DISPATCH.get(otype)
     if fn is None:
         return OracleResult(False, "none", otype, {"why": f"unknown oracle type {otype!r}"})
