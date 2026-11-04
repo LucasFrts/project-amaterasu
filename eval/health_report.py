@@ -341,11 +341,74 @@ def grade(events: list[dict]) -> dict:
     return out
 
 
-def render_health_md(graded: dict) -> str:
+# The orchestrator's own sentinel for "the hunt got NO completion at all"
+# (`agent/orchestrator.py:PROVIDER_ERROR`) -- a rate limit, a dropped
+# connection, an exhausted balance. Such a lead was never actually hunted.
+PROVIDER_ERROR_REASON = "provider_error"
+
+
+def hunt_outcomes(events: list[dict]) -> dict:
+    """Roll every `hunt_verdict` up by `outcome` and by `cut_reason`.
+
+    `capped` is not one thing: it covers `no_candidate` (hunted and found
+    nothing -- an honest miss the orchestrator explicitly annotates "NOT a
+    budget event"), `no_progress` (stalled), `surface_unreached_early_cut` (the
+    deterministic first-checkpoint cut) and `provider_error` (no LLM completion
+    at all). Reporting only the `capped` total makes a run's biggest
+    non-confirmed bucket unattributable -- and the raw events it could be
+    recovered from are deleted by the next run's `_reset_agent_workdir`.
+    """
+    by_outcome: dict[str, int] = {}
+    by_cut_reason: dict[str, int] = {}
+    total = 0
+    for ev in (events or []):
+        if not isinstance(ev, dict) or ev.get("type") != "hunt_verdict":
+            continue
+        d = ev.get("detail") or {}
+        total += 1
+        o = str(d.get("outcome") or "unknown")
+        r = str(d.get("cut_reason") or d.get("reason") or "unknown")
+        by_outcome[o] = by_outcome.get(o, 0) + 1
+        by_cut_reason[r] = by_cut_reason.get(r, 0) + 1
+    return {"total": total, "by_outcome": by_outcome,
+            "by_cut_reason": by_cut_reason,
+            "provider_errors": by_cut_reason.get(PROVIDER_ERROR_REASON, 0)}
+
+
+def render_hunt_outcomes_md(roll: dict) -> str:
+    """The outcome/cut-reason table, for the body of the health report."""
+    if not roll or not roll.get("total"):
+        return ""
+    lines = ["## hunt outcomes", "",
+             f"{roll['total']} hunt verdict(s).", "",
+             "| outcome | hunts |", "|---|---|"]
+    for k, v in sorted(roll["by_outcome"].items(), key=lambda kv: -kv[1]):
+        lines.append(f"| {k} | {v} |")
+    lines += ["", "| cut reason | hunts |", "|---|---|"]
+    for k, v in sorted(roll["by_cut_reason"].items(), key=lambda kv: -kv[1]):
+        lines.append(f"| {k} | {v} |")
+    return "\n".join(lines) + "\n"
+
+
+def render_health_md(graded: dict, events: list[dict] | None = None) -> str:
     """Alarms first (an operator scanning the top must see breakage), then the
-    full table so a clean run is still auditable."""
+    full table so a clean run is still auditable.
+
+    `events`, when given, also yields the hunt-outcome rollup -- and promotes
+    any `provider_error` hunt to an alarm: a lead whose hunt got no completion
+    at all was never hunted, so scoring it as a result makes the whole run
+    partially invalid (the 2026-10-19 juice-shop run reported 6% with all 23 of
+    its LLM calls failing on a 402).
+    """
+    graded = graded or {}
+    roll = hunt_outcomes(events) if events else {}
     alarms = [n for n, g in graded.items() if g["status"] in (DEAD, ERROR)]
     lines = ["# subsystem health", ""]
+    if roll.get("provider_errors"):
+        lines += [f"**ALARM — {roll['provider_errors']} hunt(s) ended in "
+                  f"`{PROVIDER_ERROR_REASON}`: no LLM completion at all, so those "
+                  f"leads were never actually hunted and this run's impact-rate "
+                  f"is a floor, not a measurement.**", ""]
     if alarms:
         lines += [f"**ALARM — {len(alarms)} subsystem(s) produced no output "
                   f"despite having input:**", ""]
@@ -358,4 +421,6 @@ def render_health_md(graded: dict) -> str:
     lines += ["| subsystem | status | events | note |", "|---|---|---|---|"]
     for name, g in graded.items():
         lines.append(f"| {name} | {g['status']} | {g['count']} | {g['note']} |")
-    return "\n".join(lines) + "\n"
+    out = "\n".join(lines) + "\n"
+    table = render_hunt_outcomes_md(roll)
+    return out + "\n" + table if table else out

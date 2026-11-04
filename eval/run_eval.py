@@ -20,7 +20,7 @@ from amaterasu.eval.blackbox import assert_blackbox
 from amaterasu.eval.oracle_juiceshop import score_run
 from amaterasu.eval.scorecard import build_scorecard, write_scorecard
 from amaterasu.eval.miss_report import categorize_misses, render_miss_md
-from amaterasu.eval.health_report import grade, render_health_md
+from amaterasu.eval.health_report import grade, hunt_outcomes, render_health_md
 
 _HERE = Path(__file__).resolve().parent
 
@@ -150,11 +150,18 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
     try:
         graded = grade(events)
         (Path(out_dir) / f"{date}-juice-shop-health.md").write_text(
-            render_health_md(graded), encoding="utf-8")
+            render_health_md(graded, events=events), encoding="utf-8")
         alarms = [n for n, g in graded.items() if g["status"] in ("DEAD", "ERROR")]
         if alarms:
             print(f"SUBSYSTEM ALARM: {', '.join(alarms)} produced no output "
                   f"despite having input — see the health report")
+        # A hunt with no LLM completion was never hunted, so the impact-rate is
+        # a floor rather than a measurement — say so on stdout too, not only in
+        # the report file an operator may never open.
+        _pe = hunt_outcomes(events).get("provider_errors") or 0
+        if _pe:
+            print(f"PROVIDER ERROR ALARM: {_pe} hunt(s) got no LLM completion — "
+                  f"this run's impact-rate is a floor, not a measurement")
     except Exception as exc:
         print(f"health report failed ({exc}) — scorecard already written")
     return sc

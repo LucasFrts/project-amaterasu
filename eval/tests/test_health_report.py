@@ -373,3 +373,63 @@ def test_scanner_drive_not_dead_when_hunter_self_confirmed_xss():
                     "outcome": "confirmed"}}
     evs = [_start(scanner_drive=True), _phase_change("hunt"), v]
     assert grade(evs)["scanner_drive"]["status"] != "DEAD"
+
+
+# ── hunt-outcome rollup (2026-11-04) ─────────────────────────────────────────
+
+def _hv(outcome, cut_reason, vuln_class="xss"):
+    return {"type": "hunt_verdict",
+            "detail": {"outcome": outcome, "cut_reason": cut_reason,
+                       "vuln_class": vuln_class, "lead_key": f"http://h/|p|{vuln_class}"}}
+
+
+def test_hunt_outcomes_rolls_up_outcome_and_cut_reason():
+    """The 2026-11-04 scorecard said 27 of 64 hunts ended `capped` and nothing
+    more. `capped` covers four very different things -- `no_candidate` (hunted,
+    found nothing: an honest miss the code explicitly calls "NOT a budget
+    event"), `no_progress` (stalled), `surface_unreached_early_cut` (the
+    deterministic first-checkpoint cut), and `provider_error` (NO LLM COMPLETION
+    AT ALL). Collapsing them into one word made the run's biggest non-confirmed
+    bucket unattributable, and the raw events are deleted by the next run's
+    `_reset_agent_workdir`."""
+    from amaterasu.eval.health_report import hunt_outcomes
+
+    roll = hunt_outcomes([_hv("confirmed", "candidate_promoted"),
+                          _hv("capped", "no_candidate"),
+                          _hv("capped", "no_candidate"),
+                          _hv("capped", "provider_error"),
+                          _hv("killed", "agent_killed")])
+    assert roll["total"] == 5
+    assert roll["by_outcome"]["capped"] == 3
+    assert roll["by_cut_reason"]["no_candidate"] == 2
+    assert roll["provider_errors"] == 1
+
+
+def test_provider_error_hunts_are_an_alarm_not_a_footnote():
+    """A hunt with no completion at all was never hunted -- scoring it as a
+    result is what made the 2026-10-19 juice-shop run report 6% while every one
+    of its 23 LLM calls had failed on a 402. Any provider_error hunt makes the
+    run partially invalid, so it belongs with the alarms at the top."""
+    from amaterasu.eval.health_report import render_health_md
+
+    md = render_health_md({}, events=[_hv("capped", "provider_error"),
+                                      _hv("confirmed", "candidate_promoted")])
+    head = md.split("| subsystem |")[0]
+    assert "provider_error" in head
+    assert "ALARM" in head
+
+
+def test_clean_run_outcome_table_is_rendered_without_an_alarm():
+    from amaterasu.eval.health_report import render_health_md
+
+    md = render_health_md({}, events=[_hv("confirmed", "candidate_promoted"),
+                                      _hv("capped", "no_candidate")])
+    assert "no_candidate" in md
+    head = md.split("| subsystem |")[0]
+    assert "provider_error" not in head
+
+
+def test_render_health_md_without_events_is_unchanged():
+    from amaterasu.eval.health_report import render_health_md
+
+    assert render_health_md({}) == render_health_md({}, events=None)
