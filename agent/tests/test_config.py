@@ -5,9 +5,10 @@ from amaterasu.agent import config
 
 
 def test_llm_cost_usd_priced_model():
-    # deepseek-v4-flash priced at (0.07, 0.28) per 1M tokens.
+    # deepseek-flash priced at (0.30, 1.20) per 1M tokens -- the official PEAK
+    # rate (off-peak is exactly half), pinned in test_deepseek_flash_only_default.
     cost = config.llm_cost_usd(config.DS_FLASH, 1_000_000, 1_000_000)
-    assert round(cost, 4) == round(0.07 + 0.28, 4)
+    assert round(cost, 4) == round(0.30 + 1.20, 4)
 
 
 def test_llm_cost_usd_unknown_model_is_none():
@@ -97,15 +98,19 @@ def test_default_provider_is_hybrid():
     assert config.DEFAULT_PROVIDER == "hybrid"
 
 
-def test_model_for_maps_to_deepseek_ids():
-    from amaterasu.agent.config import (model_for, DS_FLASH, DS_PRO)
-    assert model_for("report") == DS_FLASH
-    assert model_for("triage") == DS_FLASH
-    assert model_for("validate") == DS_PRO
-    assert model_for("hunt", case="seed") == DS_PRO
-    assert model_for("hunt", case="root") == DS_FLASH
-    assert model_for("hunt", seed={"confidence": 0.9}) == DS_PRO
-    assert model_for("hunt", seed={"confidence": 0.2}) == DS_FLASH
+def test_model_for_maps_to_deepseek_tiers():
+    # Every tier is deepseek-flash on the wire now (pro is 4.4x/3.3x the price and
+    # an older model version) -- the tiers differ by thinking effort, and the cheap
+    # tier keeps a marker id so only IT is eligible for the local Ollama tier.
+    # See agent/tests/test_deepseek_flash_only_default.py.
+    from amaterasu.agent.config import (model_for, MODEL_CHEAP, MODEL_MID)
+    assert model_for("report") == MODEL_CHEAP
+    assert model_for("triage") == MODEL_CHEAP
+    assert model_for("validate") == MODEL_MID
+    assert model_for("hunt", case="seed") == MODEL_MID
+    assert model_for("hunt", case="root") == MODEL_CHEAP
+    assert model_for("hunt", seed={"confidence": 0.9}) == MODEL_MID
+    assert model_for("hunt", seed={"confidence": 0.2}) == MODEL_CHEAP
 
 
 def test_thinking_for_cheap_phases_disabled():

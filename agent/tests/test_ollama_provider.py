@@ -5,8 +5,9 @@ import json
 
 from amaterasu.agent.deepseek.provider import DeepSeekProvider
 from amaterasu.agent.ollama_provider import HybridProvider, OllamaProvider, local_health_check
-from amaterasu.agent.config import (LOCAL_DEAD_CONSECUTIVE_CAP, OLLAMA_NUM_CTX,
-                                    OLLAMA_NUM_PREDICT)
+from amaterasu.agent.config import (LOCAL_DEAD_CONSECUTIVE_CAP, MODEL_CHEAP,
+                                    MODEL_MID, OLLAMA_NUM_CTX,
+                                    OLLAMA_NUM_PREDICT, wire_model)
 from amaterasu.agent.telemetry import EventLog
 
 
@@ -92,7 +93,7 @@ def test_cheap_model_success_never_calls_deepseek():
     ds = _deepseek(client=_FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")]))
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    out = p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert '"ok": true' in out
     assert ollama_post.captured[0][1]["model"] == "qwen3.5:9b"
 
@@ -103,9 +104,10 @@ def test_cheap_model_exception_falls_back_to_deepseek_same_model():
     ds = _deepseek(client=ds_client)
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    out = p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert '"fallback": true' in out
-    assert ds_client.captured[0]["model"] == "deepseek-v4-flash"
+    # Same TIER on fallback; DeepSeekProvider canonicalizes the id for the wire.
+    assert ds_client.captured[0]["model"] == wire_model(MODEL_CHEAP)
 
 
 def test_cheap_model_empty_result_falls_back_to_deepseek():
@@ -114,7 +116,7 @@ def test_cheap_model_empty_result_falls_back_to_deepseek():
     ds = _deepseek(client=ds_client)
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    out = p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert '"fallback": true' in out
 
 
@@ -124,7 +126,7 @@ def test_non_cheap_model_never_touches_ollama():
     ds = _deepseek(client=ds_client)
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    out = p.complete("cve analyst pass", model="deepseek-v4-pro", max_turns=5,
+    out = p.complete("cve analyst pass", model=MODEL_MID, max_turns=5,
                      timeout=30)
     assert '"pro": true' in out
     assert ollama_post.captured == []
@@ -141,7 +143,7 @@ def test_tool_call_round_trips_through_shared_executor():
     ])
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    out = p.complete("hunt", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    out = p.complete("hunt", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert ran == ["curl https://api.t.com/x"]
     assert '"ok": true' in out
     # second call's body must be json.dumps-able even though messages now
@@ -173,7 +175,7 @@ def test_last_cost_usd_and_thoughts_reflect_ollama_served_call():
     ds = _deepseek()
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     # qwen3.5:9b (local Ollama model) has no entry in LLM_PRICING_PER_1M, so
     # llm_cost_usd correctly returns None (local inference is free).
     assert p.last_cost_usd == ds.last_cost_usd
@@ -187,7 +189,7 @@ def test_last_cost_usd_and_thoughts_reflect_deepseek_fallback_call():
     ds = _deepseek(client=ds_client)
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert p.last_cost_usd == ds.last_cost_usd
     assert p.last_thoughts == ds.last_thoughts
 
@@ -200,7 +202,7 @@ def test_emit_llm_call_includes_thoughts_detail():
                        post_fn=ollama_post,
                        event_log=SimpleNamespace(emit=lambda *a, **k: events.append(k),
                                                   _current_host=None, _current_phase=None))
-    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert events, "expected an llm_call event to be emitted"
     # The lambda only captures kwargs, not the positional event type (llm_call_start
     # fires first, closing llm_call second) — find the one carrying "thoughts".
@@ -219,7 +221,7 @@ def test_ollama_served_call_emits_llm_call_start_then_end_with_same_call_id(tmp_
     ds = _deepseek()
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post, event_log=log)
-    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     events = _events_from(tmp_path)
     starts = [e for e in events if e["type"] == "llm_call_start"]
     ends = [e for e in events if e["type"] == "llm_call"]
@@ -246,7 +248,7 @@ def test_hybrid_local_failure_leaves_no_dangling_call_id_on_exception(tmp_path):
     # construction), which is what propagates the log onto the wrapped
     # DeepSeekProvider too (the constructor's own event_log= param does not).
     p.event_log = log
-    out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    out = p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert '"fallback": true' in out    # the overall call DID succeed
     events = _events_from(tmp_path)
     starts = [e for e in events if e["type"] == "llm_call_start"]
@@ -275,7 +277,7 @@ def test_hybrid_local_failure_leaves_no_dangling_call_id_on_empty_result(tmp_pat
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
     p.event_log = log   # see comment in the sibling exception-path test above
-    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     events = _events_from(tmp_path)
     starts = [e for e in events if e["type"] == "llm_call_start"]
     ends = [e for e in events if e["type"] == "llm_call"]
@@ -314,7 +316,7 @@ def test_concurrent_hybrid_calls_leave_no_cross_thread_mispairing(tmp_path, monk
     p.event_log = log
 
     def _call(i):
-        return p.complete(f"hunt it #{i}", model="deepseek-v4-flash",
+        return p.complete(f"hunt it #{i}", model=MODEL_CHEAP,
                           max_turns=5, timeout=30)
 
     with ThreadPoolExecutor(max_workers=n) as ex:
@@ -347,7 +349,7 @@ def test_request_body_sends_think_false_and_num_ctx_predict():
     ds = _deepseek()
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     body = ollama_post.captured[0][1]
     assert body["think"] is False
     assert body["options"] == {"num_ctx": OLLAMA_NUM_CTX, "num_predict": OLLAMA_NUM_PREDICT}
@@ -358,7 +360,7 @@ def test_chat_url_strips_trailing_v1_and_appends_api_chat():
     ds = _deepseek()
     p = HybridProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert ollama_post.captured[0][0] == "http://x:11434/api/chat"
 
 
@@ -367,20 +369,20 @@ def test_ollama_provider_cheap_model_routes_to_ollama():
     ds = _deepseek()
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    out = p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert '"ok": true' in out
     assert ollama_post.captured[0][1]["model"] == "qwen3.5:9b"
 
 
 def test_ollama_provider_mid_model_still_routes_to_ollama():
     # The key behavioral delta vs HybridProvider: no tier check, so even a
-    # MID-tier model id (deepseek-v4-pro) still goes to Ollama, never DeepSeek.
+    # MID-tier model id still goes to Ollama, never DeepSeek.
     ollama_post = _FakePost([_msg(content='```json\n{"pro-on-ollama": true}\n```')])
     ds_client = _FakeOllamaClient([_Msg(content="SHOULD NOT BE CALLED")])
     ds = _deepseek(client=ds_client)
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    out = p.complete("cve analyst pass", model="deepseek-v4-pro", max_turns=5,
+    out = p.complete("cve analyst pass", model=MODEL_MID, max_turns=5,
                      timeout=30)
     assert '"pro-on-ollama": true' in out
     assert ds_client.captured == []
@@ -393,7 +395,7 @@ def test_ollama_provider_exception_propagates():
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
     with pytest.raises(ConnectionError, match="refused"):
-        p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+        p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert ds_client.captured == []
 
 
@@ -403,7 +405,7 @@ def test_ollama_provider_empty_result_returned_as_is():
     ds = _deepseek(client=ds_client)
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    out = p.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    out = p.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert out == ""
     assert ds_client.captured == []
 
@@ -419,7 +421,7 @@ def test_ollama_provider_tool_call_round_trips_through_shared_executor():
     ])
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    out = p.complete("hunt", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    out = p.complete("hunt", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert ran == ["curl https://api.t.com/x"]
     assert '"ok": true' in out
 
@@ -449,7 +451,7 @@ def test_ollama_provider_stops_early_on_ctx_budget_and_harvests():
                           shell_exec=lambda c: "INJECTED")
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:9b",
                        post_fn=ollama_post)
-    out = p.complete("hunt", model="deepseek-v4-flash", max_turns=40, timeout=600)
+    out = p.complete("hunt", model=MODEL_CHEAP, max_turns=40, timeout=600)
     assert '"harvested": true' in out
     assert len(ollama_post.captured) == 3   # 2 tool turns + 1 harvest, NOT 40
 
@@ -466,7 +468,7 @@ def test_ollama_provider_close_and_last_cost_usd_delegate_to_wrapped_deepseek():
     ds2 = _deepseek()
     p2 = OllamaProvider(ds2, base_url="http://x:11434/v1", model="qwen3.5:9b",
                         post_fn=ollama_post)
-    p2.complete("hunt it", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    p2.complete("hunt it", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert p2.last_cost_usd == ds2.last_cost_usd
     assert p2.last_thoughts == ds2.last_thoughts
 
@@ -584,7 +586,7 @@ def _trip_breaker(p, *, n=3):
     """Drive n consecutive local-dead cheap-tier calls so the breaker latches
     (matches LOCAL_DEAD_CONSECUTIVE_CAP == 3) before the test's own assertions."""
     for _ in range(n):
-        p.complete("warm up", model="deepseek-v4-flash", max_turns=5, timeout=30)
+        p.complete("warm up", model=MODEL_CHEAP, max_turns=5, timeout=30)
 
 
 def test_hybrid_provider_alternates_fallback_after_breaker_trips():
@@ -603,8 +605,8 @@ def test_hybrid_provider_alternates_fallback_after_breaker_trips():
     _trip_breaker(p)   # 3 consecutive failures -> breaker latched
     assert p._local_dead_streak >= LOCAL_DEAD_CONSECUTIVE_CAP
 
-    p.complete("post-latch call A", model="deepseek-v4-flash", max_turns=5, timeout=30)
-    p.complete("post-latch call B", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    p.complete("post-latch call A", model=MODEL_CHEAP, max_turns=5, timeout=30)
+    p.complete("post-latch call B", model=MODEL_CHEAP, max_turns=5, timeout=30)
 
     served = [s["served"] for s in _subsystems(elog) if s["name"] == "provider_hybrid"]
     post_latch_served = served[3:5]   # the two calls made AFTER _trip_breaker
@@ -629,8 +631,8 @@ def test_hybrid_provider_default_fallback_unaffected_by_breaker_latch():
     _trip_breaker(p)
     assert p._local_dead_streak >= LOCAL_DEAD_CONSECUTIVE_CAP
 
-    out_a = p.complete("post-latch call A", model="deepseek-v4-flash", max_turns=5, timeout=30)
-    out_b = p.complete("post-latch call B", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    out_a = p.complete("post-latch call A", model=MODEL_CHEAP, max_turns=5, timeout=30)
+    out_b = p.complete("post-latch call B", model=MODEL_CHEAP, max_turns=5, timeout=30)
     assert '"fallback": true' in out_a
     assert '"fallback": true' in out_b
 
@@ -644,7 +646,7 @@ def test_ollama_logs_single_model_once_when_phase_model_differs():
     ds = _deepseek()
     p = OllamaProvider(ds, base_url="http://x:11434/v1", model="qwen3.5:2b",
                        post_fn=post, event_log=elog)
-    p.complete("t", model="deepseek-v4-pro", max_turns=5, timeout=30)
-    p.complete("t", model="deepseek-v4-flash", max_turns=5, timeout=30)
+    p.complete("t", model=MODEL_MID, max_turns=5, timeout=30)
+    p.complete("t", model=MODEL_CHEAP, max_turns=5, timeout=30)
     singles = [s for s in _subsystems(elog) if s["name"] == "provider_local_singlemodel"]
     assert len(singles) == 1 and singles[0]["served"] == "qwen3.5:2b"
