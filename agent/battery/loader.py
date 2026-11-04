@@ -179,6 +179,17 @@ def match_templates(templates: list[Template], *, host_tech: dict,
             if t.match.param_profile:
                 wanted = {p.lower() for p in t.match.param_profile}
                 for ep in endpoints:
+                    # `param_profile` names QUERY-PARAM names. A corpus header
+                    # point is named like a header ("Host", "X-Forwarded-Host"),
+                    # so matching it here bound e.g. ssrf/url-param (profile
+                    # `[url, uri, host, ip, ...]`) to the synthesized Host point
+                    # and sent `?Host=<internal-url>` -- a param the target
+                    # never reads, standing in for the host-header probe the
+                    # dedicated host-header/xfh-reflect template already owns.
+                    # An endpoint with no `inject_at` at all (the non-corpus
+                    # `_battery_endpoints` producer) is untouched.
+                    if ep.get("inject_at") == "header":
+                        continue
                     params = {str(p).lower() for p in (ep.get("params") or [])}
                     hit = wanted & params
                     if hit:

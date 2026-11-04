@@ -222,3 +222,31 @@ def test_body_and_header_injection_points_survive_ranking():
 
     locs = {item["inject_at"] for item in out}
     assert "body" in locs
+
+
+def test_synthesized_host_header_points_are_not_classified_by_param_name():
+    """`classify` keys purely on the point's NAME, ignoring `inject_at`, so the
+    synthesized host-header probe points used to be relabeled by coincidence:
+    `Host` contains "host" -> ssrf (tier 2), `X-Forwarded-Host` -> open-redirect
+    (tier 4). Both are wrong and actively harmful -- a host-header-injection
+    point is not an ssrf param, and an ssrf `class_profile` template would then
+    bind to it and fire ssrf payloads into a request header.
+
+    No BUCKETS entry covers host-header-injection, so these points belong in the
+    generic tail (sampled, never dropped wholesale) -- not in a borrowed bucket.
+    """
+    record = from_url("https://h/order", source="gau")
+    out = rank_corpus([_row(record)], budget=10)
+    header_items = [i for i in out if i["inject_at"] == "header"]
+    assert header_items, "synthesized header points must reach the ranked corpus"
+    for item in header_items:
+        assert item["vuln_class"] == "generic", (
+            f"{item['param']!r} was relabeled {item['vuln_class']!r} by its name"
+        )
+
+
+def test_a_real_param_still_outranks_the_synthesized_header_tail():
+    record = from_url("https://h/fetch?url=1", source="gau")
+    out = rank_corpus([_row(record)], budget=10)
+    assert out[0]["inject_at"] == "param"
+    assert out[0]["vuln_class"] == "ssrf"

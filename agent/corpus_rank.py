@@ -15,8 +15,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from amaterasu.agent.corpus import injection_points
+from amaterasu.agent.corpus import _SYNTHESIZED_HEADER_POINTS, injection_points
 from amaterasu.agent.param_patterns import BUCKETS, classify, rank_key
+
+# Probe-time placeholder header points (`corpus.injection_points` synthesizes
+# these on every record); they carry no captured value and no param semantics.
+_SYNTHESIZED_POINT_NAMES = frozenset(n.lower() for n in _SYNTHESIZED_HEADER_POINTS)
 
 # Not in config.py on purpose — a sibling task (recon_dispatch/orchestrator
 # wiring) owns that file this wave; it may re-export this default.
@@ -67,7 +71,20 @@ def _expand(rows: list[dict]) -> tuple[list[tuple[tuple, dict]], list[tuple[tupl
             continue
         param_echo = bool(row.get("param_echo"))
         for inject_at, param in injection_points(record):
-            buckets = classify(param, url=record.url)
+            # `classify` keys purely on the point's NAME and ignores
+            # `inject_at`, so the synthesized host-header probe points get
+            # relabeled by pure coincidence: "Host" contains "host" -> ssrf
+            # (tier 2), "X-Forwarded-Host" -> open-redirect (tier 4). Both are
+            # wrong, and an ssrf/open-redirect `class_profile` battery template
+            # would then bind to the point and fire that class's payloads into
+            # a request header. No BUCKETS entry covers host-header-injection,
+            # so these belong in the generic tail -- sampled, never dropped
+            # wholesale, and never jumping a real param's bucket. Pinned by
+            # `test_synthesized_host_header_points_are_not_classified_by_param_name`.
+            if inject_at == "header" and param.lower() in _SYNTHESIZED_POINT_NAMES:
+                buckets = []
+            else:
+                buckets = classify(param, url=record.url)
             if buckets:
                 vuln_class = buckets[0]
                 tier = BUCKETS.index(vuln_class)

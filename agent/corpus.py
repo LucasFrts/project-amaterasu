@@ -514,16 +514,22 @@ def injection_points(r: RequestRecord) -> list[tuple[str, str]]:
         if lk in _INJECTABLE_HEADER_ALLOW or lk.startswith("x-"):
             seen_lower.add(lk)
             header_names.append(name)
-    if r.captured:
-        # Synthesized regardless of the deny list above: these carry no
-        # captured value at all (they're probe-time placeholders), so the
-        # "never store a captured Host" rule that denies Host as a STORED
-        # header doesn't apply to offering it as a synthesized point.
-        for name in _SYNTHESIZED_HEADER_POINTS:
-            lk = name.lower()
-            if lk not in seen_lower:
-                seen_lower.add(lk)
-                header_names.append(name)
+    # Synthesized regardless of the deny list above AND regardless of
+    # `captured`: these carry no captured value at all (they're probe-time
+    # placeholders), so the "never store a captured Host" rule that denies
+    # Host as a STORED header doesn't apply to offering it as a synthesized
+    # point -- and a record with no captured headers has nothing to deny in
+    # the first place. Gating them on `r.captured` (the bug through
+    # 2026-11-04) meant a bare harvested URL with no params and no body
+    # expanded to ZERO injection points, so every katana/gau/waybackurls/ffuf
+    # record contributed nothing to `rank_corpus` and the battery ran with an
+    # empty corpus. Pinned by
+    # `test_harvested_url_still_offers_the_synthesized_host_header_points`.
+    for name in _SYNTHESIZED_HEADER_POINTS:
+        lk = name.lower()
+        if lk not in seen_lower:
+            seen_lower.add(lk)
+            header_names.append(name)
     for name in header_names[:MAX_HEADER_POINTS_PER_RECORD]:
         points.append(("header", name))
     return points

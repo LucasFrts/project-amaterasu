@@ -633,3 +633,84 @@ def test_ffuf_discovery_is_bounded_by_ffuf_page_cap_legacy_cross_check(tmp_path)
     harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
                      runner_fn=padded_runner, capture_rows=None, fuzz_ok=True)
     assert len(calls) <= FFUF_PAGE_CAP
+
+
+# ── js-catalog harvest source (2026-11-04) ────────────────────────────────────
+
+js_catalog_rows = [
+    {"method": "GET", "path": "/rest/user/security-question", "params": ["email"]},
+    {"method": "GET", "path": "/api/Challenges", "params": ["key"]},
+    {"method": "POST", "path": "/rest/user/login", "params": ["body"]},
+    {"method": "GET", "path": "/nftMintListen", "params": ["q"]},
+    {"method": "GET", "path": "/application-version", "params": []},
+    {"method": "GET", "path": "/evil.com/nope", "params": ["x"]},
+]
+
+
+def test_js_catalog_rows_become_harvest_records(tmp_path):
+    """The 2026-11-04 juice-shop benchmark mined a 62-endpoint API catalog with
+    21 param-carrying endpoints (`/rest/user/security-question?email=`,
+    `/api/Challenges?key=`, `/nftMintListen?q=`) and the corpus harvest ignored
+    all of it -- its sources were only gau/katana/waybackurls/ffuf/crawl. On an
+    Angular SPA the archive tools return static bundle URLs (`main.js`), so the
+    corpus harvested 6 param-less records, `rank_corpus` expanded 0 candidates,
+    and the battery ran with an empty corpus (`ranked=0`, `by_bucket={}`,
+    `bound=0` -> the `corpus` subsystem read ERROR).
+
+    The mined catalog is the richest param surface a run has; it must be a
+    harvest source like any other.
+    """
+    out = harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                           runner_fn=_fake_runner, catalog_rows=js_catalog_rows,
+                           base_url="https://example.com")
+    cat = [r for r in out if r.source == "js_catalog"]
+    assert cat, "the mined catalog contributed no records"
+    by_path = {r.url.split("example.com")[1].split("?")[0]: r for r in cat}
+    assert "email" in by_path["/rest/user/security-question"].query_params
+    assert "key" in by_path["/api/Challenges"].query_params
+
+
+def test_js_catalog_records_expand_to_ranked_injection_points(tmp_path):
+    """The whole point of the source: these records must survive into
+    `rank_corpus` as real, classified injection points -- not a generic tail."""
+    from amaterasu.agent.corpus_rank import rank_corpus
+
+    out = harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                           runner_fn=_fake_runner, catalog_rows=js_catalog_rows,
+                           base_url="https://example.com")
+    cat = [r for r in out if r.source == "js_catalog"]
+    rows = [{"record": r, "live": True, "verdict": "live", "param_echo": False}
+            for r in cat]
+    ranked = rank_corpus(rows, budget=100)
+    params = {i["param"] for i in ranked if i["inject_at"] == "param"}
+    assert {"email", "key", "q"} <= params
+    # `q` classifies (xss); `email`/`key` carry no pattern and ride the generic
+    # tail -- both paths must survive, which is exactly what the reserved tail
+    # (spec sec 1.5) is for.
+    by_param = {i["param"]: i["vuln_class"] for i in ranked if i["inject_at"] == "param"}
+    assert by_param["q"] == "xss"
+    assert by_param["email"] == "generic"
+
+
+def test_js_catalog_rows_are_scope_gated(tmp_path):
+    out = harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                           runner_fn=_fake_runner, catalog_rows=js_catalog_rows,
+                           base_url="https://example.com")
+    assert not any("evil.com" in r.url for r in out)
+
+
+def test_js_catalog_is_counted_in_by_source(tmp_path):
+    stats: dict = {}
+    harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                     runner_fn=_fake_runner, catalog_rows=js_catalog_rows,
+                     base_url="https://example.com", stats=stats)
+    assert stats["by_source"]["js_catalog"] >= 2
+
+
+def test_no_catalog_rows_leaves_the_harvest_byte_identical(tmp_path):
+    base = harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                            runner_fn=_fake_runner, capture_rows=[json_post_capture])
+    with_empty = harvest_requests(["example.com"], apex_dir=tmp_path, gate=_AllowAll(),
+                                  runner_fn=_fake_runner, capture_rows=[json_post_capture],
+                                  catalog_rows=[])
+    assert [r.url for r in base] == [r.url for r in with_empty]

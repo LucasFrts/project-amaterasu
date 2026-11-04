@@ -992,6 +992,21 @@ def _host_seed_url(host: str) -> str:
     return fingerprint_mod.target_url(host).rstrip("/") + "/"
 
 
+def _mined_catalog_rows(apex_dir) -> list[dict]:
+    """The `catalog` rows of this run's mined `recon/api_catalog.json`
+    (`js_api_miner.mine_site`), for the corpus harvest. Fail-open: a missing or
+    unparseable catalog is simply no extra harvest source, never a hard error --
+    same discipline as `api_version.catalog_paths`, which reads the same file for
+    its own (path-set) purpose."""
+    import json as _json
+    try:
+        raw = _json.loads((Path(apex_dir) / "recon" / "api_catalog.json").read_text())
+    except Exception:
+        return []
+    rows = raw.get("catalog") if isinstance(raw, dict) else raw
+    return [r for r in (rows or []) if isinstance(r, dict)]
+
+
 def _append_always_on(raw_items, seen, *, host, seed_url):
     """Append one lead per always-on catalog class, deduped by the worklist key.
     No priority floor: the Spec 3 breadth quota orders these behind real classes
@@ -2378,11 +2393,23 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn,
             core_list = [h for h in hosts if h in core_hosts]
             other_hosts = [h for h in hosts if h not in core_hosts]
 
+            # The API catalog mined out of this run's own JS bundles
+            # (recon/api_catalog.json) is a harvest source like gau/katana --
+            # and on an SPA it is the ONLY one that yields params, since the
+            # archive tools return static bundle URLs. Without it the
+            # 2026-11-04 juice-shop benchmark harvested 6 param-less records,
+            # ranked 0 injection points and battered an empty corpus. Pinned by
+            # `test_phase_battery_feeds_the_mined_js_catalog_into_the_corpus`.
+            _catalog_rows = _mined_catalog_rows(rs.apex.dir)
+            _catalog_base = _host_seed_url(
+                rs.apex.state.get("name") or rs.apex.dir.name).rstrip("/")
+
             records = []
             if core_list:
                 _batch_stats: dict = {}
                 records += recon_dispatch_mod.harvest_requests(
                     core_list, apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn,
+                    catalog_rows=_catalog_rows, base_url=_catalog_base,
                     fuzz_ok=getattr(rs, "content_discovery_enabled", False),
                     pacer=pacer, stats=_batch_stats)
                 _merge_harvest_stats(_batch_stats)

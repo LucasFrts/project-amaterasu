@@ -361,3 +361,48 @@ def test_phase_battery_entry_point_builds_and_threads_a_nonempty_corpus(tmp_path
         "_phase_battery(rs) entry point")
     assert any(item["record"].url.endswith("/legacy/export")
               for item in captured["corpus_items"])
+
+
+def test_phase_battery_feeds_the_mined_js_catalog_into_the_corpus(tmp_path, monkeypatch):
+    """The 2026-11-04 juice-shop benchmark's `corpus` subsystem read ERROR
+    (`harvested=6, ranked=0, bound=0`) because the archive tools return only
+    static bundle URLs on an SPA, while `recon/api_catalog.json` -- mined in the
+    SAME run -- held 62 endpoints, 21 of them param-carrying. The corpus stage
+    must read that catalog, or the richest param surface a run owns never
+    reaches the battery."""
+    apex, _sd = _apex(tmp_path, host="example.com")
+    # The apex's own name is the base the catalog paths are relative to (a real
+    # run's apex dir IS the apex host); the tmp_path fixture names it "apex".
+    apex.state["name"] = "example.com"
+    apex.save()
+    recon = apex.dir / "recon"
+    recon.mkdir(parents=True, exist_ok=True)
+    import json as _json
+    (recon / "api_catalog.json").write_text(_json.dumps({"catalog": [
+        {"method": "GET", "path": "/rest/user/security-question", "params": ["email"]},
+        {"method": "GET", "path": "/nftMintListen", "params": ["q"]},
+    ]}), encoding="utf-8")
+
+    def runner_fn(tool, target, **kwargs):
+        return _Res(stdout="")      # archive tools find nothing -- the SPA case
+
+    def send_fn(method, url, headers, body):
+        return {"status": 200, "headers": {}, "body": "ok"}
+
+    rs = _FakeRunState(apex, runner_fn=runner_fn, send_fn=send_fn)
+    rs.in_scope = ["example.com"]
+
+    captured = {}
+    real_run_battery = orch._run_battery
+
+    def _spy_run_battery(sd, **kwargs):
+        captured["corpus_items"] = kwargs.get("corpus_items")
+        return real_run_battery(sd, **kwargs)
+
+    monkeypatch.setattr(orch, "_run_battery", _spy_run_battery)
+    orch._phase_battery(rs)
+
+    items = captured.get("corpus_items") or []
+    assert items, "the mined catalog produced no corpus at all"
+    params = {i["param"] for i in items if i["inject_at"] == "param"}
+    assert {"email", "q"} <= params, f"catalog params missing from the corpus: {params}"

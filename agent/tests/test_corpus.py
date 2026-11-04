@@ -254,3 +254,33 @@ def test_no_unreachable_capture_helpers():
     import amaterasu.agent.corpus as corpus_mod
     assert not hasattr(corpus_mod, "build_body_skeleton")
     assert not hasattr(corpus_mod, "skeleton_value")
+
+
+def test_harvested_url_still_offers_the_synthesized_host_header_points():
+    """A bare harvested URL (katana/gau/waybackurls/ffuf) carries no captured
+    headers, no query params, no body -- so if the synthesized Host /
+    X-Forwarded-Host probe points are withheld from it, `injection_points`
+    returns NOTHING and the record contributes zero candidates to
+    `rank_corpus`. That is what starved the 2026-11-04 juice-shop benchmark:
+    6 harvested, 6 probed, 6 live, `ranked=0`, `by_bucket={}` -- the battery
+    ran with an empty corpus and the whole `corpus` subsystem read ERROR.
+
+    The host-header-injection probe needs no captured value (both points are
+    probe-time placeholders), so `captured` is irrelevant to offering them --
+    exactly as this function's own docstring already states ("always offered
+    (synthesized), even for a bare archive URL with no captured headers at
+    all").
+    """
+    r = from_url("http://localhost:3003/main.js", source="katana")
+    assert r.captured is False
+    points = injection_points(r)
+    assert ("header", "Host") in points
+    assert ("header", "X-Forwarded-Host") in points
+
+
+def test_harvested_url_with_params_keeps_params_ahead_of_synthesized_headers():
+    # The synthesized tail must not displace the real param surface.
+    r = from_url("http://localhost:3003/rest/products/search?q=apple", source="katana")
+    points = injection_points(r)
+    assert points[0] == ("param", "q")
+    assert ("header", "Host") in points

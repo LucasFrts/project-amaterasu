@@ -668,8 +668,15 @@ def _harvest_ffuf_seeds(urls: list[str]) -> dict[str, list[str]]:
     return out
 
 
+# The miner stamps a literal "body" param to mean "this route takes a JSON
+# body"; it is not a query-param name (see the js-catalog block below).
+_CATALOG_BODY_PLACEHOLDERS = frozenset({"body"})
+
+
 def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
                       capture_rows: list[dict] | None = None,
+                      catalog_rows: list[dict] | None = None,
+                      base_url: str | None = None,
                       fuzz_ok: bool = False, pacer=None,
                       stats: dict | None = None) -> list[RequestRecord]:
     """Harvest the three sources into one deduped `RequestRecord` corpus
@@ -902,11 +909,44 @@ def harvest_requests(hosts: list[str], *, apex_dir: Path, gate, runner_fn,
             records.append(rec)
             capture_count += 1
 
+    # js-catalog source: the API catalog mined straight out of the site's JS
+    # bundles (`js_api_miner.mine_site` -> recon/api_catalog.json). On an SPA
+    # this is by far the richest param surface a run has -- the 2026-11-04
+    # juice-shop benchmark mined 62 endpoints, 21 of them param-carrying
+    # (`?email=`, `?key=`, `?q=`, `?current=`) -- while the archive tools
+    # returned only static bundle URLs (`main.js`), so the corpus harvested 6
+    # param-less records and `rank_corpus` expanded ZERO candidates. Feeding
+    # the catalog in here is what gives the battery real injection points.
+    catalog_count = 0
+    if catalog_rows:
+        _cbase = (base_url or ("https://" + (hosts[0] if hosts else ""))).rstrip("/")
+        for row in catalog_rows:
+            path = str((row or {}).get("path") or "")
+            if not path:
+                continue
+            # A `body` entry is the miner's placeholder for "this route takes a
+            # JSON body", not a query-param name -- never put it on the query
+            # string (it would manufacture a phantom `?body=` param that the
+            # target does not read, and bind battery templates to it).
+            qs = [p for p in ((row or {}).get("params") or [])
+                  if str(p).lower() not in _CATALOG_BODY_PLACEHOLDERS]
+            url = _cbase + "/" + path.lstrip("/")
+            if qs:
+                url += ("&" if "?" in url else "?") + "&".join(f"{p}=" for p in qs)
+            if not gate.allows(url):
+                continue
+            rec = from_url(url, method=str((row or {}).get("method") or "GET").upper(),
+                           source="js_catalog")
+            if rec is not None:
+                records.append(rec)
+                catalog_count += 1
+
     harvested = len(records)
     merge_stats: dict = {}
     out = merge(records, stats=merge_stats)
     if stats is not None:
-        stats["by_source"] = dict(by_source, ffuf=ffuf_found, crawl=capture_count)
+        stats["by_source"] = dict(by_source, ffuf=ffuf_found, crawl=capture_count,
+                                  js_catalog=catalog_count)
         stats["dispatch_failed"] = dispatch_failed
         stats["dispatch_refused"] = dispatch_refused
         stats["ffuf_calls"] = ffuf_calls
