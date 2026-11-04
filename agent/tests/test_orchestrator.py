@@ -492,10 +492,18 @@ def test_main_real_path_wires_event_log_into_provider(tmp_path, monkeypatch):
     # clock/sleep for a "real" (non-mock) run, which is accurate production
     # behavior but burns real wall-clock time this test doesn't need to pay
     # for just to assert event_log wiring.
+    # explore_bot is excluded for the same reason battery is: its mock seam keys
+    # on isinstance(rs.provider, FakeProvider), and _StubProvider deliberately is
+    # NOT one (this test exercises the "real" provider path) -- so the phase runs
+    # for real and perceive_think_act._act sleeps on the REAL clock
+    # (time.sleep(jitter_fn())). Measured 3.2s-52.6s wall for this one test
+    # against pytest.ini's timeout=60, i.e. a flake that fires under suite load,
+    # for a phase this test asserts nothing about.
+    phases = [p for p in orchestrator.PHASES if p != "explore_bot"]
     apex = orchestrator.run("t.com", in_scope=["t.com"], base=tmp_path,
                             provider=captured.get("provider") or _StubProvider(),
                             runner_fn=runner_fn, query_fn=lambda t: [],
-                            unattended=True, battery=False)
+                            unattended=True, battery=False, phases=phases)
     assert apex.dir.exists()
 
 
