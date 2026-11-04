@@ -37,8 +37,10 @@ Data shapes consumed, with their real emit sites:
     `orchestrator.py`, all shaped `{"tool", "category"}`) -- `portoes`.
   - `RunState.health.mcp_events` (`agent/deepseek/mcp_bridge.py`'s
     `mcp_retry`/`mcp_pool_drain` -- newly folded by `aggregate.py` in this
-    task; neither event type was read by any cockpit view before) --
-    `mcp`.
+    task; neither event type was read by any cockpit view before --
+    plus `mcp_server_skipped`, added later so a dropped MCP server
+    (filtered/unresolved-command/malformed-env/unresolved-env/
+    spawn-failed) is never silent) -- `mcp`.
   - `RunState.cost.budget` (alloc/reclaimed/abandoned) and
     `RunState.cost.capped_mid_investigation` -- `orcamento`.
   - `RunState.health.human_needed` (`session_refresh.py:77`,
@@ -98,6 +100,7 @@ from textual.widgets import Static
 
 from amaterasu.agent.tui import theme
 from amaterasu.agent.tui.liveness import GLYPHS, compute_status
+from amaterasu.agent.tui.widgets.credentials import is_credentials_actionable
 
 SECTION_ORDER = [
     "travados", "ferramentas", "loops", "portoes",
@@ -136,6 +139,7 @@ SECTION_BADGE: dict[str, tuple[str, str]] = {
     "portoes": ("gate_denied", "✗"),
     "mcp": ("evidence_weak", "↻"),
     "mcp_pool_drain": ("phase_blocked", "⚠"),
+    "mcp_server_skipped": ("phase_blocked", "⚠"),
     "orcamento": ("lead_budget_cut", "■"),
     "humano_critical": ("finding_critical", "⚠"),
     "humano_info": ("evidence_weak", "⚠"),
@@ -153,6 +157,7 @@ _BADGE_LABELS: dict[str, str] = {
     "portoes": "bloqueado",
     "mcp": "retry",
     "mcp_pool_drain": "pool reduzido",
+    "mcp_server_skipped": "servidor pulado",
     "orcamento": "orçamento",
     "humano_critical": "crítico",
     "humano_info": "info",
@@ -301,11 +306,13 @@ def _build_egress(state, **_) -> Section:
 _MCP_LABELS = {
     "mcp_retry": "retry transitório",
     "mcp_pool_drain": "pool de sessões reduzido permanentemente",
+    "mcp_server_skipped": "servidor MCP pulado",
 }
 
 
 def _build_mcp(state, **_) -> Section:
-    empty = "Nenhum mcp_retry ou mcp_pool_drain registrado nesta execução."
+    empty = ("Nenhum mcp_retry, mcp_pool_drain ou mcp_server_skipped "
+              "registrado nesta execução.")
     lines = []
     badge_keys: list[str | None] = []
     for d in state.health.mcp_events:
@@ -317,6 +324,19 @@ def _build_mcp(state, **_) -> Section:
             lines.append(f"{server}: {label} — {d.get('remaining', '?')} sessão(ões) "
                          f"restante(s), motivo: {reason}")
             badge_keys.append("mcp_pool_drain")
+        elif etype == "mcp_server_skipped":
+            # Whole-server loss (unresolved-command/malformed-env/
+            # unresolved-env/malformed-argv/spawn-failed) is a bigger deal
+            # than one call's transient retry -- every tool that server
+            # exposed is gone for the rest of the run -- so it gets the same
+            # alarm style as a permanent pool drain, not the softer `mcp`
+            # retry style. `filtered` is the ONE exception: it fires for
+            # ordinary, intentional `allowed_tools` exclusion (e.g. `--burp
+            # off`), so every normal run would otherwise carry a standing
+            # ⚠ that trains the operator to ignore the one that matters --
+            # it stays unbadged (plain text), not alarm-styled.
+            lines.append(f"{server}: {label} (motivo: {reason})")
+            badge_keys.append(None if reason == "filtered" else "mcp_server_skipped")
         else:
             tool = d.get("tool", "?")
             lines.append(f"{server}: {label} de {tool} (tentativa {d.get('attempt', '?')}, "
@@ -357,19 +377,33 @@ def _build_humano(state, *, run_ended: bool, **_) -> Section:
         action = d.get("action", "—")
         host = d.get("host") or "-"
         critical = severity == "critical"
-        hint = ' (pressione "c" para responder)' if critical and not run_ended else ""
+        # The credentials modal ('c') is still the remedy for every critical
+        # EXCEPT a reason `is_credentials_actionable` says is not -- checking
+        # the record's own `detail["remedy"]` first (Task 8), and falling
+        # back to `NOT_CREDENTIALS_REASONS` (a denylist, not an allowlist)
+        # only for a record with no `remedy` at all, so this does not regress
+        # the pre-existing contract (`app.py`'s own module docstring, pinned
+        # by `test_alerts.py`: "a critical human_needed opens the credentials
+        # modal") for any reason not explicitly proven otherwise. Two proven
+        # exceptions so far (Task 6 review finding 1, Task 8 round 2):
+        # mcp_bridge.py's `arsenal_mcp_required_but_absent` and provider.py's
+        # `mcp_bridge_unavailable` ("check arsenal MCP server spawn" /
+        # "check mcp_config") still badge as critical Health lines, they just
+        # offer no 'c' hint and never set action_key -- badging either the
+        # same as a credentials-answerable critical mistrained the operator
+        # into opening the wrong form for an unrelated failure.
+        actionable = critical and is_credentials_actionable(d)
+        hint = ' (pressione "c" para responder)' if actionable and not run_ended else ""
         lines.append(f"[{severity}] {host}: {reason} — ação: {action}{hint}")
         badge_keys.append("humano_critical" if critical else "humano_info")
-        # On a live run, any recorded critical alarm is actionable -- the
-        # modal exists precisely because today this is "a banner the next
-        # event overwrites, with no way to respond": there is no recorded
-        # "resolved" marker (human_needed is append-only, see
-        # `aggregate.py`'s `HealthState` docstring), so this view does not
-        # invent one either -- it offers the response action for as long
-        # as the run is live and a critical alarm is on record, same as
-        # the real banner today does (next event overwrites it, this
-        # action just gives the operator a way to act on it first).
-        if critical and not run_ended:
+        # On a live run, any recorded ACTIONABLE critical alarm is actionable
+        # via this modal -- see `actionable` above for why severity alone no
+        # longer qualifies. There is no recorded "resolved" marker
+        # (human_needed is append-only, see `aggregate.py`'s `HealthState`
+        # docstring), so this view does not invent one either -- it offers
+        # the response action for as long as the run is live and a
+        # credentials-answerable critical alarm is on record.
+        if actionable and not run_ended:
             action_key = "c"
     lines, badge_keys = _trim(lines, badge_keys)
     return Section(name="humano", lines=lines, empty_text=empty,

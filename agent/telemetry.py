@@ -17,6 +17,51 @@ CRASH_MULTIPLIER = 2  # crash if last heartbeat is older than this * interval
 
 _UNSET = object()  # sentinel: distinguish "leave host unchanged" from "clear host"
 
+# Finish task 5 (redesign-mcproot.md), moved from `agent/deepseek/mcp_bridge.py`
+# (Task 10's controller ruling): the single declared mapping from a critical
+# `human_needed` reason to the remedy the UI/operator should apply --
+# "credentials" when the credentials modal can answer it (re-login, resolve
+# CAPTCHA/2FA, re-capture), "operator" otherwise (an infra/config problem no
+# credential fixes). Lives here, not in a DeepSeek-specific module, because
+# TWO of its four reasons are raised by provider-agnostic modules
+# (`orchestrator.py::_auth_hunt_recover`, `session_refresh.py`) that must
+# never import a DeepSeek-specific module just for a telemetry vocabulary.
+# `agent/deepseek/mcp_bridge.py` re-exports both names for back-compat
+# (`agent/deepseek/provider.py` imports `human_needed_detail` from there).
+#
+# Statically recovering an arbitrary Python value is unbounded, so the
+# invariant is STRUCTURAL, not inferred by a test that scans source: every
+# in-process emit site that wants to raise a NEW critical `human_needed`
+# reason goes through `human_needed_detail()` below, which raises `KeyError`
+# for a reason not declared here -- a lookup failure at the call site, not a
+# test that may or may not notice.
+HUMAN_NEEDED_REMEDY: dict[str, str] = {
+    "arsenal_mcp_required_but_absent": "operator",
+    "mcp_bridge_unavailable": "operator",
+    # Session/auth reasons (orchestrator.py::_auth_hunt_recover,
+    # session_refresh.py) predate this mapping and used to emit raw dicts
+    # with no `remedy` key at all, relying only on
+    # `agent.tui.widgets.credentials.NOT_CREDENTIALS_REASONS`'s back-compat
+    # default. All four are genuinely credentials-answerable (their own
+    # `action` text says "run: browser.py up <apex> --login, resolve
+    # CAPTCHA/2FA, then capture") -- declared explicitly here now so a
+    # FUTURE non-credentials reason can't silently fall through to the same
+    # default by accident.
+    "no_live_auth_session": "credentials",
+    "no_auth_session_registered": "credentials",
+    "token_dead": "credentials",
+    "cf_headless_refresh_disabled": "credentials",
+}
+
+
+def human_needed_detail(reason: str, **extra) -> dict:
+    """Build a critical `human_needed` detail dict for a `reason` declared
+    in `HUMAN_NEEDED_REMEDY`. `extra` (e.g. `action=`, `exc=`, `registered=`)
+    is merged in verbatim. Raises `KeyError` for a reason this mapping does
+    not classify -- the enforcement IS the lookup, not a side test."""
+    remedy = HUMAN_NEEDED_REMEDY[reason]
+    return {"reason": reason, "severity": "critical", "remedy": remedy, **extra}
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

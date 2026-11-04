@@ -30,6 +30,49 @@ never via a hardcoded path — so a clone works anywhere:
   import root). `install.sh` reflects this (`REPO_ROOT` = parent, `PLUGIN_DIR` =
   `REPO_ROOT/amaterasu`).
 
+**Interactive Claude Code session (`.mcp.json`'s python servers):** these are
+spawned by Claude Code itself, before any amaterasu code runs. Both tracked
+registries (`.mcp.json` and `agent/mcp/amaterasu-mcp.json`) route every
+amaterasu-importing python server (`rag`, `arsenal`, `replay`, `memory`)
+through `agent/mcp/launch.py`, a self-rooting shim: `["agent/mcp/launch.py",
+"amaterasu.<dotted.module>"]`, no `env` block, no `${AMATERASU_IMPORT_ROOT}`
+token anywhere. `launch.py` derives the import root from its OWN `__file__`
+(same shape as `agent/mcp/rooting.py`'s `import_root()`) and inserts it onto
+`sys.path` before running the target module — no env var to export, nothing
+for an operator to do. `hackerone` imports no amaterasu code at all, so it
+needs neither the shim nor a token — a bare repo-relative script path
+resolves directly. The one thing this relies on: the spawning process' **cwd
+must be the repo root** for the relative `agent/mcp/launch.py` path to
+resolve. Confirmed for Claude Code by binary-string analysis of the
+installed `claude` CLI itself (the log lines "stdio MCP server(s) spawned in
+the launch directory" / "re-dialled under the new project root after
+set_cwd" — a project `.mcp.json`'s stdio servers spawn with cwd = the
+directory `claude` was launched from, i.e. the repo root, per this file's
+own convention of `cd`-ing into the repo first); `McpBridge`/`McpStdioSession`
+(the autonomous/DeepSeek-bridge path) give every spawned child that same
+cwd explicitly (`McpBridge._spawn_cwd`, computed from `import_root()`,
+immune to whatever `AMATERASU_IMPORT_ROOT` happens to be sitting in the
+inherited env). Full premise write-up: the 2026-10-31 round-2 note in
+`docs/superpowers/plans/2026-10-24-mcp-import-rooting.md`.
+
+A stale `AMATERASU_IMPORT_ROOT` left in a shell profile from a DIFFERENT
+checkout (e.g. another git worktree of this same repo) can no longer steer
+either path anywhere: the interactive registries don't read that variable
+at all any more, and the autonomous path's `ensure_import_root_env` has
+always overwritten it unconditionally before resolving anything. Both
+`rooting.import_root()` and `launch.py`'s own duplicated `import_root()`
+additionally self-validate the checkout directory name and raise a named
+`RuntimeError` if it's wrong, rather than silently returning a dead or
+wrong-code root.
+
+**Registry-identity invariant:** the repo-root `.mcp.json` and
+`agent/mcp/amaterasu-mcp.json` must always carry byte-identical
+`mcpServers` content, token-for-token (`agent/tests/test_mcp_registry_rooting.py::
+test_root_mcp_json_matches_tracked_registry_with_no_substitution` pins
+this) — one is what an interactive Claude Code session reads, the other is
+what the DeepSeek bridge resolves for the autonomous path; they must never
+drift into two different server lists.
+
 Secrets/config live in a gitignored `.env` at the repo root (copy `.env.example`).
 `DEEPSEEK_API_KEY` is read from there automatically — do not export it in your shell
 profile.

@@ -49,7 +49,16 @@ def burp_status(jar_set: bool, endpoint_up: bool) -> str:
 
 def preflight(*, burp_mode: str, burp_url: str, interactive: bool,
               probe=probe_burp, input_fn=input, log_fn=print) -> dict:
-    """Decide whether to run with Burp. Returns {"burp": "on"|"off"} or aborts."""
+    """Decide whether to run with Burp. Returns {"burp": "on"|"off"} or aborts.
+
+    Does not warn about AMATERASU_IMPORT_ROOT: this is the autonomous CLI's
+    own preflight, called on every `--mock` run, every eval run and every
+    `--burp off` run, and that var does not matter on this path at all
+    (ClaudeCodeProvider/McpBridge root their own env -- see
+    agent/tests/test_mcp_registry_rooting.py). The interactive mitigation
+    lives at the point of use instead: the `/amaterasu-hunt` Step 0
+    prerequisite text in `plugin/assemble.py`, which is the path that
+    actually needs the export."""
     if burp_mode == "off":
         return {"burp": "off"}
 

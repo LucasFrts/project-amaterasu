@@ -3296,12 +3296,14 @@ def _auth_hunt_recover(rs: RunState, ctx_names: list, transport: str, send_fn) -
     record, it just never blocks."""
     if rs.mock:
         return []
+    from amaterasu.agent.telemetry import human_needed_detail
     rs.elog.emit("human_needed", phase="auth_hunt",
-                 detail={"reason": "no_live_auth_session" if ctx_names
-                                   else "no_auth_session_registered",
-                         "registered": len(ctx_names), "severity": "critical",
-                         "action": "run: browser.py up <apex> --login, resolve "
-                                   "CAPTCHA/2FA, then capture"})
+                 detail=human_needed_detail(
+                     "no_live_auth_session" if ctx_names
+                     else "no_auth_session_registered",
+                     registered=len(ctx_names),
+                     action="run: browser.py up <apex> --login, resolve "
+                            "CAPTCHA/2FA, then capture"))
     if rs.unattended:
         return []   # alert is on record; no operator to resolve it, so never block
     # Only now hold the gate -- writing the control file before this point would
@@ -5189,7 +5191,13 @@ def main(argv: list[str] | None = None) -> int:
     elif _browser_banner:
         print(_browser_banner)
     os.environ["AMATERASU_EGRESS"] = args.egress   # agent-dispatched tools inherit the run's tier
-    os.environ["AMATERASU_SCOPE_FILE"] = args.scope  # arsenal-mcp fail-closes without this
+    # Stage 5 D9/F15: arsenal/replay's python MCP servers now spawn with
+    # cwd = the repo root (McpBridge's cwd fix for agent/mcp/launch.py),
+    # not this process' own cwd (the import root, one level up) -- so a
+    # RELATIVE --scope path must be resolved to absolute HERE, before
+    # export, or the scope gate inside those servers looks for it relative
+    # to the wrong directory and fails closed.
+    os.environ["AMATERASU_SCOPE_FILE"] = os.path.abspath(args.scope)  # arsenal-mcp fail-closes without this
     if args.target_base:
         os.environ["AMATERASU_TARGET_BASE"] = args.target_base
 

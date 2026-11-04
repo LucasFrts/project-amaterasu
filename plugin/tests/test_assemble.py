@@ -1,4 +1,10 @@
-from amaterasu.plugin.assemble import render_command, assemble
+from pathlib import Path
+
+import pytest
+
+from amaterasu.plugin.assemble import render_command, assemble, _COMMANDS
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_render_command_frontmatter_and_body():
@@ -19,7 +25,8 @@ def _fake_root(tmp_path):
         "---\nname: amaterasu-hunt\n---\nhunt", encoding="utf-8")
     (tmp_path / "agent" / "mcp").mkdir(parents=True)
     (tmp_path / "agent" / "mcp" / "amaterasu-mcp.json").write_text(
-        '{"mcpServers": {"rag": {"command": "python3", "args": ["-m", "x"]}}}',
+        '{"mcpServers": {"rag": {"command": "python3", "args": ["-m", "x"],'
+        ' "env": {"PYTHONPATH": "${AMATERASU_IMPORT_ROOT}"}}}}',
         encoding="utf-8")
     return tmp_path
 
@@ -45,25 +52,144 @@ def test_assemble_is_idempotent(tmp_path):
     assert len(list((root / "skills").iterdir())) == 1
 
 
-def test_assemble_writes_root_level_mcp_json(tmp_path):
-    # Claude Code's plugin loader discovers MCP servers from a .mcp.json at the
-    # plugin root — assemble() must copy the canonical bundle there so the
-    # interactive plugin gets the same MCP hands the autonomous CLI already
-    # wires via --mcp-config (bug: previously never copied, so the interactive
-    # plugin had zero MCP servers regardless of amaterasu-mcp.json's content).
-    import json
+def test_assemble_does_not_touch_mcp_json(tmp_path):
+    # Task 7 (controller ruling, supersedes Tasks 4/5): assemble() must not
+    # write the repo/plugin root's .mcp.json at all any more. `.mcp.json`
+    # stays TRACKED, token-rooted source, identical to
+    # agent/mcp/amaterasu-mcp.json — Claude Code (or the DeepSeek bridge)
+    # expands ${AMATERASU_IMPORT_ROOT} itself; assemble() has no business
+    # materializing an absolute path into it. This replaces
+    # test_assemble_writes_root_level_mcp_json, which pinned the opposite,
+    # now-reverted behavior.
     root = _fake_root(tmp_path)
     counts = assemble(root, link=False)
-    assert counts["mcp_servers"] == 1
-    dst = root / ".mcp.json"
-    assert dst.exists()
-    assert json.loads(dst.read_text()) == json.loads(
-        (root / "agent" / "mcp" / "amaterasu-mcp.json").read_text())
+    assert "mcp_servers" not in counts
+    assert not (root / ".mcp.json").exists(), (
+        "assemble() must not create a .mcp.json -- that behavior was removed"
+    )
+    assert not (root / ".mcp.json.tmp").exists()
 
 
-def test_assemble_mcp_json_idempotent(tmp_path):
+def test_assemble_leaves_an_existing_mcp_json_untouched(tmp_path):
+    """If a tracked `.mcp.json` already sits at `root` (the real-world case:
+    it's checked in), assemble() must not rewrite or delete it."""
     root = _fake_root(tmp_path)
+    existing = root / ".mcp.json"
+    existing.write_text('{"mcpServers": {"rag": {"command": "python3"}}}', encoding="utf-8")
+    before = existing.read_text()
+
     assemble(root, link=False)
-    counts = assemble(root, link=False)
-    assert counts["mcp_servers"] == 1
-    assert (root / ".mcp.json").exists()
+
+    assert existing.read_text() == before
+
+
+def test_amaterasu_hunt_command_documents_rooting_is_automatic():
+    """Stage 5 D9/F15 superseded Finding 5 (Task 7 round 1): the registries
+    no longer carry an `${AMATERASU_IMPORT_ROOT}` token at all (both route
+    through `agent/mcp/launch.py`, self-rooting from its own file
+    location), so there is nothing left for an operator to export. Fails
+    red if the command body ever asks an operator to export that var again
+    -- that would mean the launch.py wiring regressed."""
+    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
+    assert "export AMATERASU_IMPORT_ROOT" not in body
+    assert "launch.py" in body
+
+
+def test_amaterasu_hunt_command_does_not_print_the_wrong_cwd_relative_recipe():
+    """Round 2 review findings 2/3: the old remediation line was
+    `export AMATERASU_IMPORT_ROOT="$(cd .. && pwd)"`. Per CLAUDE.md, the
+    autonomous CLI (the only caller of `preflight()`) runs from the PARENT
+    dir -- which already IS the import root -- so that recipe, run from the
+    cwd this call site actually runs in, yields the GRANDPARENT: one level
+    too shallow, silently breaking every interactive python MCP server.
+    Fails red if that literal snippet reappears in the command body."""
+    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
+    assert "$(cd .. && pwd)" not in body
+
+
+def test_install_sh_documents_the_scope_file_caveat():
+    """Round 2 review finding 7, install.sh half: the printed
+    AMATERASU_IMPORT_ROOT export recipe (install.sh) must also say plainly
+    that mcp__arsenal__*/mcp__replay__* stay scope-denied in an interactive
+    session without AMATERASU_SCOPE_FILE/AMATERASU_APEX_DIR too, which the
+    installer never sets. Fails red if this caveat is ever dropped.
+
+    Task 9 (controller ruling): the `arsenal/runner.py` Bash-workaround
+    sentence that used to follow this caveat is reverted -- it routed the
+    hunt agent around the project's own scope gate (CLAUDE.md: the
+    `EXPOSED` dict, not the runner's `--confirm` flag, is the real gate; a
+    human-only tool like `h1-race`/`fuxploider` is reachable through
+    `runner.py run <tool> --confirm`)."""
+    text = (_REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+    assert "AMATERASU_SCOPE_FILE" in text
+    assert "AMATERASU_APEX_DIR" in text
+    assert "arsenal/runner.py" not in text
+    assert "--allow" not in text
+    assert "--confirm" not in text
+
+
+def test_amaterasu_hunt_command_documents_the_scope_file_caveat():
+    """Round 2 review finding 7: exporting AMATERASU_IMPORT_ROOT alone does
+    not unlock `mcp__arsenal__*`/`mcp__replay__*` -- both additionally
+    fail-closed on AMATERASU_SCOPE_FILE (arsenal_mcp_server.py) and
+    AMATERASU_APEX_DIR (replay_mcp_server.py), which only the autonomous
+    orchestrator/dsh_bridge paths set. This stays documented as a plain
+    fact; Task 9 reverts the `arsenal/runner.py` workaround sentence that
+    used to follow it (see `test_amaterasu_hunt_command_never_recommends_the_runner_bash_workaround`)."""
+    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
+    assert "AMATERASU_SCOPE_FILE" in body
+    assert "AMATERASU_APEX_DIR" in body
+
+
+def test_amaterasu_hunt_command_never_recommends_the_runner_bash_workaround():
+    """Task 9, Ruling 9 (controller ruling): the round-2 fix added agent-
+    facing guidance telling the hunt agent to "drive the arsenal via
+    `arsenal/runner.py run <tool> ...` over Bash instead of the
+    `mcp__arsenal__*`/`mcp__replay__*` tools". In an interactive session the
+    model itself holds Bash, so this is not documentation -- it is an
+    instruction the agent will follow, and `runner.py run <tool> --confirm`
+    reaches every human-only tool in CLAUDE.md's human-only set
+    (fuxploider/multipart-mutator/h1-race/zero-day-fuzzer/msfconsole), and
+    `--allow '*.com'` replaces the deterministic pre-dispatch scope gate
+    with LLM judgment. Fails red if any of these reappear in the rendered
+    body."""
+    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
+    assert "arsenal/runner.py" not in body
+    assert "--allow" not in body
+    assert "--confirm" not in body
+    # Scoped to Step 0 only: Steps 1+ legitimately run `python3 -c "from
+    # amaterasu...."` recipes from the PARENT dir (the import root), which is
+    # correct there -- it is only Step 0's OWN root-finding recipe that must
+    # not import the package it exists to help root.
+    step0 = body.split("## Step 1", 1)[0]
+    assert "from amaterasu." not in step0
+
+
+def test_amaterasu_hunt_command_step0_carries_no_root_finding_recipe():
+    """Stage 5 D9/F15 supersedes Task 9/Task 12's root-recipe tests: Step 0
+    used to hand the operator a `python3 -c "..."` recipe to find and
+    export the import root by hand, because the registries could only
+    resolve `${AMATERASU_IMPORT_ROOT}` from the environment. Both registries
+    now route through `agent/mcp/launch.py` (self-rooting from its own
+    file location), so there is nothing left to find or export -- Step 0
+    must carry no such recipe at all any more. (`agent/mcp/rooting.py`'s
+    own `import_root()` is proven cwd-independent directly in
+    `agent/tests/test_mcp_rooting.py`; nothing here needs to re-prove that
+    via a hand-built shell recipe.)"""
+    import re
+
+    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
+    step0 = body.split("## Step 1", 1)[0]
+    assert not re.search(r'python3 -c "', step0), (
+        f"Step 0 still carries an operator-run root-finding recipe: {step0!r}"
+    )
+
+
+def test_amaterasu_hunt_command_does_not_list_capabilities_as_a_session_server():
+    """Residual drift (redesign-mcproot.md): Task 11 removed `capabilities`
+    from both tracked MCP registries, but Step 0's own prose still listed it
+    among the session's servers -- telling a hunt agent that a server which
+    must never ship is part of its session, exactly the invitation Task 11
+    exists to prevent."""
+    body = next(body for name, _desc, body in _COMMANDS if name == "amaterasu-hunt")
+    assert "capabilities" not in body

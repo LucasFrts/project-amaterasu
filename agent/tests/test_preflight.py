@@ -90,3 +90,18 @@ def test_preflight_require_unreachable_message(monkeypatch):
         preflight(burp_mode="require", burp_url="http://x:9876",
                   interactive=False, probe=lambda u: False)
     assert "unreachable" in str(e.value).lower()     # cause-specific: endpoint down
+
+
+def test_preflight_does_not_emit_an_import_root_warning(monkeypatch):
+    """`preflight()` never mentions AMATERASU_IMPORT_ROOT -- that var does
+    not matter on the autonomous CLI path (ClaudeCodeProvider/McpBridge root
+    their own env). The interactive mitigation lives solely at the point of
+    use: the `/amaterasu-hunt` Step 0 prerequisite text in
+    `plugin/assemble.py`. Fails red if `preflight()` ever starts emitting
+    such a warning again."""
+    monkeypatch.delenv("AMATERASU_IMPORT_ROOT", raising=False)
+    logged = []
+    out = preflight(burp_mode="off", burp_url="http://x:9876", interactive=False,
+                     log_fn=lambda *a: logged.append(a))
+    assert out == {"burp": "off"}
+    assert not any("AMATERASU_IMPORT_ROOT" in msg for (msg,) in logged)

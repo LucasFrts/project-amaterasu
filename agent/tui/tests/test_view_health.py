@@ -48,6 +48,8 @@ VERIFIED AGAINST THE REAL EMIT SITES (`agent/orchestrator.py`,
 """
 from __future__ import annotations
 
+import pytest
+
 from amaterasu.agent.tui.aggregate import CostState, HealthState, RunState
 from amaterasu.agent.tui.views.health import HealthView, Section, section
 
@@ -66,8 +68,11 @@ def state_with_policy_deny(*, tool: str, category: str) -> RunState:
 
 
 def human_needed(*, reason: str, action: str, severity: str = "critical",
-                  host: str = "api.example.com") -> dict:
-    return {"reason": reason, "action": action, "severity": severity, "host": host}
+                  host: str = "api.example.com", remedy: str | None = None) -> dict:
+    d = {"reason": reason, "action": action, "severity": severity, "host": host}
+    if remedy is not None:
+        d["remedy"] = remedy
+    return d
 
 
 def state_with(detail: dict) -> RunState:
@@ -215,6 +220,43 @@ def test_mcp_section_shows_retry_and_pool_drain():
     assert "1" in s.text
 
 
+def test_mcp_section_shows_server_skipped():
+    """Regression for review finding 1 (Task 3 round 2): a whole MCP server
+    dropped at build time (McpBridge._build's `mcp_server_skipped` event) must
+    be visible in this section, not just mcp_retry/mcp_pool_drain."""
+    state = RunState(health=HealthState(mcp_events=[
+        {"type": "mcp_server_skipped", "server": "arsenal",
+         "reason": "spawn-failed", "host": None},
+    ]))
+    s = section("mcp", state)
+    assert "arsenal" in s.text
+    assert "spawn-failed" in s.text
+
+
+def test_mcp_server_skipped_filtered_reason_does_not_get_the_alarm_badge():
+    """Task 6: `_emit_skip(name, "filtered")` fires for ordinary, intentional
+    `allowed_tools` exclusion -- every normal run carries one of these for
+    every server the run's own CLI flags disabled on purpose (e.g. `--burp
+    off`). Badging it the same `phase_blocked` ⚠ as a genuine spawn failure
+    trains the operator to ignore the one alarm that matters. The failure
+    reasons (unresolved-command/malformed-env/unresolved-env/spawn-failed/
+    malformed-argv) must still carry the alarm badge."""
+    from amaterasu.agent.tui.views.health import SECTION_BADGE
+
+    state = RunState(health=HealthState(mcp_events=[
+        {"type": "mcp_server_skipped", "server": "burp",
+         "reason": "filtered", "host": None},
+        {"type": "mcp_server_skipped", "server": "arsenal",
+         "reason": "spawn-failed", "host": None},
+    ]))
+    s = section("mcp", state)
+    filtered_key, failed_key = s.badge_keys[0], s.badge_keys[1]
+    assert filtered_key != "mcp_server_skipped"
+    assert filtered_key is None or SECTION_BADGE.get(filtered_key) is None or \
+        SECTION_BADGE.get(filtered_key) != SECTION_BADGE["mcp_server_skipped"]
+    assert failed_key == "mcp_server_skipped"
+
+
 # -- orcamento: budget alloc/reclaim/abandoned/capped -------------------------
 
 def test_orcamento_shows_abandoned_host_and_reason():
@@ -234,6 +276,78 @@ def test_orcamento_shows_capped_mid_investigation():
 
 
 # -- humano: non-critical reads differently, no action_key --------------------
+
+@pytest.mark.parametrize("reason,action", [
+    ("arsenal_mcp_required_but_absent", "check arsenal MCP server spawn"),
+    # Task 8 round 2: provider.py's `mcp_bridge_unavailable` is the SECOND
+    # real non-credentials critical (Task 6's own fix shipped without this
+    # case covered) -- parameterized here so both are pinned by one test
+    # instead of drifting independently.
+    ("mcp_bridge_unavailable", "check mcp_config"),
+])
+def test_critical_but_non_credentials_human_needed_has_no_action_key(reason, action):
+    """Task 6 round-1 review finding 1 (+ Task 8 round 2): a critical
+    `human_needed` whose reason the credentials modal has no remedy for
+    must still badge as a critical line (severity drives the badge), but
+    must NOT set action_key or render the 'press c' hint -- that is reserved
+    for a reason `credentials.is_credentials_actionable` says is
+    credentials-answerable. Before the fix, `severity == 'critical'` alone
+    was sufficient and this case wrongly got action_key='c'."""
+    s = section("humano", state_with(human_needed(
+        reason=reason, action=action, severity="critical")))
+    assert s.action_key is None
+    assert '"c"' not in s.text
+    assert reason in s.text
+
+
+def test_remedy_operator_overrides_denylist_through_health_section_builder():
+    """Round-1 review findings 1/3/5: the emit-site `remedy` branches in
+    `is_credentials_actionable` have zero coverage through `health.py`'s
+    own builder (`_build_humano`) -- every existing case here resolves
+    through the pre-existing `NOT_CREDENTIALS_REASONS` fallback because
+    both real `remedy="operator"` reasons are ALSO in that denylist. Use a
+    reason that is in NEITHER set, carrying only `remedy="operator"`: this
+    must render as non-actionable. Fails red (action_key wrongly becomes
+    "c") if the `remedy == "operator"` branch is deleted and the call
+    falls through to the denylist check, which would return True (not in
+    denylist => actionable) for a reason it has never seen."""
+    s = section("humano", state_with(human_needed(
+        reason="brand_new_operator_thing", action="check something",
+        severity="critical", remedy="operator")))
+    assert s.action_key is None
+    assert '"c"' not in s.text
+
+
+def test_remedy_credentials_overrides_denylist_through_health_section_builder():
+    """Mirror case: a reason that IS in `NOT_CREDENTIALS_REASONS` (so the
+    denylist fallback alone would say non-actionable) but whose emitter
+    explicitly declares `remedy="credentials"` must still be actionable --
+    the emitter's own declaration wins. Fails red if the
+    `remedy == "credentials"` branch is deleted."""
+    s = section("humano", state_with(human_needed(
+        reason="arsenal_mcp_required_but_absent", action="type creds",
+        severity="critical", remedy="credentials")))
+    assert s.action_key == "c"
+
+
+@pytest.mark.parametrize("bad_remedy", ["Operator", "operator ", "OPERATOR",
+                                         "mcp_config", "", "   "])
+def test_unrecognized_remedy_value_fails_closed_not_actionable(bad_remedy):
+    """Round-1 review finding 4: a case/whitespace/vocabulary variant of
+    `remedy` (or any value that isn't exactly "credentials" once
+    normalized) must NOT silently fall through to the denylist check and
+    resolve actionable=True for a reason the denylist has never heard of.
+    Before the fix, `is_credentials_actionable` only matched the two exact
+    strings "operator"/"credentials", so e.g. `remedy="Operator"` fell
+    through to `reason not in NOT_CREDENTIALS_REASONS` -> True -> the
+    credentials modal auto-opened despite the emitter declaring an
+    operator remedy."""
+    s = section("humano", state_with(human_needed(
+        reason="brand_new_operator_thing", action="check something",
+        severity="critical", remedy=bad_remedy)))
+    assert s.action_key is None
+    assert '"c"' not in s.text
+
 
 def test_noncritical_human_needed_has_no_action_key():
     s = section("humano", state_with(human_needed(

@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import uuid
 from typing import Protocol
+
+from amaterasu.agent.mcp.rooting import ensure_import_root_env
 
 
 class LLMProvider(Protocol):
@@ -184,11 +187,18 @@ class ClaudeCodeProvider:
                     "--allowedTools", ",".join(self.allowed_tools)]
         if not tools_on:
             cmd.append("--disable-slash-commands")
+        # The `claude` child is what actually spawns the python MCP servers
+        # (agent/mcp/amaterasu-mcp.json); it can only pass along what its own
+        # env carries, so whenever MCP hands are granted, export the import
+        # root into the child's env rather than relying on inheritance from
+        # whatever cwd Claude Code happened to launch this process from.
+        env = ensure_import_root_env(os.environ) if self.mcp_config else None
         call_id = new_call_id()
         emit_llm_call_start(self.event_log, call_id)
         try:
             p = subprocess.run(cmd, capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=timeout)
+                                encoding="utf-8", errors="replace", timeout=timeout,
+                                env=env)
         except subprocess.TimeoutExpired:
             # The subprocess call itself failed to complete — a genuine
             # abandonment, not "the model answered with nothing". Close this

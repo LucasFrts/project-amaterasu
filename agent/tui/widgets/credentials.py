@@ -24,6 +24,7 @@ operator-typed credential onto the screen outside its own input field.
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from rich.markup import escape as _escape_markup
@@ -41,6 +42,97 @@ from amaterasu.agent import credentials as credentials_mod
 # not relax that floor; it is the same store every other consumer reads.
 _ROWS = ("A", "B")
 _FIELDS = ("username", "password", "note")
+
+# `app.py::_maybe_open_human_needed_modal`'s module docstring states the
+# pre-existing contract this file must not break: "a critical `human_needed`
+# opens the credentials modal" -- full stop, `severity == "critical"` is the
+# whole gate, matching `agent.notify.should_desktop_notify`'s own policy.
+# `agent/tui/tests/test_alerts.py` (Task 18 / spec §10) pins exactly this:
+# ANY critical reason -- including a synthetic one its own fixture invents
+# ("captcha") that is not a real production emit site -- must open the modal.
+#
+# Task 6 review finding 1 found one REAL exception to that contract: an
+# arsenal MCP spawn failure (`mcp_bridge.py`'s
+# `arsenal_mcp_required_but_absent`) is critical, but its remedy is "check
+# the arsenal MCP server spawn", not "type a username/password" -- routing
+# it to this modal mistrains the operator into answering the wrong alarm
+# with the wrong form.
+#
+# Resolving the two without breaking either: a DENYLIST of the specific
+# reasons proven NOT to be a credentials remedy, not an allowlist of the
+# ones that are. An allowlist would silently exclude every reason this repo
+# does not yet enumerate here -- including `test_alerts.py`'s own
+# "captcha" and any future session-recovery reason nobody remembers to add
+# to the list -- regressing the general contract back to "most criticals
+# open nothing" for anything novel. `app.py::_maybe_open_human_needed_modal`
+# and `health.py::_build_humano` both gate on this denylist, not on
+# severity alone (through `is_credentials_actionable` below, which also
+# checks the emitter's own `remedy` field first).
+#
+# Task 8 (controller ruling): Task 6's round-2 fix introduced a SECOND real
+# exception -- `provider.py`'s `mcp_bridge_unavailable` (the whole MCP
+# bridge failed to construct; remedy is "check mcp_config", not a
+# credential) -- and shipped it without adding it here, so it defaulted to
+# credentials-answerable and auto-opened the same wrong form a second time.
+# Added below.
+#
+# Task 10 (controller ruling) replaced Task 8's AST source-scanner pin --
+# every one of that scanner's surviving findings was a defect in the
+# scanner, not the product -- with a structural one: both reasons above are
+# now also declared in `agent/deepseek/mcp_bridge.py`'s
+# `HUMAN_NEEDED_REMEDY` mapping, and every NEW critical reason an emit site
+# wants to raise must go through that mapping's `human_needed_detail()`
+# helper, which raises `KeyError` for a reason not in it -- a lookup
+# failure at the call site, not a test that may or may not notice. This
+# denylist stays only as the back-compat default for a record with no
+# `remedy` field at all (`session_refresh.py`/`orchestrator.py`'s two
+# pre-existing emit sites, which that mapping does not cover).
+NOT_CREDENTIALS_REASONS = frozenset({
+    "arsenal_mcp_required_but_absent",
+    "mcp_bridge_unavailable",
+})
+
+_log = logging.getLogger(__name__)
+
+
+def is_credentials_actionable(detail: dict) -> bool:
+    """Whether a critical `human_needed` record (the caller has already
+    checked `severity == "critical"`) is answerable by this modal.
+
+    Checks the emitter's own `detail["remedy"]` field first -- `"operator"`
+    or `"credentials"` -- since the emitter is the one place that actually
+    knows what would resolve its own alarm; a UI-side denylist in a
+    different package has to be told, and (twice now) has been told late.
+    Falls back to `NOT_CREDENTIALS_REASONS` (the pre-existing denylist)
+    only when the record carries no `remedy` at all, so every record
+    emitted before this field existed keeps behaving exactly as it did.
+    The single point `app.py` and `health.py` both call, so there is one
+    seam to fix instead of two to keep in sync.
+
+    Review round 1 finding 4: a declared `remedy` is normalized
+    (`str(remedy).strip().lower()`) and FAILS CLOSED -- any value that is
+    not exactly `"credentials"` once normalized (a case/whitespace/type/
+    vocabulary variant such as `"Operator"`, `"operator "`, `["operator"]`,
+    or an emitter's own made-up label) is treated as NOT
+    credentials-answerable, the same as an explicit `"operator"`. The
+    emitter is only given the auto-open form when it unambiguously asked
+    for it; an unrecognized value logs loudly so a typo surfaces instead of
+    silently defaulting to the credentials modal -- the exact mistraining
+    this field exists to end. `NOT_CREDENTIALS_REASONS` is consulted only
+    when the key is genuinely absent."""
+    if "remedy" in detail:
+        remedy = detail.get("remedy")
+        normalized = str(remedy).strip().lower() if remedy is not None else ""
+        if normalized == "credentials":
+            return True
+        if normalized != "operator":
+            _log.warning(
+                "credentials: unrecognized human_needed remedy %r (reason=%r) "
+                "-- treating as NOT credentials-answerable (fail closed) "
+                "instead of falling back to NOT_CREDENTIALS_REASONS",
+                remedy, detail.get("reason"))
+        return False
+    return detail.get("reason") not in NOT_CREDENTIALS_REASONS
 
 
 class CredentialsModal(Widget):

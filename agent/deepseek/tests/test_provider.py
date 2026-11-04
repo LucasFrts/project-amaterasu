@@ -409,3 +409,70 @@ def test_complete_records_last_thoughts_and_cost(monkeypatch):
     text = prov.complete("hi", model="deepseek-v4-pro")
     assert isinstance(prov.last_thoughts, list)
     assert hasattr(prov, "last_cost_usd")
+
+
+# -- Task 6 round 2: the WHOLE-BRIDGE construction failure must not be silent --
+#
+# Three independent reviewers proved live that an mcp_config whose McpBridge
+# construction raises (unparseable JSON, or a registry shape McpBridge itself
+# cannot recover from) was swallowed by a bare `except Exception: print(...)`
+# in DeepSeekProvider.__init__ -- `self._bridge` stayed None and NOTHING ever
+# reached events.jsonl, no matter when a real EventLog attached afterwards,
+# because the only code that emits mcp_server_skipped/human_needed lived
+# INSIDE McpBridge, which never finished building. Every test here fails red
+# against the pre-fix provider (bare print(), no provider-level buffer).
+
+def test_unparseable_mcp_config_buffers_and_drains_human_needed_alarm(tmp_path):
+    """Truncated/invalid JSON in mcp_config raises json.JSONDecodeError inside
+    DeepSeekProvider.__init__, BEFORE McpBridge is ever constructed -- so
+    McpBridge's own buffering (_pending_events/_record_or_emit) never runs.
+    The provider itself must buffer a critical human_needed record and drain
+    it once a real EventLog attaches post-construction (the real
+    orchestrator ordering: `provider.event_log = elog` after `_make_provider`
+    built the provider with no event_log kwarg)."""
+    mcp_config = tmp_path / "mcp.json"
+    mcp_config.write_text('{"mcpServers": {"arsenal": {"command"')  # truncated
+    prov = DeepSeekProvider(["api.t.com"], mcp_config=str(mcp_config),
+                            allowed_tools=["mcp__arsenal__sqlmap"])
+    assert prov._bridge is None
+    log = _RecLog()
+    prov.event_log = log                # production ordering: wired in after construction
+    alarms = [e["detail"] for e in log.events if e["type"] == "human_needed"]
+    assert len(alarms) == 1
+    assert alarms[0]["reason"] == "mcp_bridge_unavailable"
+    assert alarms[0]["severity"] == "critical"
+    skipped = [e["detail"] for e in log.events if e["type"] == "mcp_server_skipped"]
+    assert len(skipped) == 1
+    assert skipped[0]["server"] == "*"
+    assert skipped[0]["reason"] == "bridge-unavailable"
+
+
+def test_unparseable_mcp_config_emits_immediately_when_log_passed_at_construction(tmp_path):
+    """The other wiring order -- event_log passed straight into the
+    constructor -- must emit immediately rather than only buffering."""
+    mcp_config = tmp_path / "mcp.json"
+    mcp_config.write_text('not json at all')
+    log = _RecLog()
+    DeepSeekProvider(["api.t.com"], mcp_config=str(mcp_config), event_log=log)
+    alarms = [e["detail"] for e in log.events if e["type"] == "human_needed"]
+    assert len(alarms) == 1
+    assert alarms[0]["reason"] == "mcp_bridge_unavailable"
+
+
+def test_missing_mcp_config_file_also_surfaces_the_alarm(tmp_path):
+    """open() itself raising (FileNotFoundError) is the same whole-bridge
+    failure shape and must be buffered/drained the same way."""
+    missing = tmp_path / "does-not-exist.json"
+    prov = DeepSeekProvider(["api.t.com"], mcp_config=str(missing))
+    log = _RecLog()
+    prov.event_log = log
+    alarms = [e["detail"] for e in log.events if e["type"] == "human_needed"]
+    assert len(alarms) == 1
+    assert alarms[0]["reason"] == "mcp_bridge_unavailable"
+
+
+def test_no_event_log_ever_attached_does_not_raise():
+    """event_log=None for the provider's whole lifetime (several non-TUI call
+    sites) must never crash on the buffered path either."""
+    mcp_config_missing = "/nonexistent/path/mcp.json"
+    DeepSeekProvider(["api.t.com"], mcp_config=mcp_config_missing)

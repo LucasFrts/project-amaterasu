@@ -531,6 +531,12 @@ class Aggregator:
         "lead_unreachable": _h_lead_unreachable,
         "mcp_retry": _h_mcp_event,
         "mcp_pool_drain": _h_mcp_event,
+        # `mcp_server_skipped` (a whole MCP server dropped at build time --
+        # filtered/unresolved-command/malformed-env/unresolved-env/spawn-failed,
+        # `agent/deepseek/mcp_bridge.py::McpBridge._emit_skip`) folds through the
+        # same generic `_h_mcp_event` handler as its siblings -- no new
+        # HealthState field, same append-only `mcp_events` list.
+        "mcp_server_skipped": _h_mcp_event,
     }
 
     # -- the fold -------------------------------------------------------------

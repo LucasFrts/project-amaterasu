@@ -18,6 +18,15 @@ import queue
 from amaterasu.agent.config import (ARSENAL_MCP_CALL_TIMEOUT, MCP_CALL_BUDGET,
                                      MCP_CALL_TIMEOUT, MCP_LOCK_WAIT,
                                      MCP_RETRY_BACKOFF, ARSENAL_SESSION_POOL_SIZE)
+from amaterasu.agent.mcp.rooting import ensure_import_root_env, import_root
+# Finish task 5 (redesign-mcproot.md): HUMAN_NEEDED_REMEDY/human_needed_detail
+# moved to agent/telemetry.py (a provider-agnostic module, where EventLog
+# lives) because two of its four reasons are raised by orchestrator.py and
+# session_refresh.py, neither of which may depend on a DeepSeek-specific
+# module just for a telemetry vocabulary. Re-exported here, unchanged in
+# shape and identity, for back-compat -- agent/deepseek/provider.py imports
+# human_needed_detail from THIS module, and that import must keep working.
+from amaterasu.agent.telemetry import HUMAN_NEEDED_REMEDY, human_needed_detail  # noqa: F401
 
 
 class McpBusy(Exception):
@@ -28,6 +37,27 @@ class McpBusy(Exception):
 _log = logging.getLogger(__name__)
 
 _UNRESOLVED = re.compile(r"\$\{[^}]+\}")
+
+
+def _merge_env(base: dict, overlay: dict) -> dict:
+    """`overlay` (the registry's resolved `env` block) wins over `base` (the
+    inherited process/caller env) for every key EXCEPT `PYTHONPATH`, which is
+    PREPENDED rather than replaced: the registry value's entries come first
+    (dedup-preserving their own order), then whatever `base` already had,
+    minus duplicates. Before this, `{**base, **overlay}` let a registry
+    PYTHONPATH entry (nearly always just `${AMATERASU_IMPORT_ROOT}`) silently
+    REPLACE an operator-set PYTHONPATH outright for every python MCP child."""
+    merged = {**base, **overlay}
+    if "PYTHONPATH" in overlay:
+        seen: set[str] = set()
+        parts: list[str] = []
+        for pp in (overlay["PYTHONPATH"], base.get("PYTHONPATH", "")):
+            for p in pp.split(os.pathsep):
+                if p and p not in seen:
+                    seen.add(p)
+                    parts.append(p)
+        merged["PYTHONPATH"] = os.pathsep.join(parts)
+    return merged
 
 
 def _resolve(token: str, env: dict) -> str | None:
@@ -62,26 +92,95 @@ class _SessionPool:
     the next caller) is NOT returned to the pool: it is closed and replaced by a
     fresh session, so the pool stays N healthy sessions instead of degrading to N-1
     under the very slow-tool case this exists to fix. size=1 is behaviorally a
-    single bare session."""
+    single bare session.
+
+    LAZY FILL (Finish task 1, redesign-mcproot.md): `__init__` spawns NOTHING.
+    `McpBridge._build` constructs this pool and immediately calls `list_tools()`
+    for schema discovery, well BEFORE `orchestrator.run()` exports
+    `AMATERASU_EVENTS_FILE`/`AMATERASU_APEX_DIR`/`AMATERASU_RUN_ID` (`_make_provider`
+    at `orchestrator.py:4312` precedes those exports at `:1570-1577`). Eagerly
+    spawning `size` real members here would freeze that pre-export env into every
+    long-lived member for the whole run, so `mcp__memory__recall` would return `[]`
+    and `mcp__replay__*` could never resolve a named identity. `list_tools()` below
+    spawns one DISPOSABLE probe session for discovery and closes it immediately,
+    never adding it to the pool; the pool's real members spawn lazily on the first
+    real `call_tool`/`list_tools` checkout made during the actual run — well after
+    the exports, through `_env_fn` (already re-read live at every spawn)."""
 
     def __init__(self, spawn, argv: list[str], *, size: int, timeout: float,
-                 event_log=None, name: str = ""):
+                 event_log=None, name: str = "",
+                 env_fn: Callable[[], dict] | None = None,
+                 cwd: str | None = None):
         self._spawn = spawn
         self._argv = argv
         self._timeout = timeout              # per-attempt ceiling the retry-budget reads
         self._event_log = event_log
         self._name = name
-        self._q: queue.Queue = queue.Queue(maxsize=max(1, size))
+        # Finish task 2 (Stage 5 D9/F15): the cwd every child is spawned with.
+        # None (the default) keeps every pre-existing fake/spawn stub that
+        # doesn't declare a `cwd` parameter working unmodified -- additive,
+        # same convention as `env_fn` below -- and the production call site
+        # (`McpBridge._build`) always passes a real value.
+        self._cwd = cwd
+        # A CALLABLE, not a frozen dict: every spawn (including a fault respawn,
+        # which can happen hours into a run) re-invokes this to pick up anything
+        # that changed in the live process env since the pool was built — e.g.
+        # orchestrator.run() exports AMATERASU_EVENTS_FILE/APEX_DIR/RUN_ID AFTER
+        # the provider (and therefore this bridge) is constructed
+        # (orchestrator.py's _make_provider precedes those exports). A frozen
+        # snapshot would mean every respawned python MCP child -- memory, replay,
+        # arsenal's audit log -- never sees those vars for the rest of the run.
+        self._env_fn = env_fn
+        self._size = max(1, size)
+        self._q: queue.Queue = queue.Queue(maxsize=self._size)
         # _members is mutated (append/remove/list) only by the one thread holding a
         # checked-out session (plus construction/close) — relied on as atomic on
         # CPython (GIL). No separate lock: the queue is the sync primitive.
         self._members: list = []
-        for _ in range(max(1, size)):
-            s = spawn(argv, timeout=timeout)
+        # Guards the lazy-fill decision itself ("have we spawned `size` members
+        # yet?") across concurrent first-checkouts from a width>1 wave -- without
+        # it two threads racing the very first checkout could both see
+        # len(_members) < size and over-spawn past the configured pool size.
+        self._fill_lock = threading.Lock()
+
+    def _spawn_one(self):
+        # Additive, not a breaking signature change: `env` is passed to the
+        # injected `spawn` callable only when the pool actually has one, so a
+        # pre-existing fake/spawn stub with no `env` parameter (every test
+        # built before this pool carried an env) keeps working unmodified.
+        kwargs = {"timeout": self._timeout}
+        if self._env_fn is not None:
+            kwargs["env"] = self._env_fn()
+        if self._cwd is not None:
+            kwargs["cwd"] = self._cwd
+        return self._spawn(self._argv, **kwargs)
+
+    def _ensure_filled_one(self) -> None:
+        """Lazily spawn ONE member if the pool hasn't reached `size` yet, and
+        queue it. Called at the top of every `_checkout()` so the first `size`
+        concurrent checkouts each contribute one fresh member (preserving the
+        width>1 concurrency property) and every checkout after that just waits
+        on the queue, same as the old eager-fill pool.
+
+        A spawn failure here is swallowed (logged), not raised: `_checkout`'s
+        own `queue.Empty` branch already distinguishes "pool empty, server is
+        down" from "pool busy" -- letting a raw exception escape here instead
+        would surface as an unrelated crash on every subsequent call once a
+        server is permanently down, rather than that distinct McpBusy."""
+        with self._fill_lock:
+            if len(self._members) >= self._size:
+                return
+            try:
+                s = self._spawn_one()
+            except Exception as exc:
+                _log.warning(f"mcp_bridge: {self._name or 'pool'} lazy spawn "
+                             f"failed ({exc})")
+                return
             self._members.append(s)
-            self._q.put(s)
+        self._q.put(s)
 
     def _checkout(self):
+        self._ensure_filled_one()
         try:
             return self._q.get(timeout=MCP_LOCK_WAIT)
         except queue.Empty:
@@ -110,7 +209,7 @@ class _SessionPool:
         except ValueError:
             pass
         try:
-            fresh = self._spawn(self._argv, timeout=self._timeout)
+            fresh = self._spawn_one()
             self._members.append(fresh)
             self._q.put(fresh)
         except Exception as exc:
@@ -141,14 +240,24 @@ class _SessionPool:
         return result
 
     def list_tools(self):
-        sess = self._checkout()
+        """Tool-schema discovery, called exactly once per server by
+        `McpBridge._build` right after construction -- which happens before
+        `orchestrator.run()` exports the run-identity env (see the class
+        docstring). Spawning a REAL pool member here would freeze that
+        pre-export env into a long-lived session for the rest of the run, so
+        this spawns a single DISPOSABLE probe session instead -- never added
+        to `_members`/`_q` -- reads its tools, and closes it immediately. The
+        pool's real members still fill lazily, from `call_tool`, on first use
+        during the actual run."""
+        probe = self._spawn_one()
         try:
-            tools = sess.list_tools()
-        except Exception:
-            self._replace(sess)
-            raise
-        self._q.put(sess)
-        return tools
+            return probe.list_tools()
+        finally:
+            if getattr(probe, "close", None) is not None:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
 
     def close(self) -> None:
         for s in list(self._members):
@@ -162,9 +271,20 @@ class _SessionPool:
 
 class McpStdioSession:
     """Newline-delimited JSON-RPC over a spawned process' stdio."""
-    def __init__(self, argv: list[str], *, timeout: float = MCP_CALL_TIMEOUT):
+    def __init__(self, argv: list[str], *, timeout: float = MCP_CALL_TIMEOUT,
+                 env: dict | None = None, cwd: str | None = None):
+        # Finish task 2 (Stage 5 D9/F15): `cwd` lets a relative-path registry
+        # entry (`agent/mcp/launch.py`) resolve the same way under this
+        # bridge as under Claude Code's own project-`.mcp.json` convention
+        # (cwd = the repo root, confirmed by binary-string analysis of the
+        # installed `claude` CLI -- see
+        # docs/superpowers/plans/2026-10-24-mcp-import-rooting.md's
+        # 2026-10-31 round-2 note). `None` keeps the previous
+        # inherit-the-caller's-cwd behavior for any caller that doesn't pass
+        # one (every pre-existing direct construction of this class).
         self._proc = subprocess.Popen(argv, stdin=subprocess.PIPE,
-                                      stdout=subprocess.PIPE, text=True, bufsize=1)
+                                      stdout=subprocess.PIPE, text=True, bufsize=1,
+                                      env=env, cwd=cwd)
         self._id = 0
         self._timeout = timeout
         self._rbuf = b""                       # unparsed stdout bytes (see _read_line)
@@ -283,25 +403,234 @@ class McpBridge:
     def __init__(self, registry: dict, *, env: dict | None = None,
                  spawn: Callable[[list[str]], object] | None = None,
                  allowed_tools=None, event_log=None):
-        self._env = env if env is not None else dict(os.environ)
+        # Root the bridge's OWN resolution env (not just each spawned child's):
+        # the registry's ${AMATERASU_IMPORT_ROOT} tokens (argv and `env` blocks
+        # alike) must resolve here, or every python MCP server — rag, arsenal,
+        # replay, memory, capabilities, cve, hackerone — is skipped fail-closed
+        # before `_build`'s own per-server `ensure_import_root_env(spawn_env)`
+        # ever runs. `ensure_import_root_env` is idempotent (rooting.py), so
+        # rooting twice (here and again in `_build`) is safe belt-and-braces.
+        # Caller-supplied `env` (every test passes one, e.g. env={}) is honored
+        # verbatim and frozen, same as before this comment -- deterministic
+        # tests must stay deterministic. The production default (env=None,
+        # DeepSeekProvider never passes one) is different: `self._env` below is
+        # still used once, here, to resolve this run's ${VAR} tokens in the
+        # registry (argv + env blocks), but the actual per-spawn child env is
+        # recomputed from the LIVE os.environ at spawn time (see `_build`'s
+        # `env_fn`), because run()'s AMATERASU_EVENTS_FILE/APEX_DIR/RUN_ID
+        # exports land after this bridge (and its initial spawns) are built.
+        self._env_is_live = env is None
+        self._env = ensure_import_root_env(env if env is not None else os.environ)
         self._spawn = spawn or McpStdioSession
+        # Finish task 2 (Stage 5 D9/F15): every child spawns with cwd = the
+        # repo root (<import_root>/amaterasu), derived straight from
+        # `import_root()` -- never from the (possibly stale) env this bridge
+        # was given -- so a relative-path registry entry resolves the same
+        # way here as under Claude Code's own project-`.mcp.json` spawn
+        # (see `McpStdioSession.__init__`'s docstring comment). Computed
+        # once, from this file's own location on disk, immune to whatever
+        # AMATERASU_IMPORT_ROOT happens to be sitting in `env`/`os.environ`.
+        self._spawn_cwd = str(import_root() / "amaterasu")
         self._allowed = allowed_tools
         self._event_log = event_log
         self._sessions: dict[str, object] = {}       # server -> session
         self._index: dict[str, tuple[str, str]] = {}  # fq name -> (server, tool)
         self._schemas: list[dict] = []
-        self._build(registry.get("mcpServers", {}))
+        # Buffers (kind, detail) records emitted during __init__/_build when
+        # `self._event_log is None` -- the PRODUCTION ordering
+        # (`orchestrator.py::_make_provider` builds the bridge with no
+        # `event_log`; `provider.event_log = elog` wires one in only AFTER
+        # construction, `orchestrator.py:1623`). Without this buffer every
+        # skip/alarm recorded during construction is lost forever the moment
+        # a real EventLog attaches, because `_emit_skip`/
+        # `_alarm_if_arsenal_required_but_absent` short-circuited on
+        # `self._event_log is None` and never looked back. Bounded at one
+        # record per registry server (+1 for the single arsenal alarm) --
+        # the natural ceiling, since each server produces at most one skip.
+        self._pending_events: list[tuple[str, dict]] = []
+        # Shape-guard the CONTAINER itself (round 2 review): a registry whose
+        # `mcpServers` is not an object ({"mcpServers": null}/7/[...]/"x", a
+        # hand-edit or a partial/non-atomic write of a generated file -- see
+        # `materialize_chrome_bundle`'s amaterasu-mcp.loopback.json) used to
+        # blow up `len(...)` or `.items()` right here, raising OUT of
+        # `__init__` entirely. That is a worse failure than any one
+        # malformed server entry: it kills the WHOLE bridge before
+        # `_build`'s own per-entry guards (and the arsenal-absent alarm
+        # below) ever run. Degrade it to "no servers" instead, same as an
+        # empty registry -- `_build` then skips are a no-op and the arsenal
+        # alarm still fires normally if `allowed_tools` expected arsenal.
+        mcp_servers = registry.get("mcpServers", {})
+        if not isinstance(mcp_servers, dict):
+            mcp_servers = {}
+        self._pending_cap = len(mcp_servers) + 1
+        self._build(mcp_servers)
+        self._alarm_if_arsenal_required_but_absent()
+
+    def attach_event_log(self, event_log) -> None:
+        """Wire a real EventLog in after construction and drain any
+        skip/alarm records buffered while `self._event_log was None` -- the
+        counterpart to `_record_or_emit` below. This is the method
+        `DeepSeekProvider.event_log`'s setter calls (`agent/deepseek/
+        provider.py`) so the real orchestrator wiring order
+        (`provider.event_log = elog` happening after the provider, and
+        therefore this bridge, is constructed) does not silently drop every
+        construction-time record. Also propagates the log to every already
+        -spawned `_SessionPool` so a later `mcp_pool_drain` (ongoing retry
+        telemetry, not a construction-time event) reaches the real log too."""
+        self._event_log = event_log
+        for session in self._sessions.values():
+            if hasattr(session, "_event_log"):
+                session._event_log = event_log
+        if event_log is None:
+            return
+        pending, self._pending_events = self._pending_events, []
+        for kind, detail in pending:
+            try:
+                event_log.emit(kind, detail=detail)
+            except Exception:
+                pass
+
+    def _record_or_emit(self, kind: str, detail: dict) -> None:
+        """Emit immediately when a real log is attached; otherwise buffer
+        (bounded) for `attach_event_log` to drain later. Never allowed to
+        raise: called from inside `__init__`/`_build`, and a broken
+        event_log must not take the whole bridge down with it."""
+        if self._event_log is not None:
+            try:
+                self._event_log.emit(kind, detail=detail)
+            except Exception:
+                pass
+            return
+        if len(self._pending_events) < self._pending_cap:
+            self._pending_events.append((kind, detail))
+
+    def _emit_skip(self, name: str, reason: str, *, extra: dict | None = None) -> None:
+        """Best-effort `mcp_server_skipped` event alongside the existing
+        `_log.warning`/`_log.info` at each skip site in `_build`. Without this, a
+        skipped server (filtered / unresolved-command / malformed-env /
+        unresolved-env / malformed-argv / spawn-failed) leaves no trace anywhere
+        in events.jsonl, cost_report or the TUI health view -- the only signal
+        was a stdlib logger the repo configures no handler for, which goes to
+        Python's last-resort stderr handler and is invisible under the TUI.
+        Folded into the health view's existing `mcp` section via `_h_mcp_event`
+        (`agent/tui/aggregate.py`'s `_HANDLERS`) -- no new plumbing there."""
+        self._record_or_emit("mcp_server_skipped",
+                             {"server": name, "reason": reason, **(extra or {})})
+
+    def _alarm_if_arsenal_required_but_absent(self) -> None:
+        """Arsenal absent from `self._sessions` while `allowed_tools` itself
+        lists `mcp__arsenal__*` patterns is never a legitimate configuration --
+        the hunt loop was explicitly told arsenal tools are callable, and every
+        lead that needs them (OOB oracle, response-differ, h1-idor-scanner, …)
+        silently dies at `suspected` with the run still reporting "0 findings"
+        clean. Routed through the existing `human_needed` event type
+        (`session_refresh.py`'s own shape: reason/severity/action) rather than a
+        new one, so it lands in the Health view's `humano` critical section
+        (`health.py::_build_humano`) with zero new TUI plumbing."""
+        if self._allowed is None or "arsenal" in self._sessions:
+            return
+        if not any(p.startswith("mcp__arsenal__") for p in self._allowed):
+            return
+        _log.error("mcp_bridge: allowed_tools lists mcp__arsenal__* but no "
+                   "arsenal MCP session was built -- every lead needing "
+                   "arsenal (OOB oracle, response-differ, h1-idor-scanner, …) "
+                   "will silently die at suspected")
+        self._record_or_emit(
+            "human_needed",
+            # Task 10: routed through the declared mapping above, not a
+            # hand-rolled `remedy` literal (that was Task 8's shape).
+            human_needed_detail(
+                "arsenal_mcp_required_but_absent",
+                action="check arsenal MCP server spawn (command/env "
+                       "resolution, container health) -- "
+                       "allowed_tools lists mcp__arsenal__* but no "
+                       "arsenal session was built"))
 
     def _build(self, servers: dict) -> None:
         for name, cfg in servers.items():
             if not _server_allowed(name, self._allowed):
                 _log.info(f"mcp_bridge: skipping '{name}' (filtered out by allowed_tools)")
+                self._emit_skip(name, "filtered")
                 continue
-            argv = [cfg.get("command", "")] + list(cfg.get("args", []))
+            # Shape-guard the registry ENTRY ITSELF before any `.get()` on it --
+            # a bare str/list/None entry (a hand-edit that writes
+            # `"rag": "python3 -m ..."` instead of an object) must skip just
+            # this server, same as every other malformed-shape case below.
+            # Review finding (Task 6 round 1): this check used to sit AFTER
+            # `cfg.get("command", "")`, so a non-dict `cfg` raised
+            # `AttributeError` straight out of `_build`/`__init__` and killed
+            # every already-resolved sibling server, not just this one.
+            if not isinstance(cfg, dict):
+                _log.warning(f"mcp_bridge: skipping '{name}' (registry entry is not an object)")
+                self._emit_skip(name, "malformed-argv")
+                continue
+            cmd = cfg.get("command", "")
+            args_val = cfg.get("args", [])
+            # Hardening belt-and-braces with `env` below: a malformed
+            # `command`/`args` (non-str command, a bare string `args` --
+            # silently expanded CHARACTER BY CHARACTER by `list("...")` --
+            # or a list with a non-str member) is THIS server's problem, not
+            # the whole bridge's. Before this check, `_resolve` raised a bare
+            # TypeError straight out of `_build`/`__init__`, killing every
+            # already-resolved sibling server (one hand-edit typo took down
+            # rag/arsenal/replay/memory/capabilities/hackerone/cve too).
+            if (not isinstance(cmd, str) or not isinstance(args_val, list)
+                    or any(not isinstance(a, str) for a in args_val)):
+                _log.warning(f"mcp_bridge: skipping '{name}' (malformed command/args)")
+                self._emit_skip(name, "malformed-argv")
+                continue
+            argv = [cmd] + args_val
             resolved = [_resolve(t, self._env) for t in argv]
             if any(r is None for r in resolved) or not resolved[0]:
                 _log.warning(f"mcp_bridge: skipping '{name}' (unresolved env/command)")
+                self._emit_skip(name, "unresolved-command")
                 continue
+            env_cfg = cfg.get("env", {}) or {}
+            # A malformed `env` block (not a dict, or a key/value that isn't a
+            # plain string — a JSON number/null/list, an easy hand-edit typo) is
+            # THIS server's problem, not the whole bridge's: skip just this
+            # server rather than let .items()/_resolve raise out of __init__ and
+            # take down every already-resolved sibling (cve.env.NVD_API_KEY=8080
+            # must not cost rag/arsenal/replay/memory/capabilities/hackerone too).
+            if not isinstance(env_cfg, dict) or any(
+                not isinstance(k, str) or not isinstance(v, str)
+                for k, v in env_cfg.items()
+            ):
+                _log.warning(f"mcp_bridge: skipping '{name}' (malformed env block)")
+                self._emit_skip(name, "malformed-env")
+                continue
+            resolved_env = {k: _resolve(v, self._env) for k, v in env_cfg.items()}
+            if any(v is None for v in resolved_env.values()):
+                _log.warning(f"mcp_bridge: skipping '{name}' (unresolved env var)")
+                self._emit_skip(name, "unresolved-env")
+                continue
+            # Registry env wins over the inherited value of the same name, but
+            # rooting is applied last so the import root stays on PYTHONPATH no
+            # matter what the registry or inherited env set. The BASE env is
+            # re-read from the live process (`os.environ`) at every spawn --
+            # including a fault respawn, possibly hours into a run -- when this
+            # bridge was built without an explicit `env` (the production path):
+            # a frozen base_env snapshot taken at construction would never see
+            # AMATERASU_EVENTS_FILE/AMATERASU_APEX_DIR/AMATERASU_RUN_ID, which
+            # orchestrator.run() exports AFTER the provider/bridge is built
+            # (_make_provider precedes those exports). A caller-supplied `env`
+            # (every test) stays frozen/deterministic, matching prior behavior.
+            # Finish task 1 (redesign-mcproot.md): "every spawn" now genuinely
+            # includes the FIRST one too. `_SessionPool`'s real members fill
+            # lazily (first `call_tool`, not construction), and `_env_fn` is
+            # whatever runs that first spawn -- which happens well inside
+            # `run()`, after the three exports above. Only the one disposable
+            # probe session `_SessionPool.list_tools()` spawns right here, at
+            # build time, is still pre-export -- and it is read-only tool
+            # discovery, closed immediately, never a long-lived member.
+            if self._env_is_live:
+                def _env_fn(_overlay=resolved_env):
+                    return ensure_import_root_env(_merge_env(os.environ, _overlay))
+            else:
+                _frozen = ensure_import_root_env(_merge_env(self._env, resolved_env))
+
+                def _env_fn(_frozen=_frozen):
+                    return _frozen
             timeout = ARSENAL_MCP_CALL_TIMEOUT if name == "arsenal" else MCP_CALL_TIMEOUT
             # Arsenal is hit concurrently by a width>1 wave and holds the lock for a
             # whole slow tool call; give it a pool of independent sessions. Every
@@ -310,10 +639,12 @@ class McpBridge:
             try:
                 session = _SessionPool(self._spawn, resolved,
                                        size=pool_size, timeout=timeout,
-                                       event_log=self._event_log, name=name)
+                                       event_log=self._event_log, name=name,
+                                       env_fn=_env_fn, cwd=self._spawn_cwd)
                 tools = session.list_tools()
             except Exception as exc:                  # spawn/list failed -> skip
                 _log.warning(f"mcp_bridge: skipping '{name}' ({exc})")
+                self._emit_skip(name, "spawn-failed", extra={"exc": str(exc)[:120]})
                 continue
             self._sessions[name] = session
             for t in tools:

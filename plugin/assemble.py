@@ -1,7 +1,6 @@
 """Assemble the Claude Code plugin layout from amaterasu's canonical assets."""
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
 
@@ -14,6 +13,23 @@ _COMMANDS = [
      "target is named, default to resuming whichever apex still has pending work.\n\n"
      "All commands below run from the PARENT directory of this repo (the\n"
      "`amaterasu` package's import root), per this repo's CLAUDE.md.\n\n"
+     "## Step 0: MCP server rooting is automatic\n\n"
+     "This session's MCP servers (rag/arsenal/replay/memory/cve/hackerone) are\n"
+     "spawned straight from this repo's tracked `.mcp.json` at session start —\n"
+     "before this command, or any amaterasu code, ever runs. They route\n"
+     "through `agent/mcp/launch.py`, which roots the `amaterasu` import\n"
+     "itself from its own file location — no `AMATERASU_IMPORT_ROOT` export,\n"
+     "no shell step, nothing to check beyond the servers simply connecting\n"
+     "(`claude mcp list`). If MCP tool calls are still failing or missing,\n"
+     "that is a real connection problem, not a rooting one — don't try to\n"
+     "work around it by skipping MCP-backed phases.\n\n"
+     "**Rooting alone does not unlock `mcp__arsenal__*` / `mcp__replay__*`\n"
+     "tool calls.** Those two servers additionally fail-closed on\n"
+     "`AMATERASU_SCOPE_FILE` (every call denied, scope_ok=False, when unset)\n"
+     "and `AMATERASU_APEX_DIR` (replay falls back to an empty, deny-all scope\n"
+     "gate) — both are set today only by the autonomous orchestrator/CLI\n"
+     "paths, never by an interactive session, so those two tools stay\n"
+     "scope-denied for every call in this interactive flow.\n\n"
      "## Step 1: Resolve the target\n\n"
      "**If the user named an apex**, use it directly — skip to Step 2.\n\n"
      "**If the user did not name an apex** (e.g. \"continue the hunt\", \"keep\n"
@@ -94,8 +110,20 @@ def _link_or_copy(dst: Path, src: Path, link: bool) -> None:
 
 
 def assemble(root: Path, *, link: bool = True) -> dict:
-    """Build skills/ + agents/ + commands/ under `root`. Idempotent."""
-    root = Path(root)
+    """Build skills/ + agents/ + commands/ under `root`. Idempotent.
+
+    Does NOT touch `.mcp.json` (Task 7, controller ruling, supersedes Tasks
+    4/5): that file stays TRACKED, token-rooted source at the repo/plugin
+    root, identical to `agent/mcp/amaterasu-mcp.json` -- Claude Code (or the
+    DeepSeek bridge) expands `${AMATERASU_IMPORT_ROOT}` itself from its own
+    environment. Generating an absolute-path copy here was tried (Tasks 4-5)
+    and reverted: it risked baking a machine-specific absolute path into
+    source via a stray `git add -A`, raced a fixed-name temp file across
+    concurrent assemble() runs, and a freshness test for it went red on
+    every clean checkout. See docs/superpowers/plans/2026-10-24-mcp-import-rooting.md
+    Task 7.
+    """
+    root = Path(root).resolve()
     skills_src, roles_src = root / "arsenal" / "skills", root / "agent" / "roles"
     skills_dst, agents_dst, cmds_dst = root / "skills", root / "agents", root / "commands"
 
@@ -122,28 +150,15 @@ def assemble(root: Path, *, link: bool = True) -> dict:
     for name, desc, body in _COMMANDS:
         (cmds_dst / f"{name}.md").write_text(render_command(name, desc, body), encoding="utf-8")
 
-    # Claude Code's plugin loader discovers MCP servers from a `.mcp.json` at
-    # the plugin root — copy the canonical bundle there so the interactive
-    # plugin gets the same MCP hands (rag/memory/replay/arsenal/capabilities/
-    # burp/hackerone/chrome) the autonomous CLI already wires via
-    # --mcp-config. Previously never copied, so the interactive plugin had
-    # zero MCP servers regardless of amaterasu-mcp.json's content.
-    n_mcp_servers = 0
-    mcp_src = root / "agent" / "mcp" / "amaterasu-mcp.json"
-    if mcp_src.exists():
-        shutil.copy(mcp_src, root / ".mcp.json")
-        n_mcp_servers = len(json.loads(mcp_src.read_text())["mcpServers"])
-
-    return {"skills": n_skills, "agents": n_agents, "commands": len(_COMMANDS),
-            "mcp_servers": n_mcp_servers}
+    return {"skills": n_skills, "agents": n_agents, "commands": len(_COMMANDS)}
 
 
 def main() -> None:
     # repo root (the amaterasu/ package dir): plugin/assemble.py -> plugin -> amaterasu
     counts = assemble(Path(__file__).resolve().parent.parent)
     print(f"Assembled plugin: {counts['skills']} skills, {counts['agents']} agents, "
-          f"{counts['commands']} commands, {counts['mcp_servers']} MCP servers -> "
-          f"amaterasu/{{skills,agents,commands,.mcp.json}}")
+          f"{counts['commands']} commands -> amaterasu/{{skills,agents,commands}} "
+          f"(.mcp.json is tracked source, untouched by assemble())")
 
 
 if __name__ == "__main__":
