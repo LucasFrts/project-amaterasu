@@ -61,6 +61,7 @@ from amaterasu.agent.config import (auth_hunt_turns, AUTH_HUNT_COMPACT,
                                      compute_auth_hunt_budget, compute_hunt_budget,
                                      CRAWL_UNAUTH_MAX_PAGES, CVE_PRO_ON_SIGNAL,
                                      cve_analyst_model,
+                                     ESCALATION_ENDPOINTS_PER_CLASS,
                                      IMPACT_CLASSES, LEAD_ATTEMPT_CAP,
                                      MAX_HUNTS,
                                      MODEL_HEAVY, MODEL_MID,
@@ -4419,13 +4420,24 @@ def _phase_hunt(rs: RunState) -> None:
         # goes to unproven surface instead of re-proving what code already proved.
         _battery_capped: set = set()
         _battery_brief: dict = {}
-        # T6 (I6): escalate at most ONE lead per (host, class) -- this set is
-        # per-host (reset every loop iteration over subdomains, same scope as
-        # _battery_capped) and tracks which confirmed classes have already
-        # been handed an escalation on THIS host. Without it, a confirmed
-        # class with N always-on/strategist/KB leads on the same host spends
-        # N LLM hunts chaining the same already-proven fact — main spent 0.
-        _escalated_classes: set = set()
+        # T6 (I6), widened 2026-11-04: bound how many DISTINCT ENDPOINTS of a
+        # battery-confirmed class may each earn an escalated hunt on this host
+        # -- `{vuln_class: {endpoint_key, ...}}`, per-host (reset every loop
+        # iteration over subdomains, same scope as _battery_capped).
+        #
+        # T6 originally capped this at exactly ONE lead per (host, class), to
+        # stop a confirmed class with N always-on/strategist/KB leads from
+        # spending N LLM hunts chaining the same already-proven fact. But it
+        # counted the CLASS as the thing already proven, so two different routes
+        # of the same class collapsed into one: the 2026-11-04 juice-shop
+        # benchmark confirmed xss once, skipped every other xss lead, left 4 of
+        # 5 xss challenges at `detect`, and left `scanner_drive` with no
+        # eligible lead at all. Identical re-proof is already prevented by
+        # `sd.is_tested(key)` (url|param|vuln_class), so what needs bounding is
+        # how MANY distinct endpoints of a proven class get chased -- not
+        # whether a second one may. Each still carries the escalation brief, so
+        # F5's own concern (leads 2..N falling into an UNBRIEFED hunt) holds.
+        _escalated_endpoints: dict[str, set[str]] = {}
         if rs.battery_enabled and sd.state.get("battery"):
             _bridge = _battery_bridge(
                 sd, validate_fn=_validate_candidate, identities=_iv_ids,
@@ -4512,7 +4524,12 @@ def _phase_hunt(rs: RunState) -> None:
                 if sd.is_tested(key) or "hunt" not in phases:
                     continue
                 _esc_cls = normalize_vuln_class(lead.vuln_class or "")
-                if _esc_cls in _escalated_classes:
+                # One endpoint of a class, not the class itself: a reflected XSS
+                # on `?q=` and one on `?email=` are two findings on two routes.
+                _esc_ep = f"{urlparse(lead.url or '').path or '/'}|{lead.param or ''}"
+                _esc_seen = _escalated_endpoints.get(_esc_cls) or set()
+                if (_esc_ep in _esc_seen
+                        or len(_esc_seen) >= ESCALATION_ENDPOINTS_PER_CLASS):
                     # F5 (Stage-5 correction round): the one-escalation-per-
                     # (host,class) cap (T6) bounds ESCALATIONS, not HUNTS — a
                     # second (or third, ...) lead of an already-escalated
@@ -4532,7 +4549,7 @@ def _phase_hunt(rs: RunState) -> None:
                     continue
                 _esc_evidence = _battery_escalation(lead.vuln_class, _battery_capped, _battery_brief)
                 if _esc_evidence is not None:
-                    _escalated_classes.add(_esc_cls)
+                    _escalated_endpoints.setdefault(_esc_cls, set()).add(_esc_ep)
                     elog.emit("lead_escalated", host=sub["host"], phase="hunt",
                               detail={"lead_key": key, "reason": "battery_escalation",
                                       "vuln_class": _esc_cls})

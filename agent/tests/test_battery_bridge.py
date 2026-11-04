@@ -168,109 +168,6 @@ def test_run_emits_lead_escalated_not_lead_skipped_for_confirmed_class(tmp_path,
     assert any("/live" in c for c in hunt_prompts), "the escalated lead was never hunted"
 
 
-def test_escalation_capped_to_one_lead_per_host_class(tmp_path, monkeypatch):
-    """T6 (I6): a confirmed class with N leads on one host must escalate only
-    the FIRST one -- _battery_escalation is consulted per-lead with no cap,
-    so without this a confirmed class with N always-on/strategist/KB leads on
-    the same host spends N LLM hunts chaining the same already-proven fact,
-    where main spent 0. Subsequent same-class leads fall through as ordinary
-    (non-escalated) leads instead."""
-    from amaterasu.agent import orchestrator as O
-    from amaterasu.agent.blackboard import Apex
-    from amaterasu.agent.provider import FakeProvider
-
-    apex = Apex(tmp_path / "t.com")
-    apex.add_subdomain("a.t.com", live=True, tech=[])
-    sd = apex.subdomain("a.t.com")
-    sd.state["battery"] = {
-        "staged_candidates": [{"vuln_class": "xss", "url": "https://a.t.com/live",
-                               "battery_evidence": {"tier": "strong", "otype": "reflection"}}],
-        "signals": [], "authz_candidates": [], "confirmed_classes": [],
-        "cleared_classes": [], "results": [],
-    }
-    sd.save()
-
-    # Isolate from real 7-Q-gate/LLM validate behavior — confirm the staged xss
-    # candidate deterministically so the class lands in `capped` (same seam as
-    # test_run_emits_lead_escalated_not_lead_skipped_for_confirmed_class above).
-    monkeypatch.setattr(O, "_validate_candidate", lambda *a, **k: True)
-
-    def runner_fn(tool, target):
-        class _R:
-            stdout = "a.t.com\n" if tool == "subfinder" else ""
-        return _R()
-
-    def send(method, url, headers, body):
-        return {"status": 200, "headers": {}, "body": ""}
-
-    # three distinct-endpoint leads, all the SAME confirmed class ("xss").
-    seed = [{"url": f"https://a.t.com/x{i}", "host": "a.t.com", "param": "q",
-             "vuln_class": "xss", "impact_tier": 1} for i in range(3)]
-    provider = FakeProvider(['```json\n[]\n```'] * 12)
-
-    O.run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
-          provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-          seed_surface=seed, phases=["recon", "hunt"], max_hunts=20,
-          always_on=False, payload_forge=False, reachability_send_fn=send)
-
-    events = (tmp_path / "t.com" / "events.jsonl").read_text()
-    lines = events.splitlines()
-    escalated = [l for l in lines
-                 if '"lead_escalated"' in l and "battery_escalation" in l]
-    assert len(escalated) == 1, f"expected exactly 1 escalation, got {len(escalated)}"
-
-
-def test_escalation_cap_skips_subsequent_same_class_leads_not_unbriefed_hunt(tmp_path, monkeypatch):
-    """F5 (Stage-5 correction round): T6's cap bounds ESCALATIONS, not HUNTS.
-    Leads 2 and 3 of the SAME confirmed class, after the first already
-    escalated, must be SKIPPED (budget reclaimed via mark_tested) — not
-    fall through into a full LLM hunt with no escalation brief and no
-    battery_evidence, which is what `main`'s own `_battery_capped_skip`
-    always did and T6 silently dropped for leads after the first."""
-    from amaterasu.agent import orchestrator as O
-    from amaterasu.agent.blackboard import Apex
-    from amaterasu.agent.provider import FakeProvider
-
-    apex = Apex(tmp_path / "t.com")
-    apex.add_subdomain("a.t.com", live=True, tech=[])
-    sd = apex.subdomain("a.t.com")
-    sd.state["battery"] = {
-        "staged_candidates": [{"vuln_class": "xss", "url": "https://a.t.com/live",
-                               "battery_evidence": {"tier": "strong", "otype": "reflection"}}],
-        "signals": [], "authz_candidates": [], "confirmed_classes": [],
-        "cleared_classes": [], "results": [],
-    }
-    sd.save()
-
-    monkeypatch.setattr(O, "_validate_candidate", lambda *a, **k: True)
-
-    def runner_fn(tool, target):
-        class _R:
-            stdout = "a.t.com\n" if tool == "subfinder" else ""
-        return _R()
-
-    def send(method, url, headers, body):
-        return {"status": 200, "headers": {}, "body": ""}
-
-    seed = [{"url": f"https://a.t.com/x{i}", "host": "a.t.com", "param": "q",
-             "vuln_class": "xss", "impact_tier": 1} for i in range(3)]
-    provider = FakeProvider(['```json\n[]\n```'] * 12)
-
-    O.run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
-          provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
-          seed_surface=seed, phases=["recon", "hunt"], max_hunts=20,
-          always_on=False, payload_forge=False, reachability_send_fn=send)
-
-    events = (tmp_path / "t.com" / "events.jsonl").read_text()
-    lines = events.splitlines()
-    skipped = [l for l in lines
-              if '"lead_skipped"' in l and "battery_escalated_class" in l]
-    assert len(skipped) == 2, f"expected the 2 non-escalated same-class leads skipped, got {len(skipped)}"
-    # the two skipped leads must never have reached a hunt prompt
-    hunt_prompts = [c for c in provider.calls if "# THIS LEAD:" in c]
-    hunted_urls = {u for c in hunt_prompts
-                  for u in ("x0", "x1", "x2") if f"/{u}" in c}
-    assert len(hunted_urls) == 1, f"expected exactly 1 of the 3 same-class leads hunted, got {hunted_urls}"
 
 
 def test_bridge_skips_authz_without_identities(tmp_path):
@@ -288,3 +185,90 @@ def test_bridge_skips_authz_without_identities(tmp_path):
     assert "idor" not in seen  # authz skipped without a session
     assert "xss" in seen
     assert summary["validated"] == 1
+
+
+# ── distinct endpoints of a confirmed class each earn a hunt (2026-11-04) ─────
+
+def _escalation_run(tmp_path, monkeypatch, *, n_leads):
+    """Drive the real `run()` with `n_leads` DISTINCT-endpoint leads, all of the
+    same battery-confirmed class, and return (escalated, skipped, hunted_urls)."""
+    from amaterasu.agent import orchestrator as O
+    from amaterasu.agent.blackboard import Apex
+    from amaterasu.agent.provider import FakeProvider
+
+    apex = Apex(tmp_path / "t.com")
+    apex.add_subdomain("a.t.com", live=True, tech=[])
+    sd = apex.subdomain("a.t.com")
+    sd.state["battery"] = {
+        "staged_candidates": [{"vuln_class": "xss", "url": "https://a.t.com/live",
+                               "battery_evidence": {"tier": "strong", "otype": "reflection"}}],
+        "signals": [], "authz_candidates": [], "confirmed_classes": [],
+        "cleared_classes": [], "results": [],
+    }
+    sd.save()
+    monkeypatch.setattr(O, "_validate_candidate", lambda *a, **k: True)
+
+    def runner_fn(tool, target):
+        class _R:
+            stdout = "a.t.com\n" if tool == "subfinder" else ""
+        return _R()
+
+    def send(method, url, headers, body):
+        return {"status": 200, "headers": {}, "body": ""}
+
+    seed = [{"url": f"https://a.t.com/x{i}", "host": "a.t.com", "param": "q",
+             "vuln_class": "xss", "impact_tier": 1} for i in range(n_leads)]
+    provider = FakeProvider(['```json\n[]\n```'] * (n_leads * 6))
+
+    O.run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+          provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+          seed_surface=seed, phases=["recon", "hunt"], max_hunts=40,
+          always_on=False, payload_forge=False, reachability_send_fn=send)
+
+    lines = (tmp_path / "t.com" / "events.jsonl").read_text().splitlines()
+    escalated = [l for l in lines
+                 if '"lead_escalated"' in l and "battery_escalation" in l]
+    skipped = [l for l in lines
+               if '"lead_skipped"' in l and "battery_escalated_class" in l]
+    prompts = [c for c in provider.calls if "# THIS LEAD:" in c]
+    hunted = {f"x{i}" for i in range(n_leads)
+              for c in prompts if f"/x{i}" in c}
+    return escalated, skipped, hunted
+
+
+def test_distinct_endpoints_of_a_confirmed_class_each_earn_an_escalated_hunt(
+        tmp_path, monkeypatch):
+    """T6/F5 capped a battery-confirmed class at exactly ONE hunt per host, so a
+    reflected XSS on `?q=` and one on a different route collapsed into a single
+    lead. That reads a vuln CLASS as a finding. On the 2026-11-04 juice-shop
+    benchmark it confirmed xss once, skipped every other xss lead, left 4 of 5
+    xss challenges at `detect`, and left `scanner_drive` with no eligible lead at
+    all (its single xss hunt had already confirmed).
+
+    Up to `ESCALATION_ENDPOINTS_PER_CLASS` distinct endpoints now each earn their
+    own hunt -- and each still carries the battery's escalation brief, so F5's
+    actual concern (leads 2..N falling into an UNBRIEFED hunt) stays fixed.
+
+    This test and `test_the_escalation_budget_still_bounds_a_confirmed_class`
+    SUPERSEDE `test_escalation_capped_to_one_lead_per_host_class` and
+    `test_escalation_cap_skips_subsequent_same_class_leads_not_unbriefed_hunt`,
+    which asserted the one-per-class cap (1 escalation / 2 skipped out of 3
+    distinct-endpoint leads) and were removed with this change. The same two
+    scenarios are covered here against the endpoint-counted contract."""
+    from amaterasu.agent.config import ESCALATION_ENDPOINTS_PER_CLASS as CAP
+
+    escalated, skipped, hunted = _escalation_run(tmp_path, monkeypatch, n_leads=CAP)
+    assert len(escalated) == CAP, f"expected {CAP} escalations, got {len(escalated)}"
+    assert skipped == [], f"no lead should be skipped below the cap: {skipped}"
+    assert len(hunted) == CAP, f"expected {CAP} distinct endpoints hunted, got {hunted}"
+
+
+def test_the_escalation_budget_still_bounds_a_confirmed_class(tmp_path, monkeypatch):
+    """The bound the F5 ruling wanted is still a bound -- it just counts distinct
+    endpoints instead of refusing the second one outright."""
+    from amaterasu.agent.config import ESCALATION_ENDPOINTS_PER_CLASS as CAP
+
+    escalated, skipped, hunted = _escalation_run(tmp_path, monkeypatch, n_leads=CAP + 2)
+    assert len(escalated) == CAP
+    assert len(skipped) == 2, f"the 2 leads over the budget must be skipped: {skipped}"
+    assert len(hunted) == CAP

@@ -344,6 +344,22 @@ COVERAGE_SLOTS_HIGH_VALUE = 3
 COVERAGE_ENDPOINTS_PER_CLASS = 3
 COVERAGE_ENDPOINTS_GENERIC = 6
 
+# Distinct ENDPOINTS of one battery-confirmed class that may each earn their own
+# escalated hunt (orchestrator's `_escalated_endpoints`). T6/F5 of the Stage-5
+# correction round capped this at exactly ONE lead per (host, class): the first
+# lead escalated and every later lead of that class was skipped as "proven
+# ground". That reads a vuln CLASS as a finding, but a reflected XSS on
+# `?q=` and one on `?email=` are two separate vulnerabilities on two separate
+# routes -- the 2026-11-04 juice-shop benchmark confirmed xss once, skipped
+# every other xss lead, left 4 of 5 xss challenges at `detect`, and starved
+# `scanner_drive` of any eligible lead (its one xss hunt had already
+# confirmed). Identical re-proof is already prevented by `sd.is_tested(key)`
+# (key == url|param|vuln_class), so the thing that actually needs bounding is
+# how many DISTINCT endpoints of a proven class may be chased -- not whether
+# any second one may be. Each one still carries the battery's escalation brief,
+# so F5's real concern (leads 2..N falling into an UNBRIEFED hunt) stays fixed.
+ESCALATION_ENDPOINTS_PER_CLASS = COVERAGE_ENDPOINTS_PER_CLASS
+
 TRIAGE_MAX_TURNS = 3            # fast triage agent — low turn budget (cut from
                                   # 8: triage was spending its full budget doing
                                   # hunt-style path enumeration instead of a
