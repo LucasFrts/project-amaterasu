@@ -156,9 +156,16 @@ def _timed_send(send_fn, method, url, headers, body) -> dict:
 
 _NEEDS_BASELINE = {"reflection", "diff", "time"}
 
+# The only per-host send-pacing control that exists today (the spec's §9
+# cross-cutting pacer is not built yet) — named so a caller that needs to
+# reason about it (e.g. orchestrator._run_battery threading the assembly
+# budget) references the real number instead of a copy-pasted literal.
+DEFAULT_MAX_SCENARIOS = 100
+
 
 def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
-        max_scenarios: int = 100, collaborator: OOBCollaborator | None = None) -> list[dict]:
+        max_scenarios: int = DEFAULT_MAX_SCENARIOS,
+        collaborator: OOBCollaborator | None = None) -> list[dict]:
     """Execute scenarios; return a BatteryResult dict per scenario attempted."""
     results: list[dict] = []
     confirmed_templates: set[str] = set()
@@ -220,7 +227,8 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
 
         # 4: oracle
         verdict = oracle_mod.evaluate(sc.oracle, baseline=baseline, responses=responses,
-                                      marker=sc.marker, collaborator=collaborator)
+                                      marker=sc.marker, payload=sc.payload,
+                                      collaborator=collaborator)
         results.append({"scenario_id": sc.template_id, "vuln_class": sc.vuln_class,
                         "tier": verdict.tier, "oracle": verdict,
                         "request": {"method": method, "url": url},

@@ -143,6 +143,27 @@ OPTIONAL_PHASES: list[str] = []
 PARAM_DISCOVERY_ENDPOINT_CAP = 20   # max endpoints arjun probes per host per run
 PARAM_DISCOVERY_HOST_CAP = 25       # max hosts param-discovery runs on per run
 
+# --- Battery scenario budget (per host, 2026-10-23 corpus-absorption task) --
+# T3 (slice-0 fix wave, 2026-10-31): this used to be 400 while the executor's
+# own send cap (agent.battery.executor.DEFAULT_MAX_SCENARIOS) stayed 100 — the
+# assembly budget described a number the executor could never reach, so
+# ~300 ranked scenarios were ALWAYS silently never attempted on any host
+# whose corpus cleared 100 candidates, and a test pinned that waste as
+# expected. The assembly budget now EQUALS the executor's send cap (kept as
+# a literal, not an import, to avoid a config<->battery.executor import
+# cycle — executor.py already imports from config; see
+# test_assembled_budget_equals_executor_send_cap for the drift guard) so
+# `budget`/`scenarios_assembled` in the emitted telemetry can no longer
+# mislead a reader into thinking more scenarios cleared a host than the
+# send cap allowed. This is NOT a rate-limit raise: the real per-host send
+# ceiling (DEFAULT_MAX_SCENARIOS) is unchanged. It rises only once the
+# spec's §9 cross-cutting pacer lands and the send cap itself can safely
+# rise. The forge path keeps the OLD 24 cap: every forged scenario costs
+# LLM budget (payload_smith), not just send-traffic budget, so it stays
+# tight regardless of how big the seed-only budget grows.
+BATTERY_SCENARIO_BUDGET = 100
+BATTERY_SCENARIO_BUDGET_FORGE = 24
+
 
 def scanner_drive_budget(live_hosts: int) -> int:
     """Fix A: deterministic XSS-scanner (dalfox/xsstrike) drives allowed per run.
@@ -301,6 +322,26 @@ REPLAY_HTTP_TIMEOUT = 20        # seconds, per replayed request through the egre
 REPLAY_MAX_CONCURRENCY = RACE_BURST_N   # MUST be >= RACE_BURST_N: a race needs all N
                                         # shots in flight at once; a smaller cap silently
                                         # throttles the window -> race false negatives.
+PROBE_MANY_MAX_REQUESTS = 50    # hard cap on probe_many's input list (read-only
+                                 # multi-URL probe) — bounds one MCP call's egress fanout
+# D4 (Stage-5 correction round, 2026-10-31): T9's jitter (0.05-0.2s between
+# entries, ~8 rps, never before the first entry) was reviewed as "minimal
+# pacing" but review-pentester.md F3/D4 measured the real cost: with no
+# per-run budget, HUNT_SUSPECTED_HI_MAX_TURNS(26) x HUNT_WAVE_WIDTH(4) x
+# PROBE_MANY_MAX_REQUESTS(50) is ~5,200 requests/wave at ~32 rps aggregate —
+# 4x this repo's other paced tools' per-host ceiling, and the apex-wide
+# bucket never saw it at all. The real cross-cutting Pacer lives on the
+# sibling `corpus` branch (not importable from here); until that branch
+# rebases onto this fix, probe_many gets its OWN conservative interval floor
+# (not jitter: a real minimum spacing, enforced process-wide, before EVERY
+# send including the first) plus a per-run call budget — both exposed as an
+# injectable seam (`probe_many(..., pacer=, budget=)`) so `corpus` can wire
+# the real Pacer/budget in at rebase time without another call-site change.
+PROBE_MANY_MIN_INTERVAL_S = 0.5   # 2 req/s — matches this repo's other single-
+                                   # host tool ceilings (katana/ffuf's -rl/-rate 2)
+PROBE_MANY_RUN_BUDGET = 400        # total probe_many sends admitted per
+                                   # orchestrator run (process-wide), regardless
+                                   # of how many MCP calls/hunt turns spend it
 
 # ── SP3 §4.8 authenticated-hunt budget ────────────────────────────────────────
 AUTH_HUNT_PER_CONTEXT = 4       # authed hunts allotted per live AuthContext

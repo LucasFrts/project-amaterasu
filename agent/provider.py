@@ -105,7 +105,11 @@ DEFAULT_ALLOWED = ["Bash(curl:*)", "Bash(python3:*)", "Bash(jq:*)",
                    # SP3 authenticated hunt: replay/replay_race (justification-railed
                    # in the server) + chrome-devtools navigation. Shared list; the
                    # unauth/authed split is persona-scoped (see slice-4c plan).
-                   "mcp__replay__replay", "mcp__replay__replay_race", "mcp__chrome__*",
+                   # probe_many (slice 0): bounded read-only batch probe — checks many
+                   # URLs in ONE call instead of one replay() per URL; scope/egress-gated
+                   # same as replay().
+                   "mcp__replay__replay", "mcp__replay__replay_race",
+                   "mcp__replay__probe_many", "mcp__chrome__*",
                    # curated arsenal — permissive by design; the server's arg-rails +
                    # required justification + audit are the security boundary, not
                    # this list (the DeepSeek path ignores it entirely).

@@ -10,9 +10,19 @@ from pathlib import Path
 
 from amaterasu.agent import crawl as crawl_mod, diff as diff_mod, roe as roe_mod, session as session_mod
 from amaterasu.agent.config import (MAX_REPLAY_INSTANCES, NON_IDEMPOTENT_METHODS,
-                                     RACE_BURST_N, RACE_TIMEOUT,
+                                     PROBE_MANY_MAX_REQUESTS, PROBE_MANY_MIN_INTERVAL_S,
+                                     PROBE_MANY_RUN_BUDGET, RACE_BURST_N, RACE_TIMEOUT,
                                      REPLAY_EXPECTED_MAX_SUCCESS, REPLAY_HTTP_TIMEOUT,
                                      REPLAY_MAX_CONCURRENCY, SEQUENCE_MAX_STEPS)
+
+PROBE_MANY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})   # read-only by construction
+# Verb-tampering headers: a server that honors one of these processes the WIRE
+# method (GET/HEAD/OPTIONS) as whatever the header names instead — a documented
+# bypass (dependencies/zero_day_fuzzer.py, agent/playbooks/byp4xx.md) that would
+# otherwise defeat the method allowlist above. Refused outright (never stripped
+# silently) so an agent's attempt is visible in the run record.
+PROBE_MANY_OVERRIDE_HEADERS = frozenset({
+    "x-http-method-override", "x-method-override", "x-http-method"})
 
 
 def _inject_identity(headers: dict, identity) -> dict:
@@ -40,7 +50,13 @@ def replay(instance: dict, *, identity, scope_gate, send_fn,
     if method in NON_IDEMPOTENT_METHODS and not confirm:
         return {"refused": "destructive-needs-confirm", "method": method}
     headers = _inject_identity(instance.get("headers"), identity)
-    host_hdr = next((v for k, v in headers.items() if k.lower() == "host"), None)
+    # .strip().lower() rather than .lower() alone: not currently a live bypass
+    # (httpx/h11 raises LocalProtocolError on a whitespace-padded header name
+    # like b' Host' before any bytes leave, and build_send_fn turns that into
+    # a send-error refusal), but the scope check must not depend on the HTTP
+    # client's own validation — a future raw-socket send_fn would make a
+    # padded key a real scope bypass here.
+    host_hdr = next((v for k, v in headers.items() if k.strip().lower() == "host"), None)
     if host_hdr and not scope_gate.allows(host_hdr):
         return {"refused": "out-of-scope-host-header", "host": host_hdr}
     return dict(send_fn(method, url, headers, instance.get("body")) or {})
@@ -59,6 +75,203 @@ def replay_matrix(instance: dict, *, owner_identity, other_identity, scope_gate,
         "cross": _r(other_identity) if other_identity else None,
         "unauth": _r(None),
     }
+
+
+class ProcessMinIntervalPacer:
+    """D4 stopgap default pacer for `probe_many`: a real, process-wide MINIMUM
+    SPACING between sends (not jitter) — thread-safe, so concurrent hunt-wave
+    callers in the same orchestrator process all share one clock. This is the
+    local seam the real cross-cutting Pacer (sibling `corpus` branch) will
+    replace: swap any object exposing the same `.acquire()` shape in via
+    `probe_many(..., pacer=...)`."""
+
+    def __init__(self, min_interval: float = PROBE_MANY_MIN_INTERVAL_S):
+        self._min_interval = max(0.0, float(min_interval))
+        self._lock = threading.Lock()
+        self._last = 0.0
+
+    def acquire(self) -> None:
+        import time
+        with self._lock:
+            now = time.monotonic()
+            wait = self._min_interval - (now - self._last)
+            if wait > 0:
+                time.sleep(wait)
+            self._last = time.monotonic()
+
+
+class RunBudget:
+    """D4 stopgap per-run call budget for `probe_many`: a thread-safe counter
+    shared process-wide (one orchestrator run = one process), decremented by
+    every ADMITTED send regardless of how many separate MCP calls or hunt
+    turns spend it — the "no per-run call budget, only a turn budget" gap
+    the pentester review flagged (~5,200 requests/wave at ~32 rps with no
+    cap). Swap for a real budget backed by the cross-cutting Pacer's own
+    accounting at `corpus` rebase time; same `.take()` shape."""
+
+    def __init__(self, total: int = PROBE_MANY_RUN_BUDGET):
+        self._remaining = max(0, int(total))
+        self._lock = threading.Lock()
+
+    def take(self, n: int) -> int:
+        """Admit up to `n` of the next sends; returns how many were admitted
+        (0 when the run budget is already exhausted)."""
+        with self._lock:
+            admit = max(0, min(n, self._remaining))
+            self._remaining -= admit
+            return admit
+
+    @property
+    def remaining(self) -> int:
+        with self._lock:
+            return self._remaining
+
+
+def _default_probe_sleep() -> None:
+    """Legacy no-pacer-injected fallback spacing between probe_many entries —
+    kept only for a caller that passes neither `pacer=` nor `sleep_fn=`;
+    `probe_many`'s real default is now `pacer=` (see `ProcessMinIntervalPacer`
+    above), which paces every send, not just the gaps between entries."""
+    import time
+    time.sleep(PROBE_MANY_MIN_INTERVAL_S)
+
+
+def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None,
+               sleep_fn=None, pacer=None, budget=None) -> list[dict]:
+    """Bounded, read-only multi-URL probe: send up to `cap` GET/HEAD/OPTIONS
+    requests in one call and return one row per request with status/length/timing
+    only (no bodies — a big fanout must never flood the hunt's context). Each
+    entry is {"url", "method"?, "headers"?, "body"?}; method defaults to GET.
+    Gated per-entry, fail-closed, never aborting the rest of the batch: a
+    request entry that isn't a dict (e.g. a bare string) is refused as
+    "malformed-entry"; a non-read method is refused without sending;
+    malformed headers (not a dict, a non-string key, or a Host value that
+    isn't a string — including a Host key present with value None) are
+    refused as "malformed-headers" — an entry whose headers can't be parsed
+    is an entry whose destination can't be audited, so it is refused outright
+    rather than coerced-and-continued; MORE THAN ONE header key that
+    case-insensitively names "Host" is refused outright as
+    "duplicate-host-header" (a duplicate Host header is itself a
+    request-smuggling/host-confusion shape with no legitimate use here, and
+    checking only the first match let a second, unchecked Host variant reach
+    send_fn — so every variant must be accounted for, not just audited); a
+    verb-tampering override header (X-HTTP-Method-Override / X-Method-Override
+    / X-HTTP-Method) is refused outright rather than stripped (a silent strip
+    would hide an agent's tampering attempt from the run record); and an
+    out-of-scope (or unparseable) url OR a single Host: header naming an
+    out-of-scope destination is refused via the SAME scope_gate.allows()
+    checks replay() performs. Reuses the injected send_fn seam (the
+    scope/egress-gated transport burst() also sends through) — no new HTTP
+    path. Sequential by design, NOT a race/flood primitive — repeating one
+    URL several times in a call is a crude way to approximate a timing probe,
+    not a substitute for burst()/cross_burst().
+
+    T9/D4 pacing: with no `pacer=` injected, `sleep_fn` (default
+    `_default_probe_sleep`, a fixed interval — injectable so --mock/tests
+    stay instant) is called BETWEEN entries (n-1 times for n entries, never
+    before the first or after the last) — unchanged legacy behavior for a
+    caller that wants only intra-call spacing. `pacer=` (D4, Stage-5
+    correction round) is the REAL per-send gate: when given, `pacer.acquire()`
+    is called before EVERY send, including the first — this is what makes it
+    a process-wide rate ceiling rather than a per-call jitter, since other
+    concurrent probe_many calls (or any other tool sharing the same pacer)
+    may have already spent the interval. `budget=` (D4) is an injectable
+    per-run call budget (`.take(n) -> int`, see `RunBudget`): when given,
+    at most `budget.take(len(entries))` of the (post-cap) entries are
+    actually sent — the rest are refused as "run-budget-exhausted" rather
+    than silently dropped, same discipline as `truncated` below. Every
+    returned row also carries `truncated: bool` — true when the input
+    exceeded `cap` — so a 50-row result is never silently mistaken for
+    "that's everything"."""
+    sleep = sleep_fn or _default_probe_sleep
+    import time
+    cap = PROBE_MANY_MAX_REQUESTS if cap is None else cap
+    entries = (requests or [])[:cap]
+    truncated = len(requests or []) > cap
+    budget_exhausted = False
+    deferred_entries: list = []
+    if budget is not None:
+        admitted = budget.take(len(entries))
+        if admitted < len(entries):
+            budget_exhausted = True
+            deferred_entries = entries[admitted:]
+        entries = entries[:admitted]
+    out: list[dict] = []
+    for i, entry in enumerate(entries):
+        if pacer is not None:
+            pacer.acquire()
+        elif i > 0:
+            sleep()
+        if not isinstance(entry, dict):
+            out.append({"url": str(entry), "status": None, "len": None,
+                       "elapsed_ms": None, "refused": "malformed-entry"})
+            continue
+        url = str(entry.get("url", "") or "")
+        method = str(entry.get("method", "GET") or "GET").upper()
+        headers = entry.get("headers") or {}
+        row = {"url": url, "status": None, "len": None, "elapsed_ms": None, "refused": None}
+        if method not in PROBE_MANY_METHODS:
+            row["refused"] = f"method-not-allowed:{method}"
+            out.append(row)
+            continue
+        if not isinstance(headers, dict) or not all(isinstance(k, str) for k in headers):
+            row["refused"] = "malformed-headers"
+            out.append(row)
+            continue
+        # .strip().lower() rather than .lower() alone: same rationale as
+        # replay()'s host-header check above — not currently a live bypass
+        # (h11 refuses a whitespace-padded header name before send), but the
+        # control must not depend on that, in case a future raw-socket
+        # send_fn skips that validation.
+        override = next((k for k in headers if k.strip().lower() in PROBE_MANY_OVERRIDE_HEADERS), None)
+        if override is not None:
+            row["refused"] = f"method-override-header:{override}"
+            out.append(row)
+            continue
+        if not scope_gate.allows(url):
+            row["refused"] = "out-of-scope"
+            out.append(row)
+            continue
+        host_matches = [v for k, v in headers.items() if k.strip().lower() == "host"]
+        if len(host_matches) > 1:
+            row["refused"] = "duplicate-host-header"
+            out.append(row)
+            continue
+        if len(host_matches) == 1:
+            host_hdr = host_matches[0]
+            if not isinstance(host_hdr, str):
+                row["refused"] = "malformed-headers"
+                out.append(row)
+                continue
+            if not scope_gate.allows(host_hdr):
+                row["refused"] = "out-of-scope-host-header"
+                out.append(row)
+                continue
+        start = time.monotonic()
+        # Drop any entry["body"] — probe_many's contract is read-only
+        # (GET/HEAD/OPTIONS only, enforced above); forwarding a body on a
+        # read-only verb has no legitimate use here and only invites an
+        # agent to smuggle payload intent through the "bounded probe"
+        # primitive instead of the real send path (replay()).
+        resp = send_fn(method, url, headers, None) or {}
+        row["elapsed_ms"] = round((time.monotonic() - start) * 1000, 1)
+        if resp.get("refused"):
+            row["refused"] = str(resp["refused"])
+        else:
+            row["status"] = resp.get("status")
+            row["len"] = len(str(resp.get("body", "") or ""))
+        out.append(row)
+    # Entries the run budget refused before send — reported as real rows
+    # (never silently dropped) so a reader can tell "ran out of budget" from
+    # "every entry here was sent and scored".
+    for entry in deferred_entries:
+        u = entry.get("url") if isinstance(entry, dict) else entry
+        out.append({"url": str(u or ""), "status": None, "len": None,
+                   "elapsed_ms": None, "refused": "run-budget-exhausted"})
+    for row in out:
+        row["truncated"] = truncated
+        row["run_budget_exhausted"] = budget_exhausted
+    return out
 
 
 # ── SP3 §4.5 race / concurrency primitives ───────────────────────────────────
