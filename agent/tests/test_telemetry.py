@@ -6,6 +6,8 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from amaterasu.agent.telemetry import EventLog, compute_health, parse_events, host_health, host_phase
 
 
@@ -189,6 +191,28 @@ def test_health_tolerates_null_detail_in_session_end(tmp_path):
         {"ts": "2026-06-18T10:05:00Z", "type": "session_end", "host": None, "phase": None, "detail": None},
     ])
     # detail is null, so reason is not "done" → should return "idle", not raise
+    assert compute_health(events) == "idle"
+
+
+@pytest.mark.parametrize("bad_detail", ["pwn", [1, 2], 7])
+def test_health_tolerates_non_dict_detail_in_session_end(tmp_path, bad_detail):
+    """Task 7 Ruling 1: a `detail` that is a str/list/int on a `session_end`
+    line must not raise. `detail = last.get("detail") or {}` followed by
+    `detail.get(...)` raises `AttributeError: '<type>' object has no
+    attribute 'get'` for any non-dict, truthy `detail` -- `or {}` only
+    substitutes a falsy value (None, "", [], 0), so a non-empty string or
+    list sails through untouched into the `.get()` call two lines down.
+    This is the ONLY live caller of `compute_health_from` today
+    (`amaterasu.agent.tui.home.brief.build_brief`), so a torn/hand-edited
+    events.jsonl line of exactly this shape crashes the Home screen brief
+    instead of rendering one degraded row."""
+    events = tmp_path / "events.jsonl"
+    _write_lines(events, [
+        {"ts": "2026-10-24T10:00:00Z", "type": "session_end", "host": None,
+         "phase": None, "detail": bad_detail},
+    ])
+    # Not "done"/"budget_exhausted" by any reading of a non-dict detail, so
+    # this must land on "idle" -- never raise.
     assert compute_health(events) == "idle"
 
 
@@ -645,3 +669,83 @@ def test_explore_bot_dispatch_carries_agent_id_and_parent(tmp_path, monkeypatch)
     subsys = [e for e in events if e.get("type") == "subsystem"
               and e.get("detail", {}).get("name") == "explore_bot"]
     assert subsys and subsys[0]["agent_id"] == seen_kwargs["agent_id"]
+
+
+def test_parse_events_drops_non_dict_lines(tmp_path):
+    """Finding 6: a line that parses as valid JSON but is not an object
+    (a bare scalar/list -- `"pwn"`, `[1, 2]`, `42`, `null`) must be
+    dropped by `parse_events`, matching
+    `amaterasu.agent.tui.home.brief._parse_events`'s own filtering.
+    Without it, every reader that does `.get(...)` on a record --
+    `compute_health_from` and `tui/picker.py::scan_targets` -- raises
+    `AttributeError` on exactly this input."""
+    events = tmp_path / "events.jsonl"
+    events.write_text(
+        '{"ts":"2026-10-24T10:00:00Z","type":"heartbeat"}\n'
+        '"pwn"\n'
+        "[1, 2]\n"
+        "42\n"
+        "null\n"
+    )
+    records = parse_events(events)
+    assert records == [{"ts": "2026-10-24T10:00:00Z", "type": "heartbeat"}]
+
+
+def test_compute_health_tolerates_non_dict_last_record():
+    """Finding 6: `compute_health_from`'s `last.get("type")` -- one line
+    above the already-guarded `detail` read -- must not raise
+    `AttributeError` when the LAST record itself is a non-dict (a bare
+    JSON scalar/list reached directly, bypassing `parse_events`'s own
+    filter -- e.g. a caller that built the list another way)."""
+    from amaterasu.agent.telemetry import compute_health_from
+
+    for bad_last in ("pwn", [1, 2], 42, None):
+        records = [{"ts": "2026-10-24T10:00:00Z", "type": "heartbeat"}, bad_last]
+        # Must not raise.
+        assert compute_health_from(records) in ("idle", "crashed", "running",
+                                                  "token-exhausted", "done")
+
+
+def test_scan_targets_survives_one_torn_events_line_in_one_target(tmp_path):
+    """Finding 6, live reachability: `picker.scan_targets` iterates raw
+    `parse_events` output directly (`e.get("type")`, `events[-1].get("ts")`)
+    with no try/except of its own -- one torn/hand-edited line in ONE
+    target's `events.jsonl` must not take down the whole Home screen's
+    row listing for every other target too."""
+    from amaterasu.agent.tui import picker
+
+    good = tmp_path / "good.com"
+    good.mkdir()
+    (good / "state.json").write_text(json.dumps({"phase": "hunt"}))
+
+    torn = tmp_path / "torn.com"
+    torn.mkdir()
+    (torn / "state.json").write_text(json.dumps({"phase": "hunt"}))
+    (torn / "events.jsonl").write_text(
+        '{"ts":"2026-10-24T10:00:00Z","type":"heartbeat"}\n"pwn"\n'
+    )
+
+    rows = picker.scan_targets(tmp_path)
+    apexes = {r["apex"] for r in rows}
+    assert {"good.com", "torn.com"} <= apexes
+
+
+@pytest.mark.skipif(__import__("os").geteuid() == 0, reason="root ignores permission bits")
+def test_parse_events_degrades_to_empty_not_raise_on_permission_denied_dir(tmp_path):
+    """Task 8 survivor 2 widened (C6): `parse_events`'s own `path.exists()`
+    is not caught by `pathlib`'s `_IGNORED_ERRNOS` -- a root-owned target
+    dir (routine: arsenal tools run as root inside the Kali container and
+    write into the mounted scope dir) makes this raise `PermissionError`
+    straight out of `picker.scan_targets:102`, one target's crash taking
+    down the whole Home-screen scan."""
+    import os
+
+    locked = tmp_path / "locked.com"
+    locked.mkdir()
+    events_path = locked / "events.jsonl"
+    events_path.write_text("", encoding="utf-8")
+    os.chmod(locked, 0o000)
+    try:
+        assert parse_events(events_path) == []
+    finally:
+        os.chmod(locked, 0o700)

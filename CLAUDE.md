@@ -374,5 +374,19 @@ exactly how `probe_many` shipped dead (see slice-0 fix wave).
   Reasoning view's causal tree reuses `agent/graph.py`'s `build_graph()`
   derivation. Accepts steering directives (`directives.jsonl`, drained at the
   hunt boundary, scope-gated). `agent/cost_report.py` summarizes a run's
-  cost/tool/loop telemetry from the same events. See `agent/tui/README.md`.
+  cost/tool/loop telemetry from the same events. `python3 -m amaterasu.agent.tui
+  [<apex>]` is the entry point (`agent/tui/__main__.py`): `[<apex>]`
+  spawns-or-attaches with no confirm card (a deliberate, plan-sanctioned
+  exception to the confirm-before-spawn rule below — `program.txt` lives in
+  the operator's `--scope` dir, never in `targets/<apex>/`, so the preflight
+  routinely refuses a FRESH spawn but still attaches read-only to a prior
+  run); no-arg opens `agent/tui/home/screen.py`'s `HomeApp`, where every
+  launch (a full hunt, a phase subset, or a catalog tool) is confirm-gated
+  behind a card showing the exact argv, re-checked for a since-started
+  concurrent run immediately before it spawns (not just when the card
+  opened); `↵` there attaches read-only to any target with run history,
+  including a scaffolded-but-never-run program
+  (`program.txt`/`00-scope.md`, no `state.json` yet). `picker.py` holds only
+  the pure scan/argv helpers Home's scan and launch cards consume. See
+  `agent/tui/README.md`.
 ```

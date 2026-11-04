@@ -1,4 +1,5 @@
 import json
+import os
 
 from amaterasu.agent import orchestrator as O
 from amaterasu.agent import copilot_control as ctl
@@ -45,6 +46,46 @@ def test_dead_token_emits_human_needed_and_holds_operator(tmp_path):
 def test_runlock_is_cleared_at_session_end(tmp_path):
     apex = _run(tmp_path, ["recon"])
     assert runlock.read(apex.dir) is None
+
+
+def test_run_refuses_a_second_concurrent_orchestrator_on_the_same_apex(tmp_path):
+    """C5/Task 1 belt-and-braces: the TUI's confirm-time `is_running` re-check
+    (agent/tui/home/screen.py) is the only guard against two concurrent
+    orchestrators on one apex IF `run()` itself has none -- any OTHER caller
+    (a second TUI, a cron, a human running the CLI by hand) bypasses the TUI
+    entirely. `runlock.write` previously overwrote an existing pidfile
+    unconditionally, so a second `run()` against an apex a first `run()` is
+    still holding the lock for must refuse outright (SystemExit), not
+    silently clobber the lock and fire a second, interleaved set of attack
+    traffic + state.json/events.jsonl writers."""
+    import pytest
+
+    apex_dir = tmp_path / "t.com"
+    apex_dir.mkdir(parents=True)
+    runlock.write(apex_dir, pid=os.getpid())  # a "live" run already holds this apex
+    try:
+        with pytest.raises(SystemExit):
+            _run(tmp_path, ["recon"])
+        # The refusal must not have clobbered the survivor's own lock.
+        assert runlock.read(apex_dir) == os.getpid()
+    finally:
+        runlock.clear(apex_dir)
+
+
+def test_run_claims_the_lock_atomically_not_via_check_then_write(tmp_path, monkeypatch):
+    """F13 (Stage 5 correction round): `run()` must claim its runlock through
+    the atomic `runlock.acquire` (os.open O_CREAT|O_EXCL), never through the
+    old two-step `is_running()` check followed much later by a separate
+    `write()` call -- that gap between check and write WAS the race (two
+    orchestrators started inside the window both pass the check and both
+    write, the second clobbering the first's pid). Rigging `runlock.write`
+    to raise proves `run()`'s happy path never calls it at all."""
+    def boom(*a, **k):
+        raise AssertionError("run() must claim its lock via runlock.acquire, "
+                              "not a separate runlock.write call")
+    monkeypatch.setattr(runlock, "write", boom)
+    apex = _run(tmp_path, ["recon"])
+    assert runlock.read(apex.dir) is None  # cleared at session_end, never raised en route
 
 
 def test_auth_hunt_wires_pause_gate_with_its_phase_label(tmp_path, monkeypatch):

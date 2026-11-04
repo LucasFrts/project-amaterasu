@@ -13,12 +13,87 @@ path into those files.
 
 ```bash
 # from the PARENT of this repo checkout (the import root):
-python3 -m amaterasu.agent.tui <apex>
+python3 -m amaterasu.agent.tui <apex>   # attach directly to one target
+python3 -m amaterasu.agent.tui          # no apex: opens the Home screen
 ```
 
-If `targets/<apex>/` doesn't exist yet, it prints a friendly
-`no run found for <apex>` and exits non-zero instead of opening an empty
-screen.
+With an apex, it attaches directly, spawning the orchestrator first if it
+isn't already running -- this spawn has NO confirm card and no keypress, a
+deliberate exception to the confirm-before-spawn rule below for this one-arg
+form (see `__main__.py`'s module docstring). If `targets/<apex>/` doesn't
+exist yet, it prints a friendly `no run found for <apex>` and exits
+non-zero instead of opening an empty screen. If the fail-closed preflight
+refuses the spawn (most often: no `program.txt`, which lives in the
+operator's `--scope` dir and is never written into `targets/<apex>/`) but
+the target dir already holds a prior run (`state.json`/`events.jsonl`), it
+attaches read-only to that run instead of refusing -- a target with
+neither a live run nor any run history is the only hard refusal.
+
+## Home screen (Task 5, `agent/tui/home/`)
+
+With no apex, `__main__.py` opens `home.screen.HomeApp` instead of attaching
+blind — the cockpit's analyst-first entry point, replacing the old bare
+`picker.TargetPickerApp` grid-and-nothing-else. It scans `config.TARGETS_DIR`
+and, per target, composes a short derived brief (`home.brief`) instead of
+handing over a table to decode: status, phase, and what the state on disk
+actually says happened.
+
+**What it shows:** one row per target (apex, phase, a liveness badge, a
+spinner frame while actually live — `motion.spinner_frame`, never drawn on a
+stalled/inactive row) plus the selected row's derived brief text underneath.
+A target scaffolded for a hunt but never run yet (`program.txt`/
+`00-scope.md` present, no `state.json`) is listed too (`picker.scan_never_run`)
+so the first hunt on a freshly scoped program has a row to select.
+
+**Keys:** `↑↓` navigate · `↵` attach to the selected target, read-only, if
+it's already running OR has run before (a real `state.json`/`events.jsonl`
+on disk — `picker.has_run_history`), else open a "start a hunt" confirm
+card for it (a never-run target always takes this second branch) · `n`
+open a confirm card for a fresh hunt on the selected target regardless of
+its history · `p` open a card to pick a subset of `config.PHASES` to run ·
+`t` open a card to run one arsenal tool · `r` rescan · `q`/`escape` close an
+open card (one layer), or quit with none open. On an open `n`/`p` (hunt or
+phases) card, `c` toggles `--crawl` (deep authenticated endpoint harvest —
+the single highest-impact flag `launch._extra_opts` validates; it is the
+only one of that allowlist reachable from Home today).
+
+**Needs-confirm tools get a SECOND gesture:** on an open `t` (tool) card,
+`--confirm` is NOT in the argv the card shows for a `requires_confirmation`
+row until the operator presses `c` to arm it — a plain `enter` on an
+unarmed row refuses, naming the missing `c`. Cycling to a different row
+(`↑↓`) disarms again, so switching from a passive tool to an exploit one
+always re-requires the explicit gesture. This closes the gap where
+`t` → `↓`×n → `enter` could fire `msfconsole --confirm` on one
+unsupervised keypress.
+
+**Confirm-before-spawn rule:** every launch path (`n`/`p`/`t`, and `↵` on a
+not-yet-running target) opens a card built by `home.launch`'s fail-closed
+preflight (`LaunchPlan`) that renders the *exact* argv before anything can
+run. `home.launch.is_launchable(plan)` must hold AND the operator must
+press `enter` on that open card — one keypress alone never starts traffic;
+`escape` closes the card without spawning anything. On confirm, `HomeApp`
+calls the `spawn_fn` it was constructed with (so a real launch gets the
+correct cwd/import root) and exits with `launched` set to that plan;
+`__main__.main` then attaches the cockpit for that apex without spawning the
+same argv a second time. See `home/screen.py`'s module docstring and
+`home/launch.py` for the preflight itself.
+
+`picker.py` now holds only the pure `scan_all`/`scan_targets`/
+`scan_never_run`/`has_run_history`/`tool_log_path`/`launch_argv_for`/
+`is_sandbox_apex` helpers Home's scan and launch cards consume — no app
+class, no Textual import; the interactive shell lives in `home/screen.py`.
+(`format_row`/`_mode_cell`/`_subdomain_cell` were the retired grid's
+per-column formatters; Home renders the whole list as one multi-line
+string via `screen.render_list_text`, which never called them, so they
+were deleted rather than kept unwired — a SANDBOX apex's marker now comes
+from `render_list_text` itself, not a styled table cell.)
+
+**Tool evidence (Finding 8):** a confirmed `t` (tool) launch's detached
+child has its stdout/stderr redirected into
+`targets/<apex>/evidence/tool-<name>-<timestamp>.log` (`picker.tool_log_path`
+derives the path from the same argv the confirm card showed); `main`
+prints that path alongside the argv so the run is re-readable later instead
+of existing only on whatever terminal happened to be open when it wrote.
 
 ## Shell (Task 7)
 
