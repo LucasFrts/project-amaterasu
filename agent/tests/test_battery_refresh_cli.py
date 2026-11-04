@@ -26,7 +26,8 @@ def test_phase_battery_passes_runstate_battery_refresh_through(monkeypatch, tmp_
     that is merely parsed but never threaded is the same dead end F4 found."""
     seen = {}
 
-    def _fake_battery_phase(apex, *, in_scope, send_fn, elog=None, budget=None, refresh=False):
+    def _fake_battery_phase(apex, *, in_scope, send_fn, elog=None, budget=None,
+                             refresh=False, pacer=None, corpus_items_by_host=None):
         seen["refresh"] = refresh
         return 0
 
@@ -38,6 +39,12 @@ def test_phase_battery_passes_runstate_battery_refresh_through(monkeypatch, tmp_
         elog = None
         battery_send_fn = None
         battery_refresh = True
+        # corpus-pipeline rebase: `_phase_battery` also calls
+        # `_build_corpus_items_by_host(rs, ...)` before `_battery_phase`; it
+        # is fail-open (try/except) so a duck-typed fake missing `gate`/
+        # `runner_fn`/`content_discovery_enabled` just degrades to an empty
+        # corpus rather than crashing this refresh-wiring test.
+        mock = True
 
         def set_phase(self, phase):
             pass

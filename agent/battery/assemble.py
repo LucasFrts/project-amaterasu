@@ -112,14 +112,60 @@ def rank_scenarios(scenarios: list[Scenario], *, host_tech: dict | None = None) 
     The round-robin-by-url pass (grouping by url in rank order, then taking
     one item per group per round) only helps WITHIN a url: without it, one
     endpoint with many matched templates could spend its own whole share of
-    the budget on its weakest templates before trying every strong one. It
-    does NOT give the tail across urls real sampling — urls themselves are
-    still taken in rank order, so at a tight budget the low-ranked urls get
-    nothing at all (e.g. 1000 equal-ranked urls at budget 40 -> the first 40
-    by url-string get one scenario each, the other 960 get zero). Real
-    cross-url tail sampling is still owed to spec §1.5, not implemented here.
+    the budget on its weakest templates before trying every strong one.
+
+    Cross-url tail sampling for a corpus-sourced scenario is NOT this
+    function's job to re-derive -- `agent/corpus_rank.py`'s `rank_corpus`
+    already computed it (bucket tier, param_echo, the §1.5 interleaved
+    generic tail), and stamped it onto each corpus-sourced `Scenario` as
+    `corpus_rank` (R5, request-corpus-pipeline plan). A scenario with
+    `corpus_rank is not None` is therefore pulled OUT of this function's own
+    sort/round-robin entirely and placed first, in corpus_rank order --
+    re-sorting it by the tuple below would discard that ordering and make
+    the bucket priority / param_echo signal / tail reservation it encodes
+    have zero effect on what the executor actually sends (precision audit
+    P4). Mined-surface scenarios (`corpus_rank is None`) still get the
+    tier/signal/round-robin treatment below, unchanged.
     """
     del host_tech  # intentionally unused today — see docstring above
+
+    corpus_scenarios = sorted(
+        (s for s in scenarios if s.corpus_rank is not None),
+        key=lambda s: s.corpus_rank)
+    mined = [s for s in scenarios if s.corpus_rank is None]
+
+    # D8/F6 (Stage-5 correction round): `corpus_scenarios + mined_result`
+    # (below) put EVERY corpus-sourced scenario ahead of EVERY mined one --
+    # on any host whose corpus produces >=100 scenarios (near-universal with
+    # a corpus), the 100-scenario assembly budget (K2: never raised here)
+    # is spent entirely on corpus before a single mined scenario is even
+    # considered. The mined strong-tier PATH templates (info-disclosure/
+    # {actuator-env,git-config,api-docs} -- disclosure classes that fire on
+    # a known PATH alone, needing no endpoint/param match at all) are the
+    # cheapest, highest-severity deterministic probes in the whole battery,
+    # and together with `--content-discovery` defaulting off this removed
+    # EVERY live path to them -- a strict regression vs `main`, where they
+    # were probed first (tier-strong-first ordering). Reserved ahead of
+    # corpus entirely, rather than competing with it for a budget slot or
+    # raising the budget (K2): there are at most a handful of them per host
+    # (one per path-profile strong template that actually matched), so this
+    # costs corpus a negligible, bounded number of slots. Param-bound
+    # strong-tier templates (sqli/xss/lfi/...) are NOT reserved here -- they
+    # genuinely compete with corpus's own ranked param-based findings for
+    # the same endpoints, which is the intended trade-off, not a regression.
+    # Reserve at most ONE scenario per path-profile template (its own
+    # path_profile may list several fragments, e.g. api-docs' four
+    # swagger/openapi paths -- one representative hit is enough signal that
+    # the class is worth a human look; the reservation's whole point is
+    # "never literally zero", not "send every path_profile variant").
+    _path_strong_by_template: dict[str, Scenario] = {}
+    for s in sorted(mined, key=lambda s: (s.template_id, s.url)):
+        if s.tier == "strong" and s.inject_at == "path":
+            _path_strong_by_template.setdefault(s.template_id, s)
+    path_strong = sorted(_path_strong_by_template.values(),
+                         key=lambda s: (s.template_id, s.url))
+    _path_strong_ids = {id(s) for s in path_strong}
+    mined = [s for s in mined if id(s) not in _path_strong_ids]
 
     def key(s: Scenario) -> tuple:
         return (
@@ -129,7 +175,7 @@ def rank_scenarios(scenarios: list[Scenario], *, host_tech: dict | None = None) 
             s.url, s.param or "", s.template_id,
         )
 
-    ordered = sorted(scenarios, key=key)
+    ordered = sorted(mined, key=key)
     groups: dict[str, list[Scenario]] = {}
     group_order: list[str] = []
     for s in ordered:
@@ -138,10 +184,10 @@ def rank_scenarios(scenarios: list[Scenario], *, host_tech: dict | None = None) 
             group_order.append(s.url)
         bucket.append(s)
 
-    result: list[Scenario] = []
+    mined_result: list[Scenario] = []
     for round_items in itertools.zip_longest(*(groups[u] for u in group_order)):
-        result.extend(item for item in round_items if item is not None)
-    return result
+        mined_result.extend(item for item in round_items if item is not None)
+    return path_strong + corpus_scenarios + mined_result
 
 
 def _effective_budget(*, budget: int | None, cap: int | None, forge_ctx: ForgeCtx | None) -> int:
@@ -227,5 +273,19 @@ def assemble(*, host: str, fingerprint: dict, endpoints: list[dict],
         stats["budget"] = eff_budget
         stats["assembled_total"] = len(out)    # what assemble() actually returns
         stats["dropped_total"] = len(deduped) - len(out)  # cut by the budget
+        # R7: the one pair of numbers that would have surfaced R5/R6 being
+        # broken on the first real run (bound>0, sent==0 reads as "we
+        # harvested/ranked/probed real surface and then sent none of it"),
+        # instead of `ranked=1200` alone reading as a triumph.
+        # `corpus_bound` -- distinct corpus-sourced endpoints (by their own
+        # `corpus_rank`) that bound AT LEAST ONE template, pre-dedup/budget.
+        stats["corpus_bound"] = len({
+            ep.get("corpus_rank") for (_t, ep) in matched
+            if ep.get("corpus_rank") is not None
+        })
+        # `corpus_sent` -- corpus-sourced scenarios that survived dedup AND
+        # the budget truncation into assemble()'s actual output -- what the
+        # executor will really attempt, not merely what matched.
+        stats["corpus_sent"] = sum(1 for s in out if s.corpus_rank is not None)
 
     return out

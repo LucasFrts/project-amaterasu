@@ -152,6 +152,11 @@ class RunState:
     max_hunts: int | None = 0              # input budget in; computed budget after hunt setup
     hunts: int = 0
     unhunted: int = 0
+    # R1 (ffuf-flood fix): the ONLY thing that may set harvest_requests'
+    # `fuzz_ok=True` for core-tier hosts -- off by default (`--content-discovery
+    # off`), so an autonomous run never fires ffuf's active wordlist brute at a
+    # third-party target without an explicit operator opt-in.
+    content_discovery_enabled: bool = False
 
     def set_phase(self, phase: str) -> None:
         old = self.apex.state.get("phase")
@@ -1305,10 +1310,24 @@ def _battery_brief(results: list[dict]) -> dict:
     signals: list[dict] = []
     staged: list[dict] = []
     ran: set[str] = set()
+    # R9: a result row this stage never actually judged -- refused before
+    # the oracle ran (payload-gate/scope denial) or refused BY the oracle's
+    # own judgeability gate (a dead/archive URL, `evidence["why"]` starting
+    # "not-judgeable:") -- must not count as "ran" at all. Before this fix
+    # EVERY result's class landed in `ran`, including these, so a class
+    # whose every single scenario was refused/unjudgeable still cleared --
+    # the hunt brief told the LLM hunter "tested, negative" when nothing
+    # was ever judged.
+    refused_only: set[str] = set()
     for r in results:
         cls = r.get("vuln_class")
-        ran.add(cls)
         o = r.get("oracle")
+        why = str((getattr(o, "evidence", None) or {}).get("why", ""))
+        not_judgeable = why.startswith("not-judgeable:")
+        if r.get("refused") or not_judgeable:
+            refused_only.add(cls)
+            continue
+        ran.add(cls)
         url = (r.get("request") or {}).get("url")
         if r.get("tier") == "strong":
             if cls not in confirmed:
@@ -1330,8 +1349,14 @@ def _battery_brief(results: list[dict]) -> dict:
             })
     signaled = {s["vuln_class"] for s in signals}
     cleared = sorted(ran - set(confirmed) - signaled)
+    # A class is "refused" (untested, never "clear") only when it has ZERO
+    # real verdicts -- a class with even one genuinely-judged row among its
+    # other refused scenarios already has a real answer and belongs in
+    # `ran`/`cleared` as before.
+    refused_classes = sorted(refused_only - ran)
     return {"confirmed_classes": sorted(set(confirmed)), "signals": signals,
             "cleared_classes": cleared, "staged_candidates": staged,
+            "refused_classes": refused_classes,
             "results": [_battery_result_row(r) for r in results]}
 
 
@@ -1354,30 +1379,167 @@ def _battery_endpoints(sd, base_url: str) -> list[dict]:
     return eps
 
 
+# Never forwarded from a corpus record's headers into a battery send, even
+# though `agent/corpus.py`'s `RequestRecord` construction (`from_capture`)
+# already strips these at the source: this is a self-contained defense-in-
+# depth check at the battery seam itself (not a dependency on `corpus.py`'s
+# own policy module, which is under separate, concurrent change this wave),
+# so an arbitrary `RequestRecord`-shaped object (a differently-sourced
+# producer, a test double) can never leak a session credential or an
+# unaudited destination override into a probed request (review-focus item
+# 5/19 — threading headers through must never also reopen this).
+_CORPUS_DENY_HEADERS = frozenset({
+    "cookie", "set-cookie", "authorization", "x-csrf-token", "x-xsrf-token",
+    "x-auth-token", "x-api-key", "x-access-token", "host",
+})
+
+
+def _corpus_sanitize_headers(headers: dict | None) -> dict:
+    return {k: v for k, v in (headers or {}).items()
+            if str(k).lower() not in _CORPUS_DENY_HEADERS}
+
+
+def _corpus_endpoints(sd, base_url: str, *, corpus_items: list[dict]) -> list[dict]:
+    """Endpoint dicts built directly from the ranked corpus (Task 5's
+    `rank_corpus` row shape: `{"record": RequestRecord, "inject_at", "param",
+    "vuln_class", "tier", "why"}`).
+
+    Unlike `_battery_endpoints` (which re-derives an endpoint from a bare URL
+    via `endpoint_matrix.url_to_endpoint` — method+path+query-params only),
+    each corpus item keeps its own `inject_at`/`param`/`content_type`/headers
+    as a dict of its own, one-to-one. A corpus item is a *request*, not a
+    URL: collapsing it back through `url_to_endpoint` would lose the body,
+    header and path injection points Task 1's `RequestRecord` carries — the
+    exact loss review-focus item 3 calls out.
+
+    This endpoint dict's own `method` is the record's CAPTURED verb (may be
+    non-idempotent) — it is NOT what the battery ends up sending: once this
+    dict reaches `assemble()`/`loader.match_templates`, the method a matched
+    scenario actually uses is the TEMPLATE's own `send.method` (always a
+    safe read), never this one. `_run_battery`'s `_corpus_safe_endpoints`
+    still drops a non-idempotent-method endpoint before it reaches
+    `assemble()` at all, so it can never be misread as safe by some future
+    path-matching branch that (unlike today's param-profile matching) does
+    look at the endpoint's own method.
+    """
+    eps: list[dict] = []
+    for idx, item in enumerate(corpus_items or []):
+        rec = item.get("record")
+        url = (getattr(rec, "url", None) if rec is not None else None) or item.get("url") or base_url
+        method = (getattr(rec, "method", None) if rec is not None else None) or item.get("method", "GET")
+        content_type = getattr(rec, "content_type", None) if rec is not None else item.get("content_type")
+        raw_headers = getattr(rec, "headers", None) if rec is not None else None
+        headers = _corpus_sanitize_headers(raw_headers)
+        param = item.get("param") or ""
+        eps.append({
+            "method": str(method).upper(),
+            "path": urlparse(url).path or "/",
+            "url": url,
+            "params": [param] if param else [],
+            "param": param,
+            "inject_at": item.get("inject_at") or "param",
+            "vuln_class": item.get("vuln_class") or "generic",
+            "content_type": content_type,
+            "headers": headers,
+            # R5: this item's own index in rank_corpus's output -- carried
+            # through match_templates/to_scenarios onto the Scenario itself
+            # so rank_scenarios can preserve corpus order instead of
+            # re-sorting it away.
+            "corpus_rank": idx,
+        })
+    return eps
+
+
+def _corpus_safe_endpoints(endpoints: list[dict]) -> tuple[list[dict], int]:
+    """Split corpus-sourced endpoint dicts into (safe-to-probe, refused-count).
+
+    A non-idempotent method (POST/PUT/DELETE/PATCH) captured verbatim from a
+    `RequestRecord` must never reach the battery sender unconfirmed: the
+    battery has no `confirm` flag threaded through it today, unlike
+    `agent/replay.py`'s `replay()`/`sweep()`, which refuse exactly these
+    methods (`config.NON_IDEMPOTENT_METHODS`) without `confirm=True` (ROE,
+    CLAUDE.md Safety layer 2: "no writes/deletes/spam/DoS"). Here a
+    write-method corpus endpoint is simply dropped from the sendable set —
+    counted, not silently discarded, so the brief's `scenario_stats` shows it
+    was refused rather than never seen (review-focus items 1/12)."""
+    from amaterasu.agent.config import NON_IDEMPOTENT_METHODS
+    safe: list[dict] = []
+    refused = 0
+    for ep in endpoints:
+        if str(ep.get("method", "GET")).upper() in NON_IDEMPOTENT_METHODS:
+            refused += 1
+            continue
+        safe.append(ep)
+    return safe, refused
+
+
 def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
-                  budget: int | None = None) -> dict:
-    """Seed-only (zero-LLM) deterministic battery for one host; writes + returns the brief."""
+                  budget: int | None = None, pacer=None,
+                  corpus_items: list[dict] | None = None) -> dict:
+    """Seed-only (zero-LLM) deterministic battery for one host; writes + returns the brief.
+
+    `corpus_items` (Task 5's ranked corpus, when a run has one) is UNIONED
+    with the mined-surface endpoints (`_battery_endpoints`) and handed to the
+    SAME `assemble()` call, never a hand-built, template-bypassing scenario
+    list: every corpus endpoint goes through real `loader.match_templates`
+    binding, so a matched scenario carries a real payload and a judged
+    oracle (sql-error/reflection/time/...), bound via the template's OWN safe
+    method (`t.send.method`) rather than the corpus record's captured one.
+    This is the fix for review-focus items 2/7/8/13/16/17: a hand-built
+    `payload=""`/`oracle=diff(no expect)` scenario can never produce a
+    verdict (baseline == primary, `oracle._diff` short-circuits on no
+    `expect`) yet was displacing the WHOLE seed-template battery for any
+    host that had a corpus. A corpus endpoint `assemble()` genuinely cannot
+    match (most body/header injection points — no template's `param_profile`
+    names them) is simply never sent, which the plan's own review-focus text
+    calls "strictly better than no scenario" rather than sending an
+    unjudgeable empty-value probe.
+
+    `pacer` (Task 2), when given, routes every send through the ONE shared
+    `Pacer.wrap()` seam (destination-host aware, respects a `Host:` header
+    override) instead of a second, hand-rolled `urlparse(url).netloc` copy
+    (review-focus item 6).
+    """
+    from amaterasu.agent import config as config_mod
     from amaterasu.agent.battery.assemble import assemble
     from amaterasu.agent.battery.executor import run as battery_run, DEFAULT_MAX_SCENARIOS
     fp = sd.state.get("fingerprint", {}) or {}
     suspected = [s.get("vuln_class") for s in sd.state.get("suspected", []) if s.get("vuln_class")]
-    endpoints = _battery_endpoints(sd, base_url)
+    mined_endpoints = _battery_endpoints(sd, base_url)
+    corpus_refused = 0
+    if corpus_items:
+        corpus_endpoints = _corpus_endpoints(sd, base_url, corpus_items=corpus_items)
+        safe_corpus_endpoints, corpus_refused = _corpus_safe_endpoints(corpus_endpoints)
+        endpoints = mined_endpoints + safe_corpus_endpoints
+        # authz detection only classifies id-bearing endpoints, never sends —
+        # a write-method corpus endpoint still belongs there so it's visible
+        # as an authz-surface candidate for auth_hunt even though the
+        # battery itself will never probe it.
+        authz_endpoints = mined_endpoints + corpus_endpoints
+    else:
+        endpoints = mined_endpoints
+        authz_endpoints = mined_endpoints
     # stats is assemble()'s pure out-parameter (Task 2) — filled in place with
     # matched/forged/deduped/budget/assembled/dropped counts; threaded through
-    # the brief so _battery_phase can emit it without re-deriving it.
+    # the brief so _battery_phase can emit it without re-deriving it. The
+    # corpus path's own refusal count is additive (its own key), never
+    # reusing matched_total/deduped_total's vocabulary for an unjudged probe
+    # (review-focus item 16).
     stats: dict = {}
     scenarios = assemble(host=base_url, fingerprint=fp, endpoints=endpoints,
                          suspected=suspected, in_scope=in_scope, forge_ctx=None,
                          budget=budget, stats=stats)
-    # T3: the assembly budget (config.BATTERY_SCENARIO_BUDGET) now EQUALS the
-    # executor's own send cap (DEFAULT_MAX_SCENARIOS) — they used to be two
-    # unrelated numbers (400 vs 100), so assemble() could hand the executor
-    # 4x what it would ever send with no visible relationship between them.
-    # One number, passed straight through: `min()` is still applied as a
-    # belt-and-suspenders guard against a caller explicitly passing a larger
-    # `budget=`/`cap=` override, never as the normal path (if it ever
-    # actually clips something here, the two constants have drifted apart —
-    # see test_assembled_budget_equals_executor_send_cap).
+    stats["corpus_refused_destructive"] = corpus_refused
+    if pacer is not None:
+        send_fn = pacer.wrap(send_fn)
+    # The assembly budget (up to config.BATTERY_SCENARIO_BUDGET=400) and the
+    # executor's own send cap (DEFAULT_MAX_SCENARIOS=100) were previously
+    # unrelated — assemble() could hand the executor 4x what it will ever send,
+    # with no visible relationship between the two numbers. Pass the lower of
+    # the two explicitly so today's effective bound is unchanged but the
+    # relationship is visible in code, not accidental. This does NOT raise the
+    # executor's cap — it is the only per-host pacing control that exists
+    # until the spec's §9 cross-cutting pacer is built.
     eff_budget = stats.get("budget") or DEFAULT_MAX_SCENARIOS
     max_scenarios = min(eff_budget, DEFAULT_MAX_SCENARIOS)
     results = battery_run(scenarios, send_fn=send_fn, in_scope=in_scope,
@@ -1391,7 +1553,7 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
     try:
         from amaterasu.agent.battery.authz_leads import detect as _authz_detect
         from amaterasu.agent.battery.loader import host_tech as _host_tech
-        brief["authz_candidates"] = _authz_detect(endpoints, host_tech=_host_tech(fp))
+        brief["authz_candidates"] = _authz_detect(authz_endpoints, host_tech=_host_tech(fp))
     except Exception:
         brief["authz_candidates"] = []
     sd.set_battery(brief)
@@ -1399,9 +1561,20 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
 
 
 def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
-                    budget: int | None = None, refresh: bool = False) -> int:
+                    budget: int | None = None, refresh: bool = False,
+                    pacer=None, corpus_items_by_host: dict | None = None) -> int:
     """Run the battery on every subdomain (idempotent: skips an already-battered
-    host, unless refresh=True re-runs it and replaces the prior brief wholesale)."""
+    host, unless refresh=True re-runs it and replaces the prior brief wholesale).
+
+    `pacer`, when given, is threaded into every host's `_run_battery` call
+    (one shared cross-cutting rate ceiling for the whole phase, not a
+    per-host instance). `corpus_items_by_host` (keyed by subdomain host),
+    when given, is this host's ranked corpus (Task 5's `rank_corpus`
+    output). `_phase_battery` builds it via `_build_corpus_items_by_host`
+    (the harvest -> probe -> rank pipeline, Tasks 6/4/5) and passes it here;
+    a host missing from the mapping (empty corpus, or the pipeline failed
+    open) still runs the unchanged mined-surface path -- see
+    `_corpus_endpoints`/`_battery_endpoints`."""
     ran = 0
     for sub in apex.state.get("subdomains", []):
         sd = apex.subdomain(sub["host"])
@@ -1414,9 +1587,10 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
                           detail={"reason": "already-battered"})
             continue  # default: keep the prior brief (resume/re-entry); refresh=True re-runs it
         base_url = _host_seed_url(sub["host"])
+        host_corpus = (corpus_items_by_host or {}).get(sub["host"])
         try:
             brief = _run_battery(sd, base_url=base_url, in_scope=in_scope, send_fn=send_fn,
-                                  budget=budget)
+                                  budget=budget, pacer=pacer, corpus_items=host_corpus)
         except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
             if elog:
                 elog.emit("battery_error", host=sub["host"], phase="battery",
@@ -1638,6 +1812,11 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # operator-chosen escape hatch; default off keeps R3's "a resume costs
         # zero battery requests" behavior unchanged.
         battery_refresh: bool = False,
+        # R1 (ffuf-flood fix, request-corpus-pipeline plan): off by default --
+        # the corpus harvest's ffuf pass against core-tier hosts only fires
+        # when an operator explicitly opts in (main()'s --content-discovery
+        # on|off CLI flag; tests/--mock stay off unless they pass True).
+        content_discovery: bool = False,
         # dead_tools: the SAME set object main()'s preflight arsenal-health gate
         # (Task 6) built from `disabled_tools(gate)`. Shared by reference with
         # _instrument_runner's runtime gate so a preflight-disabled tool and a
@@ -1755,6 +1934,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         battery_enabled=battery, battery_send_fn=battery_send_fn,
         battery_refresh=battery_refresh,
         reachability_send_fn=reachability_send_fn, verify_fn=verify_fn,
+        content_discovery_enabled=content_discovery,
         gate=gate, elog=elog, run_ctx=run_ctx, memory_writer=memory_writer,
         mem_drain=mem_drain, heavy=model if model else MODEL_HEAVY,
         strategist=strategist, mock=mock, unattended=unattended, max_hunts=max_hunts,
@@ -2013,13 +2193,619 @@ def _phase_fingerprint(rs: RunState) -> None:
                           f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
 
 
+def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn,
+                                _capture: dict | None = None) -> dict[str, list[dict]]:
+    """Harvest -> probe -> rank the request corpus (Tasks 6/4/5,
+    request-corpus-pipeline plan) for every subdomain this run has already
+    enumerated, producing the per-host ranked rows `_battery_phase`'s
+    `corpus_items_by_host` consumes via `_corpus_endpoints`.
+
+    This is the one production call site that wires `harvest_requests` /
+    `probe_corpus` / `rank_corpus` together -- without it those three
+    functions never run outside their own tests (fix-round findings
+    1/14/16), and `_run_battery` silently stays on the old mined-`surface`
+    path forever. Active ffuf discovery inside `harvest_requests` is reserved
+    for core-tier hosts (`fuzz_ok=True` only for `core_hosts`), the same
+    reservation `fingerprint.collect`'s own `fuzz_ok` already applies a phase
+    earlier -- never the wildcard/internal tier. The run's single `pacer`
+    (built in `_phase_battery`) is threaded into both the harvest's ffuf pass
+    and the probe pass, so this stage's active traffic shares the same
+    cross-cutting rate ceiling as the battery executor.
+
+    Fail-open: any stage raising leaves `out` at its already-computed value
+    (`{}` if the raise happened before any host was ranked -- `out` is never
+    reset on exception, only ever populated forward by the per-host ranking
+    loop) so a corpus-pipeline bug degrades to `_battery_endpoints`' existing
+    surface-only fallback, it never sinks the battery phase. The per-host
+    telemetry-only computation (`dropped_over_budget`'s `injection_points`
+    expansion) is isolated in its OWN try/except, nested inside the ranking
+    loop, so a fault there can never discard a host's `out[host]` that was
+    already assigned moments earlier (fix-round finding 1, round 2) -- it
+    only degrades that one counter to the string `"unknown"`.
+
+    Task 8 (request-corpus-pipeline plan): also emits one "corpus" subsystem
+    event (`rs.elog`) on EVERY exit path -- the happy path, an empty-hosts or
+    empty-harvest early-out (`reason="no_hosts"`/`"no_records"`), and a
+    mid-pipeline exception (`error=repr(exc)`) -- so "every harvest tool
+    errored" or "the scope gate denied everything" is never indistinguishable
+    from "the corpus stage never ran" (fix-round findings 1/4/6/9: the
+    original only emitted on the all-succeeded path). `detail` is now built
+    INCREMENTALLY -- each stage's keys are assigned into it the moment that
+    stage completes, not assembled into one dict literal only on the
+    all-succeeded path -- so an exception partway through still emits
+    whatever actually ran instead of all-zero counts (fix-round finding 1,
+    round 2). The event carries every stage's count -- harvested/by_source/
+    dispatch_failed/ffuf_calls (straight from `harvest_requests`' own
+    `stats=`, the one source of truth), merge_skipped/merge_collapsed (both
+    per-batch `harvest_requests` merges AND this function's own cross-batch
+    `corpus.merge` call -- fix-round findings 1/3/10), deduped,
+    probed/requests_sent/not_sent/live/dead/param_echo/probe_refused
+    (`probe_corpus`'s own row shape, keyed off its explicit `sent`/
+    `baseline_sent` booleans rather than a `refused`-string classification
+    that drifted from `corpus_probe`'s own vocabulary -- fix-round findings
+    2/5/6/7, round 2: `probed` is ROWS sent, not wire requests -- a live row
+    with query params costs a second baseline GET -- `requests_sent` is the
+    real wire volume, counted where the sends happen, never estimated here;
+    `not_sent` is a row that never reached the wire at all; `dead` is only a
+    row that WAS sent and came back neither live nor refused),
+    probe_cap_dropped (`probe_corpus`'s own per-host cap truncation count,
+    filled via its injected `stats=` -- fix-round findings 4/8, round 2: never
+    subtracted here, which would be unattributable against its own internal
+    merge), ranked/by_bucket/generic_tail (`rank_corpus`'s own `vuln_class`
+    field on each selected item -- never recomputed), dropped_over_budget
+    (the same `corpus.injection_points` count `rank_corpus._expand` itself
+    expands minus what it actually selected, or the string `"unknown"` if
+    that telemetry-only computation faulted), and paced_waits_s (the one
+    shared `Pacer.stats()`). So a stage that silently truncates or a tool
+    that silently contributed nothing stays visible, never indistinguishable
+    from "found nothing" (spec acceptance). Finally, when hosts genuinely
+    existed (`reason != "no_hosts"`) AND the stage genuinely shipped zero
+    ranked items (`detail.get("ranked", 0) == 0`), an `error` is stamped on
+    the event so `eval/health_report.py`'s existing `detail.error` ERROR
+    escalation catches a dead-but-silent corpus instead of reading it as
+    healthy (fix-round findings 3/9, round 2). The stamp is gated on
+    `ranked == 0` itself, never on `dispatch_failed > 0` alone (Task 9
+    fix-round-2 findings 1/4/10): a single archive-tool dispatch failure
+    (one missing binary, one rate-limited lookup) is the common case on a
+    real target and must not re-create the false ERROR alarm ruling 1 set
+    out to remove when the corpus ranked fine regardless. A partial tool
+    failure on an otherwise-healthy corpus is surfaced instead as the
+    non-escalating `detail["degraded"]` field, never as `error`.
+
+    The emit itself is wrapped in its own `try/except: pass`, OUTSIDE the
+    computation `try`, so a telemetry fault (a bad `elog.emit` stub, a
+    `_scrub_session` bug, a `pacer.stats()` shape drift) can never discard
+    the already-computed `out` -- fix-round findings 2/5/8, mirroring the
+    same discipline `EventLog.emit` already applies to its own notifier.
+
+    `_capture` (R7, request-corpus-pipeline plan): this function runs
+    BEFORE the battery itself (`_battery_phase`) ever sends a request, so
+    it genuinely cannot know how many corpus items actually bound a
+    template or were sent -- that is only knowable once `assemble()`/the
+    executor run, moments later. By default (`_capture=None`, every
+    existing direct caller) this function still emits its own "corpus"
+    event immediately, with no `bound`/`sent` fields -- an honest answer
+    for "what did harvest/probe/rank alone produce". `_phase_battery`
+    (the one production caller) passes a dict here instead: this function
+    fills it with the computed `detail`/`harvest_stats`/`reason`/`error`
+    and SKIPS its own emit, so `_phase_battery` can add the real
+    `bound`/`sent` (read back from each battered host's own
+    `scenario_stats`, which `agent/battery/assemble.py`'s `corpus_bound`/
+    `corpus_sent` counters now carry) and emit ONE final, complete event
+    after battery has actually run."""
+    harvest_stats: dict = {
+        "harvested": 0, "dispatch_failed": 0, "dispatch_refused": 0,
+        "ffuf_calls": 0, "by_source": {}, "merge_skipped": 0,
+        "merge_collapsed": 0, "gate_denied": 0, "hosts_gate_denied": 0,
+        "hosts_invalid": 0,
+    }
+    out: dict[str, list[dict]] = {}
+    detail: dict = {}
+    reason: str | None = None
+    error: str | None = None
+    _except_error: str | None = None
+    total_hosts = 0
+
+    def _merge_harvest_stats(batch_stats: dict) -> None:
+        harvest_stats["harvested"] += batch_stats.get("harvested", 0)
+        harvest_stats["dispatch_failed"] += batch_stats.get("dispatch_failed", 0)
+        harvest_stats["dispatch_refused"] += batch_stats.get("dispatch_refused", 0)
+        harvest_stats["ffuf_calls"] += batch_stats.get("ffuf_calls", 0)
+        harvest_stats["gate_denied"] += batch_stats.get("gate_denied", 0)
+        harvest_stats["hosts_gate_denied"] += batch_stats.get("hosts_gate_denied", 0)
+        harvest_stats["hosts_invalid"] += batch_stats.get("hosts_invalid", 0)
+        for tool, n in (batch_stats.get("by_source") or {}).items():
+            harvest_stats["by_source"][tool] = harvest_stats["by_source"].get(tool, 0) + n
+        merge_stats = batch_stats.get("merge") or {}
+        harvest_stats["merge_skipped"] += merge_stats.get("skipped", 0)
+        harvest_stats["merge_collapsed"] += merge_stats.get("merged", 0)
+
+    try:
+        from amaterasu.agent import recon_dispatch as recon_dispatch_mod
+        from amaterasu.agent.corpus import merge as _corpus_merge
+        from amaterasu.agent.corpus_probe import probe_corpus
+        from amaterasu.agent.corpus_probe import _host_of as _corpus_host_of
+        from amaterasu.agent.corpus_rank import CORPUS_BUDGET_PER_HOST, rank_corpus
+
+        # R3: restrict to the host set `_battery_phase` will actually batter
+        # -- a host already carrying a battery brief is skipped there
+        # (orchestrator.py's own "already-battered" loud skip, `refresh`
+        # never True in production today). Before this filter, an ordinary
+        # resume ran the WHOLE harvest -> probe -> rank pipeline (a full
+        # archive harvest, any content-discovery ffuf pass, and up to
+        # PROBE_CAP_PER_HOST live probes PER HOST) for every subdomain, then
+        # handed the result to a phase that discarded every bit of it
+        # because every host was already battered -- real traffic spent on
+        # work whose outcome was thrown away before it was ever used.
+        all_subs = rs.apex.state.get("subdomains", [])
+        subs = [s for s in all_subs if not rs.apex.subdomain(s["host"]).state.get("battery")]
+        hosts = [s["host"] for s in subs]
+        total_hosts = len(hosts)
+        if not all_subs:
+            reason = "no_hosts"
+        elif not hosts:
+            # Distinct from `no_hosts` (no subdomains exist at all): every
+            # subdomain exists AND was already battered -- the resume case
+            # this fix targets. Same honesty discipline as every other
+            # early-exit reason this event already carries.
+            reason = "all_hosts_battered"
+        else:
+            core_hosts = {s["host"] for s in subs if s.get("tier", "core") == "core"}
+            core_list = [h for h in hosts if h in core_hosts]
+            other_hosts = [h for h in hosts if h not in core_hosts]
+
+            records = []
+            if core_list:
+                _batch_stats: dict = {}
+                records += recon_dispatch_mod.harvest_requests(
+                    core_list, apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn,
+                    fuzz_ok=getattr(rs, "content_discovery_enabled", False),
+                    pacer=pacer, stats=_batch_stats)
+                _merge_harvest_stats(_batch_stats)
+            if other_hosts:
+                _batch_stats = {}
+                records += recon_dispatch_mod.harvest_requests(
+                    other_hosts, apex_dir=rs.apex.dir, gate=rs.gate, runner_fn=rs.runner_fn,
+                    fuzz_ok=False, pacer=pacer, stats=_batch_stats)
+                _merge_harvest_stats(_batch_stats)
+
+            if not records:
+                reason = "no_records"
+            else:
+                # Final cross-batch dedup, ahead of `probe_corpus` (which
+                # merges again internally -- idempotent on an already-deduped
+                # list), so this function has its own `deduped` count to
+                # report rather than estimating it from the two per-batch
+                # harvests. `stats=` surfaces this merge's own skipped/
+                # collapsed counts too (fix-round finding 10), not just the
+                # per-batch ones already folded in above.
+                _cross_merge_stats: dict = {}
+                deduped_records = _corpus_merge(records, stats=_cross_merge_stats)
+                harvest_stats["merge_skipped"] += _cross_merge_stats.get("skipped", 0)
+                harvest_stats["merge_collapsed"] += _cross_merge_stats.get("merged", 0)
+
+                _probe_stats: dict = {}
+                rows = probe_corpus(deduped_records, send_fn=send_fn, scope_gate=rs.gate,
+                                      pacer=pacer, stats=_probe_stats)
+                detail["deduped"] = len(deduped_records)
+                detail["probe_cap_dropped"] = _probe_stats.get("cap_dropped", 0)
+
+                live_rows = [row for row in rows if row.get("live")]
+                # `row["sent"]`/`row["baseline_sent"]` are set by
+                # `corpus_probe._probe_one` itself at the one place each leg's
+                # real wire send is attempted -- this consumer never has to
+                # re-derive "was this sent" by classifying a `refused` string
+                # (fix-round findings 2/6: a pre-send refusal set duplicated
+                # here used to drift from corpus_probe's own vocabulary, and
+                # a `probe-error:*` raised by a pre-send seam -- pacer.
+                # acquire, scope_gate.allows -- was miscounted as sent
+                # traffic).
+                not_sent = sum(1 for row in rows if not row.get("sent"))
+                sent_rows = [row for row in rows if row.get("sent")]
+                probe_refused = sum(1 for row in sent_rows if row.get("refused"))
+                dead = sum(1 for row in sent_rows if not row.get("live") and not row.get("refused"))
+                param_echo_count = sum(1 for row in rows if row.get("param_echo"))
+                # `probed` counts ROWS that were sent, not wire requests -- a
+                # live row with query params costs a second (baseline) GET.
+                # `requests_sent` is the real wire volume, counted where the
+                # sends happen (`_probe_one`'s own `sent`/`baseline_sent`
+                # flags), never estimated here -- fix-round findings 5/7.
+                requests_sent = (sum(1 for row in rows if row.get("sent"))
+                                  + sum(1 for row in rows if row.get("baseline_sent")))
+
+                detail["probed"] = len(sent_rows)
+                detail["requests_sent"] = requests_sent
+                detail["not_sent"] = not_sent
+                detail["live"] = len(live_rows)
+                detail["dead"] = dead
+                detail["param_echo"] = param_echo_count
+                detail["probe_refused"] = probe_refused
+
+                by_host: dict[str, list[dict]] = {}
+                for row in rows:
+                    rec = row.get("record")
+                    url = getattr(rec, "url", None) if rec is not None else None
+                    if not url:
+                        continue
+                    by_host.setdefault(_corpus_host_of(url), []).append(row)
+
+                by_bucket: dict[str, int] = {}
+                generic_tail = 0
+                ranked_total = 0
+                dropped_over_budget = 0
+                dropped_over_budget_unknown = False
+                # Task 9 fix-round-2 (findings 1/2/3): count a host whose
+                # `rank_corpus` call itself raises -- that host's entire
+                # ranked corpus is lost (no battery injection points for it),
+                # and the only other trace was `dropped_over_budget_unknown`,
+                # a flag already overloaded by the OTHER, benign case (a
+                # `rank_corpus` whose stats dict just omitted the counter).
+                # This counter is the one that can distinguish "a host
+                # crashed" from "a counter was not reported" -- see the
+                # degraded-folding below and `_publish_rank_detail`.
+                rank_failed_hosts = 0
+
+                # Task 9 fix-round-2 (findings 2/5/8/12): the four counters
+                # below are published through this one helper, called from
+                # BOTH the success tail of the loop AND the except branch
+                # before its `continue` -- never only from the success tail.
+                # The earlier shape set `dropped_over_budget_unknown = True`
+                # in the except branch and then `continue`d straight past the
+                # `detail[...] =` assignments, so the "unknown" marker only
+                # ever reached the emitted event if a LATER host succeeded
+                # and re-published it; a fault on the last host (or the only
+                # host) left `detail["dropped_over_budget"]` at whatever a
+                # prior host measured -- a hard, previously-measured number
+                # presented as current, which is exactly the "never a hard
+                # 0/number that reads as measured" case ruling 2 forbids.
+                # Calling this after every iteration, success or fault, means
+                # the published state always reflects the current
+                # `dropped_over_budget_unknown` flag.
+                def _publish_rank_detail() -> None:
+                    detail["ranked"] = ranked_total
+                    detail["by_bucket"] = dict(by_bucket)
+                    detail["generic_tail"] = generic_tail
+                    detail["dropped_over_budget"] = ("unknown" if dropped_over_budget_unknown
+                                                       else dropped_over_budget)
+                    detail["rank_failed_hosts"] = rank_failed_hosts
+
+                for host, host_rows in by_host.items():
+                    # `rank_corpus`'s own `stats=` out-param is now the one
+                    # source of truth for this host's selection counts --
+                    # never re-derived by re-running `corpus.injection_points`
+                    # over the live rows a second time (Task 9 folded minor:
+                    # that duplicated `_expand`'s own selection logic across
+                    # two modules and would silently drift the moment
+                    # `_expand` changes it).
+                    host_stats: dict = {}
+                    try:
+                        ranked = rank_corpus(host_rows, budget=CORPUS_BUDGET_PER_HOST,
+                                              stats=host_stats)
+                    except Exception:  # noqa: BLE001 - one host's rank fault must not cost the rest
+                        dropped_over_budget_unknown = True
+                        rank_failed_hosts += 1
+                        _publish_rank_detail()
+                        continue
+                    if ranked:
+                        out[host] = ranked
+                    ranked_total += len(ranked)
+                    for vuln_class, n in host_stats.get("by_bucket", {}).items():
+                        by_bucket[vuln_class] = by_bucket.get(vuln_class, 0) + n
+                    generic_tail += host_stats.get("generic_tail", 0)
+                    host_dropped = host_stats.get("dropped_over_budget")
+                    if isinstance(host_dropped, int):
+                        dropped_over_budget += host_dropped
+                    else:
+                        dropped_over_budget_unknown = True
+                    _publish_rank_detail()
+    except Exception as exc:  # noqa: BLE001 - a corpus bug must never sink the battery phase
+        # Deliberately does NOT reset `out` to `{}` -- `out` only ever gains
+        # entries from the per-host ranking loop above, so if the raise
+        # happened before that loop ran it is already `{}`, and if it
+        # happened partway through (e.g. the now-isolated telemetry-only
+        # except above no longer reaches here at all) the hosts already
+        # ranked must survive, matching this function's own docstring
+        # ("leaves `out` at its already-computed value") instead of
+        # contradicting it.
+        error = repr(exc)
+        # R7: captured separately from the alarm-condition `error` below
+        # (which never overwrites this -- the alarm block is gated on
+        # `error is None`) so `_phase_battery`'s deferred re-derivation
+        # can tell "the pipeline itself crashed" (always an error,
+        # regardless of ranked/bound) from "the alarm's own broad rule
+        # fired" (which R7 replaces with a narrower one).
+        _except_error = error
+
+    # The stage genuinely ran (hosts existed) but shipped nothing rankable --
+    # every harvest tool raised/overran (`dispatch_failed`), every harvest
+    # tool returned but never really ran (`dispatch_refused` -- Task 10
+    # Ruling 1 amendment: a down container, a missing/PATH-shadowed binary,
+    # an egress refusal or a runner-side scope reject all come back as a
+    # real `ToolResult` with `ran=False`/a non-zero `exit_code`, never a
+    # raise, so the pre-amendment condition -- which only ever counted
+    # `dispatch_failed` -- read this exact outage as the sanctioned clean-
+    # empty case), every host was denied pre-dispatch by the scope gate
+    # (`hosts_gate_denied == total_hosts` -- Task 10 Ruling 6: the mis-
+    # anchored/carve-out-scope shape; NOTE this deliberately does NOT use
+    # the per-URL `gate_denied` counter any more -- Ruling 6 found that
+    # counter fires on the single most common katana/gau output shape
+    # (third-party CDN/analytics URLs in otherwise-healthy stdout) with no
+    # real defect present, and can never fire for the actual mis-anchored-
+    # scope case because a host-level deny drops the host before a single
+    # URL is ever parsed), or every probed record came back dead. Stamp an
+    # `error` so eval/health_report.py's existing ERROR escalation (which
+    # only ever looks at `detail.error`) catches this instead of reading
+    # FIRED/healthy identically to a corpus that shipped 1200 ranked items
+    # (fix-round findings 3/9). `reason == "no_hosts"` is excluded: no
+    # subdomains existed yet, which is not this stage's own defect --
+    # upstream recon/fingerprint specs already alarm on that absence of
+    # input. `detail.get("ranked", 0) == 0` is ANDed in (never ORed with
+    # `dispatch_failed > 0` alone, Task 9 fix-round-2 findings 1/4/10): a
+    # single archive-tool dispatch failure is the common real-target case
+    # and must never stamp `error` while the corpus still ranked something
+    # -- that re-creates the exact false ERROR alarm ruling 1 was written to
+    # kill, with a message ("zero ranked items") that directly contradicts
+    # the event's own `ranked` counter.
+    _all_hosts_gate_denied = (total_hosts > 0
+                               and harvest_stats.get("hosts_gate_denied", 0) == total_hosts)
+    if error is None and reason != "no_hosts" and detail.get("ranked", 0) == 0 and (
+            harvest_stats["dispatch_failed"] > 0
+            or harvest_stats.get("dispatch_refused", 0) > 0
+            or harvest_stats["harvested"] > 0
+            or _all_hosts_gate_denied):
+        _why = [f"reason={reason}"] if reason else []
+        if harvest_stats.get("dispatch_refused", 0) > 0 and harvest_stats["harvested"] == 0:
+            _why.append(f"{harvest_stats['dispatch_refused']} harvest call(s) returned "
+                        f"without running")
+        if _all_hosts_gate_denied:
+            _why.append(f"scope gate denied all {total_hosts} host(s) pre-dispatch")
+        error = "corpus produced zero ranked items" + (f" ({', '.join(_why)})" if _why else "")
+    else:
+        # Task 9 fix-round-2 (findings 1/2/3/4/10): partial, non-escalating
+        # faults -- a harvest-tool dispatch failure and/or a per-host
+        # `rank_corpus` crash -- alongside a corpus that still ranked
+        # something are visible but never stamped as `error` (that would
+        # re-create the exact false ERROR alarm ruling 1 was written to
+        # kill: a single missing/rate-limited archive tool, or one bad host
+        # among many, is the common real-target case, not a corner case).
+        _degraded_bits = []
+        if harvest_stats["dispatch_failed"] > 0 and detail.get("ranked", 0) > 0:
+            _degraded_bits.append(f"{harvest_stats['dispatch_failed']} harvest call(s) failed")
+        if harvest_stats.get("dispatch_refused", 0) > 0 and detail.get("ranked", 0) > 0:
+            _degraded_bits.append(
+                f"{harvest_stats['dispatch_refused']} harvest call(s) returned without running")
+        # Task 10 Ruling 6: `gate_denied` (distinct out-of-scope URLs seen)
+        # never escalates to `error` on its own any more -- it is the
+        # single most common katana/gau output shape (third-party CDN/
+        # analytics URLs mixed into otherwise-healthy stdout) -- but it is
+        # still worth a non-escalating note when the corpus ranked fine
+        # regardless.
+        if harvest_stats.get("gate_denied", 0) > 0 and detail.get("ranked", 0) > 0:
+            _degraded_bits.append(
+                f"{harvest_stats['gate_denied']} out-of-scope url(s) seen")
+        _rank_failed_hosts = detail.get("rank_failed_hosts", 0)
+        if _rank_failed_hosts > 0 and detail.get("ranked", 0) > 0:
+            _degraded_bits.append(f"{_rank_failed_hosts} host(s) failed to rank")
+        if _degraded_bits:
+            detail["degraded"] = "; ".join(_degraded_bits)
+
+    if rs.elog is not None:
+        try:
+            paced_waits_s = pacer.stats().get("total_wait_s", 0.0) if pacer is not None else 0.0
+        except Exception:  # noqa: BLE001 - telemetry must never raise
+            paced_waits_s = 0.0
+        _harvest_detail = {
+            "name": "corpus",
+            "harvested": harvest_stats["harvested"],
+            "by_source": harvest_stats["by_source"],
+            "dispatch_failed": harvest_stats["dispatch_failed"],
+            "dispatch_refused": harvest_stats.get("dispatch_refused", 0),
+            "ffuf_calls": harvest_stats["ffuf_calls"],
+            "gate_denied": harvest_stats["gate_denied"],
+            "hosts_gate_denied": harvest_stats.get("hosts_gate_denied", 0),
+            "hosts_invalid": harvest_stats.get("hosts_invalid", 0),
+            "merge_skipped": harvest_stats["merge_skipped"],
+            "merge_collapsed": harvest_stats["merge_collapsed"],
+            "paced_waits_s": paced_waits_s,
+        }
+        if reason is not None:
+            # `no_hosts`/`no_records`: a legitimate, fully-completed early
+            # exit -- the stage was entered and genuinely had no further
+            # work to do, so 0 is an honest account of every downstream
+            # counter, not a measured-zero masking a stage that never ran
+            # (that is the OTHER case, below).
+            full_detail = {
+                **_harvest_detail,
+                "deduped": 0, "probed": 0, "requests_sent": 0, "not_sent": 0,
+                "live": 0, "dead": 0, "param_echo": 0, "probe_refused": 0,
+                "ranked": 0, "by_bucket": {}, "generic_tail": 0,
+                "dropped_over_budget": 0, "probe_cap_dropped": 0,
+            }
+        else:
+            # Task 9 fix-round-2 (finding 7): no pre-seeded zeros here -- a
+            # counter whose stage never ran because of a mid-pipeline
+            # exception (e.g. `probe_corpus` raising before `detail["probed"]`
+            # etc. are ever assigned) stays ABSENT from the event, so
+            # `cost_report._format`'s `?` rendering fires instead of a
+            # measured-looking 0 that would understate real wire traffic
+            # already sent (e.g. `requests_sent: 0` after probes already hit
+            # the target). The pre-seed previously made every one of these
+            # keys always present, so that `?` branch had no live path.
+            full_detail = dict(_harvest_detail)
+        full_detail.update(detail)
+        if reason is not None:
+            full_detail["reason"] = reason
+        if error is not None:
+            full_detail["error"] = error
+        if _capture is not None:
+            # R7: defer to `_phase_battery`, which adds bound/sent (only
+            # knowable once battery has actually run) and emits once.
+            _capture["detail"] = full_detail
+            _capture["harvest_stats"] = dict(harvest_stats)
+            _capture["reason"] = reason
+            _capture["error"] = error
+            _capture["except_error"] = _except_error
+            _capture["total_hosts"] = total_hosts
+        else:
+            try:
+                rs.elog.emit("subsystem", phase="battery", detail=full_detail)
+            except Exception:  # noqa: BLE001 - telemetry must never raise
+                pass
+
+    return out
+
+
 def _phase_battery(rs: RunState) -> None:
-    """battery: the deterministic pre-hunt exploit battery (seed-only, zero-LLM)."""
+    """battery: the deterministic pre-hunt exploit battery (seed-only, zero-LLM).
+
+    One `Pacer` per run (not per host) so the cross-cutting rate ceiling
+    (agent/pacer.py, spec §9) actually bounds total volume across every
+    subdomain this phase touches, using the repo-default rates
+    (config.RATE_PER_HOST_RPS/RATE_PER_APEX_RPS). `corpus_items_by_host` is
+    now built by `_build_corpus_items_by_host` (the harvest -> probe -> rank
+    pipeline, Task 6/4/5) and threaded into `_battery_phase` -- see that
+    function's docstring for the per-host endpoint shape it produces.
+    """
     rs.set_phase("battery")
     bsend = rs.battery_send_fn or replay_mod.build_send_fn()
+    from amaterasu.agent import config as config_mod
+    from amaterasu.agent.pacer import Pacer
+    from amaterasu.agent.provider import FakeProvider
+    # Offline-run detection: `rs.mock` (set directly, or re-derived from
+    # isinstance(provider, FakeProvider) at `_phase_triage` -- but triage
+    # does not run in every `phases=` list, e.g. a battery-only test) OR the
+    # provider being a FakeProvider directly, checked again here so a
+    # battery-only phase list still gets it right. Either signal means no
+    # real traffic is being sent (fake runner_fn/send_fn), so the real
+    # clock/sleep here would only burn WALL-CLOCK time for no safety
+    # benefit -- R2's archive-crawl budget alone is ~60s/host of real sleep
+    # at the repo-default rate. A genuinely real run (real provider, real
+    # runner_fn) keeps the real clock/sleep -- the whole point of the pacer.
+    _offline = bool(getattr(rs, "mock", False)) or isinstance(getattr(rs, "provider", None), FakeProvider)
+    pacer = Pacer(per_host_rps=config_mod.RATE_PER_HOST_RPS,
+                  per_apex_rps=config_mod.RATE_PER_APEX_RPS,
+                  sleep_fn=(lambda _s: None) if _offline else time.sleep)
+    _capture: dict = {}
+    corpus_items_by_host = _build_corpus_items_by_host(rs, pacer=pacer, send_fn=bsend,
+                                                        _capture=_capture)
     n_battery = _battery_phase(rs.apex, in_scope=rs.in_scope, send_fn=bsend, elog=rs.elog,
-                               refresh=rs.battery_refresh)
+                                refresh=rs.battery_refresh, pacer=pacer,
+                                corpus_items_by_host=corpus_items_by_host)
     print(f"battery: ran on {n_battery} host(s)")
+    _emit_corpus_event_with_bound_sent(rs, _capture, corpus_items_by_host)
+
+
+def _emit_corpus_event_with_bound_sent(rs: RunState, capture: dict,
+                                        corpus_items_by_host: dict) -> None:
+    """R7 (request-corpus-pipeline plan): finishes the "corpus" subsystem
+    event `_build_corpus_items_by_host` deferred (via `_capture`) once
+    battery has actually run, adding `bound`/`sent` -- the one pair of
+    numbers that would have surfaced R5/R6 being broken on the first real
+    run (`bound>0, sent==0` reads as "we harvested/ranked/probed real
+    surface and then sent none of it", instead of `ranked=1200` alone
+    reading as a triumph) -- and re-deriving the error/degraded split on
+    the narrower, stage's-own-defect rule this task fixes:
+
+    error (escalating) iff reason is a genuine mid-run defect (not an
+    early, legitimate "nothing to do" exit) AND one of: a harvest-tool
+    dispatch itself failed/was refused, every host was scope-gate-denied
+    pre-dispatch, OR (`live > 0 and bound == 0`) -- the stage genuinely
+    had live surface and bound none of it to a template, the signature a
+    broken R5/R6 seam would leave. `harvested > 0 and ranked == 0` (the
+    ordinary mostly-dead-archive-history outcome) and `live == 0` are no
+    longer escalating on their own -- they become a non-escalating
+    `degraded` note with the counters still visible, never `error`
+    (Ruling 1's false-alarm problem, which `harvested > 0` alone used to
+    re-create here)."""
+    detail = capture.get("detail")
+    if detail is None or rs.elog is None:
+        return  # rs.elog was None at build time -- nothing was captured to finish
+    harvest_stats = capture.get("harvest_stats") or {}
+    reason = capture.get("reason")
+    total_hosts = capture.get("total_hosts", 0)
+    # A genuine mid-pipeline CRASH (harvest/probe/rank itself raised) is
+    # always a real defect, independent of the ranked/bound counters below
+    # -- captured separately from the alarm-condition `error`
+    # (`_build_corpus_items_by_host`'s own `except_error`, set ONLY inside
+    # its except block, never by the old broad alarm rule) so it is never
+    # discarded by the narrower re-derivation here.
+    except_error = capture.get("except_error")
+
+    bound = 0
+    sent = 0
+    for host in corpus_items_by_host or {}:
+        sd = rs.apex.subdomain(host)
+        scenario_stats = (sd.state.get("battery") or {}).get("scenario_stats") or {}
+        bound += scenario_stats.get("corpus_bound", 0)
+        sent += scenario_stats.get("corpus_sent", 0)
+    detail["bound"] = bound
+    detail["sent"] = sent
+
+    if except_error is not None:
+        detail["error"] = except_error
+        detail.pop("degraded", None)
+        try:
+            rs.elog.emit("subsystem", phase="battery", detail=detail)
+        except Exception:  # noqa: BLE001 - telemetry must never raise
+            pass
+        return
+
+    # Below here the pipeline ran to completion (no crash) -- the OLD
+    # (pre-R7) alarm-condition `error`, if any, is cleared: it used a
+    # broader rule (ORing in `harvested > 0` alone, Ruling 1's exact
+    # false-alarm shape) that this task replaces. Any `degraded` string
+    # `_build_corpus_items_by_host` already computed (partial, non-
+    # escalating faults alongside a healthy corpus: a single dispatch
+    # failure, a gate-denied URL, a host that failed to rank -- all still
+    # correct and unchanged by R7) is KEPT and appended to, never wiped.
+    detail.pop("error", None)
+    existing_degraded = detail.get("degraded")
+
+    all_hosts_gate_denied = (total_hosts > 0
+                             and harvest_stats.get("hosts_gate_denied", 0) == total_hosts)
+    live = detail.get("live", 0)
+    ranked = detail.get("ranked", 0)
+    harvested = harvest_stats.get("harvested", 0)
+    # A legitimate, fully-completed early exit (no subdomains yet at all,
+    # or every host already battered -- R3) is never this stage's OWN
+    # defect -- it is upstream absence of input, or not even an attempt
+    # this call. "no_records" (a real but empty harvest) is NOT in this
+    # set -- a dispatch failure that produced zero records is still this
+    # stage's own defect, same as before R7.
+    _legitimate_early_exit = reason in ("no_hosts", "all_hosts_battered")
+
+    error = None
+    degraded_bits: list[str] = [existing_degraded] if existing_degraded else []
+    if not _legitimate_early_exit:
+        _why = []
+        if ranked == 0 and harvest_stats.get("dispatch_failed", 0) > 0:
+            _why.append(f"{harvest_stats['dispatch_failed']} harvest call(s) failed")
+        if ranked == 0 and harvest_stats.get("dispatch_refused", 0) > 0:
+            _why.append(f"{harvest_stats['dispatch_refused']} harvest call(s) returned "
+                        f"without running")
+        if ranked == 0 and all_hosts_gate_denied:
+            _why.append(f"scope gate denied all {total_hosts} host(s) pre-dispatch")
+        if live > 0 and bound == 0:
+            _why.append(f"{live} live record(s) but 0 bound a battery template")
+        if _why:
+            error = "corpus stage defect (" + ", ".join(_why) + ")"
+        else:
+            if harvested > 0 and ranked == 0:
+                degraded_bits.append(
+                    f"{harvested} harvested but 0 ranked (likely all-dead archive history)")
+            if live == 0 and harvested > 0:
+                degraded_bits.append("0 live records")
+    if error is not None:
+        detail["error"] = error
+        detail.pop("degraded", None)
+    elif degraded_bits:
+        detail["degraded"] = "; ".join(degraded_bits)
+    else:
+        detail.pop("degraded", None)
+    try:
+        rs.elog.emit("subsystem", phase="battery", detail=detail)
+    except Exception:  # noqa: BLE001 - telemetry must never raise
+        pass
 
 
 def _phase_explore_bot(rs: RunState) -> None:
@@ -2152,6 +2938,16 @@ def _phase_triage(rs: RunState) -> None:
     rs.set_phase("triage")
     from amaterasu.agent.provider import FakeProvider
     rs.mock = isinstance(rs.provider, FakeProvider)
+    # D5 (Stage-5 correction round): a dedicated per-run Pacer for the recon-
+    # strategist's content-discovery dispatch (gobuster/dirsearch) -- the
+    # same offline-detection discipline `_phase_battery` already uses, so
+    # --mock/tests never burn real wall-clock sleep for a stage that sends
+    # no real traffic.
+    from amaterasu.agent import config as config_mod
+    from amaterasu.agent.pacer import Pacer
+    _cd_pacer = Pacer(per_host_rps=config_mod.RATE_PER_HOST_RPS,
+                       per_apex_rps=config_mod.RATE_PER_APEX_RPS,
+                       sleep_fn=(lambda _s: None) if rs.mock else time.sleep)
     # Dedicated opt-in flag, off by default. memory_writer is NOT a usable
     # gate here (unlike the hunt Strategist's own isinstance(memory_writer,
     # MemoryWriter) check): run() auto-builds a real MemoryWriter via
@@ -2365,7 +3161,9 @@ def _phase_triage(rs: RunState) -> None:
                                      detail={"new_hosts": [h for h, _ in new_hosts]})
                     from amaterasu.agent.recon_dispatch import dispatch_content_discovery_stages
                     new_surface = dispatch_content_discovery_stages(
-                        theory.stages, gate=rs.gate, runner_fn=rs.runner_fn)
+                        theory.stages, gate=rs.gate, runner_fn=rs.runner_fn,
+                        content_discovery_enabled=getattr(rs, "content_discovery_enabled", False),
+                        pacer=_cd_pacer)
                     if new_surface:
                         sd.add_surface(new_surface)
                         rs.elog.emit("recon_dispatch", host=sub["host"], phase="triage",
@@ -4310,6 +5108,13 @@ def _build_parser() -> argparse.ArgumentParser:
                         "(e.g. a resume where the host's surface grew since its "
                         "last battery pass), instead of skipping it (default off, "
                         "matching the normal zero-cost resume)")
+    p.add_argument("--content-discovery", default="off", choices=["on", "off"],
+                   help="opt the request-corpus harvest's ffuf pass into active "
+                        "wordlist content discovery against core-tier hosts (OFF "
+                        "by default -- ffuf is a high-volume active brute; this "
+                        "flag is the only way it ever fires, and even then its "
+                        "volume is pacer-bounded, see config.FFUF_REQUEST_BUDGET_"
+                        "PER_HOST/FFUF_DEST_HOST_CAP)")
     p.add_argument("--auth-hunt-compact", default="off", choices=["on", "off"],
                    help="lower per-item turn cap (AUTH_HUNT_MAX_TURNS) for "
                         "NON-impact-class authed items in the auth_hunt dispatch; "
@@ -4601,6 +5406,7 @@ def main(argv: list[str] | None = None) -> int:
                    payload_forge=(args.payload_forge == "on"),
                    battery=(getattr(args, "battery", "on") == "on"),
                    battery_refresh=(getattr(args, "battery_refresh", "off") == "on"),
+                   content_discovery=(getattr(args, "content_discovery", "off") == "on"),
                    auth_hunt_compact=(getattr(args, "auth_hunt_compact", "off") == "on"),
                    sandbox=bool(getattr(args, "sandbox", False)),
                    mock=bool(getattr(args, "mock", False)),

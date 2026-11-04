@@ -52,6 +52,98 @@ def test_reached_but_silent_subsystem_is_dead():
     assert grade(evs)["payload_forge"]["status"] == "DEAD"
 
 
+def test_corpus_fired_with_ranked_shows_counts_in_note():
+    """Fix-round findings 3/9: Spec("corpus") carried no `summarize=`, unlike
+    its siblings (`provider_hybrid`), so a FIRED corpus event's note never
+    told the operator whether it actually produced anything."""
+    evs = [{"type": "phase_change", "detail": {"new": "battery"}},
+           _sub("corpus", harvested=50, deduped=40, probed=38, live=12, ranked=12)]
+    g = grade(evs)
+    assert g["corpus"]["status"] == "FIRED"
+    assert "ranked=12" in g["corpus"]["note"]
+
+
+def test_corpus_zero_ranked_with_dispatch_failed_reads_as_error_not_healthy():
+    """Fix-round findings 3/9: before the fix, an event whose harvest tools
+    all failed (dispatch_failed>0, harvested=0, ranked=0) graded FIRED --
+    indistinguishable from a corpus that shipped 1200 ranked items, because
+    `grade()` only escalates to ERROR when `detail.error` is set and the
+    predecessor emitted no `error` on this exit path. The orchestrator now
+    stamps `error` whenever hosts existed but nothing got ranked (see
+    `agent/tests/test_corpus_telemetry.py::
+    test_no_records_with_dispatch_failed_stamps_an_error_for_health_report`);
+    this test pins the grader's side of that contract."""
+    evs = [{"type": "phase_change", "detail": {"new": "battery"}},
+           _sub("corpus", harvested=0, dispatch_failed=3, reason="no_records",
+                ranked=0, error="corpus produced zero ranked items (reason=no_records)")]
+    g = grade(evs)
+    assert g["corpus"]["status"] == "ERROR"
+    assert "ranked=0" in g["corpus"]["note"]
+
+
+def test_corpus_note_surfaces_gate_denied_and_rank_failed_hosts():
+    """Task 9 fix-round-2 finding 4 (controller-ruling fix round 2): before
+    this fix, `_corpus_summary` rendered only harvested/ranked/live/reason,
+    so even once the orchestrator started counting `gate_denied` and
+    `rank_failed_hosts` into the event detail, the health table itself
+    still showed none of it -- an operator reading the table alone (not
+    `detail.error`'s free text) could not tell a gate-denied or
+    partial-rank-failure run apart from a clean one. Would fail against
+    the pre-fix `_corpus_summary` body, which has no branch for either key."""
+    evs = [{"type": "phase_change", "detail": {"new": "battery"}},
+           _sub("corpus", harvested=0, ranked=0, gate_denied=7, reason="no_records",
+                error="corpus produced zero ranked items (scope gate denied 7 url(s))")]
+    g = grade(evs)
+    assert "gate_denied=7" in g["corpus"]["note"]
+
+    evs2 = [{"type": "phase_change", "detail": {"new": "battery"}},
+            _sub("corpus", harvested=10, ranked=4, rank_failed_hosts=1,
+                 degraded="1 host(s) failed to rank")]
+    g2 = grade(evs2)
+    assert "rank_failed_hosts=1" in g2["corpus"]["note"]
+    assert "degraded=1 host(s) failed to rank" in g2["corpus"]["note"]
+
+
+def test_corpus_summary_aggregates_across_two_events_and_renders_absent_as_question_mark():
+    """Task 10 folded minor: `_corpus_summary` read only `own[-1]` -- the
+    LAST corpus event -- and rendered an absent counter as a measured `0`.
+    Those are the exact two defects `cost_report.analyze_run` was just fixed
+    for (Rulings 7/8); `_corpus_summary` is the OTHER reader of the same
+    event stream (the one `grade()`/`run_eval.py` print from), so without
+    this fix one corpus reader is honest and the other still lies, and an
+    operator reading the health table sees the lying one. A second battery
+    pass (harvested 500 then 2) must sum to 502, not report only the second
+    pass's 2; a counter NO event in the run carries must render as `?`, not
+    the measured-looking `0` the old `d.get(key, 0)` default produced."""
+    evs = [{"type": "phase_change", "detail": {"new": "battery"}},
+           _sub("corpus", harvested=500, ranked=40, live=30),
+           _sub("corpus", harvested=2, ranked=2, live=2)]
+    g = grade(evs)
+    note = g["corpus"]["note"]
+    assert "harvested=502" in note
+    assert "ranked=42" in note
+    assert "live=32" in note
+
+    # Sparse/malformed telemetry: this event never carries "live" at all --
+    # must render "live=?", never the old "live=0" (indistinguishable from a
+    # corpus that genuinely probed zero live endpoints).
+    evs2 = [{"type": "phase_change", "detail": {"new": "battery"}},
+            _sub("corpus", harvested=10, ranked=4)]
+    g2 = grade(evs2)
+    assert "live=?" in g2["corpus"]["note"]
+
+
+def test_corpus_no_hosts_without_error_still_reads_fired():
+    """No subdomains enumerated yet is not corpus's own defect (upstream
+    fingerprint/recon specs already alarm on the missing input), so this
+    must not read as ERROR even though ranked==0."""
+    evs = [{"type": "phase_change", "detail": {"new": "battery"}},
+           _sub("corpus", harvested=0, reason="no_hosts", ranked=0)]
+    g = grade(evs)
+    assert g["corpus"]["status"] == "FIRED"
+    assert "reason=no_hosts" in g["corpus"]["note"]
+
+
 def test_never_reached_subsystem_is_not_an_alarm():
     # Same config, but the run died before hunt ever started. Alarming here would
     # fire on every aborted run and train the operator to ignore the report.

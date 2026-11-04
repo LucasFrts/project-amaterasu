@@ -13,6 +13,9 @@ from pathlib import Path
 
 import yaml
 
+from amaterasu.agent.param_patterns import BUCKETS
+from amaterasu.agent.vuln_catalog import normalize_vuln_class
+
 from .schema import Match, OracleSpec, Send, Template
 
 log = logging.getLogger("amaterasu.battery.loader")
@@ -36,10 +39,28 @@ def load_template_file(path: Path) -> Template:
     if not isinstance(s, dict) or not isinstance(o, dict):
         raise ValueError(f"template {path}: send/oracle must be mappings")
 
+    # R6: a template's class_profile defaults to its own `vuln_class`, when
+    # that normalizes into a param_patterns bucket (BUCKETS) -- free for
+    # every existing xss/sqli/ssrf/lfi/open-redirect template with zero YAML
+    # edits, since a template's `vuln_class` already names exactly the
+    # bucket it serves. An explicit `match.class_profile` in the YAML always
+    # wins (e.g. a template that wants to serve a DIFFERENT bucket than its
+    # own vuln_class, or more than one). A vuln_class outside BUCKETS (e.g.
+    # host-header-injection, cors-misconfig, ssti) gets no default -- those
+    # classes have no param_patterns bucket, so a corpus item's own
+    # `vuln_class` can never equal them anyway; such a template still binds
+    # via param_profile exact-name matching as before.
+    explicit_class_profile = m.get("class_profile")
+    if explicit_class_profile is not None:
+        class_profile = list(explicit_class_profile)
+    else:
+        default_bucket = normalize_vuln_class(str(raw["vuln_class"]))
+        class_profile = [default_bucket] if default_bucket in BUCKETS else []
     match = Match(
         tech_sig=list(m.get("tech_sig") or ["*"]),
         param_profile=list(m.get("param_profile") or []),
         path_profile=list(m.get("path_profile") or []),
+        class_profile=class_profile,
     )
     send = Send(
         method=str(s.get("method", "GET")).upper(),
@@ -130,24 +151,51 @@ def match_templates(templates: list[Template], *, host_tech: dict,
     """Pair each applicable template with the endpoint (or synthesized path) it binds to.
 
     - param templates bind to any endpoint carrying a `param_profile` param
-      (the bound endpoint gains a `bound_param` key);
+      (the bound endpoint gains a `bound_param` key) -- exact name match,
+      kept as a ranking boost signal (`corpus_rank.py`'s own
+      `_has_signal_param`), never the sole gate (R6);
+    - class templates (R6, request-corpus-pipeline plan) bind to any
+      endpoint whose own `vuln_class` (a corpus item's param_patterns
+      bucket, e.g. `idor`/`open-redirect`/`ssrf` -- see `_corpus_endpoints`)
+      normalizes into the template's `class_profile`, REGARDLESS of the
+      endpoint's param NAME. This is what makes a non-canonically-named
+      param (`orderId`, `redirect_url`, `file_path`, `callbackUri`, ...)
+      reachable at all -- `param_profile`'s 56-name exact list previously
+      silently dropped every one of them (precision audit P5);
+    - an endpoint already bound via `param_profile` is never ALSO bound via
+      `class_profile` for the same template (would double-send the same
+      template against the same endpoint — `_seen` dedupes by identity);
     - path templates (e.g. disclosure/lfi) synthesize a host-level endpoint per
       `path_profile` entry — no discovered endpoint needed;
-    - header/body templates with neither profile bind once at the apex `/`.
+    - header/body templates with none of the three profiles bind once at
+      the apex `/`.
     """
     out: list[tuple[Template, dict]] = []
     for t in templates:
         if not _tech_matches(t.match.tech_sig, host_tech):
             continue
-        if t.match.param_profile:
-            wanted = {p.lower() for p in t.match.param_profile}
-            for ep in endpoints:
-                params = {str(p).lower() for p in (ep.get("params") or [])}
-                hit = wanted & params
-                if hit:
-                    bound = dict(ep)
-                    bound["bound_param"] = sorted(hit)[0]
-                    out.append((t, bound))
+        if t.match.param_profile or t.match.class_profile:
+            _seen: set[int] = set()
+            if t.match.param_profile:
+                wanted = {p.lower() for p in t.match.param_profile}
+                for ep in endpoints:
+                    params = {str(p).lower() for p in (ep.get("params") or [])}
+                    hit = wanted & params
+                    if hit:
+                        bound = dict(ep)
+                        bound["bound_param"] = sorted(hit)[0]
+                        out.append((t, bound))
+                        _seen.add(id(ep))
+            if t.match.class_profile:
+                wanted_classes = {normalize_vuln_class(c) for c in t.match.class_profile}
+                for ep in endpoints:
+                    if id(ep) in _seen:
+                        continue
+                    ep_class = normalize_vuln_class(str(ep.get("vuln_class") or ""))
+                    if ep_class and ep_class in wanted_classes:
+                        bound = dict(ep)
+                        bound["bound_param"] = ep.get("param") or None
+                        out.append((t, bound))
         elif t.match.path_profile:
             for frag in t.match.path_profile:
                 out.append((t, {"method": t.send.method, "path": frag, "params": [], "url": None}))

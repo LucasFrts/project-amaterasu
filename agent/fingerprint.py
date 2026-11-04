@@ -147,7 +147,11 @@ def _scope_lines(text: str, in_scope_fn) -> list[str]:
     out: list[str] = []
     for ln in (text or "").splitlines():
         u = ln.strip()
-        if u.startswith("http") and in_scope_fn(u) and u not in out:
+        if not u.startswith("http"):
+            continue
+        if not in_scope_fn(u):
+            continue
+        if u not in out:
             out.append(u)
     return out
 
@@ -163,7 +167,9 @@ def _ffuf_urls(target: str, text: str, in_scope_fn) -> list[str]:
         if not p or p.startswith("#"):
             continue
         url = p if p.startswith("http") else base + "/" + p.lstrip("/")
-        if in_scope_fn(url) and url not in out:
+        if not in_scope_fn(url):
+            continue
+        if url not in out:
             out.append(url)
     return out
 

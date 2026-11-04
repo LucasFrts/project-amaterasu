@@ -1,0 +1,126 @@
+# Repo-native translation of the GF-pattern param-name corpus
+# (https://github.com/coffinxp/GFpattren / tomnomnom/gf), one list of
+# glob-style param-name patterns per class in agent.param_patterns.BUCKETS.
+#
+# Tracked in git on purpose (spec sec 1.5 / plan Task 3): the bucketer is a
+# PRIORITY ORDERING over a corpus that must still reach the budget even when
+# nothing here matches, so tests must never depend on the gitignored vendored
+# clone under dependencies/audit-sources/. Regenerate/refresh with
+# tools/vendor_gf_patterns.py, then hand-review the diff before committing —
+# the script never overwrites this file silently.
+#
+# A pattern is matched case-insensitively against the raw param name with
+# fnmatch globs ('*' = any run of chars); a bare word matches the whole name.
+xss:
+  - "*xss*"
+  - "q"
+  - "s"
+  - "search"
+  - "*search*"
+  - "*query*"
+  - "keyword*"
+  - "*keyword*"
+  - "html*"
+  - "*html*"
+  - "*comment*"
+  - "*message*"
+  - "msg"
+  - "*callback*"
+  - "jsonp*"
+
+sqli:
+  - "id"
+  - "*id*"
+  - "*sql*"
+  - "*filter*"
+  - "*sort*"
+  - "*order*"
+  - "*where*"
+  - "*select*"
+  - "*category*"
+  - "cat"
+  - "*cat_id*"
+  - "*product_id*"
+  - "*report*"
+
+ssrf:
+  - "url"
+  - "*url*"
+  - "*uri*"
+  - "*domain*"
+  - "*host*"
+  - "*endpoint*"
+  - "*fetch*"
+  - "*callback_url*"
+  - "*proxy*"
+  - "*target*"
+  - "*image_url*"
+  - "*avatar_url*"
+  - "*webhook*"
+  - "*source*"
+  - "src"
+  - "dest*"
+
+lfi:
+  - "file"
+  - "*file*"
+  - "*path*"
+  - "*folder*"
+  - "*dir*"
+  - "*directory*"
+  - "*document*"
+  - "*filename*"
+  - "*load*"
+  - "*read*"
+  - "*include*"
+  - "*template*"
+  - "*page*"
+  - "*doc*"
+  - "*ext*"
+
+open-redirect:
+  - "redirect_uri"
+  - "*redirect*"
+  - "*return*"
+  - "*return_to*"
+  - "*returnto*"
+  - "*next*"
+  - "*go*"
+  - "*goto*"
+  - "*checkout_url*"
+  - "*continue*"
+  - "*back*"
+  - "*ref*"
+  - "*callback_url*"
+  - "*destination*"
+  - "*forward*"
+
+rce:
+  - "*cmd*"
+  - "*exec*"
+  - "*command*"
+  - "*run*"
+  - "*ping*"
+  - "*query*cmd*"
+  - "*shell*"
+  - "*system*"
+  - "*process*"
+  - "*eval*"
+  - "*code*"
+  - "*script*"
+
+idor:
+  - "*user_id*"
+  - "*userid*"
+  - "*account_id*"
+  - "*accountid*"
+  - "*profile_id*"
+  - "*order_id*"
+  - "*invoice_id*"
+  - "*customer_id*"
+  - "*uid*"
+  - "*owner_id*"
+  - "*member_id*"
+  - "*doc_id*"
+  - "*object_id*"
+  - "*num*"

@@ -123,6 +123,74 @@ def _hybrid_summary(own: list[dict]) -> str:
             f"fallback reasons: {', '.join(reasons) or 'none'}")
 
 
+def _corpus_summary(own: list[dict]) -> str:
+    """harvested/deduped/live/ranked (+reason when present) so a corpus event
+    that reads FIRED or ERROR still tells the operator whether the stage
+    actually produced anything, not just that it ran once -- `ranked=0` must
+    never look identical in the table to a corpus that shipped 1200 ranked
+    items (fix-round findings 3/9). The orchestrator (`_build_corpus_items_
+    by_host`) is the one that stamps `error` onto a zero-ranked-but-should-
+    have-run event; this function only renders whatever counters it finds,
+    it never reclassifies FIRED/ERROR itself.
+
+    Task 10 folded minor: this used to read only `own[-1]` -- the LAST
+    corpus event in the run -- and defaulted an absent counter to `0`. A
+    second battery pass (harvested 500 then 2) rendered only the second
+    pass's numbers, hiding the first pass's drops entirely, and an absent
+    counter read identically to a measured zero -- the exact two defects
+    `cost_report.analyze_run` was fixed for (Rulings 7/8); this is the OTHER
+    reader of the same `events.jsonl` corpus-event stream (the one `grade()`/
+    `run_eval.py` print from), so without this fix one reader is honest and
+    the other still lies. Every scalar counter now SUMS across every corpus
+    event the run emitted and renders `?` (never `0`) when NO event in the
+    run carried it at all -- the counter was genuinely never reported, not
+    measured as zero. `reason`/`degraded` stay last-event-wins INCLUDING
+    ABSENCE (mirroring `cost_report`'s Ruling 7 fix): a later, clean pass
+    that omits them must clear the earlier pass's dead state, not leave it
+    sitting there forever."""
+    agg: dict[str, int | str] = {}
+    reason = None
+    degraded = None
+    for ev in own or []:
+        d = ev.get("detail") or {}
+        for key in ("harvested", "ranked", "live", "gate_denied", "rank_failed_hosts"):
+            if key not in d:
+                continue
+            val = d[key]
+            prev = agg.get(key)
+            if prev is None:
+                agg[key] = val if isinstance(val, (int, float)) and not isinstance(val, bool) \
+                    else "unknown"
+            elif (isinstance(prev, (int, float)) and not isinstance(prev, bool)
+                  and isinstance(val, (int, float)) and not isinstance(val, bool)):
+                agg[key] = prev + val
+            else:
+                agg[key] = "unknown"
+        reason = d["reason"] if "reason" in d else None
+        degraded = d["degraded"] if "degraded" in d else None
+
+    def _c(key):
+        return "?" if key not in agg else agg[key]
+
+    bits = [f"harvested={_c('harvested')}", f"ranked={_c('ranked')}", f"live={_c('live')}"]
+    if reason:
+        bits.append(f"reason={reason}")
+    # Task 9 fix-round-2 finding 4: a scope gate that denied every harvested
+    # URL (mis-anchored/carve-out scope file) must be visible in the table
+    # itself, not only in `detail.error`'s free-text -- `gate_denied` is the
+    # one counter that distinguishes that case from a target with no archive
+    # history at all. `rank_failed_hosts` (findings 1/2/3) is the companion
+    # counter for a per-host `rank_corpus` crash that still left the corpus
+    # non-empty (so no `error`, only `degraded`).
+    if agg.get("gate_denied"):
+        bits.append(f"gate_denied={agg['gate_denied']}")
+    if agg.get("rank_failed_hosts"):
+        bits.append(f"rank_failed_hosts={agg['rank_failed_hosts']}")
+    if degraded:
+        bits.append(f"degraded={degraded}")
+    return ", ".join(bits)
+
+
 def _phase(p: str) -> Callable[[dict], bool]:
     """Phase-gated subsystem. A run with no session_start record is itself broken,
     so an unknown config counts as ENABLED — masking every subsystem as SKIPPED
@@ -183,6 +251,14 @@ SPECS: tuple[Spec, ...] = (
     Spec("crawl", _named("crawl"),
          "deep/anon browser crawl + JS-mined seed surface",
          enabled=lambda cfg: bool(cfg.get("crawl", False))),
+    Spec("corpus", _named("corpus"),
+         "Task 8: harvest->probe->rank request-corpus pipeline feeding the battery "
+         "(emits on every exit, incl. no_hosts/no_records/error, never only the "
+         "all-succeeded path; the orchestrator itself stamps `error` when hosts "
+         "existed but zero items got ranked, so a dead-but-silent corpus reads "
+         "ERROR here rather than a false-healthy FIRED -- fix-round findings 3/9)",
+         enabled=_phase("battery"), requires_event=_entered_phase("battery"),
+         summarize=_corpus_summary),
     Spec("memory_recall", _named("memory_recall"),
          "two-tier memory stores backing strategist/hunter recall",
          enabled=_phase("hunt"), requires_event=_entered_phase("hunt")),

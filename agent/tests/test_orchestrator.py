@@ -483,10 +483,19 @@ def test_main_real_path_wires_event_log_into_provider(tmp_path, monkeypatch):
             stdout = ""
         return _R()
 
+    # battery=False: this test's own point is the event_log->provider wiring
+    # (below), orthogonal to the battery phase. `rs.mock` is re-derived from
+    # `isinstance(rs.provider, FakeProvider)` at triage (not from a `mock=`
+    # kwarg), and this test's `_StubProvider` is deliberately NOT a
+    # FakeProvider (it tests the "real" provider path) -- so leaving battery
+    # on would correctly run R2's archive-crawl pacing with the real
+    # clock/sleep for a "real" (non-mock) run, which is accurate production
+    # behavior but burns real wall-clock time this test doesn't need to pay
+    # for just to assert event_log wiring.
     apex = orchestrator.run("t.com", in_scope=["t.com"], base=tmp_path,
                             provider=captured.get("provider") or _StubProvider(),
                             runner_fn=runner_fn, query_fn=lambda t: [],
-                            unattended=True)
+                            unattended=True, battery=False)
     assert apex.dir.exists()
 
 

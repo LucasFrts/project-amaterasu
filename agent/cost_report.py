@@ -8,6 +8,61 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 
+def _is_number(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _merge_corpus_scalar(prev, val):
+    """Merge one corpus-event scalar counter across multiple events in a run.
+
+    Task 9 fix-round-2 (findings 6/9/11): `orchestrator.py` emits the string
+    `"unknown"` for `dropped_over_budget` when a host's `rank_corpus` call
+    faulted. The old merge did `(cur.get(key) or 0) + val`, which only
+    guards a FALSY previous value -- "unknown" is truthy, so a numeric
+    event merged after an "unknown" one raised
+    `TypeError: can only concatenate str (not "int") to str` and took down
+    `analyze_run` (and with it `eval/scorecard.build_scorecard`, which
+    `eval/run_eval.py` calls with no try/except) for the whole run. The
+    moment either side is non-numeric, the merged value becomes the sticky
+    sentinel "unknown" rather than attempting arithmetic across types or
+    silently keeping only one side's number as if it were the real total.
+    """
+    if prev is None:
+        return val
+    if _is_number(prev) and _is_number(val):
+        return prev + val
+    return "unknown"
+
+
+def _merge_corpus_dict(prev, val):
+    """Merge one corpus-event sub-dict counter (`by_source`/`by_bucket`)
+    across multiple events, with the same type-guard discipline
+    `_merge_corpus_scalar` already applies to the scalar counters (Task 10
+    Ruling 8).
+
+    `_merge_corpus_scalar` was written specifically to stop a `TypeError`
+    from a sticky "unknown" sentinel; the dict-merge branch one line below
+    it had no equivalent guard, so the same crash class re-appeared one
+    layer over: a non-numeric member (`by_source={'gau': '<string>'}`) blew
+    up the `(... or 0) + (... or 0)` arithmetic, and a PREVIOUS value that
+    was not itself a mapping (corrupted by an earlier malformed event) blew
+    up `dict(cur.get(key) or {})` with a `ValueError`. Since `analyze_run`
+    is called with no `try/except` by `eval/scorecard.build_scorecard` and
+    `agent/tui/app.py`, either one took down the whole run's scorecard/cost
+    view over one bad event. A malformed value or member is skipped, never
+    coerced -- the previous value for that member is kept exactly as it
+    stood."""
+    if not isinstance(val, dict):
+        return prev if isinstance(prev, dict) else {}
+    merged = dict(prev) if isinstance(prev, dict) else {}
+    for sub_k, sub_v in val.items():
+        prev_v = merged.get(sub_k)
+        if _is_number(sub_v) and (prev_v is None or _is_number(prev_v)):
+            merged[sub_k] = (prev_v or 0) + sub_v
+        # else: malformed member -- skip it, keep whatever prev_v already was.
+    return merged
+
+
 def analyze_run(events: list[dict]) -> dict:
     cost_by_phase: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0, "cache_hit_tokens": 0})
     cost_by_host: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0, "cache_hit_tokens": 0})
@@ -30,7 +85,8 @@ def analyze_run(events: list[dict]) -> dict:
               # without grepping raw events.
               "scenarios_assembled": 0, "scenarios_dropped_over_budget": 0,
               "scenarios_executed": 0, "scenarios_never_sent": 0,
-              "not_judgeable": 0, "budget": 0}
+              "not_judgeable": 0, "budget": 0,
+              "corpus": None}
     # T8: battery_skipped was loud in the stream (reason-tagged) but had no
     # run-summary reader — a run where every host was skipped (the stage
     # never really ran) was indistinguishable from "no bugs". reason -> the
@@ -59,6 +115,41 @@ def analyze_run(events: list[dict]) -> dict:
             battery["budget"] = d.get("budget") or battery["budget"]
         elif t == "battery_skipped":
             battery_skipped[d.get("reason") or "unknown"].append(ev.get("host") or "—")
+        elif t == "subsystem" and d.get("name") == "corpus":
+            # Task 8 (request-corpus-pipeline plan): one per-run corpus
+            # telemetry event -- surfaced additively, never replacing the
+            # existing battery line. Task 9 (controller ruling, folded
+            # minor): a second battery pass emits a SECOND "corpus" event,
+            # and this used to overwrite `battery["corpus"]` rather than
+            # aggregate -- hiding the first pass's drops entirely (events
+            # with harvested 500 then 2 printed only the 2). Scalars are
+            # summed across every corpus event in the run; `by_source`/
+            # `by_bucket` are unioned (summing shared keys); `reason`/
+            # `error`/`degraded` are last-event-wins INCLUDING ABSENCE (Task
+            # 10 Ruling 7): a later, clean pass that omits one of these keys
+            # must CLEAR it, not inherit the previous pass's dead state --
+            # the pre-fix loop only ever touched a key the later event's own
+            # `detail` actually carried, so a clean second pass that simply
+            # had nothing to say about `error` left the first pass's error
+            # sitting there forever, which is the exact ambiguity this
+            # effort removes, now moved one layer downstream.
+            cur = battery["corpus"]
+            detail_no_name = {k: v for k, v in d.items() if k != "name"}
+            if cur is None:
+                battery["corpus"] = dict(detail_no_name)
+            else:
+                for k in ("reason", "error", "degraded"):
+                    if k in detail_no_name:
+                        cur[k] = detail_no_name[k]
+                    else:
+                        cur.pop(k, None)
+                for key, val in detail_no_name.items():
+                    if key in ("reason", "error", "degraded"):
+                        continue
+                    elif isinstance(val, dict):
+                        cur[key] = _merge_corpus_dict(cur.get(key), val)
+                    else:
+                        cur[key] = _merge_corpus_scalar(cur.get(key), val)
         # count_battery_escalations' own predicate (orchestrator.py), inlined
         # here rather than imported so this module stays a pure one-pass
         # aggregator over `events` — this was previously a number that only
@@ -196,6 +287,44 @@ def _format(report: dict, records: list[dict] | None = None) -> str:
                      f"budget={b.get('budget', 0)}")
         for reason, hosts in sorted(skipped.items()):
             lines.append(f"  skipped ({reason}): {len(hosts)} host(s) — {', '.join(hosts)}")
+    c = b.get("corpus")
+    if c:
+        # Task 9 (controller ruling, folded minors): a counter ABSENT from
+        # the detail dict renders as "?" -- never "0", which reads as a
+        # measured zero (the exact ambiguity this task removes) -- and
+        # `paced_waits_s` is coerced to a float before `:.2f` formats it, so
+        # a non-numeric value from an injected pacer can never crash the
+        # whole run's cost report.
+        def _c(key):
+            val = c.get(key)
+            return "?" if val is None else val
+
+        try:
+            paced_waits_s = float(c.get("paced_waits_s", 0.0))
+        except (TypeError, ValueError):
+            paced_waits_s = 0.0
+
+        lines.append(f"== corpus: harvested {_c('harvested')} "
+                     f"(dispatch_failed {_c('dispatch_failed')}, ffuf_calls "
+                     f"{_c('ffuf_calls')}) | deduped {_c('deduped')} "
+                     f"(merge_skipped {_c('merge_skipped')}, merge_collapsed "
+                     f"{_c('merge_collapsed')}) | probed {_c('probed')} rows "
+                     f"/ requests_sent {_c('requests_sent')} wire "
+                     f"(not_sent {_c('not_sent')}, probe_cap_dropped "
+                     f"{_c('probe_cap_dropped')}) | live {_c('live')} | "
+                     f"dead {_c('dead')} | ranked {_c('ranked')} | "
+                     f"bound {_c('bound')} | sent {_c('sent')} | "
+                     f"generic_tail {_c('generic_tail')} | "
+                     f"dropped_over_budget {_c('dropped_over_budget')} | "
+                     f"probe_refused {_c('probe_refused')} | paced_waits_s "
+                     f"{paced_waits_s:.2f} | by_source {c.get('by_source') or {}} | "
+                     f"by_bucket {c.get('by_bucket') or {}} ==")
+        if c.get("reason"):
+            lines.append(f"   (reason: {c['reason']})")
+        if c.get("error"):
+            lines.append(f"   (error: {c['error']})")
+        if c.get("degraded"):
+            lines.append(f"   (degraded: {c['degraded']})")
     lines.append(f"== leads without verdict: {report['leads_without_verdict']} ==")
     lines.append(f"== capped mid-investigation: {len(report['capped_mid_investigation'])} ==")
     for lk in report["capped_mid_investigation"]:

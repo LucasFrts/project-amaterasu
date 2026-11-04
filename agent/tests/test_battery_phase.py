@@ -1,6 +1,7 @@
 """Battery phase (pre-hunt, seed-only) — writes the brief the hunt reads."""
 
 from amaterasu.agent import orchestrator as orch
+from amaterasu.agent.battery.oracle import OracleResult
 from amaterasu.agent.blackboard import Apex
 
 
@@ -20,7 +21,13 @@ def _reflect(method, url, headers, body):
 
 
 def _benign(method, url, headers, body):
-    return {"status": 404, "headers": {}, "body": "not found"}
+    # A real, judgeable 200 app response with no reflection/signature hit --
+    # genuinely clean, not a dead/near-empty 404 (which the oracle's own
+    # judgeability gate now correctly refuses as unjudgeable, R4(c), rather
+    # than reads as a confirmed negative -- this fixture tests the latter).
+    return {"status": 200, "headers": {},
+           "body": "<html><body>Welcome to the app home page, nothing"
+                   " matched your search query here.</body></html>"}
 
 
 def test_run_battery_writes_brief(tmp_path):
@@ -39,6 +46,74 @@ def test_run_battery_clears_class_when_no_hit(tmp_path):
     brief = orch._run_battery(sd, base_url="http://h", in_scope=["h"], send_fn=_benign)
     assert "xss" not in brief["confirmed_classes"]
     assert "xss" in brief["cleared_classes"]
+
+
+# --- R9: a fully-refused class must not be reported as cleared -----------
+
+def test_a_class_whose_every_scenario_was_refused_is_not_cleared():
+    """Every result row for 'ssrf' was refused (payload-gate/scope denial)
+    before the oracle ever ran -- it must land in refused_classes ('we
+    never actually tested this'), never cleared_classes ('we tested it and
+    it's clean'). _battery_brief previously added EVERY result's class to
+    `ran`, including refused rows, so a fully-refused class silently
+    cleared."""
+    results = [
+        {"vuln_class": "ssrf", "tier": "none", "refused": "payload-gate",
+         "oracle": OracleResult(hit=False, tier="none", otype="diff"),
+         "request": {"url": "http://h/a"}},
+        {"vuln_class": "ssrf", "tier": "none", "refused": "out-of-scope",
+         "oracle": OracleResult(hit=False, tier="none", otype="diff"),
+         "request": {"url": "http://h/b"}},
+    ]
+    brief = orch._battery_brief(results)
+    assert "ssrf" not in brief["cleared_classes"]
+    assert "ssrf" in brief["refused_classes"]
+
+
+def test_a_not_judgeable_only_class_is_refused_not_cleared():
+    """Same shape, the OTHER unjudged-row cause: every result for 'xss'
+    was refused by the oracle's own judgeability gate (dead/archive URL),
+    never actually scored -- must also land in refused_classes."""
+    results = [
+        {"vuln_class": "xss", "tier": "none",
+         "oracle": OracleResult(hit=False, tier="none", otype="reflection",
+                                evidence={"why": "not-judgeable:404-empty"}),
+         "request": {"url": "http://h/a"}},
+    ]
+    brief = orch._battery_brief(results)
+    assert "xss" not in brief["cleared_classes"]
+    assert "xss" in brief["refused_classes"]
+
+
+def test_a_class_with_a_real_judged_negative_is_still_cleared():
+    """The positive case: a class whose oracle genuinely ran and found
+    nothing (no refused, no not-judgeable marker) still clears -- R9 must
+    not turn every negative into 'untested'."""
+    results = [
+        {"vuln_class": "sqli", "tier": "none",
+         "oracle": OracleResult(hit=False, tier="none", otype="sql-error"),
+         "request": {"url": "http://h/a"}},
+    ]
+    brief = orch._battery_brief(results)
+    assert "sqli" in brief["cleared_classes"]
+    assert "sqli" not in brief.get("refused_classes", [])
+
+
+def test_a_class_with_a_mix_of_refused_and_judged_rows_is_not_refused():
+    """A class where SOME scenarios were refused but at least one really
+    ran is not 'refused' (it genuinely has a verdict) -- refused_classes is
+    only for a class with ZERO real verdicts."""
+    results = [
+        {"vuln_class": "lfi", "tier": "none", "refused": "payload-gate",
+         "oracle": OracleResult(hit=False, tier="none", otype="diff"),
+         "request": {"url": "http://h/a"}},
+        {"vuln_class": "lfi", "tier": "none",
+         "oracle": OracleResult(hit=False, tier="none", otype="diff"),
+         "request": {"url": "http://h/b"}},
+    ]
+    brief = orch._battery_brief(results)
+    assert "lfi" in brief["cleared_classes"]
+    assert "lfi" not in brief["refused_classes"]
 
 
 def test_battery_phase_idempotent_on_resume(tmp_path):

@@ -143,6 +143,125 @@ OPTIONAL_PHASES: list[str] = []
 PARAM_DISCOVERY_ENDPOINT_CAP = 20   # max endpoints arjun probes per host per run
 PARAM_DISCOVERY_HOST_CAP = 25       # max hosts param-discovery runs on per run
 
+# --- Harvest stage (2026-10-24 request-corpus-pipeline Task 6) --------------
+# Archive/active-crawl tools harvest_requests() runs itself (see
+# recon_dispatch.py:harvest_requests) to build RequestRecord corpus entries --
+# distinct from CONTENT_DISCOVERY_TOOLS (recon_dispatch.py), which only
+# produces bare URL -> endpoint-matrix leads, never a RequestRecord. waybackurls
+# is reused here (already registered elsewhere) rather than rebuilt.
+HARVEST_TOOLS = frozenset({"gau", "katana", "waybackurls"})
+# Caps ffuf's per-page discovery pass in harvest_requests(): ffuf runs ONLY on
+# paths the harvest already found (never a blind root brute) and only on the
+# first FFUF_PAGE_CAP of them per host, so a dense host can't turn one harvest
+# pass into an unbounded number of active-fuzz tool calls.
+#
+# R1 (2026-10-31 ffuf-flood fix): this was 25 while the pacer took ONE token
+# per DISPATCH, not per request -- FFUF_PAGE_CAP=25 x a ~2.5k-word wordlist at
+# `-rate 60 -t 30` could put ~62,500 requests/host on the wire at >100rps
+# against this repo's own RATE_PER_HOST_RPS=2.0, with `paced_waits_s`
+# reporting it as 25 acquires. Three things now hold this down together:
+# FFUF_PAGE_CAP itself (3, not 25); FFUF_REQUEST_BUDGET_PER_HOST (below),
+# charged to the pacer via Pacer.acquire_many BEFORE each dispatch is
+# launched, so the pacer's aggregate ceiling actually binds the volume a
+# dispatch is ABOUT to put on the wire, not just the one dispatch call; and
+# ffuf's own `-rate`/`-t` flags, derived from RATE_PER_HOST_RPS and passed as
+# extra_args, so even a process the pacer never saw (a bug, a bypass) is
+# still self-throttled near the per-host ceiling. Do not raise this back
+# without re-deriving the worst-case math against RATE_PER_APEX_RPS.
+FFUF_PAGE_CAP: int = 3
+# The requests/sec ffuf's OWN `-rate`/`-t` flags are set to (extra_args,
+# derived from RATE_PER_HOST_RPS so the flag and the pacer agree) -- belt and
+# suspenders: even a dispatch that somehow never reaches the pacer is still
+# self-limited near the per-host ceiling by the tool itself. Kept as its own
+# constant rather than re-reading RATE_PER_HOST_RPS at the call site so the
+# two can be told apart in a diff if they're ever deliberately split.
+FFUF_RATE_RPS: int = 2
+FFUF_TIMEOUT_S: int = 300   # must match arsenal/tools.yaml's ffuf `timeout:`
+# The pacer-enforced ceiling on ffuf's TOTAL expected request volume against
+# one destination host, for the whole harvest call -- charged via
+# Pacer.acquire_many, split evenly across however many dispatches that host
+# actually gets (up to FFUF_PAGE_CAP).
+#
+# D7 (Stage-5 correction round): this used to be a flat 600 -- "the real
+# worst case A DISPATCH can put on the wire" by its own (correct) comment --
+# and was then DIVIDED across up to FFUF_PAGE_CAP dispatches
+# (recon_dispatch.py's `per_dispatch_budget`), so the per-HOST total the
+# pacer was actually charged was only 600, while FFUF_PAGE_CAP dispatches
+# each self-throttled to FFUF_RATE_RPS x FFUF_TIMEOUT_S could really put
+# FFUF_PAGE_CAP x 600 = 1,800 requests on the wire -- a 3x under-charge
+# (part of the review's measured 1.84x aggregate under-charge, F4/D7).
+# The constant now IS the true per-host total across every dispatch that
+# host gets, so `// len(bases)` at the call site divides the truth, not a
+# single dispatch's figure, back down to a correct per-dispatch share.
+FFUF_REQUEST_BUDGET_PER_HOST: int = FFUF_RATE_RPS * FFUF_TIMEOUT_S * FFUF_PAGE_CAP  # 1800
+# Caps how many DISTINCT destination hosts ffuf fires against in one harvest
+# call (R1 point v) -- independent of the apex-wide pacer ceiling, this is an
+# explicit, visible limit on blast radius: a wide-scope apex with hundreds of
+# subdomains naming dozens of distinct third-party hosts in their archive
+# history must not turn into dozens of parallel active-fuzz campaigns just
+# because each one individually fits under FFUF_REQUEST_BUDGET_PER_HOST.
+FFUF_DEST_HOST_CAP: int = 5
+
+# D5 (Stage-5 correction round): `recon_dispatch.dispatch_content_discovery_
+# stages`' two ACTIVE tools (gobuster, dirsearch -- waybackurls in the same
+# CONTENT_DISCOVERY_TOOLS set is a passive archive-API query, not an active
+# brute, and stays ungated) were dispatched through a bare `runner_fn` with
+# no pacer, no rate/thread cap, and no opt-in gate at all -- reachable from
+# the DEFAULT-ON recon strategist during triage, giving a plain-defaults run
+# ~9,000-36,000 requests/host at 50-200rps against a third-party target
+# (gobuster/dirsearch's own default thread counts, 10/25, with a 180s tool
+# timeout and no rate flag). Same treatment ffuf already got in R1: gated
+# behind the operator's own `--content-discovery` flag (default off, the
+# SAME flag that gates harvest_requests' ffuf pass -- one opt-in for every
+# active content-discovery tool in the repo, not two), charged to the pacer
+# via `acquire_many` BEFORE each dispatch, and self-throttled by its own
+# thread/delay flags derived from RATE_PER_HOST_RPS as belt-and-suspenders.
+CONTENT_DISCOVERY_RATE_RPS: int = 2
+CONTENT_DISCOVERY_TIMEOUT_S: int = 180   # matches gobuster's AND dirsearch's
+                                          # arsenal/tools.yaml `timeout:`
+CONTENT_DISCOVERY_REQUEST_BUDGET_PER_HOST: int = (
+    CONTENT_DISCOVERY_RATE_RPS * CONTENT_DISCOVERY_TIMEOUT_S)  # 360
+
+# R2 (2026-10-31, same fix round as R1): the archive/crawl pass
+# (gau/katana/waybackurls, HARVEST_TOOLS above) was dispatched through a BARE
+# `runner_fn` -- no pacer at all, for any of the three tools, on every
+# subdomain the harvest touches (including the non-core `other_hosts` batch).
+# `katana` is an ACTIVE CRAWLER against the live target (it walks real links/
+# forms/JS-referenced endpoints, unlike gau/waybackurls which only query
+# third-party archive APIs -- `arsenal/tools.yaml`'s own `avoid_when` says so:
+# "Crawls the live app (sends requests)... respect rate limits"), so it is the
+# one HARVEST_TOOLS member that needs the same acquire_many-style budget ffuf
+# got in R1, not just a single acquire() token.
+#
+# ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST is charged to the pacer (via
+# Pacer.acquire_many) before each katana dispatch -- a crawl ceiling, not a
+# per-page accounting: katana's own `-d 2` depth + its process timeout
+# already bound how far it can walk, this just makes the PACER agree with
+# that bound instead of trusting an un-provable "it probably stopped early."
+# KATANA_RATE_RPS is passed as katana's own `-rl` (rate-limit, requests/sec)
+# extra_args flag, matching RATE_PER_HOST_RPS -- belt and suspenders, same
+# reasoning as FFUF_RATE_RPS in R1.
+# D7 (Stage-5 correction round): this was 120 -- less than
+# `KATANA_RATE_RPS(2) x katana's own tool timeout (180s, arsenal/tools.yaml)
+# = 360`, the real worst-case volume one katana dispatch can put on the wire.
+# The pacer must be charged what the tool is actually permitted to send, or
+# the "declared ceiling" is dishonest by the same gap (F4/D7's review math:
+# charged 1,722 vs real 3,160 per host, a 1.84x under-charge). Derived from
+# the same two constants the belt-and-suspenders `-rl` flag below already
+# uses, so the two can never drift apart again.
+KATANA_TIMEOUT_S: int = 180   # must match arsenal/tools.yaml's katana `timeout:`
+KATANA_RATE_RPS: int = 2
+ARCHIVE_CRAWL_REQUEST_BUDGET_PER_HOST: int = KATANA_RATE_RPS * KATANA_TIMEOUT_S  # 360
+# gau/waybackurls hit a third-party archive API (Wayback/CDX/gau's own
+# providers), not the target -- they still go through the pacer (so a
+# degenerate/malicious archive provider can't be used to flood a target
+# indirectly, and so `stats()` has one honest ledger of every dispatch this
+# stage makes), but at ONE token each, the ordinary acquire() cost, since
+# there is no live-target request volume behind a single archive-API query
+# the way there is behind one ffuf or katana dispatch. This asymmetry is
+# deliberate -- see harvest_requests' own docstring.
+ARCHIVE_API_TOOLS = frozenset({"gau", "waybackurls"})
+
 # --- Battery scenario budget (per host, 2026-10-23 corpus-absorption task) --
 # T3 (slice-0 fix wave, 2026-10-31): this used to be 400 while the executor's
 # own send cap (agent.battery.executor.DEFAULT_MAX_SCENARIOS) stayed 100 — the
@@ -163,6 +282,15 @@ PARAM_DISCOVERY_HOST_CAP = 25       # max hosts param-discovery runs on per run
 # tight regardless of how big the seed-only budget grows.
 BATTERY_SCENARIO_BUDGET = 100
 BATTERY_SCENARIO_BUDGET_FORGE = 24
+
+# --- Cross-cutting rate ceiling (agent/pacer.py, 2026-10-24 corpus task) ---
+# Spec §9's ban anti-goal: send_fn, arsenal/runner.py and nuclei's own -rl
+# today pace independently, and the corpus pipeline multiplies request
+# volume on top of that. These are the single shared defaults every stage
+# that sends traffic (probe_corpus, the battery executor, harvest tooling)
+# should pass into one Pacer instance per run.
+RATE_PER_HOST_RPS: float = 2.0
+RATE_PER_APEX_RPS: float = 8.0
 
 
 def scanner_drive_budget(live_hosts: int) -> int:

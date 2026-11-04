@@ -17,6 +17,18 @@ class Match:
     tech_sig: list[str] = field(default_factory=lambda: ["*"])
     param_profile: list[str] = field(default_factory=list)
     path_profile: list[str] = field(default_factory=list)
+    # R6 (request-corpus-pipeline plan): the agent/param_patterns.py bucket(s)
+    # (BUCKETS: xss/sqli/ssrf/lfi/open-redirect/rce/idor) this template binds
+    # to, independent of the endpoint's own param NAME. A corpus-sourced
+    # endpoint carries its bucket as `vuln_class` (corpus_rank.py's
+    # `_expand`), but match_templates previously bound ONLY on an exact
+    # param-name hit against `param_profile` -- a 56-name hardcoded list
+    # across 17 templates -- so `user_id`, `orderId`, `redirect_url`,
+    # `file_path` etc. (all correctly bucketed by param_patterns, all
+    # ranked, all probed) could never bind to a real template and were
+    # always silently unsent. `param_profile` remains a ranking boost
+    # (`corpus_rank.py`'s own `_has_signal_param`), never the only gate.
+    class_profile: list[str] = field(default_factory=list)
 
 
 @dataclass
