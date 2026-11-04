@@ -1,3 +1,4 @@
+import pytest
 """Task 7 (docs/superpowers/plans/2026-10-24-request-corpus-pipeline.md):
 the battery consumes the corpus. `_corpus_endpoints` turns ranked corpus
 items (Task 5's `rank_corpus` row shape) into endpoint dicts; `_run_battery`
@@ -406,3 +407,62 @@ def test_phase_battery_feeds_the_mined_js_catalog_into_the_corpus(tmp_path, monk
     assert items, "the mined catalog produced no corpus at all"
     params = {i["param"] for i in items if i["inject_at"] == "param"}
     assert {"email", "q"} <= params, f"catalog params missing from the corpus: {params}"
+
+
+def test_corpus_reaches_a_nonstandard_port_host_not_just_the_default_port(tmp_path, monkeypatch):
+    """`_build_corpus_items_by_host` keys the ranked rows by
+    `corpus_probe._host_of(url)`, which returns the NETLOC -- including the port
+    (`localhost:3003`) -- while `_battery_phase` looks them up by the
+    subdomain's own host (`localhost`, no port). On any nonstandard-port target
+    the two never match, so `host_corpus` is None and the entire ranked corpus
+    is silently dropped on the floor.
+
+    That is every loopback eval run. The 2026-11-04 benchmark harvested 68
+    records, probed 68, found 47 live and ranked 144 injection points -- and
+    still reported `bound=0` with the `corpus` subsystem in ERROR, because none
+    of those 144 items was ever handed to a battery template. Normal internet
+    targets (`https://a.t.com/x` -> `a.t.com`) matched by luck, which is why
+    every test in this file passed while no eval ever had a working
+    corpus -> battery seam."""
+    apex, _sd = _apex(tmp_path, host="example.com")
+    apex.state["name"] = "example.com"
+    apex.save()
+    monkeypatch.setenv("AMATERASU_TARGET_BASE", "http://example.com:8443")
+
+    def runner_fn(tool, target, **kwargs):
+        if tool == "gau":
+            return _Res(stdout="http://example.com:8443/legacy/export?path=1\n")
+        return _Res(stdout="")
+
+    def send_fn(method, url, headers, body):
+        return {"status": 200, "headers": {}, "body": "ok"}
+
+    rs = _FakeRunState(apex, runner_fn=runner_fn, send_fn=send_fn)
+    rs.in_scope = ["example.com"]
+
+    captured = {}
+    real_run_battery = orch._run_battery
+
+    def _spy_run_battery(sd, **kwargs):
+        captured["corpus_items"] = kwargs.get("corpus_items")
+        return real_run_battery(sd, **kwargs)
+
+    monkeypatch.setattr(orch, "_run_battery", _spy_run_battery)
+    orch._phase_battery(rs)
+
+    assert captured.get("corpus_items"), (
+        "the ranked corpus never reached the battery for a nonstandard-port "
+        "host -- the per-host key carried the port, the lookup did not")
+
+
+@pytest.mark.parametrize("netloc,expected", [
+    ("localhost:3003", "localhost"),
+    ("localhost", "localhost"),
+    ("a.t.com", "a.t.com"),
+    ("a.t.com:8443", "a.t.com"),
+    ("[::1]:3000", "[::1]"),
+    ("[::1]", "[::1]"),
+    ("", ""),
+])
+def test_bare_host_strips_the_port_ipv6_safely(netloc, expected):
+    assert orch._bare_host(netloc) == expected

@@ -993,6 +993,17 @@ def _host_seed_url(host: str) -> str:
     return fingerprint_mod.target_url(host).rstrip("/") + "/"
 
 
+def _bare_host(netloc: str) -> str:
+    """A netloc's host without its port, IPv6-safe (`[::1]:3000` -> `[::1]`).
+    A subdomain IS a host in amaterasu's model and the port comes from
+    `--target-base`, so a port never belongs in a per-host key."""
+    n = (netloc or "").strip()
+    if n.startswith("["):                      # [::1] / [::1]:3000
+        end = n.find("]")
+        return n[:end + 1] if end != -1 else n
+    return n.rsplit(":", 1)[0] if ":" in n else n
+
+
 def _mined_catalog_rows(apex_dir) -> list[dict]:
     """The `catalog` rows of this run's mined `recon/api_catalog.json`
     (`js_api_miner.mine_site`), for the corpus harvest. Fail-open: a missing or
@@ -2479,7 +2490,18 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn,
                     url = getattr(rec, "url", None) if rec is not None else None
                     if not url:
                         continue
-                    by_host.setdefault(_corpus_host_of(url), []).append(row)
+                    # Key by the BARE host, never the netloc. `_host_of` returns
+                    # the netloc, so a nonstandard-port target keys its rows
+                    # under "localhost:3003" while `_battery_phase` looks them up
+                    # by the subdomain's own host ("localhost") -- the whole
+                    # ranked corpus then silently never reaches a battery
+                    # template. In amaterasu's model a subdomain IS a host and
+                    # the port comes from `--target-base`, so the port is never
+                    # part of a host's identity here. (`_host_of` itself is left
+                    # alone: corpus_probe uses it for per-netloc rate pacing,
+                    # where the port is harmless.) Pinned by
+                    # `test_corpus_reaches_a_nonstandard_port_host_not_just_the_default_port`.
+                    by_host.setdefault(_bare_host(_corpus_host_of(url)), []).append(row)
 
                 by_bucket: dict[str, int] = {}
                 generic_tail = 0
