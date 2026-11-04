@@ -112,7 +112,7 @@ def test_default_pipeline_resets_stale_workdir(tmp_path, monkeypatch):
 
     monkeypatch.setattr(run_eval.subprocess, "run", fake_run)
     monkeypatch.setattr(run_eval, "_kill_orphan_agents", lambda: None)
-    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir: None)
+    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir, base=None: None)
     run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path)()
     assert ran["called"]                          # pipeline still spawned
     assert not (apex / "state.json").exists()      # stale state cleared first
@@ -259,7 +259,7 @@ def test_default_pipeline_threads_provider_flag_to_orchestrator(tmp_path, monkey
 
     monkeypatch.setattr(run_eval.subprocess, "run", fake_run)
     monkeypatch.setattr(run_eval, "_kill_orphan_agents", lambda: None)
-    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir: None)
+    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir, base=None: None)
 
     run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path, provider="ollama")()
     assert "--provider" in captured["argv"]
@@ -281,7 +281,7 @@ def test_default_pipeline_threads_swarm_ablation_arms(tmp_path, monkeypatch):
 
     monkeypatch.setattr(run_eval.subprocess, "run", fake_run)
     monkeypatch.setattr(run_eval, "_kill_orphan_agents", lambda: None)
-    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir: None)
+    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir, base=None: None)
 
     # all arms on
     run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path, verify="on",

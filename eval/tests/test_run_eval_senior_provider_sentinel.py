@@ -27,7 +27,7 @@ def test_senior_provider_none_passed_explicitly(tmp_path, monkeypatch):
 
     monkeypatch.setattr(run_eval.subprocess, "run", fake_run)
     monkeypatch.setattr(run_eval, "_kill_orphan_agents", lambda: None)
-    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir: None)
+    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir, base=None: None)
 
     # Default call: senior_provider sentinel defaults to "none" inside
     # _default_pipeline_fn. This must reach argv as an EXPLICIT
@@ -50,7 +50,7 @@ def test_senior_provider_claude_code_still_passed_explicitly(tmp_path, monkeypat
 
     monkeypatch.setattr(run_eval.subprocess, "run", fake_run)
     monkeypatch.setattr(run_eval, "_kill_orphan_agents", lambda: None)
-    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir: None)
+    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir, base=None: None)
 
     run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path,
                                   senior_provider="claude-code")()

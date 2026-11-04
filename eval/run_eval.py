@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from urllib.parse import urlsplit
 import json
 from pathlib import Path
 
@@ -231,11 +232,40 @@ def _reset_until_zero(*, reap, soft, hard, wait, fetch_solved):
         f"solved: {solved}. Kill any orphaned chrome-devtools-mcp and retry.")
 
 
+DEFAULT_TARGET_BASE = "http://localhost:3000"
+
+
+def _validated_base(base: str) -> str:
+    """The eval base, refused unless it is loopback.
+
+    The port is configurable (`--target-base`) because :3000 is an ordinary
+    loopback dev port that may well be taken by something else on the operator's
+    box -- but the HOST is not negotiable: _seed_auth_contexts registers real
+    credentials over live HTTP, and a non-loopback base would fire those at a
+    real target from the bare host IP. Same guard juiceshop_auth applies, asserted
+    here too so the refusal happens before the compose up, not after.
+    """
+    from amaterasu.eval.juiceshop_auth import assert_loopback_base
+    assert_loopback_base(base)
+    return base
+
+
+def _compose_env(base: str) -> dict:
+    """Environment for `docker compose`, carrying the published host port derived
+    from the SAME base the harness polls -- so the container's port and the
+    poller's URL cannot drift apart."""
+    port = urlsplit(base).port or 3000
+    env = dict(os.environ)
+    env["JUICE_SHOP_PORT"] = str(port)
+    return env
+
+
 def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None = None,
                          payload_forge: str = "on", crawl: bool = False,
                          recon_strategist: bool = False, verify: str = "off",
                          senior_provider: str = "none", thin_skills: str = "off",
-                         sandbox: bool = True, source_dir: str | None = None):
+                         sandbox: bool = True, source_dir: str | None = None,
+                         target_base: str = DEFAULT_TARGET_BASE):
     def _run():
         # Start each run from a clean agent workdir. The orchestrator resumes
         # state.json and appends events.jsonl; without this, re-runs stack into one
@@ -245,7 +275,7 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
         _reset_agent_workdir(workdir)
         # Provision live AuthContexts AFTER the wipe, BEFORE the run, so auth_hunt has
         # cross-account sessions to test authenticated surface.
-        _seed_auth_contexts(workdir)
+        _seed_auth_contexts(workdir, base=target_base)
         argv = [sys.executable, "-m", "amaterasu.agent.orchestrator", "localhost",
                 "--scope", str(scope_file), "--egress", "off",
                 # Derived from config.PHASES (not a hand-maintained literal) so this
@@ -256,7 +286,7 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
                 "--auth-transport", "raw",
                 "--burp", "off",
                 "--unattended",   # no operator present -- auth_hunt must never block
-                "--target-base", "http://localhost:3000",
+                "--target-base", target_base,
                 "--out-dir", str(workdir)]
         if provider:
             argv += ["--provider", provider]
@@ -318,6 +348,11 @@ def _build_argparser() -> argparse.ArgumentParser:
                     help="S4 lever1 route the senior consult to Opus (ablation arm)")
     ap.add_argument("--thin-skills", default="off", choices=["off", "on"],
                     help="S2 inject thin agent-cards + RAG instead of full skills (ablation arm)")
+    ap.add_argument("--target-base", default=DEFAULT_TARGET_BASE,
+                    help="loopback origin Juice Shop is published on (default "
+                         "http://localhost:3000). Feeds the compose port publish, "
+                         "the orchestrator's --target-base and the auth seeding, so "
+                         "all three agree. Loopback only.")
     ap.add_argument("--greybox", action="store_true",
                     help="grey-box arm: read the Juice Shop source clone (--source-dir) "
                          "instead of running blind. Default (omitted) is the black-box "
@@ -332,10 +367,11 @@ def main(argv=None) -> int:
     source_clone = _HERE / "targets" / "juice-shop"
     workdir = Path(__file__).resolve().parents[1] / "targets" / "localhost"
     compose = _HERE / "targets" / "docker-compose.yml"
-    base = "http://localhost:3000"
+    base = _validated_base(args.target_base)
 
     def up_fn():
-        subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d"], check=True)
+        subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d"],
+                       check=True, env=_compose_env(base))
 
     def wait_healthy_fn():
         for _ in range(60):
@@ -347,7 +383,8 @@ def main(argv=None) -> int:
         raise RuntimeError("Juice Shop did not become healthy")
 
     def _compose(*args):
-        subprocess.run(["docker", "compose", "-f", str(compose), *args], check=True)
+        subprocess.run(["docker", "compose", "-f", str(compose), *args],
+                       check=True, env=_compose_env(base))
 
     def reset_fn():
         # GUARANTEE a zeroed target before the run (not just abort if dirty): reap
@@ -393,7 +430,8 @@ def main(argv=None) -> int:
                                              thin_skills=args.thin_skills,
                                              sandbox=not args.greybox,
                                              source_dir=(str(source_clone)
-                                                         if args.greybox else None)),
+                                                         if args.greybox else None),
+                                             target_base=base),
         fetch_challenges_fn=fetch_challenges_fn, read_state_fn=read_state_fn,
         read_events_fn=read_events_fn, read_report_fn=read_report_fn, pipeline_sha=args.sha,
         greybox=args.greybox,

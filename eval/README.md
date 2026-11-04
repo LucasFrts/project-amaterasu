@@ -13,8 +13,14 @@ are the exploit-stage ground truth.
     python3 -m amaterasu.eval.run_eval juice-shop --sha <pipeline-sha>
 
 Prereqs: docker, a DeepSeek key in `.env`, and the recon tools (httpx, nuclei,
-katana, ffuf, gau, subfinder) on the host PATH. Juice Shop stays on
-`127.0.0.1:3000`. The pipeline reaches it via `--target-base http://localhost:3000`
+katana, ffuf, gau, subfinder) on the host PATH. Juice Shop is published on
+`127.0.0.1:3000` by default; `--target-base http://127.0.0.1:3003` moves it to any
+other loopback port (useful when :3000 is already taken) and feeds all three
+consumers at once — the compose port publish, the orchestrator's own
+`--target-base`, and the eval-user auth seeding — so they can never disagree. The
+host stays loopback-only by assertion: auth seeding registers real credentials
+over live HTTP, and a non-loopback base would fire those at a real target from the
+bare host IP. The pipeline reaches the target via `--target-base`
 (recon/fingerprint/hunt target that exact origin instead of `https://<host>`), and
 loopback targets run on the **host** (not the arsenal container) — safe because
 loopback never leaves the host. The source clone + manifest are read out-of-band by
