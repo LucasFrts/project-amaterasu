@@ -13,6 +13,10 @@ from amaterasu.agent.deepseek.tools import ToolExecutor
 from amaterasu.agent.provider import (emit_llm_call_aborted, emit_llm_call_start,
                                       new_call_id)
 from amaterasu.agent.scope_gate import ScopeGate
+# Re-exported: the single normalization from a configured model id (which may
+# carry our own cheap-tier marker, or a retired legacy alias) to the id DeepSeek
+# actually serves. Lives in config so llm_cost_usd shares it.
+from amaterasu.agent.config import wire_model
 
 _BASE_URL = "https://api.deepseek.com"
 _MAX_RETRIES = 3
@@ -151,7 +155,7 @@ class DeepSeekProvider:
         client = self._client_or_build()
 
         def create_fn(messages):
-            kwargs = dict(model=model, messages=messages,
+            kwargs = dict(model=wire_model(model), messages=messages,
                           extra_body={"thinking":
                                       {"type": "enabled" if enabled else "disabled"}})
             if tools:            # omit when empty — the harvest call runs tools-off,

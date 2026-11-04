@@ -102,11 +102,20 @@ where it left off. Burp is the agents' request/response lens throughout
 Provider default is **hybrid** (ollama CHEAP tier → DeepSeek → Opus senior; an absent
 or unstable local tier degrades to DeepSeek). A per-phase map picks a tier:
 
-| Tier | DeepSeek id | Used for |
-|---|---|---|
-| `MODEL_CHEAP` | `DS_FLASH` | triage, report, no-signal / low-confidence hunt |
-| `MODEL_MID`   | `DS_PRO`   | cve_analyst, hunt on real leads, validate |
-| `MODEL_HEAVY` | `DS_PRO` + max thinking | senior consult only — never an auto phase model |
+Every default tier runs on **`deepseek-flash`** (DeepSeek-V4.1-Flash): it is the
+newer model version AND 4.4x cheaper on input / 3.3x on output than
+`deepseek-v4-pro`. The tiers differ by **thinking effort**, not by model:
+
+| Tier | Wire model | Thinking | Used for |
+|---|---|---|---|
+| `MODEL_CHEAP` | `deepseek-flash` | off | triage, report, no-signal / low-confidence hunt |
+| `MODEL_MID`   | `deepseek-flash` | per `thinking_for()` | cve_analyst, hunt on real leads, validate |
+| `MODEL_HEAVY` | `deepseek-flash` | max | senior consult only — never an auto phase model |
+
+`MODEL_CHEAP` carries a tier marker (`deepseek-flash:cheap`) so HybridProvider can
+tell the local-Ollama-eligible tier from the bulk tier; `config.wire_model()`
+strips it at the single point that talks to the API. `deepseek-v4-pro` is opt-in
+only, via `--model deepseek-v4-pro`.
 
 `--model X` forces X on every phase. `--provider claude-code` forces the legacy
 Claude path (the old opus/sonnet/haiku mapping).

@@ -37,7 +37,7 @@ def load_env(path: Path = ENV_FILE) -> None:
     # explicit values (shell or .env) are never overridden. Runs even with no .env.
     _ds = os.environ.get("DEEPSEEK_API_KEY")
     if _ds:
-        os.environ.setdefault("STRIX_LLM", "deepseek/deepseek-v4-pro")
+        os.environ.setdefault("STRIX_LLM", "deepseek/deepseek-flash")
         os.environ.setdefault("LLM_API_KEY", _ds)
 
 TARGETS_DIR = _PKG / "targets"
@@ -542,26 +542,57 @@ COPILOT_WALLCLOCK_S = 180       # max wall-clock seconds per hand-off drive
 # model — it is reserved for the senior consult layer (see consult.py).
 # DeepSeek V4 — OpenAI-compatible. Thinking is a per-request flag (default on),
 # so cheap phases disable it explicitly. See thinking_for().
-DS_FLASH = "deepseek-v4-flash"   # cheap: fast, thinking off
-DS_PRO   = "deepseek-v4-pro"     # strong default
+# DeepSeek serves exactly two models (verified live against GET /models and the
+# official pricing page, 2026-11-04):
+#
+#   deepseek-flash   DeepSeek-V4.1-Flash-1017  1M ctx, 384K out, vision, 2500 conc.
+#   deepseek-v4-pro  DeepSeek-V4-Pro-0813      1M ctx, 384K out, no vision, 500 conc.
+#
+# Flash is the NEWER model version AND 4.4x cheaper on input / 3.3x on output, so
+# it is the default for every tier. Pro is opt-in only (`--model deepseek-v4-pro`).
+# `deepseek-v4-flash` is a retired legacy alias — see provider.wire_model().
+DS_FLASH = "deepseek-flash"      # every default tier; thinking is a per-request flag
+DS_PRO   = "deepseek-v4-pro"     # opt-in only: older, 4.4x/3.3x the price, no vision
 
-# USD price per 1M tokens (input, output). The DeepSeek API returns no cost, so we
-# compute it from token usage for the cost telemetry / dashboard. VERIFY these
-# against your current DeepSeek plan and edit — they are best-known defaults, the
-# single source of truth for cost. Unknown models -> cost stays None (not 0).
+# USD price per 1M tokens (input cache-miss, output). The DeepSeek API returns no
+# cost, so we compute it from token usage for the cost telemetry / dashboard.
+# These are the official PEAK rates (api-docs.deepseek.com/quick_start/pricing,
+# read 2026-11-04). Off-peak is exactly half, so charging peak never
+# under-reports — the previous values under-charged Pro output by 9.4x.
+# Peak hours: 01:00-04:00 and 06:00-10:00 UTC, Mon-Fri (ex. Chinese holidays).
+# Unknown models -> cost stays None (not 0).
 LLM_PRICING_PER_1M = {
-    DS_FLASH: (0.07, 0.28),
-    DS_PRO:   (0.28, 0.42),
+    DS_FLASH: (0.30, 1.20),
+    DS_PRO:   (1.32, 3.96),
 }
 
 # USD price per 1M cache-hit input tokens — a cached prompt prefix is billed at a
-# steep discount off the normal input rate. Placeholders (~0.25x the input rate);
-# VERIFY against DeepSeek's current cache-hit price before trusting the dashboard
-# number.
+# steep discount off the normal input rate. Official peak rates, same source.
 LLM_CACHE_HIT_PER_1M = {
-    DS_FLASH: 0.018,  # VERIFY against DeepSeek's current cache-hit price
-    DS_PRO:   0.07,   # VERIFY against DeepSeek's current cache-hit price
+    DS_FLASH: 0.006,
+    DS_PRO:   0.044,
 }
+
+
+# Retired DeepSeek ids. Still accepted by the API and billed as Flash, but the
+# models behind them are gone and the API echoes back `deepseek-flash`, so we
+# canonicalize instead of depending on the alias surviving.
+_LEGACY_MODEL_IDS = {"deepseek-v4-flash": DS_FLASH,
+                     "deepseek-v4-flash-vision-exp": DS_FLASH}
+
+
+def wire_model(model: str) -> str:
+    """The id DeepSeek actually serves, for a model id as configured here.
+
+    A configured id may carry our own tier marker (`deepseek-flash:cheap`, see
+    MODEL_CHEAP) so HybridProvider can still tell the local-eligible cheap tier
+    from the bulk tier now that every tier runs on one model. The marker is ours,
+    not DeepSeek's: it is stripped before the request, and a retired legacy id is
+    canonicalized at the same time. Pricing lookups go through here too, so a
+    marked id is never silently unpriced.
+    """
+    base = (model or "").split(":", 1)[0]
+    return _LEGACY_MODEL_IDS.get(base, base)
 
 
 def llm_cost_usd(model: str, input_tokens: int, output_tokens: int, *,
@@ -570,13 +601,14 @@ def llm_cost_usd(model: str, input_tokens: int, output_tokens: int, *,
     dashboard shows '—' rather than a misleading $0.0000). `cache_hit_tokens` (a
     subset of input_tokens) is priced at the cheaper cache-hit rate; the rest of
     input_tokens stays at the normal input rate."""
-    price = LLM_PRICING_PER_1M.get(model)
+    wire = wire_model(model)
+    price = LLM_PRICING_PER_1M.get(wire)
     if price is None:
         return None
     in_rate, out_rate = price
     input_tokens = input_tokens or 0
     cache_hit_tokens = cache_hit_tokens or 0
-    cache_rate = LLM_CACHE_HIT_PER_1M.get(model, in_rate)
+    cache_rate = LLM_CACHE_HIT_PER_1M.get(wire, in_rate)
     non_cached = max(input_tokens - cache_hit_tokens, 0)
     return (cache_hit_tokens / 1e6 * cache_rate
             + non_cached / 1e6 * in_rate
@@ -591,7 +623,7 @@ FLOW_MAX_STEPS = 40           # driver steps per flow
 FLOW_MAX_COST_USD = 0.50      # hard spend ceiling per flow
 FLOW_STEP_TIMEOUT_S = 120     # a single driver step that exceeds this is a stall
 FLOW_CDP_PORT = 9333          # CDP port our Chrome opens for the sidecar
-FLOW_MODEL = DS_PRO           # DeepSeek drives browser-use, DOM-only (no vision)
+FLOW_MODEL = DS_FLASH         # DeepSeek drives browser-use, DOM-only (no vision)
 
 # ── Ollama hybrid provider (CHEAP tier only) ─────────────────────────────────
 # OpenAI-compatible endpoint: https://github.com/ollama/ollama/blob/main/docs/api.md
@@ -634,12 +666,22 @@ LOCAL_DEAD_CONSECUTIVE_CAP = 3
 # by agent/roles/recon.md and agent/roles/report.md.
 MODEL_HAIKU_FALLBACK = "claude-haiku-4-5-20251001"
 
-# Back-compat aliases (existing imports of MODEL_* keep working; values now DeepSeek).
-MODEL_CHEAP = DS_FLASH
-MODEL_MID   = DS_PRO
-MODEL_HEAVY = DS_PRO   # heavy == pro + thinking(max); the id is the same as PRO
+# Tier map. Every default tier runs on DS_FLASH (see the price/version note at
+# DS_FLASH): the tiers now differ by THINKING EFFORT, not by model — flash
+# supports low/high/max, and thinking_for() hands out high/max only where real
+# judgment is required.
+#
+# MODEL_CHEAP keeps a distinct marker id because HybridProvider routes the local
+# Ollama tier on `model == MODEL_CHEAP`. Collapsing it onto the bare flash id
+# would hand validate / consult / hunt-on-leads to qwen3.5:2b as well, which is a
+# quality regression, not a saving. The marker never reaches the API —
+# wire_model() strips it at the single choke point, and llm_cost_usd() prices it
+# as flash.
+MODEL_CHEAP = DS_FLASH + ":cheap"   # local-tier-eligible; flash on the wire
+MODEL_MID   = DS_FLASH              # flash, thinking per thinking_for()
+MODEL_HEAVY = DS_FLASH              # flash + thinking(max) via the senior consult
 
-DEFAULT_MODEL = DS_PRO  # default LLM for phases not explicitly configured
+DEFAULT_MODEL = DS_FLASH  # default LLM for phases not explicitly configured
 
 DEFAULT_PROVIDER = "hybrid"   # 3-way: ollama CHEAP tier -> deepseek bulk/fallback
                                # -> opus senior (via --senior-provider). Absent/unstable

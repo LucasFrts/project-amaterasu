@@ -11,7 +11,7 @@ def test_derives_strix_from_deepseek(monkeypatch, tmp_path):
     monkeypatch.delenv("STRIX_LLM", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     load_env(tmp_path / "nope.env")   # missing file; derive must still run
-    assert os.environ["STRIX_LLM"] == "deepseek/deepseek-v4-pro"
+    assert os.environ["STRIX_LLM"] == "deepseek/deepseek-flash"
     assert os.environ["LLM_API_KEY"] == "sk-abc"
 
 

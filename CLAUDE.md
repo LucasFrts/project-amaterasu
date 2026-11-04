@@ -187,16 +187,28 @@ DeepSeek automatically (HybridProvider latches the local tier off after
 `LOCAL_DEAD_CONSECUTIVE_CAP` consecutive failures and stays on DeepSeek for the rest
 of the run). `--provider deepseek` pins DeepSeek-only. The per-phase map picks a tier;
 the back-compat `MODEL_*` names now resolve to DeepSeek ids:
-- `MODEL_CHEAP` → `DS_FLASH` (triage, report, no-signal/low-confidence hunt)
-- `MODEL_MID` → `DS_PRO` (cve_analyst, hunt on real leads, validate)
-- `MODEL_HEAVY` → `DS_PRO` (same id as PRO, run with thinking at max) — used only
-  via the senior consult, never as an auto phase model.
+- `MODEL_CHEAP` → `DS_FLASH` + a `:cheap` tier marker (triage, report,
+  no-signal/low-confidence hunt). The marker exists ONLY so `HybridProvider` can
+  tell the local-Ollama-eligible tier from the bulk tier now that every tier runs
+  on one model; `config.wire_model()` strips it at the single wire choke point and
+  `llm_cost_usd` prices it as flash. Do not collapse it onto the bare id — that
+  routes validate/consult/hunt to qwen3.5:2b too.
+- `MODEL_MID` → `DS_FLASH` (cve_analyst, hunt on real leads, validate)
+- `MODEL_HEAVY` → `DS_FLASH` run with thinking at max — used only via the senior
+  consult, never as an auto phase model.
+- `DS_PRO` (`deepseek-v4-pro`) is **opt-in only** (`--model deepseek-v4-pro`): it is
+  4.4x the input / 3.3x the output price of flash, an OLDER model version
+  (V4-Pro-0813 vs V4.1-Flash-1017), has no vision and a 5x lower concurrency
+  limit. Verified live against `GET /models` + the official pricing page
+  2026-11-04; `deepseek-v4-flash` is a retired legacy alias, canonicalized by
+  `wire_model()`. Pricing in `config.LLM_PRICING_PER_1M` is the official PEAK
+  rate (off-peak is exactly half), so cost telemetry never under-reports.
 - `--model X` forces X on every phase (and the senior). `--provider claude-code`
   forces the legacy Claude path (the old opus/sonnet/haiku mapping).
 
 ### Senior consult layer
 
-The hunt agent consults a senior tier (`MODEL_HEAVY` = DS_PRO + max thinking under the default provider; opus under `--provider claude-code`) at key moments (`blocked`,
+The hunt agent consults a senior tier (`MODEL_HEAVY` = DS_FLASH + max thinking under the default provider; opus under `--provider claude-code`) at key moments (`blocked`,
 `strong_candidate` it can't close, `unknown_surface`, `needs_chaining`). Bounded
 so it never undoes the savings: proportional budget `max(1, ceil(hosts/5))`
 consults/run (`consult_budget`), 1 consult per lead, an evidence bar, a situation
