@@ -81,3 +81,33 @@ def test_loopback_variants_are_accepted(tmp_path):
         names = ja.seed_contexts(tmp_path, good, [("u", "a@juice.sh", "pw")],
                                  http_post=_login_faker(), save_fn=lambda d, c: None)
         assert names == ["u"]
+
+
+def test_login_spec_names_a_live_marker_so_the_probe_needs_no_heuristic():
+    """Without a `live_marker` the session doctor falls back to "200 and no login
+    word in the body" -- a heuristic whose own docstring calls itself wrong for an
+    SPA. The eval has no reason to depend on it: it registers its own users, so it
+    knows a substring that appears in `/rest/user/whoami` only when the request
+    carried THOSE credentials.
+
+    Belt to the braces of the `_looks_logged_out` word-boundary fix: with a marker
+    set, `session_probe` never consults the heuristic at all."""
+    from amaterasu.eval.run_eval import _EVAL_USERS
+
+    marker = (ja.JUICE_SHOP_LOGIN.get("live_marker") or "").strip()
+    assert marker, "the eval's login spec must name a live_marker"
+    for _name, email, _pw in _EVAL_USERS:
+        assert marker in email, f"{marker!r} is not part of {email!r}"
+
+
+def test_seeded_context_carries_the_live_marker(tmp_path):
+    """The marker must survive the login -> AuthContext build, not just sit in the
+    spec dict."""
+    names = ja.seed_contexts(
+        tmp_path, "http://localhost:3000",
+        [("eval-user-a", "a@juice.sh", "pw"), ("eval-user-b", "b@juice.sh", "pw")],
+        http_post=_login_faker())
+    marker = (ja.JUICE_SHOP_LOGIN.get("live_marker") or "").strip()
+    for n in names:
+        ctx = session_mod.load(tmp_path, n) or {}
+        assert (ctx.get("live_marker") or "").strip() == marker, f"{n} lost the live_marker"

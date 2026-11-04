@@ -24,6 +24,14 @@ JUICE_SHOP_LOGIN = {
     "token": {"from": "json", "path": "authentication.token",
               "as_header": "Authorization: Bearer {token}", "as_cookie": "token"},
     "probe_path": "/rest/user/whoami",
+    # The eval registers its own users, so it never needs the session doctor's
+    # "200 and no login word in the body" heuristic -- it knows a substring that
+    # `/rest/user/whoami` returns only when the request carried THOSE credentials.
+    # With a marker set, `session.session_probe` uses it as the SOLE test.
+    # (The heuristic itself used to invert on this very response: it substring-
+    # matched "login" inside `lastLoginIp`, an authenticated-only field, so every
+    # live eval session read as stale and `auth_hunt` no-op'd on every run.)
+    "live_marker": "@juice.sh",
 }
 
 

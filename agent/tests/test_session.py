@@ -1,3 +1,4 @@
+import pytest
 from pathlib import Path
 from amaterasu.agent import session as S
 
@@ -60,3 +61,63 @@ def test_scrub_ignores_short_values_and_never_corrupts_json():
     json.loads(clean)  # must still parse — no structural corruption
     # the tiny non-secret values are not treated as secrets
     assert "<redacted>" not in clean
+
+
+# ── the logged-out heuristic must not fire on an identity field (2026-11-04) ──
+
+_JUICE_WHOAMI = ('{"user":{"id":22,"email":"eval-user-a@juice.sh",'
+                 '"lastLoginIp":"0.0.0.0","profileImage":"/assets/x.svg"}}')
+
+
+def test_logged_out_heuristic_ignores_a_login_word_inside_an_identifier():
+    """`_looks_logged_out` substring-matched "login" anywhere in the body, so
+    `lastLoginIp` -- a field Juice Shop's `/rest/user/whoami` returns ONLY when
+    the request was authenticated -- read as logged out. The very field that
+    proves the session is live was what declared it dead.
+
+    Measured consequence: every eval run reported
+    `auth_hunt_skipped {"registered": 2, "live": 0}` and the whole
+    authenticated surface (IDOR / BAC / privesc / authed XSS) went untested,
+    while a raw probe of the same context returned the authenticated user.
+    `broken-access-control` scored 2/9 on a benchmark whose BAC challenges
+    require two live identities by definition.
+    """
+    from amaterasu.agent.session import _looks_logged_out
+
+    assert _looks_logged_out(_JUICE_WHOAMI) is False
+
+
+@pytest.mark.parametrize("body", [
+    '{"lastLoginIp":"1.2.3.4"}',
+    '{"loginCount":7}',
+    '{"last_login_at":"2026-01-01"}',
+    '{"isLoggedIn":true}',
+    '{"user":{"logins":3}}',
+])
+def test_authenticated_identity_fields_do_not_read_as_logged_out(body):
+    from amaterasu.agent.session import _looks_logged_out
+
+    assert _looks_logged_out(body) is False, f"{body} read as logged out"
+
+
+@pytest.mark.parametrize("body", [
+    '<button>Login</button>',
+    '<a href="/login">Sign in</a>',
+    'please log in to continue',
+    '{"error":"authenticate first"}',
+    '<form action="/login" method="post">',
+])
+def test_a_real_logged_out_body_still_reads_as_logged_out(body):
+    from amaterasu.agent.session import _looks_logged_out
+
+    assert _looks_logged_out(body) is True, f"{body} did NOT read as logged out"
+
+
+def test_session_probe_accepts_the_authenticated_whoami_without_a_marker():
+    """End-to-end on the shape the eval actually produces: status 200, no
+    `live_marker` set, body carrying the authenticated identity."""
+    from amaterasu.agent.session import session_probe
+
+    ctx = {"probe_url": "http://localhost:3003/rest/user/whoami",
+           "cookies": {"token": "t"}, "headers": {}, "live_marker": ""}
+    assert session_probe(ctx, lambda url, ha: (200, _JUICE_WHOAMI)) is True

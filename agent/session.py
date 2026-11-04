@@ -3,6 +3,7 @@ once and injected into every in-scope outbound request. Pure + file-backed; no
 network. Secrets are scrubbed from telemetry via scrub()."""
 from __future__ import annotations
 
+import re
 import json
 import os
 import time
@@ -175,6 +176,18 @@ import urllib.request
 from amaterasu.agent.config import TARGETS_DIR
 
 _LOGIN_MARKERS = ("login", "sign in", "log in", "authenticate")
+# Matched on WORD BOUNDARIES, never as a bare substring. An authenticated API
+# response routinely carries the login word inside a longer identifier --
+# `lastLoginIp`, `loginCount`, `last_login_at`, `"logins"` -- and those fields
+# exist ONLY when the request was authenticated. Substring-matching them inverted
+# the probe: the very field that proves a session is live declared it dead, so
+# `auth_hunt` logged `{"registered": 2, "live": 0}` and the whole authenticated
+# surface went untested on every eval run. `\b` is exactly the right test here:
+# in `lastloginip` the "login" is flanked by word characters so it does not
+# match, while a logged-out SPA's `<button>Login</button>` or `href="/login"` is
+# flanked by non-word characters and still does.
+_LOGIN_MARKER_RE = re.compile(
+    "|".join(r"\b" + re.escape(m) + r"\b" for m in _LOGIN_MARKERS))
 
 
 def probe_url(ctx: dict) -> str:
@@ -185,8 +198,7 @@ def probe_url(ctx: dict) -> str:
 
 
 def _looks_logged_out(body: str) -> bool:
-    low = (body or "").lower()
-    return any(m in low for m in _LOGIN_MARKERS)
+    return bool(_LOGIN_MARKER_RE.search((body or "").lower()))
 
 
 def session_probe(ctx: dict, runner_fn) -> bool:
