@@ -135,9 +135,6 @@ def test_poll_does_not_call_parse_events_or_analyze_run(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise AssertionError("poll path must not call this -- perf regression")
 
-    monkeypatch.setattr(telemetry, "parse_events", boom)
-    monkeypatch.setattr(cost_report, "analyze_run", boom)
-
     apex_dir = tmp_path / "demo"
     path = _seed(apex_dir, [
         {"type": "session_start", "ts": "2026-10-23T00:00:00Z", "phase": "recon"},
@@ -149,9 +146,15 @@ def test_poll_does_not_call_parse_events_or_analyze_run(tmp_path, monkeypatch):
         app = CockpitApp("demo", targets_dir=tmp_path)
         async with app.run_test() as pilot:
             await pilot.pause()
-            # Append a new event after mount (cold_fold already ran at
-            # mount with the module-under-test's own telemetry/cost_report
-            # intact; the assertion that matters is the *tick*, below).
+            # Patch only AFTER mount has settled. mount's own cold_fold is
+            # ALLOWED to call parse_events/analyze_run -- the assertion that
+            # matters is the *tick*, below. Patching before mount instead made
+            # this a race: when cold_fold was still in flight as pilot.pause()
+            # returned, it hit `boom` and failed a test whose own comment says
+            # that call is fine (a rare flake under full-suite load).
+            monkeypatch.setattr(telemetry, "parse_events", boom)
+            monkeypatch.setattr(cost_report, "analyze_run", boom)
+            # Append a new event after mount.
             with path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps({
                     "type": "tool_run", "ts": "2026-10-23T00:00:02Z",
