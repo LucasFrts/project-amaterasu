@@ -17,6 +17,18 @@
 - **Deterministic, injectable** — the capture path and `detail_fn` stay injectable so `--mock` and tests are honest.
 - **Gating** — the anon crawl runs only under `--crawl` (`crawl_anon`); approach A therefore activates IIV only with `--crawl`. Acceptable for the juice-shop benchmark (it runs `--crawl`); note it in the eval wiring.
 
+
+## Backend constraint (found during Task 1, 2026-11-15)
+
+Only **`CDPBackend`** (chrome-devtools) can supply a request body. `AgentBrowserBackend`
+(the DEFAULT `--browser-driver agent-browser`) returns URL only — no body, no headers —
+because its per-request detail tool blocks and was deliberately dropped to fix the
+agent-browser network-tool hang; re-adding it would regress that. lightpanda also has no
+body. So **approach A activates only under `--browser-driver chrome-devtools --crawl`**;
+the default agent-browser crawl captures no bodies and IIV stays dormant there. Task 3's
+juice-shop eval MUST run with `--browser-driver chrome-devtools`. Task 1 fixed the shared
+parser + `CDPBackend.get_request`; Task 2 threads CDP-captured instances into the corpus.
+
 ## Review Focus
 
 - **A captured body with credentials/PII** — must reduce to `body_shape` only; never stored or logged raw. (Task 1/2 test.)

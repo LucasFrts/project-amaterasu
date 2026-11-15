@@ -481,6 +481,8 @@ def parse_network_rows(text: str) -> list[dict]:
 def parse_network_request(text: str) -> dict:
     """`{url, headers}` from a `get_network_request` detail block. The header block
     is `### Request Headers` followed by `- key:value` lines until the next `###`."""
+    if not isinstance(text, str):
+        text = ""
     url = ""
     m = re.search(r"^## Request (\S+)", text or "", re.MULTILINE)
     if m:
@@ -499,7 +501,11 @@ def parse_network_request(text: str) -> dict:
                 k = k.strip()
                 if k and not k.startswith(":"):   # drop HTTP/2 pseudo-headers (:method…)
                     headers[k] = v.strip()
-    return {"url": url, "headers": headers}
+    out = {"url": url, "headers": headers}
+    body = parse_request_body(text)
+    if body is not None:
+        out["body"] = body     # verbatim; body_shape reduction/redaction is corpus.from_capture's job
+    return out
 
 
 _ROOT_URL_RE = re.compile(r'RootWebArea\b.*?url="([^"]*)"')
@@ -514,6 +520,27 @@ def parse_current_url(snapshot_text: str) -> str:
     drive_loop scope audit treats '' as \"unknown, don't block\")."""
     m = _ROOT_URL_RE.search(snapshot_text or "")
     return m.group(1) if m else ""
+
+
+def parse_request_body(text: str):
+    """The `### Request Body` section of a `get_network_request` detail block, verbatim
+    (everything after the header to the next `### ` or EOF). None when the section is
+    absent/empty or the input is malformed — fail-open, never raises."""
+    try:
+        out: list[str] = []
+        in_block = False
+        for line in (text if isinstance(text, str) else "").splitlines():
+            if line.strip().lower().startswith("### request body"):
+                in_block = True
+                continue
+            if in_block:
+                if line.startswith("### "):
+                    break
+                out.append(line)
+        body = "\n".join(out).strip()
+        return body or None
+    except Exception:
+        return None
 
 
 def parse_response_body(text: str) -> str:

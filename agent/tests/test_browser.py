@@ -184,6 +184,35 @@ def test_parse_network_request_headers():
     assert ":method" not in got["headers"]          # pseudo-header dropped
 
 
+def test_parse_request_body_present():
+    txt = ("## Request https://t.com/api/x\nStatus: 201\n"
+           "### Request Headers\n- content-type:application/json\n"
+           "### Request Body\n{\"email\":\"a@b.c\",\"password\":\"p\"}\n"
+           "### Response Headers\n- date:now\n### Response Body\nok\n")
+    assert B.parse_request_body(txt) == '{"email":"a@b.c","password":"p"}'
+    got = B.parse_network_request(txt)
+    assert got["body"] == '{"email":"a@b.c","password":"p"}'   # verbatim, unreduced
+    assert got["headers"]["content-type"] == "application/json"
+    assert B.parse_response_body(txt) == "ok"                  # resp unchanged
+
+
+def test_parse_request_body_absent_or_malformed():
+    txt = "## Request https://t.com/a\n### Request Headers\n- a:b\n### Response Body\nx\n"
+    assert B.parse_request_body(txt) is None
+    assert "body" not in B.parse_network_request(txt)
+    for bad in (None, "", "### Request Body", "\x00\xff###", 123):
+        assert B.parse_request_body(bad) is None
+        B.parse_network_request(bad)
+
+
+def test_cdp_get_request_threads_body():
+    from agent.browser_backend import CDPBackend
+    class L:
+        def call(self, tool, args):
+            return "## Request https://t.com/p\n### Request Body\nx=1\n"
+    assert CDPBackend(L()).get_request(3)["body"] == "x=1"
+
+
 def test_parse_network_rows():
     txt = ("## Network requests\nShowing 1-3 of 3\n"
            "reqid=2 GET https://t.com/a [200]\n"
