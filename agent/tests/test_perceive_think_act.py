@@ -435,6 +435,45 @@ def test_run_loop_stops_on_model_stop_decision():
     assert result.status == "completed"
 
 
+def test_run_loop_offers_write_rows_to_on_request_hook():
+    # The capture hook (B1): run_loop offers each observed WRITE request to
+    # on_request(backend, row), skipping reads.
+    class _NetBackend(_LoopBackend):
+        def observe_network(self, since=None):
+            return [{"reqid": 1, "method": "POST", "url": "https://x.test/api/Users",
+                     "status": 200},
+                    {"reqid": 2, "method": "GET", "url": "https://x.test/", "status": 200}]
+
+    seen = []
+    provider = _SequenceProvider([_reply_for("stop")])
+    run_loop(
+        "x.test", "find bugs", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: _NetBackend(), max_iterations=3,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+        on_request=lambda backend, row: seen.append(row),
+    )
+    assert [r["method"] for r in seen] == ["POST"]   # GET never offered
+    assert seen[0]["reqid"] == 1
+
+
+def test_run_loop_on_request_failure_never_breaks_the_loop():
+    class _NetBackend(_LoopBackend):
+        def observe_network(self, since=None):
+            return [{"reqid": 1, "method": "POST", "url": "https://x.test/a", "status": 200}]
+
+    def boom(backend, row):
+        raise RuntimeError("capture blew up")
+
+    provider = _SequenceProvider([_reply_for("stop")])
+    result = run_loop(
+        "x.test", "find bugs", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: _NetBackend(), max_iterations=3,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+        on_request=boom,
+    )
+    assert result.status == "completed"   # the loop survived the hook raising
+
+
 def test_run_loop_stops_on_no_progress_streak():
     provider = _SequenceProvider([_reply_for("click", new_knowledge=[], target="uid")])
     result = run_loop(

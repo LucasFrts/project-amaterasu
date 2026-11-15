@@ -23,6 +23,11 @@ Degrades cleanly: a `run_loop` "error" status never raises, it just reports
 """
 from __future__ import annotations
 
+import json
+import re
+from pathlib import Path
+
+from amaterasu.agent import corpus as corpus_mod
 from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent.browser_backend import get_browser_backend
 from amaterasu.agent.config import MODEL_CHEAP
@@ -31,6 +36,66 @@ from amaterasu.agent.perceive_think_act import RateTracker, default_jitter, run_
 _WRITE_ACTIONS = ("navigate", "submit")
 _SUBMIT_METHOD = "POST"
 _NAVIGATE_METHOD = "GET"
+
+
+def _persist_explore_capture(apex_dir, host: str, row: dict) -> None:
+    """Append one capture row to `<apex_dir>/replay/explore/<host>.jsonl`, deduped
+    by (method, url). The row carries a `body_shape` (keys/types), NEVER a raw body.
+    Best-effort — a persist failure never breaks the exploration loop."""
+    try:
+        d = Path(apex_dir) / "replay" / "explore"
+        d.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(host)) or "host"
+        f = d / f"{safe}.jsonl"
+        key = (row.get("method"), row.get("url"))
+        if f.exists():
+            for line in f.read_text(encoding="utf-8").splitlines():
+                try:
+                    prev = json.loads(line)
+                except Exception:
+                    continue
+                if (prev.get("method"), prev.get("url")) == key:
+                    return
+        with f.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row) + "\n")
+    except Exception:
+        pass
+
+
+def _make_body_capturer(apex_dir, host: str, *, scope_gate):
+    """Build an `on_request(backend, net_row)` hook for `run_loop`: for a write
+    request the bot fired, fetch its body via the backend (CDP only — agent-browser
+    returns no body, so it degrades to a no-op), REDUCE IT TO body_shape at capture
+    time (never persist the raw body — approach-A privacy finding), strip identity
+    headers, and persist the shape row. Fail-open throughout."""
+    def on_request(backend, net_row: dict) -> None:
+        url = (net_row or {}).get("url") or ""
+        try:
+            if not scope_gate.allows(url):
+                return
+        except Exception:
+            return
+        try:
+            detail = backend.get_request(net_row.get("reqid")) or {}
+        except Exception:
+            return
+        body = detail.get("body")
+        if not body:
+            return  # no request body (agent-browser backend, or a bodyless write)
+        headers = detail.get("headers") or {}
+        ct = next((v for k, v in headers.items()
+                   if str(k).lower() == "content-type"), None)
+        shape = corpus_mod._body_shape_for(ct, body)
+        if not shape:
+            return
+        _persist_explore_capture(apex_dir, host, {
+            "method": str(net_row.get("method", "")).upper(),
+            "url": url,
+            "headers": crawl_mod._strip_identity_headers(headers),
+            "body_shape": shape,
+            "captured_as": "",   # anon/explore → falsy → unauth (approach-A finding)
+        })
+    return on_request
 
 
 def _build_goal(n_wander: int) -> str:
@@ -80,9 +145,14 @@ def explore_host(host: str, *, scope_gate, provider, sd, auth_ctx=None,
                  event_log=None, backend_factory=get_browser_backend,
                  n_wander: int = 2, hammer_k: int = 3, hammer_window_s: float = 300,
                  no_progress_limit: int = 4, flow_cap: int = 1,
-                 max_iterations: int = 25, run_loop_fn=run_loop,
+                 max_iterations: int = 25, run_loop_fn=run_loop, apex_dir=None,
                  agent_id: str | None = None, parent: str | None = None) -> dict:
     goal = _build_goal(n_wander)
+    # When an apex_dir is given, capture the request bodies of the writes the bot
+    # fires (reduced to body_shape) so the post-explore_bot IIV battery pass can
+    # bind. Inert without apex_dir — the hook stays None and run_loop no-ops it.
+    on_request = (_make_body_capturer(apex_dir, host, scope_gate=scope_gate)
+                  if apex_dir else None)
 
     surface_added = 0
     suspected_added = 0
@@ -97,7 +167,7 @@ def explore_host(host: str, *, scope_gate, provider, sd, auth_ctx=None,
             max_iterations=max_iterations, no_progress_limit=no_progress_limit,
             jitter_fn=default_jitter, rate_tracker=RateTracker(k=hammer_k,
                                                                  window_s=hammer_window_s),
-            auth_ctx=auth_ctx, event_log=event_log,
+            auth_ctx=auth_ctx, event_log=event_log, on_request=on_request,
             agent_id=agent_id, parent=parent,
         )
         last_result = result

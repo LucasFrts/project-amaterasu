@@ -57,6 +57,88 @@ def test_explore_host_wanders_before_first_write_action():
     assert "browse" in goal or "visit other screens" in goal or "wander" in goal
 
 
+# --- B1: explore_bot request-body capture -----------------------------------
+from amaterasu.agent.explore_bot import _make_body_capturer  # noqa: E402
+
+
+class _FakeCDPBackend:
+    """Returns a real request body for a known reqid (the CDP shape)."""
+    def __init__(self, body, headers=None):
+        self._body = body
+        self._headers = headers or {"Content-Type": "application/json"}
+
+    def get_request(self, reqid):
+        return {"url": "http://x.test/api/Users", "headers": self._headers,
+                "body": self._body}
+
+
+class _FakeAgentBrowserBackend:
+    """agent-browser shape: URL only, no body (degrade path)."""
+    def get_request(self, reqid):
+        return {"url": "http://x.test/api/Users", "headers": {}}
+
+
+def _net_row(method="POST", url="http://x.test/api/Users", reqid=7):
+    return {"reqid": reqid, "method": method, "url": url, "status": 200}
+
+
+def test_body_capturer_persists_shape_never_raw(tmp_path):
+    cap = _make_body_capturer(tmp_path, "x.test", scope_gate=_FakeScopeGate())
+    cap(_FakeCDPBackend('{"email":"a@b.co","password":"SUPERSECRET123"}'), _net_row())
+    f = tmp_path / "replay" / "explore" / "x.test.jsonl"
+    assert f.exists()
+    raw = f.read_text()
+    assert "SUPERSECRET123" not in raw          # the raw credential value never lands
+    assert "a@b.co" not in raw
+    import json as _j
+    row = _j.loads(raw.splitlines()[0])
+    assert row["body_shape"] == {"email": "str", "password": "str"}
+    assert row["method"] == "POST"
+    assert "body" not in row                     # no raw-body field at all
+
+
+def test_body_capturer_dedups_by_method_and_url(tmp_path):
+    cap = _make_body_capturer(tmp_path, "x.test", scope_gate=_FakeScopeGate())
+    b = _FakeCDPBackend('{"a":1}')
+    cap(b, _net_row()); cap(b, _net_row())
+    f = tmp_path / "replay" / "explore" / "x.test.jsonl"
+    assert len(f.read_text().splitlines()) == 1
+
+
+def test_body_capturer_skips_when_no_body_agent_browser(tmp_path):
+    cap = _make_body_capturer(tmp_path, "x.test", scope_gate=_FakeScopeGate())
+    cap(_FakeAgentBrowserBackend(), _net_row())
+    assert not (tmp_path / "replay" / "explore" / "x.test.jsonl").exists()
+
+
+def test_body_capturer_drops_out_of_scope(tmp_path):
+    class _Deny:
+        def allows(self, url):
+            return False
+    cap = _make_body_capturer(tmp_path, "x.test", scope_gate=_Deny())
+    cap(_FakeCDPBackend('{"a":1}'), _net_row(url="http://evil.test/x"))
+    assert not (tmp_path / "replay" / "explore" / "x.test.jsonl").exists()
+
+
+def test_explore_host_threads_on_request_only_with_apex_dir():
+    seen = {}
+
+    def fake_run_loop(host, goal, **kwargs):
+        seen["on_request"] = kwargs.get("on_request", "MISSING")
+        return LoopResult(status="completed", steps=[], knowledge=[],
+                           cost_usd=0.0, why="stop")
+
+    # no apex_dir -> hook is None
+    explore_host("x.test", scope_gate=_FakeScopeGate(), provider=_FakeProvider(),
+                 sd=_FakeSubdomain(), run_loop_fn=fake_run_loop)
+    assert seen["on_request"] is None
+
+    # apex_dir set -> a real callable hook is threaded
+    explore_host("x.test", scope_gate=_FakeScopeGate(), provider=_FakeProvider(),
+                 sd=_FakeSubdomain(), run_loop_fn=fake_run_loop, apex_dir="/tmp/x")
+    assert callable(seen["on_request"])
+
+
 def test_explore_host_stops_after_flow_cap_reached():
     calls = []
 

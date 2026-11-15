@@ -52,6 +52,9 @@ def _capture(backend, *, step_index: int, since=None) -> Capture:
 
 _ACTIONS = ("click", "type", "navigate", "submit", "wait", "stop")
 _HISTORY_TAIL = 8
+# Write methods whose observed network rows are offered to an optional
+# `on_request` capture hook (IIV body capture rides this — see explore_bot).
+_WRITE_METHODS = ("POST", "PUT", "PATCH")
 
 
 @dataclass
@@ -276,7 +279,7 @@ def _emit_step(event_log, *, host: str, agent_id, parent, step_index: int,
 def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHEAP,
              backend_factory=get_browser_backend, max_iterations: int = 25,
              no_progress_limit: int = 4, jitter_fn=None, rate_tracker=None,
-             auth_ctx: dict | None = None, event_log=None,
+             auth_ctx: dict | None = None, event_log=None, on_request=None,
              agent_id: str | None = None, parent: str | None = None) -> LoopResult:
     if jitter_fn is None:
         jitter_fn = default_jitter
@@ -312,6 +315,17 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
     try:
         for i in range(max_iterations):
             capture = _capture(backend, step_index=i)
+            # Optional capture hook: offer each observed WRITE request to
+            # `on_request(backend, row)` so a caller (explore_bot) can fetch its
+            # body and persist a shape. Best-effort — never breaks the loop,
+            # inert when on_request is None.
+            if on_request is not None:
+                for _row in (capture.network_tail or []):
+                    if str((_row or {}).get("method", "")).upper() in _WRITE_METHODS:
+                        try:
+                            on_request(backend, _row)
+                        except Exception:
+                            pass
             decision = _analyze(capture, goal=goal, history=history,
                                  provider=provider, model=model_tier)
             # TODO(cost tracking): no step-level cost API exists below this
