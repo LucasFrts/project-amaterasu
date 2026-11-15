@@ -228,22 +228,28 @@ Four opus lenses on the T1/T4/T5 diff proved the T3/T4/T5 decomposition split on
 coupled mechanism, and that the write gate shipped with ROE holes. T1 landed clean.
 The resolved contract, binding on the fix loop and on T3:
 
-**The `invalid-accepted` mechanism (executor + oracle), per matched endpoint+template:**
-1. **valid-baseline write** — the corpus-rebuilt *observed* body (a sanctioned
-   minimal-write). Not `_inject(sc, None)` (empty body) — an empty body would itself
-   be rejected, so the Scenario must carry the valid base body distinctly from the
-   mutation (new field, e.g. `Scenario.baseline_body`; T3 populates it from the
-   corpus rebuild, the fix loop defines the plumbing + tests it with an injected
-   `send_fn`).
-2. **invalid-primary write** — valid base body + one invalid mutation.
-3. **confirm GET** — a read re-fetching the resource (reads pass the gate freely).
-- **Oracle `strong` iff:** baseline write accepted (2xx) AND invalid-primary accepted
-  (2xx) AND the injected invalid value **persisted/echoed** in the confirm-GET (or
-  primary) body. **Status-only is never `strong`** (≤ `weak`) — kills the catch-all-200
-  false-positive factory. Evidence must distinguish `baseline is None` (no contrast
-  sent) from `baseline present but non-2xx`.
-- Counts as **one sanctioned write-pair (2 writes) + 1 read** per (canonical-endpoint,
-  template), under the global write cap below.
+**The `invalid-accepted` mechanism (executor + oracle), per matched endpoint+template.**
+PREFERRED (security-lens option a — costs zero extra writes): the **baseline is the
+corpus-recorded valid response** (the status/body already observed for this endpoint,
+which is how the body shape is known) — fed to the oracle as `baseline`, NOT re-sent.
+Then the probe sends only:
+1. **invalid-primary write** — the corpus-rebuilt valid body + one invalid mutation
+   (the single sanctioned minimal-write).
+2. **confirm GET** — a read re-fetching the resource (reads pass the gate freely).
+The fix loop MUST verify the corpus actually carries the observed valid-response
+status (check `corpus.py`); if it does, use option (a) — 1 write + 1 read. If it does
+NOT, fall back to option (b): send a valid-baseline write too (the corpus-rebuilt body,
+carried distinctly from the mutation, not `_inject(sc, None)` which is an empty body) —
+a sanctioned write-PAIR (2 writes) counted against the cap below. Either way the
+Scenario needs the valid base body to form the mutation.
+- **Oracle `strong` iff:** baseline accepted (2xx) AND invalid-primary accepted (2xx)
+  AND the injected invalid value is **observable as persisted/echoed** in the
+  confirm-GET (or primary) body. **Status-only is never `strong`** (≤ `weak`) — a
+  GraphQL/always-200 endpoint, or `200 {"success":false}`, must not score `strong`
+  (bug-hunter + security lenses). Evidence must distinguish `baseline is None` (no
+  contrast available) from `baseline present but non-2xx`.
+- Counts as **one sanctioned write (option a) or write-pair (option b) + 1 read** per
+  (canonical-endpoint, template), under the global write cap below.
 
 **Write-safety gate requirements (all fail-closed):**
 - **Per-run write cap** — `BATTERY_MAX_WRITES_PER_RUN` (small constant in config),
