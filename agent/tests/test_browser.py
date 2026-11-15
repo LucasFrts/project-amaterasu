@@ -206,7 +206,7 @@ def test_parse_request_body_absent_or_malformed():
 
 
 def test_cdp_get_request_threads_body():
-    from agent.browser_backend import CDPBackend
+    from amaterasu.agent.browser_backend import CDPBackend
     class L:
         def call(self, tool, args):
             return "## Request https://t.com/p\n### Request Body\nx=1\n"
