@@ -316,3 +316,30 @@ testable. T3 must deliver:
   baseline, not `"" in body` (`if marker:` is falsy on `""`).
 - only THEN may `invalid-accepted` return `strong`, gated on the confirm-GET record
   match (never primary-echo alone).
+
+## Approach-A activation handoff (2026-11-15)
+
+The 5-task IIV plan is landed but the battery is DORMANT: no endpoint carries an
+observed `body_shape` at battery time (corpus build runs inside `_phase_battery`,
+before crawl/auth_hunt capture bodies — `corpus.py` R8). Approach A (operator-chosen)
+activates it. Scope for the approach-A wave:
+
+1. **Request-body capture.** `agent/browser.py:parse_network_request` extracts URL +
+   headers + the RESPONSE body, NOT the request POST body. Add parsing of the
+   `### Request Body` section of a `get_network_request` detail block.
+2. **Capture in the pre-battery anon crawl.** During the recon anon browser crawl
+   (`crawl_anon`/`seed_surface`, runs before battery), for each POST/PUT/PATCH XHR,
+   fetch its detail + request body and build capture rows in `from_capture` shape.
+3. **Feed `capture_rows`.** `_build_corpus_items_by_host` (orchestrator ~2430) must pass
+   those rows into `harvest_requests(..., capture_rows=...)` so `RequestRecord.body_shape`
+   is populated at battery time. (The param already exists; the live call omits it.)
+4. **Validate live (acceptance):** fresh juice-shop eval — expect several of the 8 IIV
+   challenges to move not-seen → dispatched/exploited; archive events.jsonl first.
+   Measure + tune these, which were deliberately deferred as target-dependent:
+   - `BATTERY_MAX_WRITES_PER_RUN` (=10) and `BATTERY_IIV_MAX_SCENARIOS_PER_ENDPOINT`
+     (=3) sizing vs the real endpoint distribution.
+   - the role-echo ceiling: Admin Registration caps at `weak` if `GET /api/Users/{id}`
+     scrubs `role` from its body (structural, not a bug) — decide if a secondary oracle
+     is warranted.
+   - `rank_scenarios` endpoint-major ordering only holds for corpus-sourced endpoints
+     today; revisit if a mined-endpoint source starts carrying `body_shape`.
