@@ -265,3 +265,54 @@ Scenario needs the valid base body to form the mutation.
   scope-refused send).
 - **Audit wired live** — thread `elog` through `orchestrator._run_battery` →
   `battery_run` so `battery_minimal_write` actually fires in a real run.
+
+## Adjudication — Wave-1 re-review (2026-11-15, fix-loop cap reached)
+
+Three opus re-review lenses on the fix loop found: the write-gate is sound except
+two holes the fix itself introduced/exposed; and the oracle `strong`-path is a
+false-positive factory that cannot be made correct in Wave-1 isolation (every
+failure traces to the missing T3 template/marker/`base_body` contract). Ruling:
+
+**A. Harden the write gate airtight (Wave-1 fix loop 2):**
+- **base_body override escape (CRITICAL)** — the gate scanned only the primary
+  `payload`; the baseline leg sends `base_body`, so a `_method:DELETE` in `base_body`
+  reached the wire ungated. Gate EVERY write leg's effective `(method, headers, body)`
+  immediately before ITS send, not the primary once.
+- **per-host vs run-wide cap (IMPORTANT)** — `writes_used` resets per `run()` (one per
+  host) → `10×N` writes run-wide. Thread ONE shared write ledger across hosts in
+  `_battery_phase` so `BATTERY_MAX_WRITES_PER_RUN` is genuinely run-wide (its docstring
+  already claims this).
+- **canonical key (MINOR)** — lowercase host, drop default port + userinfo.
+- **baseline-leg refusal (MINOR)** — if the baseline write is refused, append a
+  refused result and `continue` before the primary; don't fire the invalid write with
+  no valid contrast, don't over-count/over-audit.
+- **audit after send (MINOR)** — emit `battery_minimal_write` / increment `writes_used`
+  only after a non-refused `_timed_send`.
+
+**B. Oracle is WEAK-ONLY in Wave-1.** Remove the substring-`marker`-in-body `strong`
+path entirely (both the collection-GET persistence and the primary-echo fallback):
+all three lenses proved it mints false `strong` on mass-assignment/common-value
+markers and on 2xx validation-rejections that reflect the input. In Wave-1,
+`invalid-accepted` returns at most **`weak`** (baseline 2xx AND primary 2xx, no
+deterministic persistence proof) — a warm lead routed to the hunter, never 7-Q-gate
+EVIDENCE. Keep the baseline/status/`no-baseline-contrast` logic. `none` otherwise.
+
+**C. The deterministic `strong` persistence proof moves into a MERGED Task 3**
+(templates + loader + oracle strong-path together), where it is buildable and
+testable. T3 must deliver:
+- **record-targeting confirm-GET** — parse the created resource id/`Location` from the
+  primary POST response and `GET <collection>/<id>`; if no id is recoverable, skip the
+  confirm (do NOT fall back to a collection GET — that caused the mass-assignment false
+  positive).
+- **structural persistence match** — parse the confirm-GET body as JSON and require the
+  injected `field == value` on the fetched record, not a raw substring; AND require the
+  value to be ABSENT from the baseline (rules out "it was already there").
+- **marker contract** — the loader binds the oracle marker to the injected invalid
+  value's distinctive string form; a template whose invalid value is non-distinctive
+  (`0`, `-1`, `admin`, empty) must carry a canary/boundary that makes persistence
+  observable, or rely on the structural `field==value` match instead of substring.
+- **empty/relationship IIV** — empty-required-field and password-mismatch shapes have no
+  single markerable value; prove via the record's field being empty/mismatched vs the
+  baseline, not `"" in body` (`if marker:` is falsy on `""`).
+- only THEN may `invalid-accepted` return `strong`, gated on the confirm-GET record
+  match (never primary-echo alone).

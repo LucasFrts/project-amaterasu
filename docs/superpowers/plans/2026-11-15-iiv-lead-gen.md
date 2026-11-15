@@ -237,3 +237,20 @@ def test_unknown_method_or_missing_safety_is_denied():
 ## Acceptance (post-plan, not a task)
 
 Fresh juice-shop eval on `feat/iiv-lead-gen` (archive `targets/<apex>/events.jsonl` first — telemetry is wiped at run start): expect several of the 8 IIV challenges to move `not-seen` → `dispatched`/exploited and the impact rate to rise above 29%. Run the full `agent/` + `battery/` + `eval/` suites green before the eval.
+
+## Amendment (2026-11-15, Wave-1 adjudication)
+
+Task 3 is now a MERGED task: battery templates **+ the oracle `strong` persistence
+path** (deferred out of Wave-1 — see spec "## Adjudication"). Beyond the original
+Task 3, it must implement, with tests:
+- the loader binding `Scenario.base_body` (corpus-rebuilt valid body) and the oracle
+  `marker` (the injected invalid value's distinctive form) for each IIV template;
+- the record-targeting confirm-GET (id/`Location` from the primary response → `GET
+  <collection>/<id>`; skip if no id — never collection-GET fallback);
+- the structural persistence oracle in `oracle._invalid_accepted` (`strong` iff the
+  injected `field==value` is on the re-fetched record AND absent from the baseline);
+  empty/relationship shapes proved via field-empty/mismatch vs baseline;
+- an end-to-end executor test: a real IIV template → write-pair + record-confirm →
+  `strong` only on genuine persistence, `weak` on status-only, no false `strong` on a
+  2xx validation-rejection that echoes the input or on a mass-assignment ignored field.
+Wave-1 ships `invalid-accepted` as weak-only; this task turns on `strong`.
