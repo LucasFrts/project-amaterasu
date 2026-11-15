@@ -254,3 +254,16 @@ Task 3, it must implement, with tests:
   `strong` only on genuine persistence, `weak` on status-only, no false `strong` on a
   2xx validation-rejection that echoes the input or on a mass-assignment ignored field.
 Wave-1 ships `invalid-accepted` as weak-only; this task turns on `strong`.
+
+## Task 2 review ledger (2026-11-15)
+
+Task 2 reviewed SOUND by architect + bug-hunter (classification-only, no traffic).
+Fixed inline: camelCase bulk under-match (`/api/bulkItems` now excluded via a
+camelCase→delimiter split before the bulk regex; test added). Ledgered (cosmetic,
+non-blocking): a dangling history comment on `config.MATRIX_CLASSES_PER_ENDPOINT`.
+**Carried into Task 3 (real contract):** when the corpus tags upload endpoints, do
+NOT set `body_params=[]` on a multipart-only upload (no JSON params) — that would
+filter IIV off "Upload Size", the one challenge that most needs a size/boundary
+probe. The `body_params==[]` → no-IIV branch is a Task-3 corpus-path contract (no
+live surface builder sets `body_params` today; every non-bulk POST/PUT/PATCH gets
+IIV at classify time, and the observed-body gate lives at the battery loader).

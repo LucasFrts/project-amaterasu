@@ -13,11 +13,23 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qs, urlparse
 
-from amaterasu.agent.config import MATRIX_CLASSES_PER_ENDPOINT
+from amaterasu.agent.config import (
+    MATRIX_CLASSES_PER_ENDPOINT, MATRIX_CLASSES_PER_WRITE_ENDPOINT,
+)
 from amaterasu.agent.personas import skill_dir_for
 from amaterasu.agent.vuln_catalog import normalize_vuln_class
 
 _STATE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+# improper-input-validation probes a single bounded write (ROE minimal-write): only
+# create/update verbs carry it. DELETE has no body to invalidate; bulk shapes would
+# multiply writes. Both are excluded at CLASSIFY time so IIV never takes a cap slot it
+# cannot probe (spec 2026-11-15-iiv-lead-gen-design, seam 2).
+_IIV_METHODS = {"POST", "PUT", "PATCH"}
+_BULK_TOKENS = ("bulk", "batch", "mass", "multi", "many")
+# A camelCase boundary (bulkItems, batchCreate) carries no delimiter, so the
+# whole-word bulk regex below would miss it; split it to a delimiter first.
+_CAMEL_BOUND = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_IIV_CLASS = "improper-input-validation"
 _STATIC_EXT = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
                ".woff", ".woff2", ".ttf", ".map", ".mp4", ".webp", ".avif")
 _AUTH_TOKENS = ("login", "logout", "auth", "oauth", "sso", "saml", "token",
@@ -132,6 +144,24 @@ def url_to_endpoint(url: str, method: str = "GET") -> dict:
             "params": sorted(parse_qs(pr.query).keys()), "url": url}
 
 
+def _is_bulk_path(lpath: str) -> bool:
+    """Bulk/batch shape: a whole-word bulk token in the path (/items/bulk,
+    /orders/batch, /users/bulk-create) — NOT substrings such as /multimedia."""
+    return any(re.search(rf"(^|[/._-]){tok}([/._-]|$)", lpath) for tok in _BULK_TOKENS)
+
+
+def _is_write_with_body(n: dict, ep: dict) -> bool:
+    """POST/PUT/PATCH, non-bulk, with a body to mutate. Surface builders (crawl,
+    js-catalog, fingerprint) carry no body schema, so — exactly like the sqli/nosqli
+    "body" rules — the write verb implies the body slot; an endpoint that DECLARES
+    `body_params` (list) as empty has no body and is not eligible."""
+    if n["method"] not in _IIV_METHODS or _is_bulk_path(
+            _CAMEL_BOUND.sub("-", n["path"]).lower()):
+        return False
+    declared = ep.get("body_params")
+    return declared is None or bool(declared)
+
+
 def _norm(ep: dict) -> dict:
     path = ep.get("path") or ""
     return {"path": path, "lpath": path.lower(),
@@ -189,6 +219,8 @@ def _raw_classes(ep: dict) -> list[tuple[str, str, int, int]]:
             out += [("account-takeover", "", 1, 2)]
     if lpath.endswith(".xml") or "xml" in n["resource"].lower():
         out += [("xxe", "body", 2, 1)]
+    if _is_write_with_body(n, ep):               # invalid-input probe slot (additive)
+        out += [(_IIV_CLASS, "body", 2, 1)]
     if state:                                    # body -> deserialization (KB: RCE/auth-bypass)
         out += [("deserialization", "body", 2, 1)]
     if any(tok in lpath for tok in _LLM_TOKENS):  # LLM/AI endpoint (hunt-llm-ai)
@@ -224,4 +256,12 @@ def endpoint_vuln_classes(
     items = sorted(best.values(), key=lambda t: (t[2], -t[3], t[0], t[1]))
     if not items:
         return [("generic", "", 3, 0)]   # back-compat floor: no rule matched
+    # Write-with-body endpoints get ONE extra slot reserved for IIV: the classic classes
+    # are capped at MATRIX_CLASSES_PER_ENDPOINT exactly as before (nothing displaced) and
+    # IIV is appended on top, so it can never be the class the slice drops.
+    iiv = [t for t in items if t[0] == _IIV_CLASS]
+    if iiv:
+        rest = [t for t in items if t[0] != _IIV_CLASS][:MATRIX_CLASSES_PER_ENDPOINT]
+        kept = sorted(rest + iiv[:1], key=lambda t: (t[2], -t[3], t[0], t[1]))
+        return kept[:MATRIX_CLASSES_PER_WRITE_ENDPOINT]
     return items[:MATRIX_CLASSES_PER_ENDPOINT]

@@ -63,11 +63,12 @@ def test_unknown_class_never_emitted():
 
 def test_per_endpoint_cap_keeps_highest_tier():
     # a rich endpoint that matches many classes yields at most the cap, tier-1 kept
-    from amaterasu.agent.config import MATRIX_CLASSES_PER_ENDPOINT
+    from amaterasu.agent.config import MATRIX_CLASSES_PER_WRITE_ENDPOINT
     ep = {"method": "POST", "path": "/rest/user/login",
           "params": ["q", "redirect", "template"], "sensitive": True}
     got = endpoint_vuln_classes(ep)
-    assert len(got) <= MATRIX_CLASSES_PER_ENDPOINT
+    # POST+body now carries the reserved IIV slot (cap 5, not 4); see IIV tests below
+    assert len(got) <= MATRIX_CLASSES_PER_WRITE_ENDPOINT
     assert min(t for (_c, _p, t, _r) in got) == 1   # a tier-1 lead survived the cap
 
 
@@ -213,3 +214,77 @@ def test_host_tech_never_removes_an_existing_class():
     with_tech = {(c, p) for c, p, _t, _r in
                  endpoint_vuln_classes(ep, host_tech={"tech": [], "versions": {}})}
     assert without <= with_tech
+
+
+# ── improper-input-validation (IIV) on write-with-body endpoints ─────────────
+
+def _iiv_classes(ep):
+    return [c for (c, _p, _t, _r) in endpoint_vuln_classes(ep)]
+
+
+def test_post_with_body_emits_iiv_and_keeps_existing_classes():
+    ep = {"method": "POST", "path": "/api/Feedbacks", "params": ["comment", "rating"],
+          "body_params": ["comment", "rating"], "sensitive": True}
+    # the classes the endpoint earns WITHOUT IIV (the pre-existing 4-cap result)
+    baseline = {c for c in _iiv_classes({**ep, "method": "POST", "body_params": []})}
+    classes = _iiv_classes(ep)
+    assert "improper-input-validation" in classes
+    assert len(classes) <= 5                 # cap raised on write+body
+    assert {"sqli", "csrf"} & set(classes)   # existing classes not displaced
+    assert baseline <= set(classes)          # strictly additive
+
+
+def test_iiv_survives_on_a_dense_write_endpoint():
+    # many per-param + path rules fire; IIV must still be the retained 5th, and the
+    # other four must be exactly what the old 4-cap kept (nothing displaced).
+    from amaterasu.agent.config import MATRIX_CLASSES_PER_ENDPOINT
+    ep = {"method": "POST", "path": "/rest/user/login",
+          "params": ["q", "redirect", "template"], "sensitive": True}
+    got = endpoint_vuln_classes(ep)
+    classes = [c for (c, _p, _t, _r) in got]
+    assert "improper-input-validation" in classes
+    assert len(got) == MATRIX_CLASSES_PER_ENDPOINT + 1
+
+
+def test_get_endpoint_has_no_iiv_and_cap_stays_4():
+    from amaterasu.agent.config import MATRIX_CLASSES_PER_ENDPOINT
+    ep = {"method": "GET", "path": "/api/Products", "params": ["id", "q", "redirect", "template"]}
+    got = endpoint_vuln_classes(ep)
+    assert "improper-input-validation" not in [c for (c, *_r) in got]
+    assert len(got) <= MATRIX_CLASSES_PER_ENDPOINT == 4
+
+
+def test_delete_endpoint_never_emits_iiv():
+    ep = {"method": "DELETE", "path": "/api/BasketItems/{id}", "params": [], "body_params": []}
+    assert "improper-input-validation" not in _iiv_classes(ep)
+    ep2 = {"method": "DELETE", "path": "/api/BasketItems/{id}", "params": ["x"],
+           "body_params": ["x"]}
+    assert "improper-input-validation" not in _iiv_classes(ep2)
+
+
+def test_bulk_write_endpoint_never_emits_iiv():
+    for path in ("/api/items/bulk", "/api/orders/batch", "/api/users/bulk-create"):
+        ep = {"method": "POST", "path": path, "params": [], "body_params": ["a"]}
+        assert "improper-input-validation" not in _iiv_classes(ep), path
+
+
+def test_camelcase_bulk_write_endpoint_never_emits_iiv():
+    # camelCase bulk shapes carry no delimiter; the bulk filter must still catch them.
+    for path in ("/api/bulkItems", "/api/batchCreate", "/api/users/bulkDelete"):
+        ep = {"method": "POST", "path": path, "params": [], "body_params": ["a"]}
+        assert "improper-input-validation" not in _iiv_classes(ep), path
+    # ...but a substring like multimedia/company must NOT be excluded.
+    ep = {"method": "POST", "path": "/api/multimediaUpload", "params": [], "body_params": ["a"]}
+    assert "improper-input-validation" in _iiv_classes(ep)
+
+
+def test_write_without_declared_body_does_not_emit_iiv():
+    ep = {"method": "POST", "path": "/api/Feedbacks", "params": [], "body_params": []}
+    assert "improper-input-validation" not in _iiv_classes(ep)
+
+
+def test_write_with_implicit_body_slot_emits_iiv():
+    # production surface builders (crawl/js-catalog/fingerprint) don't carry body
+    # params; like sqli/nosqli "body", the write verb implies the body slot.
+    ep = {"method": "PUT", "path": "/api/Products/{id}", "params": []}
+    assert "improper-input-validation" in _iiv_classes(ep)

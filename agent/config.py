@@ -316,6 +316,10 @@ SPECIALIZED_PER_HOST = 8        # Top-N suspected classes hunted per host (Spec 
                                 # 3->8; the breadth quota rotates them, so a wider
                                 # per-host class set no longer dogpiles tier-1).
 MATRIX_CLASSES_PER_ENDPOINT = 4   # max leads emitted per endpoint by endpoint_matrix
+# Write-with-body endpoints (POST/PUT/PATCH, non-bulk) carry ONE extra slot reserved for
+# `improper-input-validation`: the 4 best classic classes are kept exactly as before and
+# IIV is additive on top (never displaces, never sliced). Not a global bump.
+MATRIX_CLASSES_PER_WRITE_ENDPOINT = MATRIX_CLASSES_PER_ENDPOINT + 1
                                   # (highest-tier first) so one endpoint can't
                                   # monopolize the surface budget (25).
                                   # Bumped 3->4 2026-07-14 (Spec 2, required for
