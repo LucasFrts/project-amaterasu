@@ -459,6 +459,48 @@ def _oob(spec, baseline, responses, marker, collaborator) -> OracleResult:
     return OracleResult(False, "weak", "oob", {"note": "no OOB callback; differential only"})
 
 
+def _status_int(resp) -> int:
+    try:
+        return int((resp or {}).get("status") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _invalid_accepted(spec, baseline, responses, marker) -> OracleResult:
+    """Improper input validation: a deliberately-invalid value is accepted.
+
+    `baseline` is the VALID write's own response (Wave-1 review resolution,
+    option b: the executor sends a real, sanctioned second write to form
+    this contrast, since `agent/corpus.py`'s RequestRecord carries no
+    recorded valid-response status at all); `responses[0]` is the
+    invalid-primary write (no confirm-GET is sent in Wave-1: the weak-only
+    oracle would ignore it).
+
+    WEAK-ONLY in Wave-1 (spec "## Adjudication" item B): this oracle can
+    NEVER return `strong`. A substring-`marker`-in-body persistence check was
+    proven (three review lenses) to mint false `strong` on mass-assignment /
+    common-value markers and on 2xx validation-rejections that merely reflect
+    the input. Baseline 2xx AND primary 2xx is therefore only a warm lead
+    routed to the hunter, never 7-Q-gate EVIDENCE. The deterministic `strong`
+    persistence proof (record-targeting confirm-GET + structural field==value
+    match + baseline-absence + marker contract) is deferred to the merged
+    Task 3 -- spec "## Adjudication" item C. `marker` is intentionally unused
+    here. `baseline is None` (no contrast at all) is reported distinctly from
+    `baseline present but non-2xx`.
+    """
+    if baseline is None:
+        return OracleResult(False, "none", "invalid-accepted", {"why": "no-baseline-contrast"})
+    b = _status_int(baseline)
+    p = _status_int(responses[0] if responses else None)
+    ev = {"baseline_status": b, "primary_status": p}
+    if not (200 <= b < 300):
+        return OracleResult(False, "none", "invalid-accepted", {**ev, "why": "baseline-not-2xx"})
+    if not (200 <= p < 300):
+        return OracleResult(False, "none", "invalid-accepted", {**ev, "why": "primary-rejected"})
+    return OracleResult(True, "weak", "invalid-accepted",
+                        {**ev, "why": "accepted-status-only-strong-deferred-to-t3"})
+
+
 _DISPATCH = {
     # "reflection" is NOT here — evaluate() intercepts and dispatches it to
     # _reflection directly (it needs the `payload` kwarg this table can't carry).
@@ -467,6 +509,7 @@ _DISPATCH = {
     "diff": _diff,
     "signature": _signature,
     "header": _header,
+    "invalid-accepted": _invalid_accepted,
 }
 
 

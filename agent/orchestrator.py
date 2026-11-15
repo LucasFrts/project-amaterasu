@@ -1502,7 +1502,8 @@ def _corpus_safe_endpoints(endpoints: list[dict]) -> tuple[list[dict], int]:
 
 def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
                   budget: int | None = None, pacer=None,
-                  corpus_items: list[dict] | None = None) -> dict:
+                  corpus_items: list[dict] | None = None, elog=None,
+                  write_ledger=None) -> dict:
     """Seed-only (zero-LLM) deterministic battery for one host; writes + returns the brief.
 
     `corpus_items` (Task 5's ranked corpus, when a run has one) is UNIONED
@@ -1570,7 +1571,8 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
     eff_budget = stats.get("budget") or DEFAULT_MAX_SCENARIOS
     max_scenarios = min(eff_budget, DEFAULT_MAX_SCENARIOS)
     results = battery_run(scenarios, send_fn=send_fn, in_scope=in_scope,
-                          max_scenarios=max_scenarios)
+                          max_scenarios=max_scenarios, elog=elog,
+                          write_ledger=write_ledger)
     brief = _battery_brief(results)
     brief["scenario_stats"] = stats
     # Authz surface: id-bearing endpoints become authz candidates the hunt-entry
@@ -1603,6 +1605,11 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
     open) still runs the unchanged mined-surface path -- see
     `_corpus_endpoints`/`_battery_endpoints`."""
     ran = 0
+    # ONE write ledger for the whole phase, threaded into every host's
+    # executor.run: BATTERY_MAX_WRITES_PER_RUN is a run-wide ceiling, not a
+    # per-host one (a per-call counter would allow 10 x hosts real writes).
+    from amaterasu.agent.battery.executor import WriteLedger
+    write_ledger = WriteLedger()
     for sub in apex.state.get("subdomains", []):
         sd = apex.subdomain(sub["host"])
         if sd.state.get("battery") and not refresh:
@@ -1617,7 +1624,8 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
         host_corpus = (corpus_items_by_host or {}).get(sub["host"])
         try:
             brief = _run_battery(sd, base_url=base_url, in_scope=in_scope, send_fn=send_fn,
-                                  budget=budget, pacer=pacer, corpus_items=host_corpus)
+                                  budget=budget, pacer=pacer, corpus_items=host_corpus, elog=elog,
+                                  write_ledger=write_ledger)
         except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
             if elog:
                 elog.emit("battery_error", host=sub["host"], phase="battery",

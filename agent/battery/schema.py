@@ -62,4 +62,4 @@ class Template:
     oracle: OracleSpec
     impact_tier: str = "medium"
     tier: str = "weak"  # strong | weak
-    safety: str = "read-only"  # documentation only; payload_gate is the real gate
+    safety: str = "read-only"  # enforced by executor._write_gate: POST/PUT/PATCH need "minimal-write"; DELETE/unknown denied. payload_gate filters payload content separately

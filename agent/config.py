@@ -283,6 +283,19 @@ ARCHIVE_API_TOOLS = frozenset({"gau", "waybackurls"})
 BATTERY_SCENARIO_BUDGET = 100
 BATTERY_SCENARIO_BUDGET_FORGE = 24
 
+# --- Per-run write cap (Wave-1 IIV lead-gen review, 2026-11-15) ------------
+# `BATTERY_SCENARIO_BUDGET`/`DEFAULT_MAX_SCENARIOS` bound total SENDS
+# (reads included) per host, never writes specifically -- a host with 150
+# write-with-body endpoints could cost 150 real POSTs before that cap ever
+# noticed. This is the independent, run-wide ceiling on actual writes
+# (`agent.battery.executor.run`'s `write_sent`/`writes_used` ledger):
+# small and deliberately so, since every write here is a real,
+# minimal-write-declared mutation against a third-party production target
+# under ROE (no floods, no DoS). An `invalid-accepted` write-PAIR (option b:
+# a sanctioned valid-baseline write + the invalid-primary write) costs 2
+# against this same cap.
+BATTERY_MAX_WRITES_PER_RUN = 10
+
 # --- Cross-cutting rate ceiling (agent/pacer.py, 2026-10-24 corpus task) ---
 # Spec §9's ban anti-goal: send_fn, arsenal/runner.py and nuclei's own -rl
 # today pace independently, and the corpus pipeline multiplies request

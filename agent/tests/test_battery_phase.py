@@ -138,6 +138,55 @@ def test_battery_phase_refresh_reruns_and_replaces_brief(tmp_path):
     assert len(brief["results"]) == n_results_first
 
 
+# --- Wave-1 review finding 7: elog must thread live through _run_battery ---
+
+class _RecElog:
+    def __init__(self):
+        self.events = []
+
+    def emit(self, etype, **kw):
+        self.events.append((etype, kw))
+
+    def subsystem(self, name, **kw):
+        self.events.append(("subsystem", {"name": name, **kw}))
+
+
+def test_battery_phase_threads_elog_into_executor_run(tmp_path, monkeypatch):
+    """`_run_battery`'s own `battery_run(...)` call used to omit `elog=`
+    entirely, so `battery_minimal_write` could never fire in a real run even
+    though `executor.run` supports it -- pin that `_battery_phase` ->
+    `_run_battery` -> `executor.run` actually threads the SAME elog object
+    through, live, by spying on `executor.run` directly (no real
+    minimal-write template is wired yet -- Task 3 -- so this pins the wiring
+    without depending on one existing)."""
+    apex = _apex(tmp_path)
+    captured = {}
+
+    def _spy_run(scenarios, *, send_fn, in_scope, max_scenarios, elog=None, **kw):
+        captured["elog"] = elog
+        return []
+
+    monkeypatch.setattr("amaterasu.agent.battery.executor.run", _spy_run)
+    elog = _RecElog()
+    orch._battery_phase(apex, in_scope=["h"], send_fn=_reflect, elog=elog)
+    assert captured["elog"] is elog
+
+
+def test_run_battery_threads_elog_into_executor_run_directly(tmp_path, monkeypatch):
+    apex = _apex(tmp_path)
+    sd = apex.subdomain("h")
+    captured = {}
+
+    def _spy_run(scenarios, *, send_fn, in_scope, max_scenarios, elog=None, **kw):
+        captured["elog"] = elog
+        return []
+
+    monkeypatch.setattr("amaterasu.agent.battery.executor.run", _spy_run)
+    elog = _RecElog()
+    orch._run_battery(sd, base_url="http://h", in_scope=["h"], send_fn=_reflect, elog=elog)
+    assert captured["elog"] is elog
+
+
 def test_refresh_does_not_duplicate_surface_leads(tmp_path):
     # exercise the real add_surface dedup (agent/blackboard.py:42-50) that
     # _battery_signals_to_surface relies on, since _battery_phase/_run_battery
@@ -153,3 +202,41 @@ def test_refresh_does_not_duplicate_surface_leads(tmp_path):
     second = orch._battery_signals_to_surface(sd)
     assert second  # same signal, still returned (promotion attempted again)
     assert len(sd.state.get("surface", [])) == before  # but not duplicated
+
+
+def test_battery_write_cap_is_run_wide_across_hosts(tmp_path, monkeypatch):
+    """Wave-1 adjudication A.2: `_battery_phase` calls the executor once per
+    host; before the shared WriteLedger each call reset its own counter, so
+    BATTERY_MAX_WRITES_PER_RUN (10) really meant 10 x hosts. Two hosts x 7
+    write scenarios each must produce at most 10 REAL writes in total, and
+    the overflow is refused `minimal-write-run-cap`."""
+    from amaterasu.agent import config as cfg
+    from amaterasu.agent.battery import assemble as assemble_mod
+    from amaterasu.agent.battery.executor import Scenario
+    from amaterasu.agent.battery.oracle import OracleSpec
+
+    apex = Apex(tmp_path / "apex")
+    for h in ("h1", "h2"):
+        apex.add_subdomain(h, live=True, tech=[])
+
+    def fake_assemble(*, host, **kw):
+        h = host.split("//")[-1]
+        return [Scenario(template_id=f"w-{h}-{i}", vuln_class="improper-input-validation",
+                         tier="weak", method="POST", url=f"{host}/api/R{i}",
+                         inject_at="body", payload="{}", content_type="application/json",
+                         oracle=OracleSpec(type="diff"), safety="minimal-write")
+                for i in range(7)]
+
+    monkeypatch.setattr(assemble_mod, "assemble", fake_assemble)
+    sent_writes = []
+
+    def send_fn(method, url, headers, body):
+        sent_writes.append((method, url))
+        return {"status": 200, "headers": {}, "body": "<html><body>ok created record</body></html>"}
+
+    ran = orch._battery_phase(apex, in_scope=["h1", "h2"], send_fn=send_fn)
+    assert ran == 2
+    assert cfg.BATTERY_MAX_WRITES_PER_RUN == 10
+    assert len([c for c in sent_writes if c[0] == "POST"]) == cfg.BATTERY_MAX_WRITES_PER_RUN  # NOT 14
+    rows = [r for h in ("h1", "h2") for r in apex.subdomain(h).state["battery"]["results"]]
+    assert sum(1 for r in rows if r.get("refused") == "minimal-write-run-cap") == 4

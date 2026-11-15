@@ -472,3 +472,51 @@ def test_F3_genuine_cloudflare_challenge_page_still_refused():
     judgeable, reason = response_is_judgeable({"status": 403, "body": body})
     assert judgeable is False
     assert reason == "waf-block"
+
+
+def test_invalid_accepted_caps_at_weak_wave1():
+    # Wave-1 adjudication B: invalid-accepted has NO path to `strong`. A
+    # marker present in the confirm body OR the primary body (the former
+    # strong paths) must still score only `weak` -- the substring-marker
+    # persistence proof minted false strongs (mass-assignment/common-value
+    # markers, 2xx validation-rejections that reflect input). The real
+    # structural strong-path is deferred to merged Task 3 (spec "## Adjudication" C).
+    spec = OracleSpec(type="invalid-accepted", marker="iiv-mark-1")
+    for responses in (
+        [_resp(body="ok created resource", status=201)],                       # no marker anywhere
+        [_resp(body="ok created resource", status=201),
+         _resp(body='{"price": "iiv-mark-1"}', status=200)],                     # marker in confirm
+        [_resp(body='{"price": "iiv-mark-1"}', status=201)],                     # marker echoed in primary
+    ):
+        r = evaluate(spec, baseline=_resp(body="ok baseline body", status=200),
+                     responses=responses, marker="iiv-mark-1")
+        assert r.hit and r.tier == "weak" and r.otype == "invalid-accepted"
+        assert r.tier != "strong"
+        assert r.evidence["why"] == "accepted-status-only-strong-deferred-to-t3"
+        assert "persisted_in" not in r.evidence
+
+
+def test_invalid_accepted_none_when_primary_rejected():
+    spec = OracleSpec(type="invalid-accepted")
+    r = evaluate(spec, baseline=_resp(body="ok baseline body", status=200),
+                 responses=[_resp(body='{"error":"invalid value for field"}', status=400)], marker=None)
+    assert not r.hit and r.tier == "none"
+    assert r.evidence["why"] == "primary-rejected"
+
+
+def test_invalid_accepted_none_when_baseline_itself_rejected():
+    spec = OracleSpec(type="invalid-accepted")
+    r = evaluate(spec, baseline=_resp(body='{"error":"bad request"}', status=400),
+                 responses=[_resp(body="ok accepted something", status=200)], marker=None)
+    assert not r.hit and r.tier == "none"
+    assert r.evidence["why"] == "baseline-not-2xx"
+
+
+def test_invalid_accepted_none_when_baseline_is_none_distinguished_from_non_2xx():
+    # Wave-1 review finding 9: "no contrast available at all" (baseline is
+    # None) must be reported distinctly from "baseline present but non-2xx".
+    spec = OracleSpec(type="invalid-accepted")
+    r = evaluate(spec, baseline=None,
+                 responses=[_resp(body="ok accepted something", status=200)], marker=None)
+    assert not r.hit and r.tier == "none"
+    assert r.evidence["why"] == "no-baseline-contrast"
