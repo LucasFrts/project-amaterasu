@@ -343,3 +343,39 @@ activates it. Scope for the approach-A wave:
      is warranted.
    - `rank_scenarios` endpoint-major ordering only holds for corpus-sourced endpoints
      today; revisit if a mined-endpoint source starts carrying `body_shape`.
+
+## Approach A DEAD-END + pivot to approach B (2026-11-15)
+
+Approach A (capture bodies in the pre-battery anon crawl) was built (Task 1 landed;
+Task 2 reverted) and reviewed by 3 lenses — verdict: **0 of 8**, structural, not a
+fixable bug:
+- All 8 IIV targets are collection create-POSTs (no `:id`); `crawl.to_instance`'s
+  `is_object_scoped` gate (built for IDOR replay) drops them. (Fixable: an
+  `is_write_with_body` branch.)
+- **The ceiling:** the pre-battery anon crawl driver has only navigate/click — **no
+  `fill`/`type`**. Registration/feedback/deluxe need typed, client-validated form input
+  to fire their POSTs; a click-only crawl physically cannot trigger them. The only
+  driver with `fill()` is `explore_bot`/`perceive_think_act`, which runs AFTER battery.
+- Privacy: the crawl→battery disk hand-off persisted raw request+response bodies
+  (passwords/JWT) verbatim — must reduce to `body_shape` at persist time.
+
+**Kept:** `agent/browser.parse_request_body` + `CDPBackend.get_request` body (Task 1,
+committed) — source-agnostic, reused by approach B.
+
+**Approach B (operator-chosen pivot) — design seed:**
+`explore_bot` (`agent/explore_bot.py` on `agent/perceive_think_act.py`) already drives a
+create→view→edit flow with `fill()` + form submit, so it DOES fire the IIV POSTs. Wire:
+1. **Capture** — instrument `perceive_think_act`/`explore_bot` to observe the request
+   bodies of the POSTs its actions fire (via `CDPBackend.get_request` after an act;
+   requires explore_bot on the chrome-devtools backend — same backend constraint as A).
+2. **Persist as shape** — reduce to `body_shape` at persist (privacy), reuse A2's
+   corpus plumbing pattern (`capture_rows` → `harvest_requests` → `from_capture`), fixing
+   the `is_object_scoped` gate so collection POSTs aren't dropped.
+3. **Post-explore_bot IIV battery pass** — run the body-dependent IIV battery AFTER
+   explore_bot (a second, body-aware battery invocation, or an explore_bot→IIV hook),
+   since the normal battery (phase 4) precedes explore_bot (phase 5).
+**Open design questions (for approach B's brainstorm):** does the cheap qwen explore_bot
+reliably trigger the 8 IIV POSTs? second battery pass vs phase reorder? the ROE of
+explore_bot's existing create flows (already live) vs the IIV write-pair. Approach B is
+its own brainstorm→plan→ship sub-project; the IIV MECHANISM (T1/T2/Wave-1/T3) is complete
+and committed and does not change.
