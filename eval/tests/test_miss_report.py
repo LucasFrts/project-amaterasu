@@ -200,3 +200,32 @@ def test_best_verdict_match_tie_is_ambiguous_not_first_or_last():
     a = _verdict("https://h/rest/wallet|q|idor", "idor", "a")
     b = _verdict("https://h/rest/wallet/other|q|idor", "idor", "b")
     assert _best_verdict_match([a, b], "Wallet Forgery") == (None, True)
+
+
+def test_vuln_class_resolved_from_manifest_when_challenge_lacks_it():
+    # The live Juice Shop /api/Challenges objects carry name + solved but NO
+    # vuln_class — that slug lives only in the manifest, keyed challenge_key==name.
+    # Without the join every challenge collapses into the classless bucket and
+    # mis-categorizes (the real 2026-11-04 run: 83/85 "ambiguous, none matched").
+    ch = [{"name": "reflected-xss", "solved": False}]  # live-API shape: no vuln_class
+    manifest = [{"id": "x", "vuln_class": "xss", "challenge_key": "reflected-xss",
+                 "expected_phase": "hunt"}]
+    evs = _events(
+        {"type": "hunt_verdict", "detail": {"vuln_class": "xss", "turns_used": 3,
+         "surface_reached": True, "why_no_candidate": "reflected but sanitized"}})
+    misses = categorize_misses(events=evs, state={"surface": [{"vuln_class": "xss"}]},
+                               challenges=ch, manifest=manifest)
+    m = misses[0]
+    assert m["vuln_class"] == "xss"
+    assert m["category"] == "dispatched-no-candidate"
+    assert "sanitized" in m["reason"]
+
+
+def test_challenge_vuln_class_wins_over_manifest_when_both_present():
+    # Back-compat: a challenge that already carries vuln_class keeps using it.
+    ch = [{"name": "reflected-xss", "solved": False, "vuln_class": "xss"}]
+    manifest = [{"id": "x", "vuln_class": "sqli", "challenge_key": "reflected-xss",
+                 "expected_phase": "hunt"}]
+    misses = categorize_misses(events=[], state={"surface": []},
+                               challenges=ch, manifest=manifest)
+    assert misses[0]["vuln_class"] == "xss"

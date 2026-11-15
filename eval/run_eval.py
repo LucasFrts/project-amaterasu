@@ -95,8 +95,9 @@ def source_lead_count(state) -> int:
     return total
 
 
-def _compute_misses(*, events, state, challenges):
-    return categorize_misses(events=events, state=state, challenges=challenges)
+def _compute_misses(*, events, state, challenges, manifest=None):
+    return categorize_misses(events=events, state=state, challenges=challenges,
+                             manifest=manifest)
 
 
 def _write_misses(misses, out_dir, date, target):
@@ -143,7 +144,8 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
     sc["greybox"] = greybox
     write_scorecard(sc, out_dir, date)
     try:
-        _misses = _compute_misses(events=events, state=state, challenges=challenges)
+        _misses = _compute_misses(events=events, state=state, challenges=challenges,
+                                  manifest=manifest)
         _write_misses(_misses, out_dir, date, "juice-shop")
     except Exception as exc:   # a report bug must NEVER fail a measured run
         print(f"miss report failed ({exc}) — scorecard already written")

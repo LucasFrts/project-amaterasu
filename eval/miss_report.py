@@ -97,6 +97,16 @@ def categorize_misses(*, events: list[dict], state: dict,
                       challenges: list[dict],
                       manifest: list[dict] | None = None) -> list[dict]:
     hints = _endpoint_hints(manifest)
+    # The live Juice Shop /api/Challenges objects carry name + solved but NOT
+    # vuln_class (that slug lives only in the manifest, keyed challenge_key==name).
+    # Resolve the challenge's class from the manifest so every miss is bucketed by
+    # its real class instead of collapsing into one classless pool — the bug that
+    # made the 2026-11-04 run report 83/85 misses as "ambiguous, none matched".
+    class_by_key: dict[str, str] = {}
+    for e in manifest or []:
+        k = e.get("challenge_key")
+        if k and k not in class_by_key:
+            class_by_key[k] = e.get("vuln_class") or ""
     surface = state.get("surface") or []
     verdicts = [e for e in events if e.get("type") == "hunt_verdict"]
     findings = [e for e in events if e.get("type") == "finding"]
@@ -107,7 +117,8 @@ def categorize_misses(*, events: list[dict], state: dict,
     for ch in challenges:
         if ch.get("solved"):
             continue
-        vc = normalize_vuln_class(ch.get("vuln_class") or "")
+        vc = normalize_vuln_class(
+            ch.get("vuln_class") or class_by_key.get(ch.get("name")) or "")
         hint = hints.get(ch.get("name"), "")
         vc_verdicts = [v for v in verdicts
                        if _about(v, vc, hint, lead_key_only=True)]
