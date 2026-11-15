@@ -221,3 +221,41 @@ above).
   bounded/audited path proven first.
 - A noisy `invalid-accepted` oracle could inflate candidates; the baseline contrast
   plus the 7-Q gate are the two backstops.
+
+## Review resolution — Wave-1 adjudication (2026-11-15)
+
+Four opus lenses on the T1/T4/T5 diff proved the T3/T4/T5 decomposition split one
+coupled mechanism, and that the write gate shipped with ROE holes. T1 landed clean.
+The resolved contract, binding on the fix loop and on T3:
+
+**The `invalid-accepted` mechanism (executor + oracle), per matched endpoint+template:**
+1. **valid-baseline write** — the corpus-rebuilt *observed* body (a sanctioned
+   minimal-write). Not `_inject(sc, None)` (empty body) — an empty body would itself
+   be rejected, so the Scenario must carry the valid base body distinctly from the
+   mutation (new field, e.g. `Scenario.baseline_body`; T3 populates it from the
+   corpus rebuild, the fix loop defines the plumbing + tests it with an injected
+   `send_fn`).
+2. **invalid-primary write** — valid base body + one invalid mutation.
+3. **confirm GET** — a read re-fetching the resource (reads pass the gate freely).
+- **Oracle `strong` iff:** baseline write accepted (2xx) AND invalid-primary accepted
+  (2xx) AND the injected invalid value **persisted/echoed** in the confirm-GET (or
+  primary) body. **Status-only is never `strong`** (≤ `weak`) — kills the catch-all-200
+  false-positive factory. Evidence must distinguish `baseline is None` (no contrast
+  sent) from `baseline present but non-2xx`.
+- Counts as **one sanctioned write-pair (2 writes) + 1 read** per (canonical-endpoint,
+  template), under the global write cap below.
+
+**Write-safety gate requirements (all fail-closed):**
+- **Per-run write cap** — `BATTERY_MAX_WRITES_PER_RUN` (small constant in config),
+  counted independently of `max_scenarios`; refuse `minimal-write-run-cap` past it.
+- **Bound key = canonical endpoint** — scheme+host+path, query stripped, trailing
+  slash collapsed — + template_id (raw-URL variants must not each earn a write).
+- **Method-override scan** — inspect effective headers (`X-HTTP-Method-Override`,
+  `X-Method-Override`, `X-HTTP-Method`) and body `_method`; a non-read-safe override
+  on a GET routes through the write gate or is stripped; unknown override → deny.
+- **Non-string method** → `str()`-coerce then deny, never crash the phase.
+- **Order** — `write_sent.add` + audit emit happen AFTER scope/payload gates pass,
+  immediately before the real send (no phantom-write audit, no slot burned on a
+  scope-refused send).
+- **Audit wired live** — thread `elog` through `orchestrator._run_battery` →
+  `battery_run` so `battery_minimal_write` actually fires in a real run.
