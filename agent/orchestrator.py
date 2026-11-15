@@ -1019,6 +1019,34 @@ def _mined_catalog_rows(apex_dir) -> list[dict]:
     return [r for r in (rows or []) if isinstance(r, dict)]
 
 
+def _explore_capture_rows(apex_dir) -> list[dict]:
+    """The body-shape capture rows explore_bot persisted this run
+    (`replay/explore/<host>.jsonl`: one JSON row per line — {method,url,headers,
+    body_shape}, NEVER a raw body). Fed as `capture_rows` into the IIV corpus
+    build so the post-explore_bot IIV battery pass can bind. Fail-open: a missing
+    dir or an unparseable line is skipped, never a hard error."""
+    import json as _json
+    out: list[dict] = []
+    try:
+        d = Path(apex_dir) / "replay" / "explore"
+        if not d.is_dir():
+            return []
+        for f in sorted(d.glob("*.jsonl")):
+            try:
+                for line in f.read_text(encoding="utf-8").splitlines():
+                    try:
+                        row = _json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(row, dict) and row.get("body_shape"):
+                        out.append(row)
+            except Exception:
+                continue
+    except Exception:
+        return []
+    return out
+
+
 def _append_always_on(raw_items, seen, *, host, seed_url):
     """Append one lead per always-on catalog class, deduped by the worklist key.
     No priority floor: the Spec 3 breadth quota orders these behind real classes

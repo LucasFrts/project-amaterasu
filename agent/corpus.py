@@ -347,7 +347,13 @@ def from_capture(cap: dict, *, source: str) -> RequestRecord | None:
 
         headers, had_credential = _vet_headers(raw_headers)
 
-        body_shape = _body_shape_for(content_type, cap.get("body"))
+        # A caller that already reduced the body to a shape (e.g. explore_bot's
+        # body capture, which NEVER persists a raw body for privacy) passes
+        # `body_shape` directly; only derive from a raw `body` when no shape is
+        # given. A pre-derived shape must be a dict of keys->type-names.
+        pre_shape = cap.get("body_shape")
+        body_shape = (pre_shape if isinstance(pre_shape, dict) and pre_shape
+                      else _body_shape_for(content_type, cap.get("body")))
         auth_level = _derive_auth_level(cap, had_credential)
 
         last_seen = cap.get("last_seen")
