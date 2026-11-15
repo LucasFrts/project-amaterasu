@@ -88,6 +88,7 @@ EMITTED_CLASSES = frozenset({
     "command-injection", "file-upload", "nosqli", "csrf", "business-logic",
     "auth-bypass", "xxe", "deserialization", "prompt-injection",
     "info-disclosure", "supply-chain", "account-takeover", "race-condition",
+    "improper-input-validation",
 })
 
 _SENSITIVE = re.compile(

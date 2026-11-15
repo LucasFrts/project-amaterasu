@@ -66,3 +66,18 @@ def test_normalize_vuln_class_does_not_log_known_token():
     result = normalize_vuln_class("sqli", elog=fake, caller="test_caller")
     assert result == "sqli"
     assert fake.calls == []
+
+
+def test_iiv_is_canonical_and_standalone_family():
+    from amaterasu.agent.vuln_catalog import normalize_vuln_class, CANONICAL_CLASSES
+    from amaterasu.agent.finding_gate import family_of
+    assert normalize_vuln_class("improper-input-validation") == "improper-input-validation"
+    assert "improper-input-validation" in CANONICAL_CLASSES
+    # standalone family: does not merge into any other class
+    assert family_of("improper-input-validation") == "improper-input-validation"
+    assert family_of("improper-input-validation") != family_of("sqli")
+
+
+def test_iiv_has_a_skill_dir():
+    from amaterasu.agent.personas import skill_dir_for
+    assert skill_dir_for("improper-input-validation")
