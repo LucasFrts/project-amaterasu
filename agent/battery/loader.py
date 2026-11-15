@@ -16,12 +16,21 @@ import yaml
 from amaterasu.agent.param_patterns import BUCKETS
 from amaterasu.agent.vuln_catalog import normalize_vuln_class
 
+from . import iv_mutate
 from .schema import Match, OracleSpec, Send, Template
 
 log = logging.getLogger("amaterasu.battery.loader")
 
 _TEMPLATE_ROOT = Path(__file__).resolve().parent / "templates"
 _REQUIRED = ("id", "vuln_class", "send", "oracle")
+
+# improper-input-validation is NOT in `param_patterns.BUCKETS` (it is a
+# method+body-shape class, not a param-NAME bucket -- see
+# docs/superpowers/specs/2026-11-15-iiv-lead-gen-design.md), so it can never
+# earn a default `class_profile` the way sqli/ssrf/... do; every IIV
+# template declares `match.class_profile: [improper-input-validation]`
+# explicitly. The normalized spelling matches `endpoint_matrix._IIV_CLASS`.
+_IIV_CLASS = normalize_vuln_class("improper-input-validation")
 
 
 def load_template_file(path: Path) -> Template:
@@ -69,6 +78,11 @@ def load_template_file(path: Path) -> Template:
         payload=s.get("payload"),
         content_type=s.get("content_type"),
         header_name=s.get("header_name"),
+        mutation=s.get("mutation"),
+        mutation_field_names=list(s.get("mutation_field_names") or []),
+        mutation_field_types=list(s.get("mutation_field_types") or []),
+        mutation_extra_field=s.get("mutation_extra_field"),
+        mutation_extra_fields=list(s.get("mutation_extra_fields") or []),
     )
     oracle = OracleSpec(
         type=str(o.get("type", "diff")),
@@ -146,6 +160,28 @@ def _tech_matches(tech_sig: list[str], ht: dict) -> bool:
     return False
 
 
+def _iv_can_bind(t: Template, ep: dict) -> bool:
+    """improper-input-validation binds ONLY to an endpoint carrying an
+    OBSERVED body (`ep['body_shape']`, a dotted-field -> type map
+    `agent/corpus.py`'s request corpus builds from a real captured
+    request): no observed body means no baseline to validate input
+    against, so the template must not bind at all -- never an empty-body
+    POST (spec review-focus). A field-targeting mutation (negative-zero /
+    empty-required / oversize) additionally needs at least one body_shape
+    field of a compatible type; `privileged-field` (adds a NEW sibling
+    key) needs no such field, only a body to add it to."""
+    body_shape = ep.get("body_shape")
+    if not body_shape:
+        return False
+    if t.send.mutation == "privileged-field":
+        return True
+    if not t.send.mutation:
+        return False
+    return iv_mutate.pick_target_field(
+        body_shape, t.send.mutation_field_names, t.send.mutation_field_types,
+        require_hint=(t.send.mutation == "oversize")) is not None
+
+
 def match_templates(templates: list[Template], *, host_tech: dict,
                     endpoints: list[dict]) -> list[tuple[Template, dict]]:
     """Pair each applicable template with the endpoint (or synthesized path) it binds to.
@@ -204,6 +240,8 @@ def match_templates(templates: list[Template], *, host_tech: dict,
                         continue
                     ep_class = normalize_vuln_class(str(ep.get("vuln_class") or ""))
                     if ep_class and ep_class in wanted_classes:
+                        if ep_class == _IIV_CLASS and not _iv_can_bind(t, ep):
+                            continue
                         bound = dict(ep)
                         bound["bound_param"] = ep.get("param") or None
                         out.append((t, bound))

@@ -474,13 +474,13 @@ def test_F3_genuine_cloudflare_challenge_page_still_refused():
     assert reason == "waf-block"
 
 
-def test_invalid_accepted_caps_at_weak_wave1():
-    # Wave-1 adjudication B: invalid-accepted has NO path to `strong`. A
-    # marker present in the confirm body OR the primary body (the former
-    # strong paths) must still score only `weak` -- the substring-marker
-    # persistence proof minted false strongs (mass-assignment/common-value
-    # markers, 2xx validation-rejections that reflect input). The real
-    # structural strong-path is deferred to merged Task 3 (spec "## Adjudication" C).
+def test_invalid_accepted_caps_at_weak_with_no_field_to_verify():
+    # No `iv_field` on the spec (not an IIV-mutation template, or a stray
+    # status-only use): accepted is never proof by itself, with or without
+    # a marker string sitting somewhere in a body -- a substring/marker
+    # check in EITHER the confirm or the primary body (the Wave-1 false-
+    # strong paths three review lenses killed) must never promote this to
+    # `strong`.
     spec = OracleSpec(type="invalid-accepted", marker="iiv-mark-1")
     for responses in (
         [_resp(body="ok created resource", status=201)],                       # no marker anywhere
@@ -492,8 +492,90 @@ def test_invalid_accepted_caps_at_weak_wave1():
                      responses=responses, marker="iiv-mark-1")
         assert r.hit and r.tier == "weak" and r.otype == "invalid-accepted"
         assert r.tier != "strong"
-        assert r.evidence["why"] == "accepted-status-only-strong-deferred-to-t3"
-        assert "persisted_in" not in r.evidence
+        assert r.evidence["why"] == "accepted-no-field-to-verify"
+
+
+def test_invalid_accepted_strong_only_on_structural_confirm_get_persistence():
+    # The real Task-3 strong-path: baseline 2xx + invalid-primary 2xx + a
+    # confirm-GET record whose own `field` matches the injected `value`
+    # (structural, not substring) AND the baseline record does not already
+    # carry that value.
+    spec = OracleSpec(type="invalid-accepted", iv_field="rating", iv_value=-1)
+    baseline = _resp(body='{"id": 1, "rating": 1}', status=201)
+    primary = _resp(body='{"id": 2, "rating": -1}', status=201)
+    confirm = _resp(body='{"id": 2, "rating": -1}', status=200)
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="-1", created_id="2")
+    assert r.hit and r.tier == "strong" and r.otype == "invalid-accepted"
+    assert r.evidence["field"] == "rating"
+    assert r.evidence["confirmed_value"] == -1
+
+
+def test_invalid_accepted_weak_when_confirm_shows_value_not_persisted():
+    # The server accepted (2xx) but clamped/ignored the invalid value --
+    # the confirm record shows the ORIGINAL/valid value, not the injected
+    # one. Must never be strong: status-only acceptance proves nothing.
+    spec = OracleSpec(type="invalid-accepted", iv_field="rating", iv_value=-1)
+    baseline = _resp(body='{"id": 1, "rating": 1}', status=201)
+    primary = _resp(body='{"id": 2, "rating": -1}', status=201)
+    confirm = _resp(body='{"id": 2, "rating": 1}', status=200)  # clamped back
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="-1")
+    assert r.tier == "weak"
+    assert r.evidence["why"] == "accepted-not-structurally-confirmed"
+
+
+def test_invalid_accepted_weak_on_mass_assignment_ignored_field():
+    # Admin Registration-shaped probe: the server silently drops the
+    # unexpected `isAdmin` field rather than rejecting the request. The
+    # confirm record simply never carries the key -- never strong.
+    spec = OracleSpec(type="invalid-accepted", iv_field="isAdmin", iv_value=True)
+    baseline = _resp(body='{"id": 1, "email": "a@b.com"}', status=201)
+    primary = _resp(body='{"id": 2, "email": "c@d.com"}', status=201)
+    confirm = _resp(body='{"id": 2, "email": "c@d.com"}', status=200)  # no isAdmin key
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="True")
+    assert r.tier == "weak"
+    assert r.evidence["why"] == "accepted-not-structurally-confirmed"
+
+
+def test_invalid_accepted_weak_on_2xx_validation_rejection_that_echoes_input():
+    # A validation-REJECTION dressed as 2xx (e.g. `200 {"success": false,
+    # "comment": "<the invalid value>"}`): the PRIMARY body echoes the
+    # invalid value, but that must never substitute for a structural
+    # confirm-GET match -- the oracle never even looks at the primary body
+    # for this check.
+    spec = OracleSpec(type="invalid-accepted", iv_field="comment", iv_value="")
+    baseline = _resp(body='{"id": 1, "comment": "x"}', status=201)
+    primary = _resp(body='{"success": false, "comment": ""}', status=200)
+    confirm = _resp(body='{"id": 1, "comment": "x"}', status=200)  # unchanged record
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="")
+    assert r.tier == "weak"
+    assert r.evidence["why"] == "accepted-not-structurally-confirmed"
+
+
+def test_invalid_accepted_weak_when_no_confirm_record_recoverable():
+    # No id/Location recoverable on the primary -> executor sends no
+    # confirm-GET at all -> `responses` has length 1. Must cap at weak,
+    # never fall back to reading the primary body as if it were the
+    # confirm (that is exactly the primary-echo path Wave-1 killed).
+    spec = OracleSpec(type="invalid-accepted", iv_field="rating", iv_value=-1)
+    baseline = _resp(body='{"id": 1, "rating": 1}', status=201)
+    primary = _resp(body='{"rating": -1}', status=201)  # no id, no Location
+    r = evaluate(spec, baseline=baseline, responses=[primary], marker="-1")
+    assert r.tier == "weak"
+    assert r.evidence["why"] == "accepted-no-confirm-record"
+
+
+def test_invalid_accepted_strong_for_empty_required_field_despite_falsy_value():
+    # Spec "## Adjudication" item C: an empty-string injected value is
+    # FALSY in Python -- `if marker:`/`if value:` would silently treat it
+    # as "no claim to check". The real check (`confirmed_value == value`)
+    # must not fall into that trap: "" == "" is a real, provable match.
+    spec = OracleSpec(type="invalid-accepted", iv_field="username", iv_value="")
+    baseline = _resp(body='{"id": 1, "username": "x"}', status=201)
+    primary = _resp(body='{"id": 2, "username": ""}', status=201)
+    confirm = _resp(body='{"id": 2, "username": ""}', status=200)
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="", created_id="2")
+    assert r.tier == "strong"
+    assert r.evidence["confirmed_value"] == ""
 
 
 def test_invalid_accepted_none_when_primary_rejected():
@@ -520,3 +602,198 @@ def test_invalid_accepted_none_when_baseline_is_none_distinguished_from_non_2xx(
                  responses=[_resp(body="ok accepted something", status=200)], marker=None)
     assert not r.hit and r.tier == "none"
     assert r.evidence["why"] == "no-baseline-contrast"
+
+
+# ---- security F1 fix: symmetric, POSITIVE baseline contrast ---------------
+# (the repro at the top of this review round: S1 stale/unrelated record, S2
+# non-JSON baseline, S4 server-default-equals-injected -- MUST NOT be
+# `strong`; S3, the genuine positive-contrast case, MUST stay `strong`.)
+
+
+def test_invalid_accepted_weak_not_strong_when_baseline_record_has_no_such_field():
+    # S1/S4 shape: the baseline record parses fine but simply never carries
+    # the target field at all (a server-default/optional column, or an
+    # unrelated/stale record). The OLD bug: `_MISSING != value` is always
+    # True in Python, so an absent field silently counted as "proven
+    # different from baseline" -- a false `strong`.
+    spec = OracleSpec(type="invalid-accepted", iv_field="bio", iv_value="")
+    baseline = _resp(body='{"id": 1}', status=201)                      # no "bio" key at all
+    confirm = _resp(body='{"id": 99, "bio": "", "name": "someone-else"}', status=200)
+    primary = _resp(body='{"id": 99}', status=200)
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="")
+    assert r.tier != "strong"
+    assert r.evidence["why"] == "baseline-field-absent"
+    assert r.evidence["baseline_value"] == "<absent>"
+
+
+def test_invalid_accepted_weak_not_strong_when_baseline_is_non_json():
+    # S2 shape: a non-JSON (plain-HTML) baseline write response/record can
+    # never be read back structurally -- never treat "could not check" as
+    # "it was absent" (proof).
+    spec = OracleSpec(type="invalid-accepted", iv_field="bio", iv_value="")
+    baseline = _resp(body="<html>ok</html>", status=200)
+    confirm = _resp(body='{"id": 50, "bio": ""}', status=200)
+    primary = _resp(body='{"id": 50}', status=200)
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="")
+    assert r.tier != "strong"
+    assert r.evidence["why"] == "baseline-record-unparseable"
+
+
+def test_invalid_accepted_strong_still_fires_on_genuine_positive_contrast():
+    # S3 control: the fix must not become so conservative it kills the real
+    # positive case -- baseline record PRESENT with a DIFFERENT value, and
+    # the confirm record structurally matches the injected one.
+    spec = OracleSpec(type="invalid-accepted", iv_field="bio", iv_value="")
+    baseline = _resp(body='{"id": 1, "bio": "x"}', status=201)
+    confirm = _resp(body='{"id": 50, "bio": ""}', status=200)
+    primary = _resp(body='{"id": 50}', status=200)
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="", created_id="50")
+    assert r.tier == "strong"
+    assert r.evidence["why"] == "persisted-and-differs-from-baseline-record"
+
+
+def test_invalid_accepted_prefers_the_confirm_gotten_baseline_record_when_given():
+    # The executor's own confirm-GET'd baseline record (security F1,
+    # symmetric with the primary's own confirm-GET) is authoritative over
+    # a bare/minimal baseline WRITE-response echo.
+    spec = OracleSpec(type="invalid-accepted", iv_field="rating", iv_value=-1)
+    baseline_write = _resp(body='{"id": 1}', status=201)          # no `rating` echoed on write
+    baseline_record = _resp(body='{"id": 1, "rating": 1}', status=200)  # the real confirm-GET
+    primary = _resp(body='{"id": 2, "rating": -1}', status=201)
+    confirm = _resp(body='{"id": 2, "rating": -1}', status=200)
+    r = evaluate(spec, baseline=baseline_write, responses=[primary, confirm], marker="-1",
+                 baseline_confirm=baseline_record, created_id="2")
+    assert r.hit and r.tier == "strong"
+    assert r.evidence["why"] == "persisted-and-differs-from-baseline-record"
+
+
+def test_invalid_accepted_weak_when_confirm_record_shares_baseline_id_stale():
+    # Correlation guard (security F1 minor): a confirm-GET that lands on the
+    # SAME id as the baseline record (an echoed/stale id, a cache artifact,
+    # or a confused id-extraction) can never stand in for an independent
+    # second write's own persisted state, even if its field value would
+    # otherwise satisfy the equality check.
+    spec = OracleSpec(type="invalid-accepted", iv_field="bio", iv_value="")
+    baseline = _resp(body='{"id": 1, "bio": "x"}', status=201)
+    primary = _resp(body='{"id": 1}', status=200)
+    confirm = _resp(body='{"id": 1, "bio": ""}', status=200)   # SAME id as baseline
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="", created_id="1")
+    assert r.tier == "weak"
+    assert r.evidence["why"] == "confirm-record-not-correlated-stale-id"
+
+
+def test_invalid_accepted_evidence_distinguishes_absent_from_json_null():
+    # Security minor: a bare `None` in evidence is ambiguous between "the
+    # key was never there" and "the key is there and literally `null`" --
+    # these must be distinguishable without re-reading the raw body.
+    spec = OracleSpec(type="invalid-accepted", iv_field="rating", iv_value=None)
+    baseline = _resp(body='{"id": 1, "rating": 1}', status=201)
+    primary = _resp(body='{"id": 2, "rating": null}', status=201)
+    confirm = _resp(body='{"id": 2, "rating": null}', status=200)
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="None", created_id="2")
+    assert r.tier == "strong"
+    assert r.evidence["confirmed_value"] is None          # real JSON null, not absent
+
+    spec2 = OracleSpec(type="invalid-accepted", iv_field="missingfield", iv_value=None)
+    confirm2 = _resp(body='{"id": 2}', status=200)         # the key is genuinely absent
+    r2 = evaluate(spec2, baseline=baseline, responses=[primary, confirm2], marker="None")
+    assert r2.evidence["confirmed_value"] == "<absent>"
+    assert r2.tier != "strong"
+
+
+def test_invalid_accepted_data_envelope_unwrapped_on_both_sides():
+    # bug-hunter F1, pure-oracle level: Juice Shop (finale REST) wraps every
+    # record as `{"status": "success", "data": {...}}` on BOTH the
+    # confirm-GET and the baseline record -- a flat-body fixture is the
+    # trap that made this silently never fire on a real app.
+    spec = OracleSpec(type="invalid-accepted", iv_field="rating", iv_value=-1)
+    baseline = _resp(body='{"status":"success","data":{"id": 1, "rating": 1}}', status=201)
+    primary = _resp(body='{"status":"success","data":{"id": 2, "rating": -1}}', status=201)
+    confirm = _resp(body='{"status":"success","data":{"id": 2, "rating": -1}}', status=200)
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="-1", created_id="2")
+    assert r.hit and r.tier == "strong"
+    assert r.evidence["confirmed_value"] == -1
+
+
+def test_invalid_accepted_data_envelope_list_form_unwrapped():
+    # The `"data": [{...}]` list-of-one shape (a GET-by-id-via-query style
+    # response) must unwrap to its first element.
+    spec = OracleSpec(type="invalid-accepted", iv_field="rating", iv_value=-1)
+    baseline = _resp(body='{"status":"success","data":[{"id": 1, "rating": 1}]}', status=201)
+    primary = _resp(body='{"status":"success","data":[{"id": 2, "rating": -1}]}', status=201)
+    confirm = _resp(body='{"status":"success","data":[{"id": 2, "rating": -1}]}', status=200)
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="-1", created_id="2")
+    assert r.hit and r.tier == "strong"
+
+
+# ---- final fix loop A: collection / stale / pre-existing record can never be strong ----
+# (security Findings 1-3; Juice-Shop finale-REST envelope shapes throughout)
+
+
+def test_invalid_accepted_multi_element_data_list_is_a_collection_not_a_record_weak():
+    # A collection-returning endpoint (unknown id -> finale-REST returns the
+    # WHOLE collection): `data[0]` is an UNRELATED pre-existing record that
+    # happens to carry role == "admin". Must cap at weak, never strong.
+    spec = OracleSpec(type="invalid-accepted", iv_field="role", iv_value="admin")
+    baseline = _resp(body='{"status":"success","data":{"id": 1, "role": "customer"}}', status=201)
+    primary = _resp(body='{"status":"success","data":{"id": 7, "role": "customer"}}', status=201)
+    confirm = _resp(body='{"status":"success","data":['
+                         '{"id": 1, "role": "admin"}, {"id": 2, "role": "customer"}]}', status=200)
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="admin",
+                 created_id="7")
+    assert r.tier == "weak"
+    assert r.evidence["why"] == "accepted-no-confirm-record"
+
+
+def test_invalid_accepted_empty_data_list_is_weak():
+    spec = OracleSpec(type="invalid-accepted", iv_field="role", iv_value="admin")
+    baseline = _resp(body='{"status":"success","data":{"id": 1, "role": "customer"}}', status=201)
+    primary = _resp(body='{"status":"success","data":{"id": 7, "role": "customer"}}', status=201)
+    confirm = _resp(body='{"status":"success","data":[]}', status=200)
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="admin",
+                 created_id="7")
+    assert r.tier == "weak"
+
+
+def test_invalid_accepted_confirm_record_id_must_equal_created_id():
+    # A single-record confirm whose id != the id our own invalid write
+    # created is a stale/pre-existing record standing in -- weak.
+    spec = OracleSpec(type="invalid-accepted", iv_field="role", iv_value="admin")
+    baseline = _resp(body='{"status":"success","data":{"id": 1, "role": "customer"}}', status=201)
+    primary = _resp(body='{"status":"success","data":{"id": 7, "role": "customer"}}', status=201)
+    confirm = _resp(body='{"status":"success","data":{"id": 3, "role": "admin"}}', status=200)
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="admin",
+                 created_id="7")
+    assert r.tier == "weak"
+    assert r.evidence["why"] == "confirm-record-not-correlated-id-mismatch"
+
+
+def test_invalid_accepted_underscore_id_is_compared_too():
+    # Security Finding 3: a Mongo-style `_id` record must be correlated as
+    # strictly as an `id` record (the old guard keyed on "id" only).
+    spec = OracleSpec(type="invalid-accepted", iv_field="role", iv_value="admin")
+    baseline = _resp(body='{"status":"success","data":{"_id": "a1", "role": "customer"}}', status=201)
+    primary = _resp(body='{"status":"success","data":{"_id": "b2", "role": "customer"}}', status=201)
+    stale = _resp(body='{"status":"success","data":{"_id": "zz", "role": "admin"}}', status=200)
+    r = evaluate(spec, baseline=baseline, responses=[primary, stale], marker="admin",
+                 created_id="b2")
+    assert r.tier == "weak"
+    assert r.evidence["why"] == "confirm-record-not-correlated-id-mismatch"
+    same_as_baseline = _resp(body='{"status":"success","data":{"_id": "a1", "role": "admin"}}', status=200)
+    r2 = evaluate(spec, baseline=baseline, responses=[primary, same_as_baseline], marker="admin",
+                  created_id="a1")
+    assert r2.tier == "weak"
+    assert r2.evidence["why"] == "confirm-record-not-correlated-stale-id"
+    ok = _resp(body='{"status":"success","data":{"_id": "b2", "role": "admin"}}', status=200)
+    r3 = evaluate(spec, baseline=baseline, responses=[primary, ok], marker="admin", created_id="b2")
+    assert r3.tier == "strong"
+
+
+def test_invalid_accepted_no_created_id_never_strong():
+    spec = OracleSpec(type="invalid-accepted", iv_field="rating", iv_value=-1)
+    baseline = _resp(body='{"status":"success","data":{"id": 1, "rating": 1}}', status=201)
+    primary = _resp(body='{"status":"success","data":{"id": 2, "rating": -1}}', status=201)
+    confirm = _resp(body='{"status":"success","data":{"id": 2, "rating": -1}}', status=200)
+    r = evaluate(spec, baseline=baseline, responses=[primary, confirm], marker="-1")
+    assert r.tier == "weak"
+    assert r.evidence["why"] == "confirm-record-not-correlated-no-id"

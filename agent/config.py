@@ -296,6 +296,17 @@ BATTERY_SCENARIO_BUDGET_FORGE = 24
 # against this same cap.
 BATTERY_MAX_WRITES_PER_RUN = 10
 
+# Per-ENDPOINT cap on how many IIV (improper-input-validation) scenarios
+# `executor.to_scenarios` binds to ONE endpoint (bug-hunter F3). Each IIV
+# scenario is a write-PAIR (2 writes against BATTERY_MAX_WRITES_PER_RUN), and
+# one rich endpoint (string + numeric field) could otherwise bind every
+# family/variant (7 scenarios = 14 writes > the whole run cap) and starve
+# every other endpoint. 3 scenarios = at most 6 writes/endpoint, so a single
+# endpoint can never consume the run-wide budget by itself. The 3 are picked
+# round-robin ACROSS families in value order (iv_mutate.FAMILY_PRIORITY), so
+# the cap trims the lowest-value family/variants, not a whole family.
+BATTERY_IIV_MAX_SCENARIOS_PER_ENDPOINT = 3
+
 # --- Cross-cutting rate ceiling (agent/pacer.py, 2026-10-24 corpus task) ---
 # Spec §9's ban anti-goal: send_fn, arsenal/runner.py and nuclei's own -rl
 # today pace independently, and the corpus pipeline multiplies request

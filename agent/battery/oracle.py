@@ -11,6 +11,7 @@ second arithmetic confirm; `oob` is strong only on a real callback.
 from __future__ import annotations
 
 import html
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -466,39 +467,216 @@ def _status_int(resp) -> int:
         return 0
 
 
-def _invalid_accepted(spec, baseline, responses, marker) -> OracleResult:
+# Sentinel distinguishing "field absent" from every real JSON value
+# (including `None`/`False`/`0`/`""`, which are all valid injected values a
+# `== value` comparison must not confuse with "missing"; see `_dotted_get`).
+_MISSING = object()
+
+# Evidence-only marker for "field absent" (security minor): a bare `None`
+# in emitted evidence is indistinguishable from a real JSON `null` value --
+# using a distinct string here lets a reviewer tell "the key was never
+# there" from "the key is there and its value is literally null" without
+# re-reading the raw response body.
+_ABSENT_EV = "<absent>"
+
+
+def _ev(v):
+    return _ABSENT_EV if v is _MISSING else v
+
+
+def _parse_json_object(resp: dict | None) -> dict | None:
+    """The response body as a JSON object, or None -- never raises on a
+    non-JSON/malformed body (a confirm-GET might hit a 200 HTML error page,
+    a baseline might echo plain text)."""
+    if not isinstance(resp, dict):
+        return None
+    body = resp.get("body")
+    if isinstance(body, dict):
+        return body
+    if isinstance(body, str) and body:
+        try:
+            parsed = json.loads(body)
+        except (ValueError, TypeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _dotted_get(d: dict | None, dotted: str):
+    node = d
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return _MISSING
+        node = node[part]
+    return node
+
+
+def _unwrap_record(obj: dict | None) -> dict | None:
+    """Unwrap a `{"status": ..., "data": {...}}` envelope (or
+    `"data": [{...}]`, a list of EXACTLY one) before any field lookup --
+    bug-hunter F1. Juice Shop's finale-REST API wraps EVERY record this
+    way on both the write response and a GET; a flat-body test fixture
+    that skips the envelope is exactly the trap that made this oracle
+    silently never fire on a real app. Mirrors
+    `executor._extract_created_id`'s own `data`-nested id lookup -- the
+    oracle must see the same record shape the id-extraction already
+    unwraps, or the two disagree about what "the record" even is. A body
+    with no `data` key (an already-flat record, or a non-enveloped API)
+    passes through unchanged.
+
+    A `data` LIST is unwrapped only when it holds exactly one dict: a
+    multi-element (or empty) list is a COLLECTION (finale-REST returns the
+    whole collection for an unknown id), not "the record", and blindly
+    taking `data[0]` would hand the strong path an unrelated pre-existing
+    record whose field happens to match (security Finding 1). Such a body
+    returns None -> the oracle caps at weak."""
+    if not isinstance(obj, dict):
+        return obj
+    data = obj.get("data")
+    if isinstance(data, dict):
+        return data
+    if isinstance(data, list):
+        if len(data) == 1 and isinstance(data[0], dict):
+            return data[0]
+        return None
+    return obj
+
+
+def _record_id(obj: dict | None):
+    """A record's own primary key: `id`, else `_id` (security Finding 3 --
+    the old correlation guard keyed on `id` only, so a Mongo-style `_id`
+    record slid past it). `_MISSING` when neither is present."""
+    for key in ("id", "_id"):
+        v = _dotted_get(obj, key)
+        if v is not _MISSING and v is not None:
+            return v
+    return _MISSING
+
+
+def _invalid_accepted(spec, baseline, responses, marker, *,
+                      baseline_confirm: dict | None = None,
+                      created_id: str | None = None) -> OracleResult:
     """Improper input validation: a deliberately-invalid value is accepted.
 
-    `baseline` is the VALID write's own response (Wave-1 review resolution,
-    option b: the executor sends a real, sanctioned second write to form
-    this contrast, since `agent/corpus.py`'s RequestRecord carries no
-    recorded valid-response status at all); `responses[0]` is the
-    invalid-primary write (no confirm-GET is sent in Wave-1: the weak-only
-    oracle would ignore it).
+    `baseline` is the VALID write's own response, used ONLY for its status
+    (2xx == the sanctioned second write actually succeeded); `responses[0]`
+    is the invalid-primary write; `responses[1]`, when present, is its
+    record-targeting confirm-GET (Wave-1 adjudication item C).
+    `baseline_confirm`, when given, is the BASELINE's own record-targeting
+    confirm-GET (security F1) -- the executor fetches one through the
+    exact same path the primary uses, so the contrast is symmetric: both
+    sides are read back from a real GET of what is actually persisted,
+    never one side (baseline) trusted from its own write-response echo.
+    When the executor supplies no `baseline_confirm` at all (e.g. a direct,
+    non-executor call, or no id/Location was recoverable from the baseline
+    write), this falls back to `baseline`'s own body -- but the MISSING-is-
+    not-proof rule below applies identically either way, so a bare/non-JSON/
+    field-absent baseline NEVER promotes to `strong` regardless of source.
 
-    WEAK-ONLY in Wave-1 (spec "## Adjudication" item B): this oracle can
-    NEVER return `strong`. A substring-`marker`-in-body persistence check was
-    proven (three review lenses) to mint false `strong` on mass-assignment /
-    common-value markers and on 2xx validation-rejections that merely reflect
-    the input. Baseline 2xx AND primary 2xx is therefore only a warm lead
-    routed to the hunter, never 7-Q-gate EVIDENCE. The deterministic `strong`
-    persistence proof (record-targeting confirm-GET + structural field==value
-    match + baseline-absence + marker contract) is deferred to the merged
-    Task 3 -- spec "## Adjudication" item C. `marker` is intentionally unused
-    here. `baseline is None` (no contrast at all) is reported distinctly from
+    `strong` iff baseline accepted (2xx) AND invalid-primary accepted (2xx)
+    AND the confirm-GET record, parsed as JSON (envelope-unwrapped), shows
+    the template's own injected `spec.iv_field == spec.iv_value` -- a
+    STRUCTURAL field==value match, never a substring search over any
+    response body (three Wave-1 review lenses proved a substring/marker
+    check mints false `strong` on mass-assignment/common-value markers and
+    on 2xx validation-rejections that merely echo the input) -- AND the
+    baseline record's own same field is POSITIVELY OBSERVED to be present
+    AND different from the injected value (security F1: the old check only
+    required `baseline_value != value`, and Python's `_MISSING != value` is
+    always True -- a minimal/non-JSON/field-absent baseline silently
+    counted as "proven different", which is a false `strong`. The fix
+    requires a genuine, present, differing observation, never an absence).
+    A template with no `iv_field` caps at `weak`: accepted is not itself
+    proof. `marker` is intentionally unused -- the field/value pair on
+    `spec` is the only persistence claim this oracle will ever trust.
+    `baseline is None` (no contrast at all) is reported distinctly from
     `baseline present but non-2xx`.
+
+    `created_id` is the id the executor recovered from the PRIMARY write's
+    own response (Location header / body id). `strong` additionally
+    REQUIRES the confirm record's own `id`/`_id` to equal it -- a
+    collection/stale/pre-existing record cannot stand in for the record our
+    invalid write created (security Findings 1-3). Absent `created_id` the
+    result caps at weak.
     """
     if baseline is None:
         return OracleResult(False, "none", "invalid-accepted", {"why": "no-baseline-contrast"})
     b = _status_int(baseline)
-    p = _status_int(responses[0] if responses else None)
+    primary = responses[0] if responses else None
+    p = _status_int(primary)
     ev = {"baseline_status": b, "primary_status": p}
     if not (200 <= b < 300):
         return OracleResult(False, "none", "invalid-accepted", {**ev, "why": "baseline-not-2xx"})
     if not (200 <= p < 300):
         return OracleResult(False, "none", "invalid-accepted", {**ev, "why": "primary-rejected"})
+
+    field = getattr(spec, "iv_field", None)
+    value = getattr(spec, "iv_value", None)
+    if field is None:
+        return OracleResult(True, "weak", "invalid-accepted",
+                            {**ev, "why": "accepted-no-field-to-verify"})
+
+    confirm = responses[1] if len(responses) > 1 else None
+    confirm_obj = _unwrap_record(_parse_json_object(confirm))
+    ev["field"] = field
+    ev["injected_value"] = value
+    if confirm_obj is None:
+        # No confirm-GET at all (no id/Location recoverable, or it was
+        # refused/unjudgeable), or its body isn't a JSON object -- never
+        # fall back to the primary body (that is the primary-echo path the
+        # Wave-1 review killed): accepted, but not structurally confirmed.
+        return OracleResult(True, "weak", "invalid-accepted",
+                            {**ev, "why": "accepted-no-confirm-record"})
+
+    # Symmetric baseline source (security F1): prefer the executor's own
+    # confirm-GET'd baseline record; fall back to the baseline write
+    # response's body only when none was fetched.
+    baseline_source = baseline_confirm if baseline_confirm is not None else baseline
+    baseline_obj = _unwrap_record(_parse_json_object(baseline_source))
+    confirmed_value = _dotted_get(confirm_obj, field)
+    baseline_value = _dotted_get(baseline_obj, field) if baseline_obj is not None else _MISSING
+    ev["confirmed_value"] = _ev(confirmed_value)
+    ev["baseline_value"] = _ev(baseline_value)
+
+    if baseline_obj is None:
+        # The baseline side could not be read back at all (non-JSON body,
+        # unparseable, or no record recoverable) -- never treat "we could
+        # not check" as "it was absent" (the exact bug this fix closes).
+        return OracleResult(True, "weak", "invalid-accepted",
+                            {**ev, "why": "baseline-record-unparseable"})
+    if confirmed_value is _MISSING:
+        return OracleResult(True, "weak", "invalid-accepted",
+                            {**ev, "why": "accepted-not-structurally-confirmed"})
+    if baseline_value is _MISSING:
+        # The baseline record parsed fine but simply never carries this
+        # field (a server-default/optional column) -- absence is not a
+        # positive "different value" observation (security F1/F4).
+        return OracleResult(True, "weak", "invalid-accepted",
+                            {**ev, "why": "baseline-field-absent"})
+
+    if confirmed_value == value and baseline_value != value:
+        # Correlate the confirm record to OUR OWN create, never a stand-in
+        # (an echoed/stale id, a collection's first row, a pre-existing
+        # record, or a confused extraction): the confirm record's own id
+        # MUST equal the id recovered from the primary write's response.
+        confirm_id = _record_id(confirm_obj)
+        ev["created_id"] = created_id
+        ev["confirm_record_id"] = _ev(confirm_id)
+        if created_id is None or confirm_id is _MISSING:
+            return OracleResult(True, "weak", "invalid-accepted",
+                                {**ev, "why": "confirm-record-not-correlated-no-id"})
+        if str(confirm_id) != str(created_id):
+            return OracleResult(True, "weak", "invalid-accepted",
+                                {**ev, "why": "confirm-record-not-correlated-id-mismatch"})
+        # ... and it cannot be the BASELINE's own record either.
+        baseline_id = _record_id(baseline_obj)
+        if baseline_id is not _MISSING and str(confirm_id) == str(baseline_id):
+            return OracleResult(True, "weak", "invalid-accepted",
+                                {**ev, "why": "confirm-record-not-correlated-stale-id"})
+        return OracleResult(True, "strong", "invalid-accepted",
+                            {**ev, "why": "persisted-and-differs-from-baseline-record"})
     return OracleResult(True, "weak", "invalid-accepted",
-                        {**ev, "why": "accepted-status-only-strong-deferred-to-t3"})
+                        {**ev, "why": "accepted-not-structurally-confirmed"})
 
 
 _DISPATCH = {
@@ -515,7 +693,9 @@ _DISPATCH = {
 
 def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
              marker: str | None, payload: str = "",
-             collaborator: OOBCollaborator | None = None) -> OracleResult:
+             collaborator: OOBCollaborator | None = None,
+             baseline_confirm: dict | None = None,
+             created_id: str | None = None) -> OracleResult:
     """Judge `responses` against `spec`. Pure; `responses` are send_fn-shape dicts.
 
     `payload` is the string actually injected for the primary send (the
@@ -524,6 +704,15 @@ def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
     to a dangerous char the payload itself contained; every other oracle
     ignores it, and omitting it keeps a reflection verdict capped at
     weak/inert unless the executable-context branch fires.
+
+    `baseline_confirm` is `invalid-accepted` ONLY (security F1): the
+    executor's own confirm-GET of the BASELINE record, symmetric with
+    `responses[1]`'s confirm-GET of the primary -- every other oracle
+    ignores it.
+
+    `created_id` is likewise `invalid-accepted` ONLY: the id recovered from
+    the primary write's own response, which the confirm record's id must
+    equal for a `strong` verdict.
     """
     otype = normalize_type(spec.type)
     # time is exempt from the not-judgeable gate: a blocked/404/WAF response
@@ -566,6 +755,10 @@ def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
         judgeable, reason = response_is_judgeable(responses[0])
         if not judgeable:
             return OracleResult(False, "none", otype, {"why": f"not-judgeable:{reason}"})
+    if otype == "invalid-accepted":
+        return _invalid_accepted(spec, baseline, responses, marker,
+                                 baseline_confirm=baseline_confirm,
+                                 created_id=created_id)
     fn = _DISPATCH.get(otype)
     if fn is None:
         return OracleResult(False, "none", otype, {"why": f"unknown oracle type {otype!r}"})

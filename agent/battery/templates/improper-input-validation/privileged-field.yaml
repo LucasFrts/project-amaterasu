@@ -1,0 +1,34 @@
+# Mass-assignment probe: inject a privileged field the client was never
+# offered (Admin Registration on juice-shop: a sign-up body honoring
+# `role: "admin"`). Needs no particular field TYPE in the observed body --
+# it ADDS a new sibling key, so it binds to any endpoint with an observed
+# body at all.
+#
+# Three GROUNDED variants (bug-hunter F3), not one guess: juice-shop's own
+# Admin Registration challenge is satisfied by `role: "admin"`, not
+# `isAdmin`; `isAdmin`/`admin` cover the other two common mass-assignment
+# shapes seen across other targets. `executor.to_scenarios` sends each as
+# its own independently write-budgeted scenario and stops trying the rest
+# once one comes back `strong`.
+id: iiv-privileged-field
+vuln_class: improper-input-validation
+impact_tier: medium
+match:
+  tech_sig: ["*"]
+  class_profile: ["improper-input-validation"]
+send:
+  method: POST
+  inject_at: body
+  content_type: application/json
+  mutation: privileged-field
+  mutation_extra_fields:
+    - name: role
+      value: admin
+    - name: isAdmin
+      value: true
+    - name: admin
+      value: true
+oracle:
+  type: invalid-accepted
+tier: weak
+safety: minimal-write

@@ -11,6 +11,8 @@ A template's remaining encoding variants are skipped after its first STRONG hit.
 
 from __future__ import annotations
 
+import itertools
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -18,8 +20,10 @@ from urllib.parse import quote, urljoin, urlparse
 
 from amaterasu.agent import payload_gate, payload_mutate
 from amaterasu.agent import payload_forge as pf
-from amaterasu.agent.config import BATTERY_MAX_WRITES_PER_RUN, PAYLOAD_MAX_VARIANTS_PER_BASE
+from amaterasu.agent.config import (BATTERY_IIV_MAX_SCENARIOS_PER_ENDPOINT,
+                                    BATTERY_MAX_WRITES_PER_RUN, PAYLOAD_MAX_VARIANTS_PER_BASE)
 
+from . import iv_mutate
 from . import oracle as oracle_mod
 from . import payloads as payloads_mod
 from .oracle import OOBCollaborator, OracleSpec
@@ -110,7 +114,83 @@ def to_scenarios(matched: list[tuple[Template, dict]], *, base_url: str,
     encoding variants via payload_mutate.expand.
     """
     out: list[Scenario] = []
+    # IIV scenarios are collected per endpoint then merged ENDPOINT-MAJOR at
+    # the end (see `_order_iiv`) rather than appended in template-major
+    # match order, so one low-value family can't exhaust the run-wide write
+    # cap before higher-value families fire on any endpoint (bug-hunter F1).
+    iiv_by_ep: dict[tuple, dict[str, list[Scenario]]] = {}
     for t, ep in matched:
+        url = ep.get("url") or urljoin(base_url.rstrip("/") + "/", (ep.get("path") or "/").lstrip("/"))
+        param = ep.get("bound_param") or (t.match.param_profile[0] if t.match.param_profile else None)
+        base_headers = dict(ep.get("headers") or {})
+
+        # improper-input-validation: a dynamic body mutation, not a static
+        # payload_ref -- the invalid value and the field it targets depend
+        # on THIS endpoint's own observed body_shape, so this bypasses
+        # payloads.resolve/payload_mutate.expand entirely (those are for a
+        # static injection string's encoding variants, not a structured
+        # JSON body mutation). `loader.match_templates`'s `_iv_can_bind`
+        # gate means `iv_mutate.apply` should never return None here for a
+        # template that actually matched -- but a second (ep-shape-drift)
+        # check costs nothing and keeps this fail-closed on its own, same
+        # spirit as the write-safety gate trusting nothing handed to it.
+        if t.send.mutation:
+            # One (template, endpoint) pair can need more than one invalid
+            # VALUE to actually exercise the business rule it targets
+            # (bug-hunter F4/F3): `negative-zero` needs both the
+            # below-range value (-1) AND the zero-is-itself-invalid value
+            # (0 -- Zero Stars); `privileged-field` needs more than one
+            # GROUNDED guess at the sibling key a real app might honor
+            # (isAdmin/role/admin -- Juice Shop's own Admin Registration is
+            # `role: "admin"`, not `isAdmin`). Each variant becomes its OWN
+            # scenario with a variant-tagged template_id, so the per-
+            # (endpoint, template) write-bound-slot gate in `executor.run`
+            # treats them as independent probes -- sending the first
+            # variant must never silently block the second/third from
+            # ever being tried on the same endpoint.
+            if t.send.mutation == "negative-zero":
+                variant_calls = [("neg", {"zero_variant": False}),
+                                 ("zero", {"zero_variant": True})]
+            elif t.send.mutation == "privileged-field":
+                extras = list(t.send.mutation_extra_fields or [])
+                if not extras and t.send.mutation_extra_field:
+                    extras = [t.send.mutation_extra_field]
+                variant_calls = [
+                    (str(ef.get("name", f"v{i}")), {"extra_field": ef})
+                    for i, ef in enumerate(extras)
+                ]
+            else:
+                variant_calls = [("", {})]
+
+            for tag, call_kwargs in variant_calls:
+                mut = iv_mutate.apply(
+                    mutation=t.send.mutation, body_shape=ep.get("body_shape"),
+                    target_field_names=t.send.mutation_field_names,
+                    target_field_types=t.send.mutation_field_types,
+                    extra_field=call_kwargs.get("extra_field", t.send.mutation_extra_field),
+                    zero_variant=call_kwargs.get("zero_variant", False),
+                )
+                if mut is None:
+                    continue
+                marker_text = str(mut.value)
+                spec = OracleSpec(type=oracle_mod.normalize_type(t.oracle.type),
+                                  expect=t.oracle.expect, marker=marker_text,
+                                  confirm=t.oracle.confirm,
+                                  iv_field=mut.field, iv_value=mut.value)
+                scenario_id = f"{t.id}#{tag}" if tag else t.id
+                iiv_by_ep.setdefault((ep.get("corpus_rank"), url), {}) \
+                    .setdefault(t.send.mutation, []).append(Scenario(
+                    template_id=scenario_id, vuln_class=t.vuln_class, tier=t.tier,
+                    method=t.send.method, url=url, inject_at=t.send.inject_at,
+                    oracle=spec, param=param, payload=json.dumps(mut.invalid_body),
+                    base_body=json.dumps(mut.valid_body),
+                    content_type=t.send.content_type, header_name=t.send.header_name,
+                    marker=marker_text, source="library", base_headers=base_headers,
+                    corpus_rank=ep.get("corpus_rank"),
+                    safety=getattr(t, "safety", None),
+                ))
+            continue
+
         # A templated marker ("{{rand_marker}}") gets a fresh random canary; a
         # literal marker (an attacker Origin/Host/URL) is used verbatim so the
         # payload and the oracle agree on the same value.
@@ -124,9 +204,6 @@ def to_scenarios(matched: list[tuple[Template, dict]], *, base_url: str,
         else:
             marker = marker_fn()  # available for payload {{marker}} substitution
             spec_marker = None
-        url = ep.get("url") or urljoin(base_url.rstrip("/") + "/", (ep.get("path") or "/").lstrip("/"))
-        param = ep.get("bound_param") or (t.match.param_profile[0] if t.match.param_profile else None)
-        base_headers = dict(ep.get("headers") or {})
         spec = OracleSpec(type=oracle_mod.normalize_type(t.oracle.type),
                           expect=t.oracle.expect,
                           marker=spec_marker,
@@ -147,6 +224,29 @@ def to_scenarios(matched: list[tuple[Template, dict]], *, base_url: str,
                 corpus_rank=ep.get("corpus_rank"),
                 safety=getattr(t, "safety", None),
             ))
+    out.extend(_order_iiv(iiv_by_ep))
+    return out
+
+
+def _order_iiv(by_ep: dict[tuple, dict[str, list[Scenario]]]) -> list[Scenario]:
+    """ENDPOINT-MAJOR IIV ordering with a per-endpoint bind cap.
+
+    For each endpoint (first-seen order): take its families in
+    `iv_mutate.FAMILY_PRIORITY` value order and interleave their variants
+    round-robin (one variant of each family per round), then keep only the
+    first `BATTERY_IIV_MAX_SCENARIOS_PER_ENDPOINT`. So (a) every family
+    bound to an endpoint gets its shot before a second variant of any
+    family, (b) all of one endpoint's picks come before the next endpoint's,
+    and (c) no single endpoint can bind more write-pairs than the cap
+    (bug-hunter F1/F3). The per-(canonical-endpoint, scenario-id) write-slot
+    dedup in `run()` is untouched."""
+    out: list[Scenario] = []
+    for fams in by_ep.values():
+        ordered = sorted(fams, key=lambda m: (iv_mutate.family_rank(m), m))
+        picked: list[Scenario] = []
+        for round_items in itertools.zip_longest(*(fams[m] for m in ordered)):
+            picked.extend(sc for sc in round_items if sc is not None)
+        out.extend(picked[:BATTERY_IIV_MAX_SCENARIOS_PER_ENDPOINT])
     return out
 
 
@@ -336,6 +436,105 @@ def _emit_minimal_write_audit(elog, sc: "Scenario", method: str, role: str) -> N
         pass
 
 
+def _base_template_id(template_id: str) -> str:
+    """`iiv-privileged-field#role` -> `iiv-privileged-field` (an IIV
+    variant tag is everything after the first `#`)."""
+    return template_id.split("#", 1)[0]
+
+
+def _status_int(resp) -> int:
+    try:
+        return int((resp or {}).get("status") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _extract_created_id(resp: dict | None) -> str | None:
+    """The created resource's id, recovered from the invalid-primary POST
+    response's own `Location` header (preferred) or its JSON body
+    (`id`/`_id`, optionally nested under `data`). Used to build a
+    record-TARGETING confirm-GET (`GET <collection>/<id>`) -- Wave-1
+    adjudication item C. None when nothing is recoverable: the caller MUST
+    then skip the confirm, never fall back to a collection-GET (that
+    caused the mass-assignment false positive the Wave-1 review killed).
+    Never raises on a malformed body."""
+    if not isinstance(resp, dict):
+        return None
+    for k, v in (resp.get("headers") or {}).items():
+        if str(k).lower() == "location" and v:
+            seg = urlparse(str(v)).path.rstrip("/").rsplit("/", 1)[-1]
+            if seg:
+                return seg
+    body = resp.get("body")
+    parsed = None
+    if isinstance(body, dict):
+        parsed = body
+    elif isinstance(body, str) and body:
+        try:
+            parsed = json.loads(body)
+        except (ValueError, TypeError):
+            parsed = None
+    if isinstance(parsed, dict):
+        for key in ("id", "_id"):
+            v = parsed.get(key)
+            if v is not None:
+                return str(v)
+        data = parsed.get("data")
+        if isinstance(data, dict):
+            for key in ("id", "_id"):
+                v = data.get(key)
+                if v is not None:
+                    return str(v)
+    return None
+
+
+def _confirm_get_request(sc: "Scenario", created_id: str) -> tuple[str, str, dict, None]:
+    """The record-targeting confirm-GET: `<collection>/<id>`, where the
+    collection is the primary write's own URL (`sc.url`, query/trailing-
+    slash stripped) -- never a collection-level GET (the mass-assignment
+    false-positive source the Wave-1 review killed)."""
+    base = sc.url.split("?", 1)[0].rstrip("/")
+    return "GET", f"{base}/{quote(str(created_id), safe='')}", {}, None
+
+
+def _confirm_get(sc: "Scenario", write_resp: dict | None, send_fn,
+                 in_scope: list[str]) -> tuple[dict | None, int]:
+    """Record-targeting confirm-GET for one write leg's own response -- a
+    READ, never a write (no ledger/audit, never spends the write budget).
+    None when the write wasn't accepted (no point probing for a record a
+    rejected write never created), no id/Location is recoverable (NEVER a
+    collection-GET fallback -- the mass-assignment false positive the
+    Wave-1 review killed), or the destination is scope-refused.
+
+    Shared by the PRIMARY leg and the BASELINE leg (security F1): the
+    oracle's invalid-vs-baseline contrast must be symmetric -- both sides
+    read back the same way, a confirm-GET of what is actually PERSISTED,
+    never one side (baseline) trusting the raw write-response body while
+    the other (primary) is read back for real. `pf.scope_filter` runs
+    UNCONDITIONALLY here (security minor), not gated to
+    `sc.source == "library"` -- a confirm-GET is a real outbound send
+    regardless of where the scenario originated.
+
+    Returns `(response_or_None, sends_performed)` so the caller's own
+    `sent` budget counter stays accurate whether or not a response came
+    back.
+    """
+    if not (isinstance(write_resp, dict) and 200 <= _status_int(write_resp) < 300):
+        return None, 0
+    created_id = _extract_created_id(write_resp)
+    if not created_id:
+        return None, 0
+    cm, cu, ch, cb = _confirm_get_request(sc, created_id)
+    cgd = {"payload": "", "request": _raw_request(cm, cu, ch, cb)}
+    allowed, _ = pf.scope_filter([cgd], in_scope)
+    if not allowed:
+        return None, 0
+    resp = _timed_send(send_fn, cm, cu, ch, cb)
+    if isinstance(resp, dict) and resp.get("refused"):
+        return None, 1
+    return resp, 1
+
+
 def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
         max_scenarios: int = DEFAULT_MAX_SCENARIOS,
         collaborator: OOBCollaborator | None = None,
@@ -368,8 +567,15 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
     for sc in scenarios:
         if sent >= max_scenarios:
             break
-        if sc.template_id in confirmed_templates:
-            continue  # stop a template's remaining variants after a strong hit
+        if _base_template_id(sc.template_id) in confirmed_templates:
+            # Stop a template's remaining variants after a strong hit. Keyed
+            # on the BASE template id: IIV variants carry a tagged id
+            # (`iiv-privileged-field#role`), and a strong on one variant
+            # must stop its siblings (`#isAdmin`, `#admin`) -- keying on the
+            # tagged id made this check dead for them (bug-hunter F2). The
+            # write-slot dedup (`canon_key`) deliberately keeps the FULL
+            # tagged id so variants stay write-independent.
+            continue
 
         method, url, headers, body = _inject(sc, sc.payload)
         method = _coerce_method(method)
@@ -421,6 +627,7 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
 
         # 3: baseline, primary, confirm sends
         baseline = None
+        baseline_confirm = None
         responses: list[dict] = []
         if otype == "invalid-accepted" and is_write:
             # Wave-1 review resolution, option (b): the corpus carries no
@@ -432,8 +639,13 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
             # `_inject(sc, None)`'s empty body -- followed by the
             # invalid-primary write. Both writes count as ONE bound slot
             # (committed above) but TWO against the run-wide write ledger.
-            # No confirm-GET: the Wave-1 oracle is weak-only (spec
-            # "## Adjudication" B/C) and would ignore it.
+            # Each leg gets its own record-targeting confirm-GET below (a
+            # READ, never a write) -- the Task-3 structural strong-path
+            # (spec "## Adjudication" C) needs BOTH records to prove a
+            # genuine, symmetric contrast (security F1); a status-only
+            # verdict (Wave-1's own weak-only oracle) needs neither, so an
+            # endpoint where no id/Location is ever recoverable still caps
+            # at weak exactly as before.
             #
             # EACH leg is gated on its OWN effective (method, headers, body)
             # immediately before ITS send (adjudication A.1): the baseline
@@ -463,6 +675,15 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
             ledger.used += 1
             _emit_minimal_write_audit(elog, sc, bm, "baseline")
 
+            # Security F1: fetch the BASELINE record too, through the SAME
+            # confirm-GET path the primary leg uses below -- a bare,
+            # possibly-minimal write-response body (or a non-JSON one) must
+            # never stand in for "the field is absent/different from
+            # baseline"; only a real, independently-fetched record can.
+            if sent < max_scenarios:
+                baseline_confirm, n = _confirm_get(sc, baseline, send_fn, in_scope)
+                sent += n
+
             pok, pwhy = _leg_gate(sc, method, headers, body)
             if not pok:
                 results.append(_refused_result(sc, {"method": method, "url": url}, pwhy))
@@ -476,6 +697,14 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
             _emit_minimal_write_audit(elog, sc, method, "primary")
 
             responses = [primary]
+            # Record-targeting confirm-GET (Wave-1 adjudication item C): a
+            # READ, never a write -- no ledger/audit, and it never spends
+            # the write budget.
+            if sent < max_scenarios:
+                confirm, n = _confirm_get(sc, primary, send_fn, in_scope)
+                sent += n
+                if confirm is not None:
+                    responses.append(confirm)
         else:
             if is_write:
                 pok, pwhy = _leg_gate(sc, method, headers, body)
@@ -512,15 +741,33 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
                 sent += 1
 
         # 4: oracle
+        created_id = None
+        if otype == "invalid-accepted" and is_write and responses:
+            # The id the PRIMARY write itself created -- the oracle requires
+            # its confirm record to be THAT record (security F1-F3).
+            created_id = _extract_created_id(responses[0])
         verdict = oracle_mod.evaluate(sc.oracle, baseline=baseline, responses=responses,
                                       marker=sc.marker, payload=sc.payload,
-                                      collaborator=collaborator)
+                                      collaborator=collaborator,
+                                      baseline_confirm=baseline_confirm,
+                                      created_id=created_id)
+        # bug-hunter F7: a dead filler (the VALID baseline itself non-2xx --
+        # a format/FK check the format-aware filler still didn't satisfy)
+        # must be VISIBLE, not a silent zero-yield endpoint indistinguishable
+        # from "nothing to find here".
+        if (verdict.otype == "invalid-accepted"
+                and verdict.evidence.get("why") == "baseline-not-2xx" and elog is not None):
+            try:
+                elog.emit("battery_iiv_dead_filler", phase="battery", template=sc.template_id,
+                          endpoint=sc.url, baseline_status=verdict.evidence.get("baseline_status"))
+            except Exception:
+                pass
         results.append({"scenario_id": sc.template_id, "vuln_class": sc.vuln_class,
                         "tier": verdict.tier, "oracle": verdict,
                         "request": {"method": method, "url": url},
                         "endpoint_url": sc.url, "param": sc.param or "",
                         "refused": None})
         if verdict.tier == "strong":
-            confirmed_templates.add(sc.template_id)
+            confirmed_templates.add(_base_template_id(sc.template_id))
 
     return results

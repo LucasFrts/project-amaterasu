@@ -1,0 +1,38 @@
+# Boundary-input probe: a JSON-body string field past a sane length bound
+# (an unbounded comment/description/bio field accepting an oversized
+# value with no server-side length check). Binds only to an endpoint
+# whose observed body carries at least one string field.
+#
+# Scoped OUT (bug-hunter F5/F6, honestly, not claimed): juice-shop's own
+# "Upload Size" and "Missing Encoding" challenges are both MULTIPART FILE
+# upload checks (a file byte-size cap; a filename encoding/extension
+# check) -- this template only ever mutates a plain JSON-body string
+# field via `inject_at: body` + `content_type: application/json`, so it
+# can never reach either challenge's actual precondition. A real
+# multipart-upload IIV probe is a different `inject_at` shape entirely
+# (multipart form fields, not a JSON body) and is not implemented here;
+# it is a follow-up, not something this template covers.
+id: iiv-oversize
+vuln_class: improper-input-validation
+impact_tier: medium
+match:
+  tech_sig: ["*"]
+  class_profile: ["improper-input-validation"]
+send:
+  method: POST
+  inject_at: body
+  content_type: application/json
+  mutation: oversize
+  mutation_field_names:
+    - comment
+    - description
+    - note
+    - bio
+    - feedback
+    - text
+    - message
+    - filename
+oracle:
+  type: invalid-accepted
+tier: weak
+safety: minimal-write

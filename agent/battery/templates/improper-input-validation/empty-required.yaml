@@ -1,0 +1,40 @@
+# Boundary-input probe: ONE required string field blanked at a time
+# (`pick_target_field` picks a single candidate field per endpoint --
+# username/email/password/name/title/comment/firstname/lastname). Binds
+# only to an endpoint whose observed body carries at least one string
+# field -- see loader._iv_can_bind.
+#
+# Scoped OUT (bug-hunter F5/F6, honestly, not claimed): juice-shop's own
+# "Empty User Registration" challenge needs email AND password BOTH blank
+# SIMULTANEOUSLY (a multi-field precondition), and the "Repetitive
+# Registration" challenge needs password != passwordRepeat (a pair-
+# MISMATCH, not either field alone being invalid) -- this single-field
+# mutation can bind and fire on a registration endpoint but can never
+# reproduce either exact precondition. A coordinated multi-field/pair-
+# mismatch mutation family is not implemented in this pass; it is a
+# follow-up, not something this template covers.
+id: iiv-empty-required
+vuln_class: improper-input-validation
+impact_tier: medium
+match:
+  tech_sig: ["*"]
+  class_profile: ["improper-input-validation"]
+send:
+  method: POST
+  inject_at: body
+  content_type: application/json
+  mutation: empty-required
+  mutation_field_names:
+    - username
+    - email
+    - password
+    - name
+    - title
+    - comment
+    - firstname
+    - lastname
+  mutation_field_types: [str]
+oracle:
+  type: invalid-accepted
+tier: weak
+safety: minimal-write

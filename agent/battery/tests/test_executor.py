@@ -229,7 +229,7 @@ def test_invalid_accepted_end_to_end_one_write_pair_no_confirm_weak_only():
     writes = [c for c in calls if c[0] == "POST"]
     reads = [c for c in calls if c[0] == "GET"]
     assert len(writes) == 2   # exactly: the sanctioned baseline write + the invalid-primary write
-    assert len(reads) == 0    # no confirm-GET: the weak-only oracle would ignore it
+    assert len(reads) == 0    # no id/Location in the primary response -> confirm-GET skipped
     assert sum(1 for k, _ in elog.events if k == "battery_minimal_write") == 2
 
 
@@ -244,6 +244,177 @@ def test_invalid_accepted_catch_all_200_without_persistence_is_not_strong():
     results = ex.run([sc], send_fn=send_fn, in_scope=["h"])
     assert results[0]["tier"] != "strong"
     assert results[0]["tier"] in ("weak", "none")
+
+
+# ---- invalid-accepted structural strong-path (merged Task 3, spec "## Adjudication" C) ----
+
+
+def _iiv_scenario_field(*, field="rating", value=-1, url="http://h/api/Items",
+                        tid="iiv-t", base_body='{"rating": 1}',
+                        payload='{"rating": -1}'):
+    return ex.Scenario(
+        template_id=tid, vuln_class="improper-input-validation", tier="weak",
+        method="POST", url=url, inject_at="body",
+        payload=payload, base_body=base_body,
+        content_type="application/json",
+        oracle=OracleSpec(type="invalid-accepted", iv_field=field, iv_value=value),
+        safety="minimal-write", marker=str(value),
+    )
+
+
+def test_invalid_accepted_end_to_end_strong_via_record_targeting_confirm_get():
+    # The full write-PAIR + record-confirm mechanism: baseline write (201,
+    # echoes the valid value), invalid-primary write (201, returns an
+    # `id`), confirm-GET of /api/Items/<id> shows the injected value
+    # genuinely persisted -> strong. Security F1: the executor now reads
+    # BOTH records back -- the baseline's own confirm-GET (/api/Items/1)
+    # must fire too, symmetric with the primary's (/api/Items/2).
+    calls = []
+
+    def send_fn(method, url, headers, body):
+        calls.append((method, url, headers, body))
+        if method == "POST" and body == '{"rating": 1}':
+            return {"status": 201, "headers": {}, "body": '{"id": 1, "rating": 1}'}
+        if method == "POST":
+            return {"status": 201, "headers": {}, "body": '{"id": 2, "rating": -1}'}
+        if method == "GET" and url == "http://h/api/Items/1":
+            return {"status": 200, "headers": {}, "body": '{"id": 1, "rating": 1}'}
+        if method == "GET" and url == "http://h/api/Items/2":
+            return {"status": 200, "headers": {}, "body": '{"id": 2, "rating": -1}'}
+        raise AssertionError(f"unexpected send {method} {url}")
+
+    sc = _iiv_scenario_field()
+    results = ex.run([sc], send_fn=send_fn, in_scope=["h"])
+
+    assert results[0]["tier"] == "strong"
+    assert results[0]["oracle"].evidence["confirmed_value"] == -1
+    assert results[0]["oracle"].evidence["baseline_value"] == 1
+    reads = [c for c in calls if c[0] == "GET"]
+    writes = [c for c in calls if c[0] == "POST"]
+    assert len(writes) == 2          # the sanctioned write-pair
+    assert len(reads) == 2           # BOTH confirm-GETs -- reads, never writes
+    assert {r[1] for r in reads} == {"http://h/api/Items/1", "http://h/api/Items/2"}
+
+
+def test_invalid_accepted_confirm_get_is_a_read_not_counted_against_write_budget():
+    # The confirm-GET must never spend the write-cap: with max_writes=2 (the
+    # exact size of one write-pair), the pair AND BOTH its confirm-GETs all
+    # still go out for a single IIV scenario.
+    def send_fn(method, url, headers, body):
+        if method == "POST" and body == '{"rating": 1}':
+            return {"status": 201, "headers": {}, "body": '{"id": 1, "rating": 1}'}
+        if method == "POST":
+            return {"status": 201, "headers": {}, "body": '{"id": 7, "rating": -1}'}
+        if url == "http://h/api/Items/1":
+            return {"status": 200, "headers": {}, "body": '{"id": 1, "rating": 1}'}
+        return {"status": 200, "headers": {}, "body": '{"id": 7, "rating": -1}'}
+
+    ledger = ex.WriteLedger()
+    results = ex.run([_iiv_scenario_field()], send_fn=send_fn, in_scope=["h"],
+                     max_writes=2, write_ledger=ledger)
+    assert results[0]["tier"] == "strong"
+    assert ledger.used == 2   # exactly the write-pair; neither confirm-GET cost anything
+
+
+def test_invalid_accepted_weak_end_to_end_when_server_clamps_the_value():
+    # Accepted (2xx) but the confirm record shows the ORIGINAL value, not
+    # the injected one -- the server silently clamped/ignored it. Must
+    # never be strong.
+    def send_fn(method, url, headers, body):
+        if method == "POST" and body == '{"rating": 1}':
+            return {"status": 201, "headers": {}, "body": '{"id": 1, "rating": 1}'}
+        if method == "POST":
+            return {"status": 201, "headers": {}, "body": '{"id": 2, "rating": 0}'}
+        return {"status": 200, "headers": {}, "body": '{"id": 2, "rating": 0}'}  # clamped to 0
+
+    results = ex.run([_iiv_scenario_field()], send_fn=send_fn, in_scope=["h"])
+    assert results[0]["tier"] == "weak"
+    assert results[0]["oracle"].evidence["why"] == "accepted-not-structurally-confirmed"
+
+
+def test_invalid_accepted_weak_end_to_end_when_no_id_recoverable_confirm_skipped():
+    # The invalid-primary response carries neither an id/`_id` key nor a
+    # Location header -- the executor must skip ITS confirm-GET entirely
+    # (never a collection-GET fallback) and the oracle caps at weak. The
+    # baseline's OWN confirm-GET still fires (its write response DOES carry
+    # a recoverable id) -- only the primary leg's is skipped here.
+    calls = []
+
+    def send_fn(method, url, headers, body):
+        calls.append((method, url))
+        if method == "POST" and body == '{"rating": 1}':
+            return {"status": 201, "headers": {}, "body": '{"id": 1, "rating": 1}'}
+        if method == "POST":
+            return {"status": 201, "headers": {}, "body": '{"rating": -1}'}  # no id at all
+        if method == "GET" and url == "http://h/api/Items/1":
+            return {"status": 200, "headers": {}, "body": '{"id": 1, "rating": 1}'}
+        raise AssertionError(f"unexpected send {method} {url}")
+
+    results = ex.run([_iiv_scenario_field()], send_fn=send_fn, in_scope=["h"])
+    assert results[0]["tier"] == "weak"
+    assert results[0]["oracle"].evidence["why"] == "accepted-no-confirm-record"
+    gets = [c for c in calls if c[0] == "GET"]
+    assert gets == [("GET", "http://h/api/Items/1")]  # only the baseline's own confirm-GET
+
+
+def test_invalid_accepted_weak_end_to_end_mass_assignment_ignored_field():
+    # Admin Registration shape: the server accepts (2xx) and returns an id,
+    # but the confirm record simply never carries the privileged key at
+    # all -- never strong.
+    def send_fn(method, url, headers, body):
+        if method == "POST" and body == '{"email": "x"}':
+            return {"status": 201, "headers": {}, "body": '{"id": 1, "email": "x"}'}
+        if method == "POST":
+            return {"status": 201, "headers": {}, "body": '{"id": 2, "email": "x"}'}
+        return {"status": 200, "headers": {}, "body": '{"id": 2, "email": "x"}'}  # no isAdmin key
+
+    sc = _iiv_scenario_field(field="isAdmin", value=True,
+                             base_body='{"email": "x"}', payload='{"email": "x", "isAdmin": true}')
+    results = ex.run([sc], send_fn=send_fn, in_scope=["h"])
+    assert results[0]["tier"] == "weak"
+    assert results[0]["oracle"].evidence["why"] == "accepted-not-structurally-confirmed"
+
+
+def test_invalid_accepted_weak_end_to_end_on_2xx_validation_rejection_echo():
+    # A 2xx response that is actually a rejection dressed up as success,
+    # echoing the invalid value IN THE PRIMARY BODY -- the oracle must
+    # never treat that as the confirm record. The real confirm-GET shows
+    # the baseline's unchanged record.
+    def send_fn(method, url, headers, body):
+        if method == "POST" and body == '{"username": "x"}':
+            return {"status": 201, "headers": {}, "body": '{"id": 1, "username": "x"}'}
+        if method == "POST":
+            # 2xx, but this IS the rejection -- it echoes the empty value
+            # and also hands back an id for the record-targeting GET.
+            return {"status": 200, "headers": {}, "body": '{"id": 1, "success": false, "username": ""}'}
+        return {"status": 200, "headers": {}, "body": '{"id": 1, "username": "x"}'}  # unchanged record
+
+    sc = _iiv_scenario_field(field="username", value="",
+                             base_body='{"username": "x"}', payload='{"username": ""}')
+    results = ex.run([sc], send_fn=send_fn, in_scope=["h"])
+    assert results[0]["tier"] == "weak"
+    assert results[0]["oracle"].evidence["why"] == "accepted-not-structurally-confirmed"
+
+
+def test_invalid_accepted_confirm_get_url_built_from_location_header():
+    # `Location` header is preferred over a body id when both are present.
+    calls = []
+
+    def send_fn(method, url, headers, body):
+        calls.append((method, url))
+        if method == "POST" and body == '{"rating": 1}':
+            return {"status": 201, "headers": {}, "body": '{"id": 1, "rating": 1}'}
+        if method == "POST":
+            return {"status": 201, "headers": {"Location": "/api/Items/9"}, "body": ""}
+        if method == "GET" and url == "http://h/api/Items/1":
+            return {"status": 200, "headers": {}, "body": '{"id": 1, "rating": 1}'}
+        if method == "GET" and url == "http://h/api/Items/9":
+            return {"status": 200, "headers": {}, "body": '{"id": 9, "rating": -1}'}
+        raise AssertionError(f"unexpected send {method} {url}")
+
+    results = ex.run([_iiv_scenario_field()], send_fn=send_fn, in_scope=["h"])
+    assert results[0]["tier"] == "strong"
+    assert ("GET", "http://h/api/Items/9") in calls
 
 
 # ---- Wave-1 adjudication A: write-gate hardening ----
@@ -366,3 +537,185 @@ def test_userinfo_and_port_variants_share_one_write_slot():
     results = ex.run(scs, send_fn=_fake_send(calls), in_scope=["h"])
     assert len(calls) == 1
     assert sum(1 for r in results if r["refused"] == "minimal-write-bound") == 2
+
+
+# ---- security F1 follow-ups: Juice-Shop-realistic envelope + scope gate ----
+
+
+def test_confirm_get_scope_filtered_even_for_non_library_source():
+    # Security minor: pf.scope_filter on a confirm-GET must run
+    # UNCONDITIONALLY, not gated to `sc.source == "library"` -- a
+    # non-library-sourced write-PAIR scenario (which skips the primary
+    # send's own library-only payload/scope gate) must still have BOTH its
+    # confirm-GETs scope-checked, or a stale/out-of-scope collection URL
+    # leaks a real outbound GET nobody ever audited.
+    sc = ex.Scenario(
+        template_id="t", vuln_class="improper-input-validation", tier="weak",
+        method="POST", url="http://evil.example/api/Items", inject_at="body",
+        payload='{"rating": -1}', base_body='{"rating": 1}',
+        content_type="application/json",
+        oracle=OracleSpec(type="invalid-accepted", iv_field="rating", iv_value=-1),
+        safety="minimal-write", marker="-1", source="forge",
+    )
+    calls = []
+
+    def send_fn(method, url, headers, body):
+        calls.append((method, url))
+        if method == "GET":
+            raise AssertionError(f"confirm-GET must never reach send_fn out of scope: {url}")
+        if body == '{"rating": 1}':
+            return {"status": 201, "headers": {}, "body": '{"id": 1, "rating": 1}'}
+        return {"status": 201, "headers": {}, "body": '{"id": 2, "rating": -1}'}
+
+    ex.run([sc], send_fn=send_fn, in_scope=["good.example"])
+    assert all(c[0] != "GET" for c in calls)
+
+
+def test_invalid_accepted_strong_with_juiceshop_style_data_envelope():
+    # bug-hunter F1: Juice Shop (finale REST) wraps EVERY record --
+    # `{"status": "success", "data": {...}}` on both the write response
+    # and a GET. A flat body_shape test fixture is exactly the trap that
+    # made this feature silently never fire on a real Juice-Shop-shaped
+    # app; the executor/oracle pipeline must unwrap it end to end.
+    def send_fn(method, url, headers, body):
+        if method == "POST" and body == '{"rating": 1}':
+            return {"status": 200, "headers": {},
+                    "body": '{"status":"success","data":{"id": 1, "rating": 1}}'}
+        if method == "POST":
+            return {"status": 200, "headers": {},
+                    "body": '{"status":"success","data":{"id": 2, "rating": -1}}'}
+        if url == "http://h/api/Items/1":
+            return {"status": 200, "headers": {},
+                    "body": '{"status":"success","data":{"id": 1, "rating": 1}}'}
+        return {"status": 200, "headers": {},
+                "body": '{"status":"success","data":{"id": 2, "rating": -1}}'}
+
+    results = ex.run([_iiv_scenario_field()], send_fn=send_fn, in_scope=["h"])
+    assert results[0]["tier"] == "strong"
+    assert results[0]["oracle"].evidence["confirmed_value"] == -1
+    assert results[0]["oracle"].evidence["baseline_value"] == 1
+
+
+# ---- bug-hunter F2: identity-field fillers must not collide on a real ----
+# ---- unique key across the baseline and invalid-primary writes        ----
+
+
+def test_build_valid_body_nonces_identity_fields_so_two_calls_never_collide():
+    from amaterasu.agent.battery import iv_mutate
+    shape = {"email": "str", "rating": "int"}
+    a = iv_mutate.build_valid_body(shape)
+    b = iv_mutate.build_valid_body(shape)
+    assert a["email"] != b["email"]           # two independent calls -> two emails
+    assert a["email"].count("@") == 1 and a["email"].endswith("@example.com")
+    assert a["rating"] == b["rating"] == 1    # non-identity field stays stable/non-degenerate
+
+
+def test_invalid_accepted_end_to_end_no_unique_email_collision():
+    # bug-hunter F2 mutation-proof: a real app rejects a duplicate email on
+    # the SECOND create with a 409 (or similar), which previously made the
+    # invalid-primary write fail with `primary-rejected` even though the
+    # oracle's actual target field (`rating`) was never the problem -- a
+    # static "x" filler on `email` made the baseline and primary writes
+    # collide on that unique column. Format-aware, per-call nonce fillers
+    # (bug-hunter F2/F7) must make both creates succeed.
+    seen_emails = []
+
+    def send_fn(method, url, headers, body):
+        import json as _json
+        b = _json.loads(body)
+        if b["email"] in seen_emails:
+            return {"status": 409, "headers": {}, "body": '{"error": "email taken"}'}
+        seen_emails.append(b["email"])
+        rid = len(seen_emails)
+        return {"status": 201, "headers": {}, "body": _json.dumps({"id": rid, **b})}
+
+    def get_fn(method, url, headers, body):
+        return {"status": 200, "headers": {}, "body": "{}"}
+
+    body_shape = {"email": "str", "rating": "int"}
+    from amaterasu.agent.battery import iv_mutate
+    mut = iv_mutate.apply(mutation="negative-zero", body_shape=body_shape,
+                          target_field_names=["rating"], target_field_types=["int", "float"])
+    assert mut is not None
+
+    def combined_send(method, url, headers, body):
+        if method == "GET":
+            return get_fn(method, url, headers, body)
+        return send_fn(method, url, headers, body)
+
+    import json as _json
+    sc = ex.Scenario(
+        template_id="iiv-negative-zero", vuln_class="improper-input-validation", tier="weak",
+        method="POST", url="http://h/api/Users", inject_at="body",
+        payload=_json.dumps(mut.invalid_body), base_body=_json.dumps(mut.valid_body),
+        content_type="application/json",
+        oracle=OracleSpec(type="invalid-accepted", iv_field=mut.field, iv_value=mut.value),
+        safety="minimal-write", marker=str(mut.value),
+    )
+    results = ex.run([sc], send_fn=combined_send, in_scope=["h"])
+    assert results[0]["refused"] is None
+    assert results[0]["oracle"].evidence["baseline_status"] == 201
+    assert results[0]["oracle"].evidence["primary_status"] == 201   # no 409 collision
+
+
+# ---- bug-hunter F3/F4: to_scenarios must emit the grounded variants -------
+
+
+def test_to_scenarios_emits_both_negative_and_zero_variants():
+    t = Template(
+        id="iiv-negative-zero", vuln_class="improper-input-validation",
+        match=Match(tech_sig=["*"], class_profile=["improper-input-validation"]),
+        send=Send(method="POST", inject_at="body", content_type="application/json",
+                 mutation="negative-zero", mutation_field_names=["rating"],
+                 mutation_field_types=["int", "float"]),
+        oracle=OracleSpec(type="invalid-accepted"),
+        tier="weak", safety="minimal-write",
+    )
+    ep = {"method": "POST", "path": "/api/Items", "url": "http://h/api/Items",
+         "params": [], "body_shape": {"rating": "int"}}
+    scenarios = ex.to_scenarios([(t, ep)], base_url="http://h")
+    values = sorted(sc.oracle.iv_value for sc in scenarios)
+    assert values == [-1, 0]
+    assert len({sc.template_id for sc in scenarios}) == 2   # independently write-budgeted
+
+
+def test_to_scenarios_emits_all_grounded_privileged_field_variants():
+    t = Template(
+        id="iiv-privileged-field", vuln_class="improper-input-validation",
+        match=Match(tech_sig=["*"], class_profile=["improper-input-validation"]),
+        send=Send(method="POST", inject_at="body", content_type="application/json",
+                 mutation="privileged-field",
+                 mutation_extra_fields=[
+                     {"name": "role", "value": "admin"},
+                     {"name": "isAdmin", "value": True},
+                     {"name": "admin", "value": True},
+                 ]),
+        oracle=OracleSpec(type="invalid-accepted"),
+        tier="weak", safety="minimal-write",
+    )
+    ep = {"method": "POST", "path": "/api/Users", "url": "http://h/api/Users",
+         "params": [], "body_shape": {"email": "str"}}
+    scenarios = ex.to_scenarios([(t, ep)], base_url="http://h")
+    fields = sorted(sc.oracle.iv_field for sc in scenarios)
+    assert fields == ["admin", "isAdmin", "role"]
+    assert len({sc.template_id for sc in scenarios}) == 3   # independently write-budgeted
+
+
+def test_to_scenarios_privileged_field_single_variant_back_compat():
+    # The singular `mutation_extra_field` key (pre-existing templates) must
+    # still produce exactly one scenario.
+    t = Template(
+        id="iiv-privileged-field-old", vuln_class="improper-input-validation",
+        match=Match(tech_sig=["*"], class_profile=["improper-input-validation"]),
+        send=Send(method="POST", inject_at="body", content_type="application/json",
+                 mutation="privileged-field",
+                 mutation_extra_field={"name": "isAdmin", "value": True}),
+        oracle=OracleSpec(type="invalid-accepted"),
+        tier="weak", safety="minimal-write",
+    )
+    ep = {"method": "POST", "path": "/api/Users", "url": "http://h/api/Users",
+         "params": [], "body_shape": {"email": "str"}}
+    scenarios = ex.to_scenarios([(t, ep)], base_url="http://h")
+    assert len(scenarios) == 1
+    assert scenarios[0].oracle.iv_field == "isAdmin"
+    assert scenarios[0].template_id.startswith("iiv-privileged-field-old")

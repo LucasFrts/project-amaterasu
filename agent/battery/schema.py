@@ -8,6 +8,7 @@ response (`oracle`). It carries NO execution logic — `executor.py` runs it.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass
@@ -41,6 +42,32 @@ class Send:
     payload: str | None = None
     content_type: str | None = None
     header_name: str | None = None
+    # improper-input-validation ONLY (every other template leaves these at
+    # their defaults, untouched): declares how `executor.to_scenarios`
+    # mutates the corpus-rebuilt VALID body (`agent/battery/iv_mutate.py`'s
+    # `build_valid_body`, from the endpoint's `body_shape`) into the invalid
+    # primary. `mutation` names the family -- "negative-zero" | "empty-
+    # required" | "oversize" (each targets one existing field, picked by
+    # `mutation_field_names`/`mutation_field_types`) | "privileged-field"
+    # (adds a NEW sibling key, `mutation_extra_field`, needs no target
+    # field). None here means "not an IIV template" for every consumer
+    # (`loader.match_templates`'s IIV bind-gate, `to_scenarios`'s mutation
+    # branch) -- back-compat for every pre-existing template.
+    mutation: str | None = None
+    mutation_field_names: list[str] = field(default_factory=list)
+    mutation_field_types: list[str] = field(default_factory=list)
+    # Single-variant back-compat form (one extra sibling key/value).
+    mutation_extra_field: dict | None = None
+    # `privileged-field` ONLY (bug-hunter F3 fix): a GROUNDED list of extra
+    # sibling-key variants to try, one scenario each -- Juice Shop's own
+    # Admin Registration challenge is satisfied by `role: "admin"`, not just
+    # `isAdmin: true`, and a generic app might honor a bare `admin: true`
+    # instead of either. A single hardcoded guess silently never fires on
+    # whichever shape the real target actually honors. Takes priority over
+    # `mutation_extra_field` when non-empty; `to_scenarios` falls back to
+    # the single-field form only when this is empty (every pre-existing
+    # template that still uses the singular key keeps working unchanged).
+    mutation_extra_fields: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -51,6 +78,17 @@ class OracleSpec:
     expect: str | None = None
     marker: str | None = None
     confirm: list[dict] = field(default_factory=list)
+    # invalid-accepted ONLY: the dotted body field the IIV mutation targeted
+    # (or added) and the typed invalid value injected into it -- the
+    # STRUCTURAL contract `oracle._invalid_accepted`'s `strong` path checks
+    # the confirm-GET record against (never a marker-substring search, which
+    # three Wave-1 review lenses proved mints false `strong` on mass-
+    # assignment/common-value markers). `iv_field is None` for every
+    # non-IIV oracle (back-compat) and caps `invalid-accepted` itself at
+    # `weak` when a template sets no field (status-only acceptance, no
+    # structural claim to verify).
+    iv_field: str | None = None
+    iv_value: Any = None
 
 
 @dataclass

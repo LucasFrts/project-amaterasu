@@ -1,0 +1,36 @@
+# Boundary-input probe: a numeric field (quantity/amount/rating/price/...)
+# set to a negative OR a zero value a sane business rule should reject.
+# juice-shop needs BOTH: Payback Time wants a negative amount/quantity,
+# Zero Stars specifically wants `rating: 0` (not merely negative) --
+# `executor.to_scenarios` sends both as independently write-budgeted
+# scenarios (bug-hunter F4) for every template bound here, not just -1.
+# Binds only to an endpoint whose observed body (agent/corpus.py's
+# RequestRecord body_shape) carries at least one int/float field -- see
+# loader._iv_can_bind.
+id: iiv-negative-zero
+vuln_class: improper-input-validation
+impact_tier: medium
+match:
+  tech_sig: ["*"]
+  class_profile: ["improper-input-validation"]
+send:
+  method: POST
+  inject_at: body
+  content_type: application/json
+  mutation: negative-zero
+  mutation_field_names:
+    - rating
+    - amount
+    - quantity
+    - qty
+    - price
+    - total
+    - score
+    - count
+    - balance
+    - value
+  mutation_field_types: [int, float]
+oracle:
+  type: invalid-accepted
+tier: weak
+safety: minimal-write
