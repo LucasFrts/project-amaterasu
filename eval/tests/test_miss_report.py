@@ -229,3 +229,32 @@ def test_challenge_vuln_class_wins_over_manifest_when_both_present():
     misses = categorize_misses(events=[], state={"surface": []},
                                challenges=ch, manifest=manifest)
     assert misses[0]["vuln_class"] == "xss"
+
+
+def test_manifest_category_matches_member_class_verdict_via_family():
+    # Juice Shop's manifest vuln_class is the coarse OWASP CATEGORY ("injection");
+    # the hunter emits the fine member class ("sqli"). The miss report must fold
+    # them through the shared taxonomy (same as the oracle's _fam) or a hunted
+    # login-SQLi challenge is wrongly reported as not-seen.
+    ch = [{"name": "login-bender", "solved": False, "vuln_class": "injection"}]
+    evs = _events(
+        {"type": "hunt_verdict", "detail": {"vuln_class": "sqli", "turns_used": 4,
+         "surface_reached": True, "why_no_candidate": "parametrized query"}})
+    misses = categorize_misses(events=evs,
+                               state={"surface": [{"vuln_class": "sqli"}]},
+                               challenges=ch)
+    assert misses[0]["category"] == "dispatched-no-candidate"
+
+
+def test_disclosure_cluster_folds_to_one_family():
+    # sensitive-data-exposure (manifest) <-> info-disclosure (verdict) are the same
+    # bucket; the oracle folds them, the miss report must too.
+    ch = [{"name": "access-logs", "solved": False,
+           "vuln_class": "sensitive-data-exposure"}]
+    evs = _events(
+        {"type": "hunt_verdict", "detail": {"vuln_class": "info-disclosure",
+         "turns_used": 2, "surface_reached": True}})
+    misses = categorize_misses(events=evs,
+                               state={"surface": [{"vuln_class": "info-disclosure"}]},
+                               challenges=ch)
+    assert misses[0]["category"] != "not-seen"

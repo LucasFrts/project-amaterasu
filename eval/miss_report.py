@@ -15,6 +15,24 @@ def _class_of(x: dict) -> str:
     return normalize_vuln_class(x.get("vuln_class") or "")
 
 
+# The manifest's vuln_class is Juice Shop's coarse OWASP CATEGORY slug ("injection",
+# "sensitive-data-exposure"); the hunter emits the fine member class ("sqli",
+# "info-disclosure"). Match by FAMILY, not literal equality — otherwise a hunted
+# login-SQLi challenge filed under "injection" never matches its "sqli" verdict and is
+# wrongly reported not-seen. Mirrors eval/oracle_juiceshop.py:_fam so the miss report
+# and the scorer agree on "same kind of bug".
+_DISCLOSURE_CLUSTER = frozenset({"information-disclosure", "info-disclosure",
+                                 "sensitive-data-exposure", "disclosure"})
+
+
+def _fam(cls: str) -> str:
+    from amaterasu.agent.finding_gate import family_of
+    c = (cls or "").lower()
+    if c in _DISCLOSURE_CLUSTER:
+        return "disclosure"
+    return family_of(c)
+
+
 def _endpoint_hints(manifest: list[dict] | None) -> dict[str, str]:
     """challenge_key -> the oracle's expected endpoint hint (lowercased). A challenge
     with no hint is matched on vuln_class alone, as before."""
@@ -82,7 +100,7 @@ def _about(ev: dict, vc: str, hint: str, *, lead_key_only: bool = False) -> bool
     is class-only. With a hint the event must name that endpoint, so one endpoint's
     verdict/finding/reason never stands in for another endpoint of the same class."""
     d = ev.get("detail") or {}
-    if _class_of(d) != vc:
+    if _fam(_class_of(d)) != _fam(vc):
         return False
     if not hint:
         return True
@@ -125,7 +143,8 @@ def categorize_misses(*, events: list[dict], state: dict,
         vc_findings = [f for f in findings if _about(f, vc, hint)]
         vc_rejects = [r for r in rejects if _about(r, vc, hint)]
         surface_hit = any(
-            _class_of(s) == vc and (not hint or hint in str(s.get("url") or "").lower())
+            _fam(_class_of(s)) == _fam(vc)
+            and (not hint or hint in str(s.get("url") or "").lower())
             for s in surface)
 
         reached: bool | None = None   # surface_reached of the last verdict (hunt branch)
