@@ -2971,6 +2971,7 @@ def _phase_explore_bot(rs: RunState) -> None:
             result = explore_bot_mod.explore_host(
                 sub["host"], scope_gate=rs.gate, provider=explore_provider,
                 sd=sd, event_log=rs.elog, backend_factory=_explore_backend_factory,
+                apex_dir=rs.apex.dir,
                 agent_id=_agent_id, parent=_dispatch_id)
         except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
             rs.elog.emit("explore_bot_error", host=sub["host"], phase="explore_bot",
