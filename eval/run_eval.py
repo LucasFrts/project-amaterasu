@@ -274,7 +274,8 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
                          recon_strategist: bool = False, verify: str = "off",
                          senior_provider: str = "none", thin_skills: str = "off",
                          sandbox: bool = True, source_dir: str | None = None,
-                         target_base: str = DEFAULT_TARGET_BASE):
+                         target_base: str = DEFAULT_TARGET_BASE,
+                         browser_driver: str = "agent-browser"):
     def _run():
         # Start each run from a clean agent workdir. The orchestrator resumes
         # state.json and appends events.jsonl; without this, re-runs stack into one
@@ -311,6 +312,11 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
         # the health report can tell "disabled" from "enabled and dead".
         if crawl:
             argv += ["--crawl"]
+        # Browser driver: only chrome-devtools (CDPBackend) captures request bodies,
+        # which the IIV explore_bot body-capture + post-explore_bot IIV battery pass
+        # require; agent-browser (default) is body-blind, so IIV stays dormant there.
+        if browser_driver and browser_driver != "agent-browser":
+            argv += ["--browser-driver", browser_driver]
         if recon_strategist:
             argv += ["--recon-strategist"]
         # Swarm-feature ablation arms (S4 verify, S4 lever1 senior-as-Opus, S2 thin
@@ -349,6 +355,10 @@ def _build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--payload-forge", default="on", choices=["on", "off"])
     ap.add_argument("--crawl", action="store_true",
                     help="deep browser crawl seed surface (ablation arm)")
+    ap.add_argument("--browser-driver", default="agent-browser",
+                    choices=["agent-browser", "chrome-devtools"],
+                    help="browser backend; chrome-devtools is REQUIRED for the IIV "
+                         "explore_bot body capture (agent-browser is body-blind)")
     ap.add_argument("--recon-strategist", action="store_true",
                     help="LLM recon theory picking checklist stages (ablation arm)")
     ap.add_argument("--verify", default="off", choices=["off", "on"],
@@ -437,6 +447,7 @@ def main(argv=None) -> int:
                                              verify=args.verify,
                                              senior_provider=args.senior_provider,
                                              thin_skills=args.thin_skills,
+                                             browser_driver=args.browser_driver,
                                              sandbox=not args.greybox,
                                              source_dir=(str(source_clone)
                                                          if args.greybox else None),
