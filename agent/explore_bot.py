@@ -64,8 +64,9 @@ def _persist_explore_capture(apex_dir, host: str, row: dict) -> None:
 
 def _make_body_capturer(apex_dir, host: str, *, scope_gate):
     """Build an `on_request(backend, net_row)` hook for `run_loop`: for a write
-    request the bot fired, fetch its body via the backend (CDP only — agent-browser
-    returns no body, so it degrades to a no-op), REDUCE IT TO body_shape at capture
+    request the bot fired, fetch its body via the backend (CDP only — Lightpanda and
+    agent-browser return no body, so on those it degrades to a no-op; the
+    orchestrator therefore hands explore_bot a CDP backend when IIV is active), REDUCE IT TO body_shape at capture
     time (never persist the raw body — approach-A privacy finding), vet headers
     and redact the URL's query string, and persist the shape row. Fail-open
     throughout.

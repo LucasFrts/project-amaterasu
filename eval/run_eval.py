@@ -314,7 +314,10 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
             argv += ["--crawl"]
         # Browser driver: only chrome-devtools (CDPBackend) captures request bodies,
         # which the IIV explore_bot body-capture + post-explore_bot IIV battery pass
-        # require; agent-browser (default) is body-blind, so IIV stays dormant there.
+        # require. explore_bot's default selector prefers Lightpanda (body-blind), so
+        # the orchestrator forces a CDP backend for explore_bot when this flag is
+        # chrome-devtools (or IIV/battery is on); the flag ALSO drives the crawl /
+        # anon-nav backend (agent-browser vs chrome-devtools).
         if browser_driver and browser_driver != "agent-browser":
             argv += ["--browser-driver", browser_driver]
         if recon_strategist:

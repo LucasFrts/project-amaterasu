@@ -63,3 +63,31 @@ def test_drive_methods_route_to_right_tools_but_are_slice2():
     assert live.calls == [("navigate_page", {"url": "https://h.test/x"}),
                           ("click", {"uid": "uid-9"}),
                           ("evaluate_script", {"function": "() => 1"})]
+
+
+def test_open_cdp_backend_owns_live_browser_and_is_body_capable(tmp_path):
+    """open_cdp_backend must return a USABLE backend (a live browser behind it --
+    get_browser_backend(force='chrome') yields CDPBackend(live=None)) whose close()
+    tears the LiveBrowser down exactly once."""
+    from amaterasu.agent.browser_backend import open_cdp_backend
+
+    events = []
+
+    class _Live:
+        def __init__(self, argv):
+            events.append(("argv", argv))
+        def __enter__(self):
+            events.append("enter")
+            return self
+        def __exit__(self, *a):
+            events.append("exit")
+        def call(self, tool, args):
+            return ""
+
+    b = open_cdp_backend("t.com", tmp_path, ["t.com", "*.t.com"], live_factory=_Live)
+    assert b.captures_request_body is True
+    assert b._live is not None
+    assert events[0][0] == "argv" and any("chrome-devtools-mcp" in a for a in events[0][1])
+    b.close()
+    b.close()
+    assert events.count("exit") == 1

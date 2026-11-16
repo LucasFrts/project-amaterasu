@@ -417,3 +417,40 @@ def test_phase_battery_refresh_true_reruns_an_already_ran_host(tmp_path):
     assert rs.battery_write_ledger.used >= ledger_used_after_first
     detail = _bodies_event(rs.elog)                      # the SECOND call's own event
     assert detail["hosts_ran"] == 1                       # it actually re-ran, not skipped
+
+
+def _warning_event(elog):
+    for etype, detail in elog.events:
+        if etype == "subsystem" and detail.get("name") == "battery_iiv_warning":
+            return detail
+    return None
+
+
+def test_zero_bodies_on_body_blind_backend_emits_loud_warning(tmp_path, capsys):
+    apex = _apex(tmp_path, host="h")
+    rs = _FakeRunState(apex, send_fn=_accept_no_confirm)
+    rs.explore_backends = {"LightpandaBackend": False}
+    orch._phase_iiv_explore_battery(rs)
+    w = _warning_event(rs.elog)
+    assert w is not None
+    assert w["reason"] == "explore_bot_backend_body_blind"
+    assert w["body_blind_backends"] == ["LightpandaBackend"]
+    assert "body-blind" in capsys.readouterr().out
+
+
+def test_zero_bodies_on_cdp_backend_warns_generically(tmp_path):
+    apex = _apex(tmp_path, host="h")
+    rs = _FakeRunState(apex, send_fn=_accept_no_confirm)
+    rs.explore_backends = {"_OwnedCDPBackend": True}
+    orch._phase_iiv_explore_battery(rs)
+    assert _warning_event(rs.elog)["reason"] == "no_bodies_captured"
+
+
+def test_no_warning_when_bodies_captured(tmp_path):
+    apex = _apex(tmp_path, host="h")
+    rs = _FakeRunState(apex, send_fn=_accept_no_confirm)
+    rs.explore_backends = {"_OwnedCDPBackend": True}
+    # host already ran -> skipped, so 0 bodies is expected and must NOT warn
+    apex.subdomain("h").set_battery({"iiv_results": [1]})
+    orch._phase_iiv_explore_battery(rs)           # host skipped as already-ran
+    assert _warning_event(rs.elog) is None

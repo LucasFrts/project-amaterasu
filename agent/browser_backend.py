@@ -37,7 +37,14 @@ class TrafficSource(Protocol):
 
 
 class CDPBackend:
-    """chrome-devtools-mcp implementation over a LiveBrowser-like `.call(tool,args)`."""
+    """chrome-devtools-mcp implementation over a LiveBrowser-like `.call(tool,args)`.
+
+    `captures_request_body`: get_request() returns the request BODY (the
+    chrome-devtools `get_network_request` tool exposes it). LightpandaBackend /
+    AgentBrowserBackend do not -- callers that need bodies (explore_bot's IIV
+    capture) key off this flag to tell a body-blind backend from a capable one."""
+
+    captures_request_body = True
 
     def __init__(self, live):
         self._live = live
@@ -220,6 +227,43 @@ def get_browser_backend(live=None, *, force: str | None = None):
         except Exception as exc:
             print(f"lightpanda: connect failed ({exc!r}) — falling back to Chrome MCP")
     return CDPBackend(live=live)
+
+
+class _OwnedCDPBackend(CDPBackend):
+    """A CDPBackend that owns the LiveBrowser it was built over: close() tears the
+    chrome-devtools-mcp session (and its Chrome) down. Plain CDPBackend.close() is a
+    no-op because its callers (crawl/copilot) manage the LiveBrowser themselves."""
+
+    def __init__(self, live):
+        super().__init__(live)
+        self._closed = False
+
+    def close(self) -> None:
+        if self._closed:
+            return None
+        self._closed = True
+        try:
+            self._live.__exit__(None, None, None)
+        except Exception:
+            pass  # teardown is best-effort; never masks the caller's own result
+        return None
+
+
+def open_cdp_backend(apex: str, apex_dir, in_patterns: list[str], *, live_factory=None):
+    """Open a USABLE body-capable CDP backend: spawn a chrome-devtools-mcp
+    LiveBrowser (egress-proxied, per-apex profile, scope-pattern-gated -- same argv
+    the crawl's chrome-devtools driver uses) and wrap it in a CDPBackend that owns
+    it. Raises if chrome-devtools-mcp does not start (caller decides the fallback).
+    NOTE `get_browser_backend(force="chrome")` is NOT a substitute: it returns
+    CDPBackend(live=None), which has no browser behind it and fails on first use.
+    `live_factory(argv)` is the injection seam (tests); default = crawl.LiveBrowser."""
+    from amaterasu.agent import browser as B
+    argv = B.launch_argv(apex, apex_dir, in_patterns, headless=True)
+    if live_factory is None:
+        from amaterasu.agent.crawl import LiveBrowser as live_factory
+    live = live_factory(argv)
+    live.__enter__()
+    return _OwnedCDPBackend(live)
 
 
 class BurpBackend:

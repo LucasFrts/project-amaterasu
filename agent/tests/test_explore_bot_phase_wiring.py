@@ -191,3 +191,86 @@ def test_explore_bot_uses_dedicated_hybrid_provider_with_alternate_fallback(tmp_
     assert captured_kwargs.get("alternate_fallback") is True
     assert len(seen_providers) == 1
     assert isinstance(seen_providers[0], _FakeHybrid)
+
+
+# --- IIV body-capable backend selection (whole-branch review fix) -------------
+
+def _capture_backend_factory(tmp_path, monkeypatch, **run_kw):
+    """Run the explore_bot phase on a real (non-mock) provider path with
+    explore_host faked; return (backend_factory handed to explore_host, bb fakes)."""
+    from amaterasu.agent import browser_backend as bb
+    _seed_apex(tmp_path, hosts=("api.t.com",))
+    seen = {}
+    opened = {"cdp": 0, "default": 0}
+
+    class _CDP:
+        captures_request_body = True
+    class _Blind:
+        captures_request_body = False
+
+    def fake_open_cdp(apex, apex_dir, in_patterns, **k):
+        opened["cdp"] += 1
+        return _CDP()
+
+    def fake_default(*a, **k):
+        opened["default"] += 1
+        return _Blind()
+
+    monkeypatch.setattr(bb, "open_cdp_backend", fake_open_cdp)
+    monkeypatch.setattr(bb, "get_browser_backend", fake_default)
+
+    def fake_explore_host(host, *, scope_gate, provider, sd, **kw):
+        seen["factory"] = kw["backend_factory"]
+        return {"status": "completed", "surface_added": 0, "suspected_added": 0, "why": "ok"}
+
+    monkeypatch.setattr("amaterasu.agent.explore_bot.explore_host", fake_explore_host)
+
+    # Non-mock provider branch builds a DeepSeek/Hybrid provider; stub both so
+    # nothing real is constructed.
+    import amaterasu.agent.deepseek.provider as dsp
+    import amaterasu.agent.ollama_provider as olp
+    monkeypatch.setattr(dsp, "DeepSeekProvider", lambda *a, **k: object())
+    monkeypatch.setattr(olp, "HybridProvider", lambda *a, **k: object())
+    # Make the phase take the non-mock branch while run() keeps a FakeProvider.
+    import amaterasu.agent.provider as prov
+    monkeypatch.setattr(prov, "FakeProvider", type("_NeverMatches", (), {}))
+
+    run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+        provider=FakeProvider([]), runner_fn=lambda tool, target: None,
+        query_fn=lambda t: [], phases=["explore_bot"], **run_kw)
+    return seen["factory"], opened
+
+
+def test_explore_bot_gets_cdp_backend_when_iiv_active(tmp_path, monkeypatch):
+    """Default run (battery on => the IIV pass will run): explore_bot must be handed
+    a factory that yields the body-capable CDP backend, NOT the bare selector that
+    prefers body-blind Lightpanda."""
+    factory, opened = _capture_backend_factory(tmp_path, monkeypatch)
+    b = factory()
+    assert opened == {"cdp": 1, "default": 0}
+    assert b.captures_request_body is True
+
+
+def test_browser_driver_chrome_devtools_reaches_explore_bot_backend(tmp_path, monkeypatch):
+    """`--browser-driver chrome-devtools` must give explore_bot a CDP backend even
+    with the battery (and thus the IIV pass) off."""
+    factory, opened = _capture_backend_factory(
+        tmp_path, monkeypatch, battery=False, browser_driver="chrome-devtools")
+    factory()
+    assert opened == {"cdp": 1, "default": 0}
+
+
+def test_explore_bot_keeps_default_selector_when_iiv_inactive(tmp_path, monkeypatch):
+    factory, opened = _capture_backend_factory(tmp_path, monkeypatch, battery=False)
+    factory()
+    assert opened == {"cdp": 0, "default": 1}
+
+
+def test_explore_bot_cdp_open_failure_falls_back_loudly(tmp_path, monkeypatch, capsys):
+    from amaterasu.agent import browser_backend as bb
+    factory, opened = _capture_backend_factory(tmp_path, monkeypatch)
+    monkeypatch.setattr(bb, "open_cdp_backend",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no npx")))
+    b = factory()
+    assert b.captures_request_body is False        # fell back to the default selector
+    assert "WARNING" in capsys.readouterr().out

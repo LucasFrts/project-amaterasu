@@ -56,3 +56,19 @@ def test_senior_provider_claude_code_still_passed_explicitly(tmp_path, monkeypat
                                   senior_provider="claude-code")()
     argv = captured["argv"]
     assert argv[argv.index("--senior-provider") + 1] == "claude-code"
+
+
+def test_browser_driver_chrome_devtools_reaches_orchestrator_argv(tmp_path, monkeypatch):
+    """The eval's --browser-driver must reach the orchestrator CLI; the
+    orchestrator threads it to run()/RunState, where explore_bot's backend
+    selection forces a body-capable CDP backend (agent/tests/
+    test_explore_bot_phase_wiring.py)."""
+    captured = {}
+    monkeypatch.setattr(run_eval.subprocess, "run", lambda argv, **k: captured.update(argv=argv))
+    monkeypatch.setattr(run_eval, "_kill_orphan_agents", lambda: None)
+    monkeypatch.setattr(run_eval, "_seed_auth_contexts", lambda workdir, base=None: None)
+
+    run_eval._default_pipeline_fn(tmp_path / "scope", tmp_path,
+                                  browser_driver="chrome-devtools")()
+    argv = captured["argv"]
+    assert argv[argv.index("--browser-driver") + 1] == "chrome-devtools"

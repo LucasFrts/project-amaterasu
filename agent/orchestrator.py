@@ -2980,7 +2980,34 @@ def _phase_explore_bot(rs: RunState) -> None:
         explore_provider = HybridProvider(
             _explore_ds, base_url=OLLAMA_BASE_URL, model=OLLAMA_MODEL,
             alternate_fallback=True)
-        from amaterasu.agent.browser_backend import get_browser_backend as _explore_backend_factory
+        # IIV needs REQUEST BODIES, and the bare default selector prefers
+        # LightpandaBackend (LPD_TOKEN set), whose get_request() returns no body --
+        # that left explore_bot's capture inert (battery_iiv_bodies=0) in the
+        # preferred prod config. So whenever the post-explore_bot IIV pass will run
+        # (battery on) or the operator asked for `--browser-driver chrome-devtools`,
+        # explore_bot opens a real chrome-devtools-mcp CDPBackend instead.
+        _want_cdp = bool(getattr(rs, "battery_enabled", False)
+                         or getattr(rs, "browser_driver", None) == "chrome-devtools")
+        rs.explore_backends = {}      # backend class name -> captures_request_body
+
+        def _explore_backend_factory():
+            from amaterasu.agent import browser_backend as _bb
+            backend = None
+            if _want_cdp:
+                try:
+                    backend = _bb.open_cdp_backend(rs.apex_host, rs.apex.dir, rs.in_scope)
+                except Exception as exc:  # noqa: BLE001 - degrade, but loudly
+                    print(f"WARNING: explore_bot could not open a body-capable "
+                          f"chrome-devtools backend ({exc!r}); falling back to the "
+                          f"default backend -- IIV request bodies will NOT be captured")
+                    if rs.elog is not None:
+                        rs.elog.subsystem("explore_bot_backend", phase="explore_bot",
+                                          status="cdp_unavailable", error=repr(exc))
+            if backend is None:
+                backend = _bb.get_browser_backend()
+            rs.explore_backends[type(backend).__name__] = bool(
+                getattr(backend, "captures_request_body", False))
+            return backend
     n_explore_bot = 0
     for sub in rs.apex.state["subdomains"]:
         sd = rs.apex.subdomain(sub["host"])
@@ -3261,12 +3288,14 @@ def _phase_iiv_explore_battery(rs: RunState) -> None:
     hosts_ran = 0
     scenarios_executed_total = 0
     bodies_skipped_non_json = 0
+    hosts_skipped = 0
 
     for sub in rs.apex.state.get("subdomains", []):
         host = sub["host"]
         sd = rs.apex.subdomain(host)
         existing_brief = sd.state.get("battery") or {}
         if "iiv_results" in existing_brief and not refresh:
+            hosts_skipped += 1
             # Loud skip (not silent) -- mirrors `_battery_phase`'s own
             # "already-battered" skip event.
             if rs.elog is not None:
@@ -3308,6 +3337,26 @@ def _phase_iiv_explore_battery(rs: RunState) -> None:
         sd.set_battery(merged)
 
     bodies_without_scenarios = hosts_with_bodies - hosts_ran
+    # Loud diagnosis of 0 bodies (not just a quiet `battery_iiv_bodies=0`): when no
+    # host was skipped-as-already-ran and nothing was captured, say WHY if we can.
+    # A body-blind explore_bot backend (Lightpanda/agent-browser return no request
+    # body) is a backend-capability problem, not "the target has no writes".
+    if total_bodies == 0 and hosts_skipped == 0:
+        backends = dict(getattr(rs, "explore_backends", None) or {})
+        body_blind = sorted(n for n, ok in backends.items() if not ok)
+        if body_blind and not any(backends.values()):
+            reason = "explore_bot_backend_body_blind"
+            msg = (f"WARNING: battery_iiv captured 0 bodies because explore_bot ran on "
+                   f"body-blind backend(s) {body_blind} (get_request returns no request "
+                   f"body); IIV is inert. Use a chrome-devtools (CDP) backend.")
+        else:
+            reason = "no_bodies_captured"
+            msg = ("WARNING: battery_iiv captured 0 request bodies "
+                   f"(explore_bot backends: {backends or 'none opened'}); IIV did not run.")
+        print(msg)
+        if rs.elog is not None:
+            rs.elog.subsystem("battery_iiv_warning", phase="battery_iiv", reason=reason,
+                              explore_backends=backends, body_blind_backends=body_blind)
     if rs.elog is not None:
         rs.elog.subsystem("battery_iiv", phase="battery_iiv",
                           battery_iiv_bodies=total_bodies,
