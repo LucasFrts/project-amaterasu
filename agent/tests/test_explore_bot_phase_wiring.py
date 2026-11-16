@@ -51,6 +51,38 @@ def test_orchestrator_dispatches_explore_bot_when_in_phases(tmp_path, monkeypatc
     assert apex.state["phase"] == "explore_bot"
 
 
+def test_orchestrator_skips_iiv_explore_battery_when_battery_off(tmp_path, monkeypatch):
+    """Architect F3: `--battery off` must also disable the post-explore_bot
+    IIV-only battery pass -- it sends the same live minimal-write POSTs
+    through `battery.executor.run` as the phase-4 battery, so the flag's
+    documented "no exploit-battery traffic" guarantee was defeated for the
+    four IIV templates without this gate. explore_bot's OWN dispatch still
+    runs (unaffected -- it is gated on the `explore_bot` phase token, not on
+    `battery`); only the IIV-only sub-pass is skipped."""
+    _seed_apex(tmp_path, hosts=("api.t.com",))
+    explore_calls = []
+    iiv_calls = []
+
+    monkeypatch.setattr(
+        "amaterasu.agent.explore_bot.explore_host",
+        lambda host, *, scope_gate, provider, sd, **kw: (
+            explore_calls.append(host),
+            {"status": "completed", "surface_added": 0, "suspected_added": 0,
+             "why": "ok"})[1])
+    monkeypatch.setattr(
+        "amaterasu.agent.orchestrator._phase_iiv_explore_battery",
+        lambda rs: iiv_calls.append(1))
+
+    provider = FakeProvider([])
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=lambda tool, target: None,
+               query_fn=lambda t: [], phases=["explore_bot"], battery=False)
+
+    assert explore_calls == ["api.t.com"]   # explore_bot itself still ran
+    assert iiv_calls == []                  # the IIV-only pass did NOT
+    assert apex is not None
+
+
 def test_orchestrator_skips_explore_bot_when_not_in_phases(tmp_path, monkeypatch):
     _seed_apex(tmp_path)
     calls = []

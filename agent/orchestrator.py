@@ -158,6 +158,15 @@ class RunState:
     # off`), so an autonomous run never fires ffuf's active wordlist brute at a
     # third-party target without an explicit operator opt-in.
     content_discovery_enabled: bool = False
+    # B3b (IIV approach-B, Task 3): the phase-4 battery's own run-wide
+    # WriteLedger, stashed here by `_phase_battery` so the post-explore_bot
+    # IIV-only pass (`_phase_iiv_explore_battery`) can share it -- a genuine
+    # run-wide BATTERY_MAX_WRITES_PER_RUN across BOTH passes, not two
+    # independent 10-write budgets. None when `_phase_battery` never ran
+    # (e.g. "battery" not in `--phases`); the IIV pass builds its own in
+    # that case (see its own docstring for why a dedicated ledger is still a
+    # genuine run-wide bound today).
+    battery_write_ledger: object = None
 
     def set_phase(self, phase: str) -> None:
         old = self.apex.state.get("phase")
@@ -1619,7 +1628,8 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
 
 def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
                     budget: int | None = None, refresh: bool = False,
-                    pacer=None, corpus_items_by_host: dict | None = None) -> int:
+                    pacer=None, corpus_items_by_host: dict | None = None,
+                    write_ledger=None) -> int:
     """Run the battery on every subdomain (idempotent: skips an already-battered
     host, unless refresh=True re-runs it and replaces the prior brief wholesale).
 
@@ -1631,13 +1641,18 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
     (the harvest -> probe -> rank pipeline, Tasks 6/4/5) and passes it here;
     a host missing from the mapping (empty corpus, or the pipeline failed
     open) still runs the unchanged mined-surface path -- see
-    `_corpus_endpoints`/`_battery_endpoints`."""
+    `_corpus_endpoints`/`_battery_endpoints`.
+
+    `write_ledger`, when given, is used instead of a fresh one (B3b: lets
+    `_phase_battery(rs)` stash the SAME ledger on `rs.battery_write_ledger`
+    so the post-explore_bot IIV pass can share it) -- omitted, the prior
+    behavior (a private ledger for this call) is unchanged."""
     ran = 0
     # ONE write ledger for the whole phase, threaded into every host's
     # executor.run: BATTERY_MAX_WRITES_PER_RUN is a run-wide ceiling, not a
     # per-host one (a per-call counter would allow 10 x hosts real writes).
     from amaterasu.agent.battery.executor import WriteLedger
-    write_ledger = WriteLedger()
+    write_ledger = write_ledger if write_ledger is not None else WriteLedger()
     for sub in apex.state.get("subdomains", []):
         sd = apex.subdomain(sub["host"])
         if sd.state.get("battery") and not refresh:
@@ -2074,6 +2089,19 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
     # host's exploration failure is swallowed — never aborts the run.
     if "explore_bot" in phases:
         _phase_explore_bot(rs)
+
+        # B3b (IIV approach-B, Task 3): the post-explore_bot IIV-only battery
+        # pass. Gated on the SAME "explore_bot" phase token (not a separate
+        # one) -- it is the explore_bot phase's own captured bodies it
+        # consumes, and running it without explore_bot having just run would
+        # only ever see stale/absent capture rows from an earlier run. ALSO
+        # gated on `rs.battery_enabled` (architect F3): this pass sends live
+        # minimal-write POSTs through the same `battery.executor.run` path as
+        # the phase-4 battery, so `--battery off` must disable it too -- that
+        # flag's whole documented purpose is "no exploit-battery traffic at
+        # all", and without this check it was defeated for the IIV templates.
+        if rs.battery_enabled:
+            _phase_iiv_explore_battery(rs)
 
     # cve_analyst: tool-enabled confirmation of the deterministic CVE candidates +
     # the tool playbook -> definitive CVEs (confirmed ones seed the hunt).
@@ -2798,8 +2826,14 @@ def _phase_battery(rs: RunState) -> None:
     _capture: dict = {}
     corpus_items_by_host = _build_corpus_items_by_host(rs, pacer=pacer, send_fn=bsend,
                                                         _capture=_capture)
+    # B3b: stash the phase's own WriteLedger on `rs` so the post-explore_bot
+    # IIV-only pass (`_phase_iiv_explore_battery`) can share it -- a genuine
+    # run-wide BATTERY_MAX_WRITES_PER_RUN across BOTH passes.
+    from amaterasu.agent.battery.executor import WriteLedger as _WriteLedger
+    rs.battery_write_ledger = _WriteLedger()
     n_battery = _battery_phase(rs.apex, in_scope=rs.in_scope, send_fn=bsend, elog=rs.elog,
                                 refresh=rs.battery_refresh, pacer=pacer,
+                                write_ledger=rs.battery_write_ledger,
                                 corpus_items_by_host=corpus_items_by_host)
     print(f"battery: ran on {n_battery} host(s)")
     _emit_corpus_event_with_bound_sent(rs, _capture, corpus_items_by_host)
@@ -2985,6 +3019,306 @@ def _phase_explore_bot(rs: RunState) -> None:
                           surface_added=result.get("surface_added", 0),
                           suspected_added=result.get("suspected_added", 0))
     print(f"explore_bot: ran on {n_explore_bot} host(s)")
+
+
+def _merge_battery_brief(prior: dict | None, new: dict | None) -> dict:
+    """Merge a second battery pass's brief INTO a prior one -- additive,
+    never a replacement (`sd.set_battery` itself just assigns
+    `self.state["battery"] = brief` wholesale, so a caller that wants to
+    layer a second pass on top of an existing brief must do this merge
+    itself before calling `set_battery` again).
+
+    `confirmed_classes`/`refused_classes` union+sort; `signals`/
+    `staged_candidates` union with a (url, param, vuln_class)/(url,
+    vuln_class, source) dedup key so the same lead surfacing twice doesn't
+    duplicate; `cleared_classes` is recomputed the same way `_battery_brief`
+    derives it (union minus whatever either pass confirmed or signaled) so a
+    class the IIV pass newly confirms/signals is dropped from `cleared` even
+    if the phase-4 pass had cleared it. `authz_candidates` is left as
+    whatever the prior brief already carried -- the IIV pass never produces
+    any. `results`/`scenario_stats` are kept under IIV's own `iiv_results`/
+    `iiv_scenario_stats` keys, so the second pass's raw rows/stats are never
+    confused with -- or silently overwrite -- the phase-4 battery's own.
+    """
+    prior = dict(prior) if prior else {}
+    new = new or {}
+
+    merged = dict(prior)
+    merged["confirmed_classes"] = sorted(
+        set(prior.get("confirmed_classes", [])) | set(new.get("confirmed_classes", [])))
+
+    def _dedup(existing: list[dict], incoming: list[dict], key_fields: tuple[str, ...]) -> list[dict]:
+        out = list(existing)
+        seen = {tuple(item.get(f) for f in key_fields) for item in existing}
+        for item in incoming:
+            k = tuple(item.get(f) for f in key_fields)
+            if k not in seen:
+                seen.add(k)
+                out.append(item)
+        return out
+
+    merged["signals"] = _dedup(prior.get("signals", []) or [], new.get("signals", []) or [],
+                               ("url", "param", "vuln_class"))
+    merged["staged_candidates"] = _dedup(
+        prior.get("staged_candidates", []) or [], new.get("staged_candidates", []) or [],
+        ("url", "vuln_class", "source"))
+
+    confirmed_set = set(merged["confirmed_classes"])
+    signaled_set = {s.get("vuln_class") for s in merged["signals"]}
+    cleared = ((set(prior.get("cleared_classes", []) or [])
+                | set(new.get("cleared_classes", []) or []))
+               - confirmed_set - signaled_set)
+    merged["cleared_classes"] = sorted(cleared)
+    merged["refused_classes"] = sorted(
+        set(prior.get("refused_classes", []) or []) | set(new.get("refused_classes", []) or []))
+
+    # Never overwrite the phase-4 battery's own `results`/`scenario_stats`
+    # (not even when prior has none yet -- a pre-explore_bot resume still
+    # must not read "iiv ran" as "the main battery ran").
+    if "results" in prior:
+        merged["results"] = prior["results"]
+    if "scenario_stats" in prior:
+        merged["scenario_stats"] = prior["scenario_stats"]
+    merged["iiv_results"] = new.get("results", [])
+    merged["iiv_scenario_stats"] = new.get("scenario_stats", {})
+    return merged
+
+
+def _content_type_is_non_json(content_type: str | None) -> bool:
+    """True only for an OBSERVED, non-JSON content-type (architect F4): the
+    four IIV templates are all `content_type: application/json` and mutate a
+    parsed JSON body, so a captured urlencoded/multipart/xml body sent under
+    that header would be a wasted write + a likely 4xx, not a real probe.
+    An absent/unknown content-type still passes (the common case for a
+    capture that omitted the header -- same "try JSON, it's the common case
+    left" default `corpus._body_shape_for` already applies)."""
+    if not content_type:
+        return False
+    return "json" not in str(content_type).lower()
+
+
+def _explore_iiv_records(host: str, rows: list[dict], *,
+                          gate=None) -> tuple[list, int]:
+    """The deduped, body-carrying `RequestRecord`s explore_bot captured for
+    ONE host, from `_explore_capture_rows`' flat (every host in one list)
+    output -- plus a count of records skipped for a non-JSON observed
+    content-type (architect F4), so the caller can fold it into the
+    `battery_iiv` telemetry instead of silently dropping it.
+
+    Deliberately NOT `_build_corpus_items_by_host`'s harvest -> probe ->
+    rank pipeline: that pipeline's own `corpus_rank._expand` classifies every
+    injection point by `param_patterns.classify(param_name)`, which can
+    never produce `vuln_class=improper-input-validation` (it is a
+    method+body-shape class, not a param-NAME bucket -- see
+    `agent/battery/loader.py`'s module comment) -- the IIV templates would
+    never bind no matter how rich the harvested corpus. Also deliberately
+    NOT `_corpus_endpoints`/`_corpus_safe_endpoints`: that gate refuses any
+    endpoint whose own captured method is POST/PUT/PATCH/DELETE outright,
+    with no exception for a template's own `safety=="minimal-write"`
+    declaration -- it predates the IIV templates and would silently drop
+    every IIV endpoint before `assemble()` ever saw it. `from_capture` (one
+    record per row) + `merge` (cross-row dedup/union) is the whole pipeline
+    this class actually needs; the real write-safety gate lives where it
+    belongs, in `executor.run` (`_write_gate`/`_leg_gate`, keyed on the
+    template's own `safety`), not here.
+
+    `gate`, when given, re-checks each record's URL (defense in depth --
+    explore_bot's own dispatch is already scope-gated pre-capture; this is
+    the same belt-and-suspenders the harvest pipeline applies to every
+    capture row via `gate.allows`)."""
+    from amaterasu.agent import corpus as corpus_mod
+
+    host_rows = [r for r in rows
+                 if _bare_host(urlparse(r.get("url") or "").netloc) == host]
+    records = corpus_mod.merge(
+        corpus_mod.from_capture(row, source="explore") for row in host_rows)
+    out = []
+    skipped_non_json = 0
+    for rec in records:
+        if not rec.body_shape:
+            continue
+        if _content_type_is_non_json(getattr(rec, "content_type", None)):
+            skipped_non_json += 1
+            continue
+        if gate is not None and not gate.allows(rec.url):
+            continue
+        out.append(rec)
+    return out, skipped_non_json
+
+
+def _iiv_endpoint_from_record(rec, idx: int) -> dict:
+    """One IIV-bindable endpoint dict (`loader.match_templates`'
+    `class_profile` shape) from a body-carrying `RequestRecord` -- the exact
+    fields `loader._iv_can_bind`/`executor.to_scenarios` read:
+    `vuln_class=improper-input-validation` (so ONLY the four IIV templates'
+    `class_profile` binds here), `body_shape` (the observed-body gate), and
+    `corpus_rank` (so `_order_iiv`'s endpoint-major ordering/per-endpoint cap
+    sees distinct endpoints as distinct, same as a corpus-sourced item).
+
+    `headers`/`params`/`param` were dropped (architect F5): verified against
+    every `ep.get(...)` read in `loader.py`/`assemble.py`/`executor.py` --
+    `params`/`param` are read only inside `match_templates`' `param_profile`
+    branch, which no IIV template populates (IIV templates declare
+    `class_profile` only), so `ep.get("params")` there always sees the same
+    empty set whether the key is absent or `[]`, and `ep.get("param")` the
+    same `None` whether absent or explicitly set. `headers` IS read
+    (`executor.to_scenarios`' `base_headers`) and does reach the wire via
+    `Scenario.base_headers` -- but `rec.headers` is always a vetted
+    NAME -> "" mapping (`corpus._vet_headers`'s own invariant), so the only
+    live effect of keeping it was sending a handful of blank-value headers
+    that `_inject` doesn't need (Content-Type for a body injection is always
+    overwritten by the template's own declared `content_type` right after).
+    Dropping it removes that dead weight with no scenario-binding change."""
+    return {
+        "method": rec.method,
+        "path": urlparse(rec.url).path or "/",
+        "url": rec.url,
+        "inject_at": "body",
+        "vuln_class": "improper-input-validation",
+        "body_shape": dict(rec.body_shape or {}),
+        "corpus_rank": idx,
+    }
+
+
+def _phase_iiv_explore_battery(rs: RunState) -> None:
+    """B3b (IIV approach-B, Task 3): the post-explore_bot IIV-only battery
+    pass. explore_bot's capture rows (`replay/explore/<host>.jsonl`, B1/B2)
+    are the only source of an OBSERVED request body in this pipeline -- the
+    improper-input-validation templates cannot bind without one
+    (`loader._iv_can_bind`), and nothing upstream of `explore_bot` ever
+    captures a real body (the phase-4 battery runs BEFORE `explore_bot`/
+    `auth_hunt`/`crawl` ever submit a form). This pass runs AFTER
+    `explore_bot` for exactly that reason -- never a reorder of the phase-4
+    battery itself.
+
+    Builds each host's IIV corpus DIRECTLY from the capture rows
+    (`_explore_iiv_records`/`_iiv_endpoint_from_record` -- see the former's
+    docstring for why this bypasses both `_build_corpus_items_by_host` and
+    `_corpus_endpoints`/`_corpus_safe_endpoints`), then runs the SAME
+    `assemble()`/`executor.run()` machinery `_run_battery` uses, so IIV
+    scenarios bind through the real loader/executor path and are judged by
+    the real `invalid-accepted` oracle -- never a hand-built scenario.
+
+    Shares the run-wide `WriteLedger` with the phase-4 battery
+    (`rs.battery_write_ledger`, stashed there by `_phase_battery`) so
+    `BATTERY_MAX_WRITES_PER_RUN` is a genuine ceiling across BOTH passes.
+    When `_phase_battery` never ran (e.g. "battery" not in `--phases`),
+    builds its own fresh ledger -- still a genuine run-wide bound over
+    everything THIS pass sends, and in practice the only writer in the
+    whole battery system either way: every non-IIV template in the library
+    is `safety: read-only` today (see the template audit in the plan's
+    review focus), so the phase-4 pass never spends a single write of its
+    own ledger -- a dedicated IIV ledger bounds the real total exactly as a
+    shared one would, unless a future non-IIV template adds its own
+    minimal-write (at which point sharing, which this function already
+    does whenever a ledger IS available, is what keeps the bound honest).
+
+    MERGES into the phase-4 brief (`_merge_battery_brief`) -- never replaces
+    it; a host's SSRF/CORS/host-header signals from phase 4 survive.
+
+    Loud 0-capture (the green-but-dead guard): always emits a
+    `battery_iiv` subsystem event carrying `battery_iiv_bodies` -- the
+    run-wide count of distinct captured bodies this pass worked from --
+    even when it is 0. A run with no captured body is then a clean,
+    visible no-op, never a silent one. Also carries `bodies_skipped_non_json`
+    (architect F4 -- captured bodies whose observed content-type wasn't JSON,
+    never sent since all four IIV templates are `application/json`) and
+    `bodies_without_scenarios` (bug-hunter -- `hosts_with_bodies - hosts_ran`:
+    hosts that had a captured body but it bound zero IIV scenarios, loud
+    instead of a human having to subtract the two numbers themselves).
+
+    Idempotency (red-team F7): a host whose brief ALREADY carries
+    `iiv_results` is skipped unless `rs.battery_refresh` is set -- same
+    `already-ran -> skip unless refresh` semantics `_battery_phase` applies
+    via `sd.state.get("battery") and not refresh`. Without this, the explore
+    capture jsonl (which persists across runs/resumes) plus a per-process
+    WriteLedger meant N resumes of the same target re-fired the SAME IIV
+    write-pairs at the SAME already-captured endpoints every time -- the
+    per-run write cap held, but the ROE "minimal writes" intent eroded
+    across resumes.
+
+    Deliberately does NOT call `rs.set_phase(...)` -- like `rank` (see
+    `config.PHASES`'s own docstring), this is an internal deterministic
+    sub-step of the `explore_bot` phase, not a new top-level phase token;
+    the apex's own recorded `.state["phase"]` stays "explore_bot" through
+    this pass. Every event this function emits still tags its own
+    `phase="battery_iiv"` explicitly, so it stays distinguishable in
+    telemetry without repurposing the apex-wide phase marker."""
+    send_fn = rs.battery_send_fn or replay_mod.build_send_fn()
+    write_ledger = getattr(rs, "battery_write_ledger", None)
+    if write_ledger is None:
+        from amaterasu.agent.battery.executor import WriteLedger as _WriteLedger
+        write_ledger = _WriteLedger()
+        rs.battery_write_ledger = write_ledger
+
+    from amaterasu.agent.battery.assemble import assemble
+    from amaterasu.agent.battery.executor import run as battery_run
+
+    refresh = getattr(rs, "battery_refresh", False)
+    all_rows = _explore_capture_rows(rs.apex.dir)
+    total_bodies = 0
+    hosts_with_bodies = 0
+    hosts_ran = 0
+    scenarios_executed_total = 0
+    bodies_skipped_non_json = 0
+
+    for sub in rs.apex.state.get("subdomains", []):
+        host = sub["host"]
+        sd = rs.apex.subdomain(host)
+        existing_brief = sd.state.get("battery") or {}
+        if "iiv_results" in existing_brief and not refresh:
+            # Loud skip (not silent) -- mirrors `_battery_phase`'s own
+            # "already-battered" skip event.
+            if rs.elog is not None:
+                rs.elog.emit("battery_iiv_skipped", host=host, phase="battery_iiv",
+                              detail={"reason": "already-ran"})
+            continue
+        records, skipped_non_json = _explore_iiv_records(
+            host, all_rows, gate=getattr(rs, "gate", None))
+        bodies_skipped_non_json += skipped_non_json
+        if not records:
+            continue
+        total_bodies += len(records)
+        hosts_with_bodies += 1
+
+        base_url = _host_seed_url(host)
+        iiv_endpoints = [_iiv_endpoint_from_record(rec, idx)
+                         for idx, rec in enumerate(records)]
+        fp = sd.state.get("fingerprint", {}) or {}
+        stats: dict = {}
+        scenarios = assemble(host=base_url, fingerprint=fp, endpoints=iiv_endpoints,
+                             suspected=[], in_scope=rs.in_scope, forge_ctx=None, stats=stats)
+        # IIV-ONLY: `assemble()` also matches every path/no-profile template
+        # (cors-reflect-origin, host-header-xfh-reflect, the info-disclosure
+        # path_profile trio) unconditionally, regardless of what endpoints
+        # this pass hands it — phase 4 already covers those; this pass's own
+        # job is strictly the four improper-input-validation templates that
+        # could not bind until a real captured body existed.
+        scenarios = [s for s in scenarios if s.vuln_class == "improper-input-validation"]
+        if not scenarios:
+            continue
+        results = battery_run(scenarios, send_fn=send_fn, in_scope=rs.in_scope,
+                              elog=rs.elog, write_ledger=write_ledger)
+        hosts_ran += 1
+        scenarios_executed_total += len(results)
+
+        iiv_brief = _battery_brief(results)
+        iiv_brief["scenario_stats"] = stats
+        merged = _merge_battery_brief(sd.state.get("battery"), iiv_brief)
+        sd.set_battery(merged)
+
+    bodies_without_scenarios = hosts_with_bodies - hosts_ran
+    if rs.elog is not None:
+        rs.elog.subsystem("battery_iiv", phase="battery_iiv",
+                          battery_iiv_bodies=total_bodies,
+                          hosts_with_bodies=hosts_with_bodies,
+                          hosts_ran=hosts_ran,
+                          scenarios_executed=scenarios_executed_total,
+                          bodies_skipped_non_json=bodies_skipped_non_json,
+                          bodies_without_scenarios=bodies_without_scenarios,
+                          writes_used=write_ledger.used)
+    print(f"battery_iiv: {total_bodies} captured bod"
+          f"{'y' if total_bodies == 1 else 'ies'}, ran on {hosts_ran} host(s)")
 
 
 def _phase_cve_analyst(rs: RunState) -> None:

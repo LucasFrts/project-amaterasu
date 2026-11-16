@@ -83,18 +83,34 @@ def _net_row(method="POST", url="http://x.test/api/Users", reqid=7):
 
 
 def test_body_capturer_persists_shape_never_raw(tmp_path):
+    # Security review F1/F2: a header VALUE (X-Session, not one of the 7
+    # well-known identity names) and a query-string secret must both be
+    # absent from the persisted row, never just the raw body.
     cap = _make_body_capturer(tmp_path, "x.test", scope_gate=_FakeScopeGate())
-    cap(_FakeCDPBackend('{"email":"a@b.co","password":"SUPERSECRET123"}'), _net_row())
+    query_secret = "QUERYSECRET" * 4  # >=40 chars -> always redacted by _looks_secret
+    url = f"http://x.test/api/Users?token={query_secret}"
+    backend = _FakeCDPBackend(
+        '{"email":"a@b.co","password":"SUPERSECRET123"}',
+        headers={"Content-Type": "application/json", "X-Session": "SESSIONSECRET"},
+    )
+    cap(backend, _net_row(url=url))
     f = tmp_path / "replay" / "explore" / "x.test.jsonl"
     assert f.exists()
     raw = f.read_text()
     assert "SUPERSECRET123" not in raw          # the raw credential value never lands
     assert "a@b.co" not in raw
+    assert "SESSIONSECRET" not in raw           # F1: no header VALUE lands on disk
+    assert query_secret not in raw              # F2: no query-string secret lands on disk
     import json as _j
     row = _j.loads(raw.splitlines()[0])
     assert row["body_shape"] == {"email": "str", "password": "str"}
     assert row["method"] == "POST"
     assert "body" not in row                     # no raw-body field at all
+    assert row["headers"]["X-Session"] == ""      # the header NAME may survive...
+    # ...except Content-Type, whose VALUE is the one deliberate exception
+    # (corpus.py's own module docstring: "parsed into its own field... never
+    # a credential") -- the post-explore_bot IIV content-type gate needs it.
+    assert row["headers"]["Content-Type"] == "application/json"
 
 
 def test_body_capturer_dedups_by_method_and_url(tmp_path):

@@ -66,8 +66,28 @@ def _make_body_capturer(apex_dir, host: str, *, scope_gate):
     """Build an `on_request(backend, net_row)` hook for `run_loop`: for a write
     request the bot fired, fetch its body via the backend (CDP only — agent-browser
     returns no body, so it degrades to a no-op), REDUCE IT TO body_shape at capture
-    time (never persist the raw body — approach-A privacy finding), strip identity
-    headers, and persist the shape row. Fail-open throughout."""
+    time (never persist the raw body — approach-A privacy finding), vet headers
+    and redact the URL's query string, and persist the shape row. Fail-open
+    throughout.
+
+    Privacy invariant (security review F1/F2): the persisted row never carries a
+    raw header VALUE or an unredacted query string. `_strip_identity_headers`
+    only drops 7 well-known credential names (Cookie/Authorization/...) and
+    would leave any other header's VALUE on disk (an STS token, a bespoke
+    `apikey`/`X-Session` header) — exposure the consumer never needed anyway,
+    since `corpus._vet_headers` (what actually reads this row, via
+    `corpus.from_capture`) already reduces every header to its NAME mapped to
+    "". So this hook applies that same reduction at persist time: `headers` is
+    vetted NAMES only via `corpus._vet_headers`, with one deliberate exception —
+    `Content-Type`'s own value is kept, because `corpus.py`'s own module
+    docstring already carves content-type out as "parsed into its own field...
+    never a credential", and the post-explore_bot IIV pass
+    (`orchestrator._explore_iiv_records`) needs the real value to decide
+    whether a captured body is JSON-shaped before it ever binds an
+    `improper-input-validation` template to it. The URL goes through the same
+    `_redact_query_creds` `crawl.to_instance` already applies to every other
+    persisted replay instance, so a reset/share token or `api_key` in the
+    query string never lands on disk either."""
     def on_request(backend, net_row: dict) -> None:
         url = (net_row or {}).get("url") or ""
         try:
@@ -88,10 +108,13 @@ def _make_body_capturer(apex_dir, host: str, *, scope_gate):
         shape = corpus_mod._body_shape_for(ct, body)
         if not shape:
             return
+        stored_headers, _had_credential = corpus_mod._vet_headers(headers)
+        if ct:
+            stored_headers["Content-Type"] = ct
         _persist_explore_capture(apex_dir, host, {
             "method": str(net_row.get("method", "")).upper(),
-            "url": url,
-            "headers": crawl_mod._strip_identity_headers(headers),
+            "url": crawl_mod._redact_query_creds(url),
+            "headers": stored_headers,
             "body_shape": shape,
             "captured_as": "",   # anon/explore → falsy → unauth (approach-A finding)
         })

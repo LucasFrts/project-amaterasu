@@ -27,7 +27,8 @@ def test_phase_battery_passes_runstate_battery_refresh_through(monkeypatch, tmp_
     seen = {}
 
     def _fake_battery_phase(apex, *, in_scope, send_fn, elog=None, budget=None,
-                             refresh=False, pacer=None, corpus_items_by_host=None):
+                             refresh=False, pacer=None, corpus_items_by_host=None,
+                             write_ledger=None):
         seen["refresh"] = refresh
         return 0
 
