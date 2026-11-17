@@ -667,3 +667,59 @@ def test_acted_new_url_resets_no_progress_same_url_does_not():
     )
     assert r2.status == "stopped"
     assert "no new knowledge" in r2.why
+
+
+# --- IIV P0 review fixes: consecutive off-scope cap + seen-set identity ------
+
+
+def test_out_of_scope_cap_is_consecutive_not_cumulative():
+    # Breaks if out_of_scope_blocks is not reset on an acted step: 7 TOTAL
+    # off-scope blocks interleaved with in-scope steps would stop at total=6.
+    replies = []
+    for i in range(7):
+        replies.append(_nav_reply("https://evil.test/x"))
+        replies.append(_nav_reply(f"https://x.test/p{i}", kn=["k"]))
+    replies.append(_reply_for("stop"))
+    result = run_loop(
+        "x.test", "g", scope_gate=_HostGate(), provider=_SequenceProvider(replies),
+        backend_factory=lambda: _NavBackend(), max_iterations=50,
+        no_progress_limit=4, out_of_scope_limit=6, jitter_fn=lambda: 0,
+        rate_tracker=RateTracker(k=100),
+    )
+    assert result.status == "completed"
+    # ...but 6 IN A ROW still terminates with the off-scope why.
+    replies = [_nav_reply("https://x.test/ok", kn=["k"])] + \
+        [_nav_reply("https://evil.test/x")] * 10
+    result = run_loop(
+        "x.test", "g", scope_gate=_HostGate(), provider=_SequenceProvider(replies),
+        backend_factory=lambda: _NavBackend(), max_iterations=50,
+        no_progress_limit=4, out_of_scope_limit=6, jitter_fn=lambda: 0,
+        rate_tracker=RateTracker(k=100),
+    )
+    assert result.status == "stopped" and "off-scope" in result.why
+
+
+def test_ping_pong_targets_stop_on_no_progress():
+    # Breaks if is_new_target compares only to the LAST target: A,B,A,B would
+    # reset no_progress forever instead of stopping at the limit.
+    replies = [_nav_reply("https://x.test/a"), _nav_reply("https://x.test/b")] * 10
+    result = run_loop(
+        "x.test", "g", scope_gate=_HostGate(), provider=_SequenceProvider(replies),
+        backend_factory=lambda: _NavBackend(), max_iterations=25,
+        no_progress_limit=4, jitter_fn=lambda: 0, rate_tracker=RateTracker(k=100),
+    )
+    assert result.status == "stopped" and "no new knowledge" in result.why
+    assert len(result.steps) < 25
+
+
+def test_query_toggle_targets_collapse_to_one_identity():
+    # Breaks if the identity keeps the query string: /x?i=N would look new
+    # every step and run all 25 iterations against effectively one endpoint.
+    replies = [_nav_reply(f"https://x.test/x?i={i}") for i in range(30)]
+    result = run_loop(
+        "x.test", "g", scope_gate=_HostGate(), provider=_SequenceProvider(replies),
+        backend_factory=lambda: _NavBackend(), max_iterations=25,
+        no_progress_limit=4, jitter_fn=lambda: 0, rate_tracker=RateTracker(k=100),
+    )
+    assert result.status == "stopped" and "no new knowledge" in result.why
+    assert len(result.steps) < 25

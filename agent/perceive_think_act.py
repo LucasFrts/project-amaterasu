@@ -16,6 +16,7 @@ into the caller.
 from __future__ import annotations
 
 import random
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -317,17 +318,15 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
     cost_usd = 0.0
     no_progress = 0
     out_of_scope_blocks = 0
-    # Tracks the target of the last ACTED (not blocked/no-op) step, so a
-    # navigate/click/submit to a NEW target counts as progress even when the
-    # model reports no new_knowledge for it. We key this off decision.target
-    # (the thing the model asked to act on) rather than capture.url: capture
-    # happens BEFORE the act, so capture.url always lags one step behind the
-    # action that just ran, whereas decision.target is available immediately
-    # and is what actually changed between two acted steps. None means "no
-    # acted step yet" -- the very first acted step is never itself counted as
-    # a "new target" (there's nothing prior to differ from), matching the
-    # pre-existing no-progress-on-the-first-repeated-step semantics.
-    last_acted_target = None
+    # Identities of every ACTED target seen so far in this call. Reaching a
+    # NEVER-SEEN target counts as progress even with empty new_knowledge. Keyed
+    # off decision.target (capture.url lags one step: capture precedes the
+    # act). Identity = target with query/fragment stripped, then normalize_path
+    # (same as the rate key), so /x?i=0 and /x?i=1 collapse and A->B->A->B
+    # ping-pong cannot reset forever. The very first acted target is seeded
+    # without resetting (nothing prior to differ from), preserving the
+    # pre-existing no-progress-on-first-repeated-step semantics.
+    seen_targets: set = set()
     status = "stopped"
     why = f"reached max_iterations={max_iterations}"
 
@@ -393,18 +392,21 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
                 # terminates, instead of silently eating into the shared
                 # no_progress budget and halting a bot that is otherwise
                 # making real in-scope progress.
-                out_of_scope_blocks += 1
+                out_of_scope_blocks += 1  # CONSECUTIVE: reset on acted step
                 if out_of_scope_blocks >= out_of_scope_limit:
                     status = "stopped"
                     why = f"only off-scope targets for {out_of_scope_blocks} steps"
                     break
                 continue
 
-            is_new_target = (act_result["acted"] and decision.target is not None
-                             and last_acted_target is not None
-                             and decision.target != last_acted_target)
+            if act_result["acted"]:
+                out_of_scope_blocks = 0  # cap is for CONSECUTIVE off-scope steps
+            is_new_target = False
             if act_result["acted"] and decision.target is not None:
-                last_acted_target = decision.target
+                ident = normalize_path(
+                    re.split(r"[?#]", str(decision.target), maxsplit=1)[0])
+                is_new_target = bool(seen_targets) and ident not in seen_targets
+                seen_targets.add(ident)
 
             if new_facts or is_new_target:
                 no_progress = 0
