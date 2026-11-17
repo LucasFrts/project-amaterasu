@@ -304,3 +304,96 @@ def test_default_pipeline_threads_swarm_ablation_arms(tmp_path, monkeypatch):
     assert "--verify" not in argv
     assert argv[argv.index("--senior-provider") + 1] == "none"
     assert "AMATERASU_THIN_SKILLS" not in (captured["env"] or {})
+
+
+# ----- mid-run crash resilience: challenge-state sampler + union -----
+
+def _crash_run(tmp_path, *, sampled, final, clean=None):
+    """Drive run_benchmark with a synchronous fake sampler. `sampled` is the list of
+    payloads each sample observes (None entry = failed sample); `final` is a payload
+    or an Exception to raise on the post-pipeline fetch."""
+    seen = {}
+    state = {"phase": "pre"}
+    clean = clean if clean is not None else [{"name": "Login Admin", "solved": False}]
+
+    def fetch():
+        if state["phase"] == "pre":
+            return clean
+        if state["phase"] == "sample":
+            p = state["next"]
+            if p is None:
+                raise ConnectionError("refused")
+            return p
+        if isinstance(final, Exception):
+            raise final
+        return final
+
+    handle = {}
+    def sampler_fn(sample):
+        handle["sample"] = sample
+        return lambda: None
+
+    def pipeline():
+        state["phase"] = "sample"
+        for p in sampled:
+            state["next"] = p
+            handle["sample"]()
+        state["phase"] = "final"
+
+    import amaterasu.eval.run_eval as re_mod
+    orig = re_mod.score_run
+    def fake_score(manifest, st, ev, challenges, report):
+        seen["challenges"] = challenges
+        return orig(manifest, st, ev, challenges, report)
+    re_mod.score_run = fake_score
+    try:
+        ticks = iter([0.0, 1.0])
+        sc = run_benchmark(
+            spec_path=SPEC, scope_dir=tmp_path / "scope", source_clone=tmp_path / "clone",
+            agent_workdir=tmp_path / "wd", out_dir=tmp_path / "results", date="2026-11-17",
+            up_fn=lambda: None, wait_healthy_fn=lambda: None, reset_fn=lambda: None,
+            run_pipeline_fn=pipeline, fetch_challenges_fn=fetch,
+            read_state_fn=lambda: {}, read_events_fn=lambda: [
+                {"type": "llm_call", "phase": "hunt", "detail": {"cost_usd": 0.1}}],
+            read_report_fn=lambda: "", pipeline_sha="x", clock=lambda: next(ticks),
+            sampler_fn=sampler_fn,
+        )
+    finally:
+        re_mod.score_run = orig
+    return sc, seen["challenges"]
+
+
+def _solved(chs):
+    return {c["name"] for c in chs if c.get("solved")}
+
+
+A = {"name": "Login Admin", "solved": True}
+B = {"name": "Score Board", "solved": True}
+A0 = {"name": "Login Admin", "solved": False}
+
+
+def test_union_survives_final_fetch_crash(tmp_path):
+    """Reverting the union/fallback makes run_benchmark raise ConnectionError."""
+    sc, chs = _crash_run(tmp_path, sampled=[[A, {**B, "solved": False}], [A, B]],
+                         final=ConnectionError("juice-shop down"))
+    assert _solved(chs) == {"Login Admin", "Score Board"}
+
+
+def test_union_overrides_final_missing_solve(tmp_path):
+    """A sample-solved challenge unsolved/absent in the final read still counts."""
+    sc, chs = _crash_run(tmp_path, sampled=[[A, B]], final=[A0])
+    assert _solved(chs) == {"Login Admin", "Score Board"}
+
+
+def test_dead_run_with_no_payload_ever_stays_loud(tmp_path):
+    """No sample ever succeeded and the final fetch raises -> still RAISES."""
+    with pytest.raises(ConnectionError):
+        _crash_run(tmp_path, sampled=[None, None], final=ConnectionError("down"))
+
+
+def test_union_is_noop_when_nothing_crashed(tmp_path):
+    """Samples == final scores identically to the final alone."""
+    sc1, chs1 = _crash_run(tmp_path / "a", sampled=[[A0], [A]], final=[A])
+    sc2, chs2 = _crash_run(tmp_path / "b", sampled=[], final=[A])
+    assert _solved(chs1) == _solved(chs2) == {"Login Admin"}
+    assert sc1["impact_rate"] == sc2["impact_rate"]

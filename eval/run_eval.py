@@ -105,10 +105,60 @@ def _write_misses(misses, out_dir, date, target):
         render_miss_md(misses), encoding="utf-8")
 
 
+class _ChallengeSampler:
+    """Accumulates solved challenge names (the key score_run/exploited() match on)
+    across samples; never raises. Infra only."""
+
+    def __init__(self):
+        self.solved: set = set()
+        self.last_payload = None
+
+    def sample(self, fetch):
+        try:
+            payload = fetch()
+            names = {c.get("name") for c in payload if c.get("solved")}
+        except Exception:
+            return
+        self.solved |= names
+        self.last_payload = payload
+
+    def merge(self, final):
+        base = final if final is not None else self.last_payload
+        base = [dict(c) for c in (base or [])]
+        have = {c.get("name") for c in base}
+        for c in base:
+            if c.get("name") in self.solved:
+                c["solved"] = True
+        for n in self.solved - have:
+            base.append({"name": n, "solved": True})
+        return base
+
+
+def thread_sampler(interval: float = 30.0):
+    """Production sampler_fn: polls sample() on a daemon thread until stopped."""
+    import threading
+
+    def start(sample):
+        ev = threading.Event()
+
+        def loop():
+            while not ev.wait(interval):
+                sample()
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+
+        def stop():
+            ev.set()
+            t.join(timeout=5)
+        return stop
+    return start
+
+
 def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir, date,
                   up_fn, wait_healthy_fn, reset_fn, run_pipeline_fn, fetch_challenges_fn,
                   read_state_fn, read_events_fn, read_report_fn, pipeline_sha,
-                  greybox: bool = False, clock=time.monotonic) -> dict:
+                  greybox: bool = False, clock=time.monotonic,
+                  sampler_fn=None) -> dict:
     # assert_blackbox stays as a secondary (filesystem) guard; the real
     # black-box/grey-box honesty invariant is the source_read provenance asserted
     # after the run (see assert_source_provenance). Grey-box deliberately reads the
@@ -123,10 +173,25 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
     if _dirty:
         raise RuntimeError(f"reset unclean: {len(_dirty)} challenges already solved "
                            f"(e.g. {_dirty[:3]}) — aborting to avoid a stale score")
+    # Crash-proof measurement: a solved flag is monotonic within a run, so the union
+    # of solved challenges across periodic samples survives juice-shop dying mid-run.
+    acc = _ChallengeSampler()
+    stop = (sampler_fn(lambda: acc.sample(fetch_challenges_fn))
+            if sampler_fn is not None else (lambda: None))
     start = clock()
-    run_pipeline_fn()
+    try:
+        run_pipeline_fn()
+    finally:
+        stop()
     wall = clock() - start
-    challenges = fetch_challenges_fn()
+    try:
+        final = fetch_challenges_fn()
+    except Exception:
+        if acc.last_payload is None:
+            raise   # nothing was ever measured: stay loud
+        print("final challenge fetch failed — scoring from sampled union")
+        final = None
+    challenges = acc.merge(final)
     state = read_state_fn()
     events = read_events_fn()
     report_text = read_report_fn()
@@ -457,7 +522,7 @@ def main(argv=None) -> int:
                                              target_base=base),
         fetch_challenges_fn=fetch_challenges_fn, read_state_fn=read_state_fn,
         read_events_fn=read_events_fn, read_report_fn=read_report_fn, pipeline_sha=args.sha,
-        greybox=args.greybox,
+        greybox=args.greybox, sampler_fn=thread_sampler(),
     )
     print(f"impact-rate: {sc['impact_rate'] * 100:.0f}%  cost=${sc['cost_usd']:.4f}"
           + (f"  source-leads={sc.get('source_leads', 0)}" if args.greybox else ""))
