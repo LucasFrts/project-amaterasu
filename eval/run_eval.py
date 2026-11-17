@@ -116,7 +116,8 @@ class _ChallengeSampler:
     def sample(self, fetch):
         try:
             payload = fetch()
-            names = {c.get("name") for c in payload if c.get("solved")}
+            names = {c.get("name") for c in payload
+                     if c.get("solved") and c.get("name")}
         except Exception:
             return
         self.solved |= names
@@ -129,7 +130,7 @@ class _ChallengeSampler:
         for c in base:
             if c.get("name") in self.solved:
                 c["solved"] = True
-        for n in self.solved - have:
+        for n in sorted(self.solved - have):
             base.append({"name": n, "solved": True})
         return base
 

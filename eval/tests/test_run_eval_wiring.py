@@ -396,4 +396,5 @@ def test_union_is_noop_when_nothing_crashed(tmp_path):
     sc1, chs1 = _crash_run(tmp_path / "a", sampled=[[A0], [A]], final=[A])
     sc2, chs2 = _crash_run(tmp_path / "b", sampled=[], final=[A])
     assert _solved(chs1) == _solved(chs2) == {"Login Admin"}
+    assert len(chs1) == len(chs2) == 1   # no phantom appends from the union
     assert sc1["impact_rate"] == sc2["impact_rate"]
