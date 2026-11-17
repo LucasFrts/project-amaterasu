@@ -81,3 +81,35 @@ def test_iiv_is_canonical_and_standalone_family():
 def test_iiv_has_a_skill_dir():
     from amaterasu.agent.personas import skill_dir_for
     assert skill_dir_for("improper-input-validation")
+
+
+def test_normalize_vuln_class_list_takes_first_element():
+    # Breakage: without coercion a list raises AttributeError on .strip()
+    # (the eval-found auth_hunt crash).
+    assert normalize_vuln_class(["idor", "broken-auth"]) == "idor"
+
+
+def test_normalize_vuln_class_empty_list_is_empty():
+    assert normalize_vuln_class([]) == ""
+
+
+def test_normalize_vuln_class_list_skips_empty_entries():
+    # Breakage: without coercion raises; naive [0] would give "".
+    assert normalize_vuln_class(["", "  ", "sqli"]) == "sqli"
+    assert normalize_vuln_class(("", "SQLi")) == "sqli"
+
+
+def test_normalize_vuln_class_none_is_empty():
+    assert normalize_vuln_class(None) == ""
+
+
+def test_normalize_vuln_class_other_non_str_is_empty():
+    # Breakage: int/dict are truthy-or-not but .strip() raises without coercion.
+    assert normalize_vuln_class(123) == ""
+    assert normalize_vuln_class({"a": 1}) == ""
+    assert normalize_vuln_class([1, None]) == ""
+
+
+def test_normalize_vuln_class_valid_string_path_unchanged():
+    assert normalize_vuln_class("totally_unknown_class") == "totally_unknown_class"
+    assert normalize_vuln_class("  SQLi ") == "sqli"

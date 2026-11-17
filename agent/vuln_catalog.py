@@ -94,7 +94,14 @@ def normalize_vuln_class(vc: str, *, elog=None, caller: str | None = None) -> st
     subsystem events), a token outside CANONICAL_CLASSES logs one
     `vuln_class_unrecognized` event naming the raw token and the caller that saw
     it. No `elog` (the default) means no telemetry and zero behavior change."""
-    t = (vc or "").strip().lower()
+    # LLM output is untrusted: vuln_class may arrive as a list (e.g.
+    # ["idor", "broken-auth"]) or other non-str. Take the first non-empty
+    # string of a list/tuple (the primary class); anything else non-str -> "".
+    if isinstance(vc, (list, tuple)):
+        vc = next((x for x in vc if isinstance(x, str) and x.strip()), "")
+    elif not isinstance(vc, str):
+        vc = ""
+    t = vc.strip().lower()
     # Underscore is a separator variant the LLM emits (info_disclosure,
     # open_redirect, ...). No canonical class token uses one, so fold '_'->'-'
     # — but ONLY when the hyphenated form is a known token (canonical or alias).
