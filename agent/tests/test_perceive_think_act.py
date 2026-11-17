@@ -723,3 +723,41 @@ def test_query_toggle_targets_collapse_to_one_identity():
     )
     assert result.status == "stopped" and "no new knowledge" in result.why
     assert len(result.steps) < 25
+
+
+# --- IIV P0 review fix 3: seen-set key must distinguish hash-routed SPA screens
+
+
+def _run_targets(replies, limit=4):
+    return run_loop(
+        "x.test", "g", scope_gate=_HostGate(), provider=_SequenceProvider(replies),
+        backend_factory=lambda: _NavBackend(), max_iterations=25,
+        no_progress_limit=limit, jitter_fn=lambda: 0, rate_tracker=RateTracker(k=100),
+    )
+
+
+def test_spa_hash_routes_are_distinct_identities():
+    # Breaks if '#' is stripped: /#/login, /#/register... collapse to '/' and
+    # the bot stalls on a hash-routed SPA (Juice Shop).
+    routes = ["login", "register", "basket", "search", "about", "contact"]
+    replies = [_nav_reply(f"https://x.test/#/{r}") for r in routes] + [_reply_for("stop")]
+    assert _run_targets(replies).status == "completed"
+
+
+def test_spa_route_ping_pong_stops():
+    # Breaks if route repeats are treated as new (A,B,A,B resets forever).
+    replies = [_nav_reply("https://x.test/#/a"), _nav_reply("https://x.test/#/b")] * 10
+    r = _run_targets(replies)
+    assert r.status == "stopped" and "no new knowledge" in r.why
+
+
+def test_id_selector_target_keyed_raw_and_collapses():
+    # Breaks if '#submit' is stripped to '' (or otherwise not keyed raw).
+    from amaterasu.agent.perceive_think_act import _target_identity
+    assert _target_identity("#submit") == "#submit"
+    assert _target_identity("button.foo") == "button.foo"
+    assert _target_identity("https://x.test/#/a?x=1") == _target_identity("https://x.test/#/a")
+    assert _target_identity("https://x.test/p#section") == _target_identity("https://x.test/p")
+    replies = [_reply_for("click", target="#submit")] * 10
+    r = _run_targets(replies)
+    assert r.status == "stopped" and "no new knowledge" in r.why

@@ -16,7 +16,6 @@ into the caller.
 from __future__ import annotations
 
 import random
-import re
 import time
 from dataclasses import dataclass, field
 
@@ -281,6 +280,22 @@ def _emit_step(event_log, *, host: str, agent_id, parent, step_index: int,
         pass  # telemetry must never break the loop
 
 
+def _target_identity(target: str) -> str:
+    """Seen-set identity of an acted target (progress accounting only).
+
+    Non-URL targets (selector/uid: no "://" and not starting with "/") key on
+    the RAW string. URL targets drop the query and a plain-anchor fragment, but
+    KEEP a route fragment ("#/..." or "#!...") so hash-routed SPA screens
+    (/#/login vs /#/basket) stay distinct; the route's own query is dropped."""
+    if "://" not in target and not target.startswith("/"):
+        return target
+    base, _, frag = target.partition("#")
+    ident = normalize_path(base.split("?", 1)[0])
+    if frag.startswith(("/", "!")):
+        ident += "#" + frag.split("?", 1)[0]
+    return ident
+
+
 def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHEAP,
              backend_factory=get_browser_backend, max_iterations: int = 25,
              no_progress_limit: int = 4, out_of_scope_limit: int = 6,
@@ -403,8 +418,7 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
                 out_of_scope_blocks = 0  # cap is for CONSECUTIVE off-scope steps
             is_new_target = False
             if act_result["acted"] and decision.target is not None:
-                ident = normalize_path(
-                    re.split(r"[?#]", str(decision.target), maxsplit=1)[0])
+                ident = _target_identity(str(decision.target))
                 is_new_target = bool(seen_targets) and ident not in seen_targets
                 seen_targets.add(ident)
 
