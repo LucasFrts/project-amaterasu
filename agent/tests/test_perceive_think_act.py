@@ -572,3 +572,98 @@ def test_run_loop_navigate_failure_does_not_abort_run():
     assert ("navigate", "https://x.test") in backend.call_order
     assert result.status == "completed"
     assert ("snapshot_dom",) in backend.call_order
+
+
+# --- IIV P0 Task 1: scope-guided navigation + progress accounting ----------
+
+
+class _NavBackend(_LoopBackend):
+    """current_url tracks the last navigate(), like a real browser."""
+
+    def __init__(self):
+        super().__init__(url="https://x.test/start")
+
+    def navigate(self, url):
+        super().navigate(url)
+        self._url = url
+
+
+class _HostGate:
+    """Allows only x.test URLs."""
+
+    def allows(self, host_or_url):
+        return "x.test" in str(host_or_url)
+
+
+def _nav_reply(url, kn=None):
+    return _reply_for("navigate", new_knowledge=kn, target=url)
+
+
+def test_analyze_prompt_in_scope_hint_rendered_and_backcompat():
+    cap = Capture(url="https://x.test/a", dom="<d/>", network_tail=[], step_index=0)
+    seen = []
+
+    class P:
+        def complete(self, prompt, **kw):
+            seen.append(prompt)
+            return _reply_for("stop")
+
+    _analyze(cap, goal="g", history=[], provider=P(), model="m")
+    _analyze(cap, goal="g", history=[], provider=P(), model="m", in_scope_hint=None)
+    _analyze(cap, goal="g", history=[], provider=P(), model="m",
+             in_scope_hint="juice.test")
+    # Breaks if None changes the prompt (back-compat) or the hint is dropped.
+    assert seen[0] == seen[1]
+    assert "IN SCOPE" not in seen[0]
+    assert "IN SCOPE:" in seen[2] and "juice.test" in seen[2]
+
+
+def test_out_of_scope_blocks_do_not_count_toward_no_progress():
+    # Breaks if blocked out-of-scope steps increment no_progress again:
+    # 5 blocks > no_progress_limit=4 would stop before the productive step.
+    replies = [_nav_reply("https://evil.test/x")] * 5 + [
+        _nav_reply("https://x.test/p", kn=["learned"]), _reply_for("stop")]
+    provider = _SequenceProvider(replies)
+    result = run_loop(
+        "x.test", "g", scope_gate=_HostGate(), provider=provider,
+        backend_factory=lambda: _NavBackend(), max_iterations=25,
+        no_progress_limit=4, out_of_scope_limit=10, jitter_fn=lambda: 0,
+        rate_tracker=RateTracker(k=100),
+    )
+    assert result.status == "completed"
+    assert len(result.steps) == 7
+
+
+def test_out_of_scope_limit_terminates_offscope_only_bot():
+    # Breaks if there is no separate off-scope cap (infinite/max_iter loop).
+    provider = _SequenceProvider([_nav_reply("https://evil.test/x")])
+    result = run_loop(
+        "x.test", "g", scope_gate=_HostGate(), provider=provider,
+        backend_factory=lambda: _NavBackend(), max_iterations=50,
+        no_progress_limit=4, out_of_scope_limit=6, jitter_fn=lambda: 0,
+        rate_tracker=RateTracker(k=100),
+    )
+    assert result.status == "stopped"
+    assert "off-scope" in result.why and "6" in result.why
+    assert len(result.steps) == 6
+
+
+def test_acted_new_url_resets_no_progress_same_url_does_not():
+    # Breaks if a new acted URL stops resetting no_progress (distinct case
+    # would stop at 4) or if same-URL navigation stops being counted.
+    distinct = _SequenceProvider(
+        [_nav_reply(f"https://x.test/p{i}") for i in range(6)] + [_reply_for("stop")])
+    r1 = run_loop(
+        "x.test", "g", scope_gate=_HostGate(), provider=distinct,
+        backend_factory=lambda: _NavBackend(), max_iterations=25,
+        no_progress_limit=4, jitter_fn=lambda: 0, rate_tracker=RateTracker(k=100),
+    )
+    assert r1.status == "completed"
+    same = _SequenceProvider([_nav_reply("https://x.test/same")])
+    r2 = run_loop(
+        "x.test", "g", scope_gate=_HostGate(), provider=same,
+        backend_factory=lambda: _NavBackend(), max_iterations=25,
+        no_progress_limit=4, jitter_fn=lambda: 0, rate_tracker=RateTracker(k=100),
+    )
+    assert r2.status == "stopped"
+    assert "no new knowledge" in r2.why

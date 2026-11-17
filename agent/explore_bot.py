@@ -168,7 +168,7 @@ def _knowledge_to_suspected(fact: str) -> dict:
 def explore_host(host: str, *, scope_gate, provider, sd, auth_ctx=None,
                  event_log=None, backend_factory=get_browser_backend,
                  n_wander: int = 2, hammer_k: int = 3, hammer_window_s: float = 300,
-                 no_progress_limit: int = 4, flow_cap: int = 1,
+                 no_progress_limit: int = 4, flow_cap: int = 2,
                  max_iterations: int = 25, run_loop_fn=run_loop, apex_dir=None,
                  agent_id: str | None = None, parent: str | None = None) -> dict:
     goal = _build_goal(n_wander)
@@ -192,7 +192,7 @@ def explore_host(host: str, *, scope_gate, provider, sd, auth_ctx=None,
             jitter_fn=default_jitter, rate_tracker=RateTracker(k=hammer_k,
                                                                  window_s=hammer_window_s),
             auth_ctx=auth_ctx, event_log=event_log, on_request=on_request,
-            agent_id=agent_id, parent=parent,
+            agent_id=agent_id, parent=parent, in_scope_hint=host,
         )
         last_result = result
         status = result.status

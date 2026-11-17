@@ -67,8 +67,11 @@ class Decision:
     new_knowledge: list[str]
 
 
-def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, model: str) -> Decision:
+def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, model: str,
+             in_scope_hint: str | None = None) -> Decision:
     tail = (history or [])[-_HISTORY_TAIL:]
+    scope_line = (f"IN SCOPE: {in_scope_hint}. Only navigate to URLs on this host; "
+                  "never navigate off it.\n\n" if in_scope_hint else "")
     prompt = (
         "You are hunting one goal in a web application, one step at a time. "
         "Return ONE next decision as JSON, nothing else. Schema: "
@@ -83,6 +86,7 @@ def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, mode
         "decision, not a failure to find the shortest route -- non-linear "
         "navigation is a valid option when it helps you learn the app or "
         "reach the goal another way.\n\n"
+        f"{scope_line}"
         f"GOAL: {goal}\n\n"
         f"CURRENT URL: {capture.url}\n\n"
         f"CURRENT DOM:\n{capture.dom}\n\n"
@@ -278,13 +282,16 @@ def _emit_step(event_log, *, host: str, agent_id, parent, step_index: int,
 
 def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHEAP,
              backend_factory=get_browser_backend, max_iterations: int = 25,
-             no_progress_limit: int = 4, jitter_fn=None, rate_tracker=None,
+             no_progress_limit: int = 4, out_of_scope_limit: int = 6,
+             in_scope_hint: str | None = None, jitter_fn=None, rate_tracker=None,
              auth_ctx: dict | None = None, event_log=None, on_request=None,
              agent_id: str | None = None, parent: str | None = None) -> LoopResult:
     if jitter_fn is None:
         jitter_fn = default_jitter
     if rate_tracker is None:
         rate_tracker = RateTracker()
+    if in_scope_hint is None:
+        in_scope_hint = host
 
     try:
         backend = backend_factory()
@@ -309,6 +316,18 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
     knowledge: list[str] = []
     cost_usd = 0.0
     no_progress = 0
+    out_of_scope_blocks = 0
+    # Tracks the target of the last ACTED (not blocked/no-op) step, so a
+    # navigate/click/submit to a NEW target counts as progress even when the
+    # model reports no new_knowledge for it. We key this off decision.target
+    # (the thing the model asked to act on) rather than capture.url: capture
+    # happens BEFORE the act, so capture.url always lags one step behind the
+    # action that just ran, whereas decision.target is available immediately
+    # and is what actually changed between two acted steps. None means "no
+    # acted step yet" -- the very first acted step is never itself counted as
+    # a "new target" (there's nothing prior to differ from), matching the
+    # pre-existing no-progress-on-the-first-repeated-step semantics.
+    last_acted_target = None
     status = "stopped"
     why = f"reached max_iterations={max_iterations}"
 
@@ -327,7 +346,8 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
                         except Exception:
                             pass
             decision = _analyze(capture, goal=goal, history=history,
-                                 provider=provider, model=model_tier)
+                                 provider=provider, model=model_tier,
+                                 in_scope_hint=in_scope_hint)
             # TODO(cost tracking): no step-level cost API exists below this
             # layer yet beyond the provider's own last-call attribute; sum
             # that if present, else 0.0 is an acceptable v1 default.
@@ -365,7 +385,28 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
                 if fact not in knowledge:
                     knowledge.append(fact)
 
-            if new_facts:
+            if act_result["blocked_reason"] == "out-of-scope":
+                # Off-scope blocks are not "no progress": the bot is behaving
+                # correctly by refusing to leave scope, it's just wandered
+                # into a dead end. Track them on their own counter with their
+                # own cap so a bot that can ONLY find off-scope links still
+                # terminates, instead of silently eating into the shared
+                # no_progress budget and halting a bot that is otherwise
+                # making real in-scope progress.
+                out_of_scope_blocks += 1
+                if out_of_scope_blocks >= out_of_scope_limit:
+                    status = "stopped"
+                    why = f"only off-scope targets for {out_of_scope_blocks} steps"
+                    break
+                continue
+
+            is_new_target = (act_result["acted"] and decision.target is not None
+                             and last_acted_target is not None
+                             and decision.target != last_acted_target)
+            if act_result["acted"] and decision.target is not None:
+                last_acted_target = decision.target
+
+            if new_facts or is_new_target:
                 no_progress = 0
             else:
                 no_progress += 1

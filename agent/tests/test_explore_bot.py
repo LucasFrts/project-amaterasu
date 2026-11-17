@@ -261,3 +261,18 @@ def test_explore_host_degrades_cleanly_on_run_loop_error():
     assert result["surface_added"] == 0
     assert result["suspected_added"] == 0
     assert "why" in result
+
+
+def test_explore_host_forwards_in_scope_hint_and_flow_cap_default_2():
+    # Breaks if the hint stops being forwarded or flow_cap default reverts to 1.
+    kwargs_seen = []
+
+    def fake_run_loop(host, goal, **kwargs):
+        kwargs_seen.append(kwargs)
+        return LoopResult(status="stopped", steps=[], knowledge=[],
+                           cost_usd=0.0, why="x")
+
+    explore_host("x.test", scope_gate=_FakeScopeGate(), provider=_FakeProvider(),
+                  sd=_FakeSubdomain(), run_loop_fn=fake_run_loop)
+    assert len(kwargs_seen) == 2
+    assert all(k.get("in_scope_hint") for k in kwargs_seen)
