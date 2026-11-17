@@ -1,6 +1,8 @@
+import pytest
 import json
 
 from amaterasu.agent.perceive_think_act import (
+    _resolve_in_scope_target,
     Capture,
     Decision,
     LoopResult,
@@ -915,3 +917,74 @@ def test_degraded_stop_is_not_rejected():
     assert len(result.steps) == 1
     assert provider.calls == 1
     assert result.steps[0]["decision"].rationale == "provider-error"
+
+
+# --- relative-target resolution before the scope gate (eval-found block) ---
+from amaterasu.agent.scope_gate import ScopeGate as _RealGate
+
+_BASE = "http://localhost:3005"
+
+
+def _local_gate():
+    return _RealGate(["localhost"], [])
+
+
+def _act_nav(target, gate=None, base=_BASE):
+    backend = _ActBackend()
+    r = _act(_nav_decision(target), backend, scope_gate=gate or _local_gate(),
+             jitter_fn=lambda: 0, rate_tracker=RateTracker(), wander_state={},
+             base=base)
+    return r, backend
+
+
+def test_relative_path_navigate_is_acted_not_blocked():
+    # Breakage: bare "/app/login" has no host -> gate fail-closes out-of-scope.
+    r, backend = _act_nav("/app/login")
+    assert r["acted"] is True and r["blocked_reason"] is None
+    assert backend.calls == [("navigate", "http://localhost:3005/app/login")]
+
+
+def test_hash_route_navigate_is_acted():
+    r, backend = _act_nav("/#/register")
+    assert r["acted"] is True
+    assert backend.calls == [("navigate", "http://localhost:3005/#/register")]
+
+
+def test_path_relative_navigate_is_acted():
+    r, _ = _act_nav("basket")
+    assert r["acted"] is True
+
+
+@pytest.mark.parametrize("target", [
+    "https://evil.com/x", "//evil.com/x", "/\\evil.com", "\\/evil.com",
+    "https:evil.com", "https://localhost@evil.com/x",
+])
+def test_bypass_targets_still_refused(target):
+    # Breakage: naive urljoin(base, "//evil.com") -> http://evil.com (cross-origin).
+    r, backend = _act_nav(target)
+    assert r["acted"] is False
+    assert r["blocked_reason"] == "out-of-scope"
+    assert backend.calls == []
+
+
+def test_absolute_in_scope_url_unchanged():
+    r, backend = _act_nav("http://localhost:3005/x")
+    assert r["acted"] is True
+    assert backend.calls == [("navigate", "http://localhost:3005/x")]
+
+
+def test_resolver_failure_fails_closed(monkeypatch):
+    import amaterasu.agent.perceive_think_act as m
+
+    def boom(*a, **k):
+        raise ValueError("boom")
+    monkeypatch.setattr(m, "urljoin", boom)
+    r, backend = _act_nav("/app/login")
+    assert r["acted"] is False and r["blocked_reason"] == "out-of-scope"
+    assert backend.calls == []
+
+
+def test_resolver_keeps_authority_targets_verbatim():
+    for t in ("//evil.com", "https://evil.com", "/\\evil.com", "https:evil.com"):
+        assert _resolve_in_scope_target(t, _BASE) == t
+    assert _resolve_in_scope_target("/a", _BASE) == "http://localhost:3005/a"

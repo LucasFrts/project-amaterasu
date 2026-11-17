@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import random
 import time
+from urllib.parse import urljoin, urlsplit
 from dataclasses import dataclass, field
 
 from amaterasu.agent.browser_backend import get_browser_backend
@@ -202,8 +203,28 @@ def _rate_key(action: str, target: str | None) -> tuple:
     return (action, normalize_path(target) if target else "")
 
 
+def _resolve_in_scope_target(target: str, base: str | None) -> str:
+    """Resolve a genuinely-relative target against the in-scope `base` so the
+    scope gate sees a host. Anything that could carry an authority or scheme
+    (absolute URL, `//host`, `https:host`, backslash tricks, userinfo) is
+    returned UNCHANGED so the gate judges it as-is (fail-closed). Raises on
+    parse errors; the caller treats that as out-of-scope."""
+    if not base or not isinstance(target, str):
+        return target
+    t = target.strip()
+    if "\\" in t or any(ord(c) < 32 for c in t):
+        return target
+    parts = urlsplit(t)
+    if parts.scheme or parts.netloc or t.startswith("//"):
+        return target
+    joined = urljoin(base, t)
+    if urlsplit(joined).netloc != urlsplit(base).netloc:
+        return target  # defence in depth: never leave the base origin
+    return joined
+
+
 def _act(decision: Decision, backend, *, scope_gate, jitter_fn, rate_tracker,
-         wander_state: dict) -> dict:
+         wander_state: dict, base: str | None = None) -> dict:
     # `wander_state` is an accepted-but-unused forward-compat hook: a later
     # task wires wander/exploration tracking through it. It is intentionally
     # inert here, not a silently dropped parameter.
@@ -213,11 +234,14 @@ def _act(decision: Decision, backend, *, scope_gate, jitter_fn, rate_tracker,
     if action in _NOOP_ACTIONS:
         return {"acted": False, "blocked_reason": None, "result": None}
 
+    resolved = target
     if action in _NAVIGATE_LIKE and target:
         try:
-            allowed = scope_gate.allows(target)
+            resolved = _resolve_in_scope_target(target, base)
+            allowed = scope_gate.allows(resolved)
         except Exception:
             allowed = False
+            resolved = target
         if not allowed:
             return {"acted": False, "blocked_reason": "out-of-scope", "result": None}
 
@@ -229,7 +253,8 @@ def _act(decision: Decision, backend, *, scope_gate, jitter_fn, rate_tracker,
 
     try:
         if action == "navigate":
-            result = backend.navigate(target)
+            # navigate to exactly the URL the gate approved
+            result = backend.navigate(resolved)
         elif action == "click":
             result = backend.click(target)
         elif action == "type":
@@ -453,7 +478,7 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
 
             act_result = _act(decision, backend, scope_gate=scope_gate,
                                jitter_fn=jitter_fn, rate_tracker=rate_tracker,
-                               wander_state={})
+                               wander_state={}, base=target_url(host))
             step = {
                 "capture_summary": capture.url,
                 "decision": decision,
