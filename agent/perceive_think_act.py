@@ -262,20 +262,33 @@ class LoopResult:
     why: str
 
 
+_RATIONALE_CAP = 200
+
+
 def _emit_step(event_log, *, host: str, agent_id, parent, step_index: int,
                decision, acted: bool, blocked_reason) -> None:
     """Best-effort per-iteration telemetry (additive, never raises): the only
     signal that distinguishes this agent "thinking" (a slow LLM call between
     iterations) from "stalled" (stuck/hung), since run_loop can otherwise run
-    many iterations between its caller's single wrap-up event."""
+    many iterations between its caller's single wrap-up event.
+
+    Also carries the decision's `target` and a truncated `rationale` (capped
+    at `_RATIONALE_CAP` chars) so a later debugger can see WHERE the bot
+    navigated and WHY it acted/stopped, straight from events.jsonl, without
+    having to re-read the source."""
     if event_log is None:
         return
     try:
+        rationale = getattr(decision, "rationale", None)
+        if isinstance(rationale, str) and len(rationale) > _RATIONALE_CAP:
+            rationale = rationale[:_RATIONALE_CAP]
         event_log.emit("explore_step", host=host, phase="explore_bot",
                        agent_id=agent_id, parent=parent,
                        detail={"iteration": step_index,
                                "action": getattr(decision, "action", None),
-                               "acted": acted, "blocked_reason": blocked_reason})
+                               "acted": acted, "blocked_reason": blocked_reason,
+                               "target": getattr(decision, "target", None),
+                               "rationale": rationale})
     except Exception:
         pass  # telemetry must never break the loop
 
@@ -301,7 +314,8 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
              no_progress_limit: int = 4, out_of_scope_limit: int = 6,
              in_scope_hint: str | None = None, jitter_fn=None, rate_tracker=None,
              auth_ctx: dict | None = None, event_log=None, on_request=None,
-             agent_id: str | None = None, parent: str | None = None) -> LoopResult:
+             agent_id: str | None = None, parent: str | None = None,
+             min_acted_before_stop: int = 1, max_stop_rejections: int = 3) -> LoopResult:
     if jitter_fn is None:
         jitter_fn = default_jitter
     if rate_tracker is None:
@@ -333,6 +347,8 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
     cost_usd = 0.0
     no_progress = 0
     out_of_scope_blocks = 0
+    acted_count = 0
+    stop_rejections = 0
     # Identities of every ACTED target seen so far in this call. Reaching a
     # NEVER-SEEN target counts as progress even with empty new_knowledge. Keyed
     # off decision.target (capture.url lags one step: capture precedes the
@@ -368,6 +384,43 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
             cost_usd += getattr(provider, "last_cost_usd", 0.0) or 0.0
 
             if decision.action == "stop":
+                if acted_count >= min_acted_before_stop:
+                    step = {"capture_summary": capture.url, "decision": decision,
+                            "acted": False, "blocked_reason": None}
+                    steps.append(step)
+                    history.append(step)
+                    _emit_step(event_log, host=host, agent_id=agent_id, parent=parent,
+                              step_index=i, decision=decision, acted=False,
+                              blocked_reason=None)
+                    status = "completed"
+                    why = "model decided to stop"
+                    break
+                if stop_rejections < max_stop_rejections:
+                    # Reject the premature stop: the model has taken ZERO real
+                    # in-scope actions yet (e.g. its only move so far was
+                    # blocked out-of-scope), and the goal text invites giving
+                    # up ("Stop ... if you get stuck") -- honoring that here
+                    # would ship zero surface/body capture every time the bot
+                    # wanders into a dead end first. Nudge it instead: append
+                    # a step the next _analyze() call sees in its history tail,
+                    # and keep going. Bounded by max_stop_rejections (so a bot
+                    # that truly cannot act in-scope still terminates) AND by
+                    # max_iterations (the outer for-loop budget).
+                    stop_rejections += 1
+                    nudge_note = ("premature-stop: no in-scope action yet -- "
+                                  "pick an in-scope link or form field and act")
+                    step = {"capture_summary": capture.url, "decision": decision,
+                            "acted": False, "blocked_reason": nudge_note}
+                    steps.append(step)
+                    history.append(step)
+                    _emit_step(event_log, host=host, agent_id=agent_id, parent=parent,
+                              step_index=i, decision=decision, acted=False,
+                              blocked_reason=nudge_note)
+                    continue
+                # Already nudged max_stop_rejections times and still no
+                # in-scope action -- accept the stop, but tell the truth
+                # about it: this is NOT "completed", it's a bot that never
+                # managed to act.
                 step = {"capture_summary": capture.url, "decision": decision,
                         "acted": False, "blocked_reason": None}
                 steps.append(step)
@@ -375,8 +428,9 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
                 _emit_step(event_log, host=host, agent_id=agent_id, parent=parent,
                           step_index=i, decision=decision, acted=False,
                           blocked_reason=None)
-                status = "completed"
-                why = "model decided to stop"
+                status = "stopped"
+                why = (f"stopped without any in-scope action after "
+                       f"{stop_rejections} nudges")
                 break
 
             act_result = _act(decision, backend, scope_gate=scope_gate,
@@ -416,6 +470,7 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
 
             if act_result["acted"]:
                 out_of_scope_blocks = 0  # cap is for CONSECUTIVE off-scope steps
+                acted_count += 1
             is_new_target = False
             if act_result["acted"] and decision.target is not None:
                 ident = _target_identity(str(decision.target))

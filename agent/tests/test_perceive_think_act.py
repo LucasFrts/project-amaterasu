@@ -8,6 +8,7 @@ from amaterasu.agent.perceive_think_act import (
     _act,
     _analyze,
     _capture,
+    _emit_step,
     default_jitter,
     run_loop,
 )
@@ -451,6 +452,11 @@ def test_run_loop_offers_write_rows_to_on_request_hook():
         backend_factory=lambda: _NetBackend(), max_iterations=3,
         no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
         on_request=lambda backend, row: seen.append(row),
+        # Not testing anti-premature-stop here -- this test is about the
+        # on_request capture hook, so opt the immediate "stop" out of the
+        # new nudge-and-reject logic (min_acted_before_stop=0 means ANY
+        # acted_count, including 0, satisfies the honor-the-stop check).
+        min_acted_before_stop=0,
     )
     assert [r["method"] for r in seen] == ["POST"]   # GET never offered
     assert seen[0]["reqid"] == 1
@@ -470,6 +476,8 @@ def test_run_loop_on_request_failure_never_breaks_the_loop():
         backend_factory=lambda: _NetBackend(), max_iterations=3,
         no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
         on_request=boom,
+        # Not testing anti-premature-stop here -- see sibling test above.
+        min_acted_before_stop=0,
     )
     assert result.status == "completed"   # the loop survived the hook raising
 
@@ -568,6 +576,9 @@ def test_run_loop_navigate_failure_does_not_abort_run():
         "x.test", "find bugs", scope_gate=_gate_allow_all(), provider=provider,
         backend_factory=lambda: backend, max_iterations=5,
         no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+        # Not testing anti-premature-stop here -- this test is about the
+        # best-effort initial navigate(), not the stop decision.
+        min_acted_before_stop=0,
     )
     assert ("navigate", "https://x.test") in backend.call_order
     assert result.status == "completed"
@@ -761,3 +772,120 @@ def test_id_selector_target_keyed_raw_and_collapses():
     replies = [_reply_for("click", target="#submit")] * 10
     r = _run_targets(replies)
     assert r.status == "stopped" and "no new knowledge" in r.why
+
+
+# --- anti-premature-stop + decision telemetry --------------------------------
+
+
+class _RecordingSequenceProvider(_SequenceProvider):
+    """Like _SequenceProvider, but keeps every prompt it was asked to
+    complete() -- lets a test inspect what history tail the NEXT _analyze()
+    call actually saw (i.e. whether a nudge step landed in it)."""
+
+    def __init__(self, replies):
+        super().__init__(replies)
+        self.prompts: list[str] = []
+
+    def complete(self, prompt, *, model, max_turns, timeout, tools_on):
+        self.prompts.append(prompt)
+        return super().complete(prompt, model=model, max_turns=max_turns,
+                                 timeout=timeout, tools_on=tools_on)
+
+
+def test_premature_stop_is_rejected_not_honored_immediately():
+    # Breaks if a "stop" with zero prior acted steps ends the run right away:
+    # this is the exact live-eval failure (iter0 navigate blocked out-of-scope,
+    # iter1 stop -> surface_added=0). The loop must NOT end "completed" after
+    # one step, and the rejection's nudge must land in the history tail the
+    # next _analyze() call sees.
+    provider = _RecordingSequenceProvider([_reply_for("stop")])
+    result = run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: _LoopBackend(), max_iterations=10,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+        max_stop_rejections=3,
+    )
+    assert not (result.status == "completed" and len(result.steps) == 1)
+    assert len(result.steps) > 1
+    # The second (and later) prompt(s) must carry the nudge note, proving the
+    # rejection step was appended to history before the next _analyze() call.
+    assert len(provider.prompts) >= 2
+    assert any("premature-stop" in p for p in provider.prompts[1:])
+
+
+def test_stop_is_honored_immediately_after_one_real_action():
+    # Breaks if a real in-scope action no longer lets "stop" end the run right
+    # away (over-rejecting would waste budget and traffic for no reason).
+    provider = _SequenceProvider([
+        _reply_for("navigate", target="https://x.test/b"),
+        _reply_for("stop"),
+    ])
+    result = run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: _LoopBackend(), max_iterations=10,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+    )
+    assert result.status == "completed"
+    assert result.why == "model decided to stop"
+    assert len(result.steps) == 2
+
+
+def test_stop_rejection_cap_terminates_honestly_not_completed():
+    # Breaks if there is no rejection cap (infinite loop until max_iterations,
+    # or a dishonest "completed" status for a bot that never acted at all).
+    provider = _SequenceProvider([_reply_for("stop")])  # repeats "stop" forever
+    result = run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: _LoopBackend(), max_iterations=25,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+        max_stop_rejections=3,
+    )
+    assert result.status == "stopped"
+    assert result.status != "completed"
+    assert "without any in-scope action" in result.why
+    # 3 rejected nudges + 1 honestly-accepted stop = 4 steps -- well short of
+    # max_iterations=25, proving the rejection cap (not the iteration budget)
+    # is what ended the run.
+    assert len(result.steps) == 4
+
+
+class _FakeEventLog:
+    def __init__(self):
+        self.events: list[tuple] = []
+
+    def emit(self, name, **kwargs):
+        self.events.append((name, kwargs))
+
+
+def test_emit_step_telemetry_carries_target_and_truncated_rationale():
+    # Breaks if _emit_step's detail dict drops target/rationale: the live-eval
+    # diagnosis needed source-reading to find WHERE/WHY the bot acted because
+    # neither was in events.jsonl.
+    event_log = _FakeEventLog()
+    long_rationale = "x" * 300
+    decision = Decision(action="click", target="uid-9", value=None,
+                        rationale=long_rationale, confidence=0.5,
+                        new_knowledge=[])
+    _emit_step(event_log, host="x.test", agent_id="a1", parent=None,
+              step_index=0, decision=decision, acted=True, blocked_reason=None)
+    assert len(event_log.events) == 1
+    name, kwargs = event_log.events[0]
+    assert name == "explore_step"
+    detail = kwargs["detail"]
+    assert detail["target"] == "uid-9"
+    assert detail["rationale"] == long_rationale[:200]
+    assert len(detail["rationale"]) <= 200
+
+
+def test_emit_step_telemetry_handles_missing_target_rationale_gracefully():
+    # Additive/never-raises: a decision-like object missing target/rationale
+    # must not blow up telemetry.
+    class _Bare:
+        action = "wait"
+
+    event_log = _FakeEventLog()
+    _emit_step(event_log, host="x.test", agent_id=None, parent=None,
+              step_index=0, decision=_Bare(), acted=False, blocked_reason=None)
+    detail = event_log.events[0][1]["detail"]
+    assert detail["target"] is None
+    assert detail["rationale"] is None
