@@ -276,3 +276,24 @@ def test_explore_host_forwards_in_scope_hint_and_flow_cap_default_2():
                   sd=_FakeSubdomain(), run_loop_fn=fake_run_loop)
     assert len(kwargs_seen) == 2
     assert all(k.get("in_scope_hint") for k in kwargs_seen)
+
+
+def test_explore_host_threads_stop_knobs_and_defaults_min_acted_to_1():
+    # Breaks if explore_host drops the threading to run_loop_fn or flips the
+    # production default of min_acted_before_stop to 0.
+    seen = []
+
+    def fake_run_loop(host, goal, **kwargs):
+        seen.append(kwargs)
+        return LoopResult(status="completed", steps=[], knowledge=[],
+                           cost_usd=0.0, why="x")
+
+    explore_host("x.test", scope_gate=_FakeScopeGate(), provider=_FakeProvider(),
+                 sd=_FakeSubdomain(), run_loop_fn=fake_run_loop)
+    assert seen[0]["min_acted_before_stop"] == 1
+    assert seen[0]["max_stop_rejections"] == 3
+    explore_host("x.test", scope_gate=_FakeScopeGate(), provider=_FakeProvider(),
+                 sd=_FakeSubdomain(), run_loop_fn=fake_run_loop,
+                 min_acted_before_stop=2, max_stop_rejections=5)
+    assert seen[1]["min_acted_before_stop"] == 2
+    assert seen[1]["max_stop_rejections"] == 5

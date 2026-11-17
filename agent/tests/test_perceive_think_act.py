@@ -889,3 +889,29 @@ def test_emit_step_telemetry_handles_missing_target_rationale_gracefully():
     detail = event_log.events[0][1]["detail"]
     assert detail["target"] is None
     assert detail["rationale"] is None
+
+
+class _RaisingProvider:
+    calls = 0
+
+    def complete(self, prompt, **kw):
+        self.calls += 1
+        raise RuntimeError("provider down")
+
+
+_FAILING = None
+
+
+def test_degraded_stop_is_not_rejected():
+    # Breaks without the degraded-stop guard: a provider-error stop with
+    # acted_count==0 would be nudge-rejected 3x (3 wasted LLM calls) instead
+    # of ending the loop immediately.
+    provider = _RaisingProvider()
+    result = run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: _LoopBackend(), max_iterations=10,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+    )
+    assert len(result.steps) == 1
+    assert provider.calls == 1
+    assert result.steps[0]["decision"].rationale == "provider-error"

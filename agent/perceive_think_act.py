@@ -57,6 +57,17 @@ _HISTORY_TAIL = 8
 _WRITE_METHODS = ("POST", "PUT", "PATCH")
 
 
+# Sentinel rationales of the clean-stop Decisions `_analyze` returns when it
+# DEGRADES (provider failure / bad reply). `_analyze` itself uses these
+# constants, so the set below cannot drift from what it actually returns.
+_R_PROVIDER_ERROR = "provider-error"
+_R_UNPARSEABLE = "unparseable reply"
+_R_MISSING_FIELD = "invalid decision: missing required field"
+_R_INVALID_ACTION = "invalid action"
+_DEGRADED_STOP_RATIONALES = frozenset({
+    _R_PROVIDER_ERROR, _R_UNPARSEABLE, _R_MISSING_FIELD, _R_INVALID_ACTION})
+
+
 @dataclass
 class Decision:
     action: str
@@ -98,20 +109,20 @@ def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, mode
         decision = extract_json(text)
     except Exception:
         return Decision(action="stop", target=None, value=None,
-                        rationale="provider-error", confidence=0.0,
+                        rationale=_R_PROVIDER_ERROR, confidence=0.0,
                         new_knowledge=[])
     if not isinstance(decision, dict):
         return Decision(action="stop", target=None, value=None,
-                        rationale="unparseable reply", confidence=0.0,
+                        rationale=_R_UNPARSEABLE, confidence=0.0,
                         new_knowledge=[])
     if ("action" not in decision or "rationale" not in decision
             or "confidence" not in decision):
         return Decision(action="stop", target=None, value=None,
-                        rationale="invalid decision: missing required field",
+                        rationale=_R_MISSING_FIELD,
                         confidence=0.0, new_knowledge=[])
     if decision.get("action") not in _ACTIONS:
         return Decision(action="stop", target=None, value=None,
-                        rationale="invalid action", confidence=0.0,
+                        rationale=_R_INVALID_ACTION, confidence=0.0,
                         new_knowledge=[])
     return Decision(
         action=decision["action"],
@@ -384,7 +395,11 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
             cost_usd += getattr(provider, "last_cost_usd", 0.0) or 0.0
 
             if decision.action == "stop":
-                if acted_count >= min_acted_before_stop:
+                # A DEGRADED stop (_analyze's failure fallback) is not a model
+                # give-up: never nudge/retry it (a dead provider would burn up
+                # to max_stop_rejections more LLM calls) -- end immediately.
+                degraded = decision.rationale in _DEGRADED_STOP_RATIONALES
+                if degraded or acted_count >= min_acted_before_stop:
                     step = {"capture_summary": capture.url, "decision": decision,
                             "acted": False, "blocked_reason": None}
                     steps.append(step)
@@ -407,8 +422,11 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
                     # that truly cannot act in-scope still terminates) AND by
                     # max_iterations (the outer for-loop budget).
                     stop_rejections += 1
-                    nudge_note = ("premature-stop: no in-scope action yet -- "
-                                  "pick an in-scope link or form field and act")
+                    nudge_note = ("premature-stop: you have not submitted a form yet. "
+                                  "Do NOT stop — find a form that CREATES something "
+                                  "(an order, a comment, a profile field), fill it with "
+                                  "a plausible value, and submit it; if this screen has "
+                                  "none, navigate to an in-scope screen that does.")
                     step = {"capture_summary": capture.url, "decision": decision,
                             "acted": False, "blocked_reason": nudge_note}
                     steps.append(step)
