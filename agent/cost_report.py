@@ -66,6 +66,13 @@ def _merge_corpus_dict(prev, val):
 def analyze_run(events: list[dict]) -> dict:
     cost_by_phase: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0, "cache_hit_tokens": 0})
     cost_by_host: dict[str, dict] = defaultdict(lambda: {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0, "cache_hit_tokens": 0})
+    # The senior consult's own llm_call cost, broken out of the ambient phase.
+    # orchestrator b46fb54 retired set_phase("senior") (which is how this cost used
+    # to land in cost_by_phase["senior"]); the consult now runs with phase="hunt" and
+    # an agent_id prefixed "senior:" + detail.role=="senior", so we key on THOSE
+    # markers instead of the dead phase — else the line reads $0 while its cost hides
+    # inside the "hunt" bucket.
+    senior_consult: dict = {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "calls": 0, "cache_hit_tokens": 0}
     tool_freq: dict[str, dict] = defaultdict(lambda: {"count": 0, "duration_ms": 0})
     loop_incidents: list[dict] = []
     phase_fanout: Counter = Counter()
@@ -158,6 +165,14 @@ def analyze_run(events: list[dict]) -> dict:
             battery["escalations"] += 1
         if t == "llm_call":
             llm_calls.append(ev)
+            _aid = ev.get("agent_id")
+            if (isinstance(_aid, str) and _aid.startswith("senior:")) \
+                    or d.get("role") == "senior":
+                senior_consult["cost_usd"] += d.get("cost_usd") or 0.0
+                senior_consult["input_tokens"] += d.get("input_tokens") or 0
+                senior_consult["output_tokens"] += d.get("output_tokens") or 0
+                senior_consult["calls"] += 1
+                senior_consult["cache_hit_tokens"] += d.get("cache_hit_tokens") or 0
             for bucket, key in ((cost_by_phase, ev.get("phase")), (cost_by_host, ev.get("host"))):
                 b = bucket[key or "—"]
                 b["cost_usd"] += d.get("cost_usd") or 0.0
@@ -213,6 +228,7 @@ def analyze_run(events: list[dict]) -> dict:
         "flows": {"recorded": flows_recorded, "cost_usd": flows_cost,
                   "stalled": flows_stalled},
         "battery": battery,
+        "senior_consult": senior_consult,
     }
     return out
 
@@ -259,6 +275,15 @@ def _format(report: dict, records: list[dict] | None = None) -> str:
     for ph, v in sorted(report["cost_by_phase"].items(), key=lambda kv: kv[1]["cost_usd"], reverse=True):
         cache_pct = (v.get("cache_hit_tokens") or 0) / max(v["input_tokens"], 1) * 100
         lines.append(f"  {ph:14} ${v['cost_usd']:.4f}  in={v['input_tokens']} out={v['output_tokens']} calls={v['calls']} cache_hit={cache_pct:.1f}%")
+    # Senior-consult cost broken out of the ambient "hunt" phase (set_phase("senior")
+    # was retired in b46fb54). Rendered only when a consult actually ran — an empty
+    # $0 line would read as "a consult ran and cost nothing", the opposite of "none".
+    sc = report.get("senior_consult") or {}
+    if sc.get("calls"):
+        sc_cache = (sc.get("cache_hit_tokens") or 0) / max(sc.get("input_tokens") or 0, 1) * 100
+        lines.append(f"== senior consult: ${sc['cost_usd']:.4f}  in={sc['input_tokens']} "
+                     f"out={sc['output_tokens']} calls={sc['calls']} "
+                     f"cache_hit={sc_cache:.1f}% ==")
     lines.append("== tool frequency ==")
     for tool, v in sorted(report["tool_frequency"].items(), key=lambda kv: kv[1]["count"], reverse=True):
         lines.append(f"  {tool:18} {v['count']}x  {v['duration_ms']}ms")

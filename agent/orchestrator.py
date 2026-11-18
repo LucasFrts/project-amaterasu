@@ -748,10 +748,26 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
         _sp = senior_provider or provider
         _sm = senior_model if senior_provider else heavy
         from amaterasu.agent.config import SENIOR_TIMEOUT
-        sres = run_agent("senior", senior_body,
-                         in_scope, provider=_sp, model=_sm,
-                         vuln_class=item.get("vuln_class"),
-                         thinking=think("consult"), timeout=SENIOR_TIMEOUT)
+        # Attribute the senior consult's OWN llm_call(s) to the senior agent
+        # (agent_id "senior:...") so cost_report can break its cost back out of the
+        # ambient "hunt" phase — set_phase("senior"), which used to do that, was
+        # retired in b46fb54. Thread-isolated, and RESTORED in the finally so the
+        # continued hunt below keeps the calling lead's identity rather than being
+        # mis-attributed to the senior. A minimal elog double without note_position
+        # (tests) simply skips this, leaving the behavior unchanged.
+        _np = getattr(elog, "note_position", None)
+        _prev_agent = getattr(elog, "_current_agent_id", None)
+        _prev_parent = getattr(elog, "_current_parent_id", None)
+        if _np is not None:
+            _np(agent_id=_agent_id, parent=_dispatch_id)
+        try:
+            sres = run_agent("senior", senior_body,
+                             in_scope, provider=_sp, model=_sm,
+                             vuln_class=item.get("vuln_class"),
+                             thinking=think("consult"), timeout=SENIOR_TIMEOUT)
+        finally:
+            if _np is not None:
+                _np(agent_id=_prev_agent, parent=_prev_parent)
         advice = sres["data"] if isinstance(sres["data"], dict) else {}
         ledger.record(key)
         ledger.cache_put(req, advice)

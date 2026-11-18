@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -237,28 +238,108 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
 
 # ----- production default I/O (not exercised by the offline wiring test) -----
 
-def _kill_orphan_agents():
-    """Reap a prior run's orphaned agent subprocesses. When the orchestrator exits
-    (or is killed) its MCP servers + headless browser can survive and keep the
-    per-target chroma sqlite open; a later rmtree(ignore_errors) then silently fails
-    and STALE per-target memory — findings/recalls for already-solved challenges —
-    leaks into the next run as false positives. Best-effort (pkill absent -> no-op).
-    Patterns are tight so a real concurrent hunt / the user's own browser is untouched.
-    See memory project_orphaned_browser_mcp_on_kill."""
-    for pat in ("amaterasu.agent.mcp.memory_mcp_server",
-                "amaterasu.agent.mcp.replay_mcp_server",
-                "chrome-devtools-mcp", "chrome-profile"):
+# A process is an amaterasu orphan if its argv carries one of these — the MCP
+# servers and the chrome-devtools-mcp NODE proc all name themselves in argv.
+_ORPHAN_NAME_MARKERS = (
+    "amaterasu.agent.mcp.memory_mcp_server",
+    "amaterasu.agent.mcp.replay_mcp_server",
+    "chrome-devtools-mcp",
+)
+# The headless-chrome CHILD that chrome-devtools-mcp spawns does NOT carry
+# "chrome-devtools-mcp" in its own argv (that name is on the node parent), which is
+# exactly why the old name-only pkill MISSED the real orphan: a killed prior run left
+# that browser alive and it kept re-solving Juice Shop. We catch it by amaterasu's own
+# launch signature — the WebRTC-leak-guard flag the MCP registry always sets via
+# --chromeArg (the operator's own chrome never carries it), or an eval chrome-profile
+# user-data-dir path. Both are specific to an amaterasu launch, so a reap at
+# reset-time (before this run's own browser starts) cannot touch an unrelated chrome.
+# See memory project_orphaned_browser_mcp_on_kill / project_eval_resets_raw_telemetry.
+_ORPHAN_BROWSER_MARKERS = (
+    "force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "user-data-dir=/tmp/chrome-profile",
+    "chrome-profile-localhost",
+    "chrome-devtools-mcp",
+)
+_BROWSER_NAME_HINTS = ("chrome", "chromium", "headless_shell")
+
+
+def _list_procs():
+    """[(pid, argv_string)] for every process, via `ps`. Returns [] on any failure
+    (ps absent/unsupported) so the reap degrades to a no-op rather than raising —
+    telemetry hygiene must never abort the benchmark."""
+    try:
+        res = subprocess.run(["ps", "-eo", "pid=,args="],
+                             capture_output=True, text=True, check=False)
+    except (FileNotFoundError, OSError):
+        return []
+    out = getattr(res, "stdout", None)
+    procs = []
+    for line in (out or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        pid_str, _, args = line.partition(" ")
         try:
-            subprocess.run(["pkill", "-9", "-f", pat], check=False)
-        except FileNotFoundError:
-            return
+            procs.append((int(pid_str), args.strip()))
+        except ValueError:
+            continue
+    return procs
 
 
-def _reset_agent_workdir(workdir: Path, *, reap=_kill_orphan_agents):
+def _is_orphan_cmd(cmd: str) -> bool:
+    if any(m in cmd for m in _ORPHAN_NAME_MARKERS):
+        return True
+    low = cmd.lower()
+    if any(b in low for b in _BROWSER_NAME_HINTS) and \
+            any(m in cmd for m in _ORPHAN_BROWSER_MARKERS):
+        return True
+    return False
+
+
+def _kill_orphan_agents(*, proc_lister=_list_procs, killer=None, self_pid=None):
+    """Reap a prior run's orphaned agent subprocesses, by PID. When the orchestrator
+    exits (or is KILLED) its MCP servers + headless browser can survive: the MCP
+    servers keep the per-target chroma sqlite open (so a later rmtree silently fails
+    and STALE already-solved-challenge memory leaks in as false positives), and the
+    orphaned browser keeps re-solving Juice Shop over HTTP, which the old name-only
+    pkill could not catch because the chrome CHILD proc doesn't name
+    chrome-devtools-mcp in its own argv.
+
+    Enumerates procs and kills, by PID: the MCP servers, the chrome-devtools-mcp node
+    proc, AND the browser child tied to amaterasu's own launch signature — never THIS
+    process, and never a chrome without an amaterasu signature (the operator's own
+    browser). Fully injectable (`proc_lister`/`killer`) so it is unit-testable with a
+    fake proc list; degrades to a no-op when `ps` is unavailable. Returns the killed
+    PIDs. See memory project_orphaned_browser_mcp_on_kill."""
+    self_pid = os.getpid() if self_pid is None else self_pid
+
+    def _default_killer(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass  # already gone / not ours — best-effort
+
+    killer = killer or _default_killer
+    killed = []
+    for pid, cmd in (proc_lister() or []):
+        if pid == self_pid:
+            continue
+        if _is_orphan_cmd(cmd):
+            killer(pid)
+            killed.append(pid)
+    return killed
+
+
+def _reset_agent_workdir(workdir: Path, *, reap=None):
     """Guarantee a clean slate before each run: reap orphaned agents (which would
     lock chroma), wipe the apex dir (state.json, events.jsonl AND both memory tiers
     all live under it), then VERIFY it is gone. Raises rather than silently running
-    on stale memory — a validation harness must have zero cross-run carryover."""
+    on stale memory — a validation harness must have zero cross-run carryover.
+
+    `reap` defaults to the module-level `_kill_orphan_agents` resolved at CALL time
+    (not bound at def time), so a test that monkeypatches `run_eval._kill_orphan_agents`
+    is honored."""
+    reap = reap or _kill_orphan_agents
     reap()
     target = Path(workdir) / "localhost"
     shutil.rmtree(target, ignore_errors=True)
@@ -298,13 +379,29 @@ def _reset_until_zero(*, reap, soft, hard, wait, fetch_solved):
     for step in (soft, hard):
         step()
         wait()
-        solved = list(fetch_solved() or [])
-        if not solved:
+        if not list(fetch_solved() or []):
             return
+    # Still solved after BOTH a soft reset and a `down -v` hard recreate. A container
+    # reset cannot stop a HOST-side orphaned chrome-devtools-mcp browser that is
+    # re-solving challenges over HTTP as fast as we zero them — only a process reap
+    # can, and the first reap may have RACED the orphan (killed the node parent just
+    # as it respawned, or missed the browser child the old name-match never caught).
+    # So escalate to a final reap-then-recheck before aborting: the real-incident
+    # cause (a killed prior run's surviving browser) self-heals here instead of
+    # failing the whole benchmark. This is the health-recheck hard gate — if it STILL
+    # won't zero, we raise rather than score a contaminated run.
+    reap()
+    soft()
+    wait()
+    solved = list(fetch_solved() or [])
+    if not solved:
+        return
     raise RuntimeError(
         f"could not zero Juice Shop before the run — refusing to start on a "
         f"pre-solved target (a run beginning pre-solved measures nothing). Still "
-        f"solved: {solved}. Kill any orphaned chrome-devtools-mcp and retry.")
+        f"solved: {solved}. An orphaned chrome-devtools-mcp browser is re-solving "
+        f"faster than the reap can kill it — kill it by hand (pkill -9 -f "
+        f"chrome-devtools-mcp; pkill -9 -f force-webrtc-ip-handling-policy) and retry.")
 
 
 DEFAULT_TARGET_BASE = "http://localhost:3000"
