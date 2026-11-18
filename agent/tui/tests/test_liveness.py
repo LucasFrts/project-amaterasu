@@ -336,3 +336,16 @@ def test_format_duration_never_produces_an_unbounded_number():
         text = format_duration(seconds)
         digits = "".join(ch for ch in text if ch.isdigit())
         assert not digits or int(digits) < 100, (seconds, text)
+
+
+def test_senior_consult_agent_keeps_its_300s_stall_threshold_under_hunt_phase():
+    # A senior consult now carries phase="hunt" (role in detail / `senior:` id),
+    # not a "senior" pseudo-phase. Breaks if it falls back to the 240s hunt
+    # threshold: silent 270s is still "active" for a senior, "stalled" for a hunter.
+    senior = state(phase="hunt", id="senior:api.t.com:1", last_event_ts=now - 270)
+    hunter = state(phase="hunt", id="hunt:api.t.com:1", last_event_ts=now - 270)
+    assert compute_status(senior, now)[0] == "active"
+    assert compute_status(hunter, now)[0] == "stalled"
+    assert compute_status(
+        state(phase="hunt", id="senior:api.t.com:1", last_event_ts=now - 310), now
+    )[0] == "stalled"

@@ -45,16 +45,22 @@ PHASE_THRESHOLDS: dict[str, int] = {
     "report": 120,
 }
 
-# Fallback for any phase token not in `PHASE_THRESHOLDS` -- a non-canonical
-# pseudo-phase (e.g. "senior", stamped by `_run_consult` on agent/host
-# entities for the duration of a senior consult) or a malformed/None phase
-# that still reached this lookup. The lookup below is total by construction
-# (`.get(..., DEFAULT_THRESHOLD)`), so a new non-canonical token can never
-# raise `KeyError` and poison an entity's status for the rest of the run;
-# it degrades to this ceiling instead of crashing the render loop. Matches
-# `strix_exploit`/`config.SENIOR_TIMEOUT` (300s) -- the senior consult is
-# the one known caller today, and 300s is already its own wall-clock bound.
+# Fallback for any phase token not in `PHASE_THRESHOLDS` (a malformed/None
+# phase or a future non-canonical token that still reached this lookup). The
+# lookup below is total by construction (`.get(..., DEFAULT_THRESHOLD)`), so an
+# unknown token degrades to this ceiling instead of raising `KeyError` and
+# poisoning an entity's status for the rest of the run. 300s matches
+# `strix_exploit`/`config.SENIOR_TIMEOUT`.
+#
+# A senior consult no longer carries a "senior" pseudo-phase: its events are
+# phase="hunt" with `detail.role == "senior"` (agent_id prefix `senior:`), so
+# the per-phase lookup would hand it the 240s hunt threshold. `SENIOR_AGENT_PREFIX`
+# + `SENIOR_THRESHOLD` below restore the 300s `SENIOR_TIMEOUT` wall for the
+# senior AGENT entity (EntityState carries no role field, but its id does).
+# A HOST entity running a consult still reads the hunt 240s threshold.
 DEFAULT_THRESHOLD = 300
+SENIOR_AGENT_PREFIX = "senior:"
+SENIOR_THRESHOLD = 300
 
 # Defense in depth on `open_llm_call`. Correct event pairing (a start closed
 # by EITHER `llm_call` or `llm_call_aborted`) is the caller's job, done
@@ -305,6 +311,8 @@ def compute_status(
         return "inactive", ""
 
     threshold = PHASE_THRESHOLDS.get(entity.phase, DEFAULT_THRESHOLD)
+    if entity.kind == "agent" and str(entity.id).startswith(SENIOR_AGENT_PREFIX):
+        threshold = max(threshold, SENIOR_THRESHOLD)
     if elapsed > threshold:
         return "stalled", _format_stalled(elapsed)
 
