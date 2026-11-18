@@ -57,6 +57,47 @@ def test_explore_host_wanders_before_first_write_action():
     assert "browse" in goal or "visit other screens" in goal or "wander" in goal
 
 
+def test_goal_prefers_visible_dom_elements_over_guessed_urls():
+    # Breaks if the goal stops steering the bot away from inventing REST-ish
+    # paths (e.g. /products, /orders/123) that don't exist on the target SPA —
+    # it must click/use elements actually present in the captured DOM instead.
+    calls = []
+
+    def fake_run_loop(host, goal, **kwargs):
+        calls.append(goal)
+        return LoopResult(status="completed", steps=[], knowledge=[],
+                           cost_usd=0.0, why="model decided to stop")
+
+    explore_host("x.test", scope_gate=_FakeScopeGate(), provider=_FakeProvider(),
+                  sd=_FakeSubdomain(), run_loop_fn=fake_run_loop)
+
+    goal = calls[0].lower()
+    assert "visible" in goal or "actually present" in goal or "currently shown" in goal
+    assert "guess" in goal or "invent" in goal
+    assert "uid" in goal or "selector" in goal
+
+
+def test_goal_requires_filling_fields_before_submit():
+    # Breaks if the goal no longer spells out that a create flow needs `type`
+    # into each field + a `submit` — without this, the bot only navigates/clicks
+    # (GET-only) and never fires a write request for the IIV battery to capture.
+    calls = []
+
+    def fake_run_loop(host, goal, **kwargs):
+        calls.append(goal)
+        return LoopResult(status="completed", steps=[], knowledge=[],
+                           cost_usd=0.0, why="model decided to stop")
+
+    explore_host("x.test", scope_gate=_FakeScopeGate(), provider=_FakeProvider(),
+                  sd=_FakeSubdomain(), run_loop_fn=fake_run_loop)
+
+    goal = calls[0].lower()
+    assert "fill" in goal or "type" in goal
+    assert "each" in goal
+    assert "submit" in goal
+    assert "navigation alone" in goal or "never creates" in goal or "navigating alone" in goal
+
+
 # --- B1: explore_bot request-body capture -----------------------------------
 from amaterasu.agent.explore_bot import _make_body_capturer  # noqa: E402
 
