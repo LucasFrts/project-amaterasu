@@ -1412,8 +1412,11 @@ def test_worklist_breaks_after_consecutive_empty_hunts(monkeypatch, tmp_path):
     assert loops[0]["detail"]["reason"] == "consecutive_no_progress"
     assert loops[0]["detail"]["consecutive"] == NO_PROGRESS_CAP
 
+    # per-lead hunt starts: the real per-lead agent_dispatch (carries lead_key).
+    # (Used to count the per-lead analyst->hunt phase_change flip, which no longer
+    # fires: the top-level phase now stays "hunt" across the hunt loop.)
     hunt_starts = [e for e in recs
-                   if e["type"] == "phase_change" and e["detail"].get("new") == "hunt"]
+                   if e["type"] == "agent_dispatch" and e["detail"].get("lead_key")]
     assert len(hunt_starts) == NO_PROGRESS_CAP     # broke early on genuine spin
 
 
@@ -1450,8 +1453,11 @@ def test_clean_probes_do_not_abort_a_rich_worklist(tmp_path):
 
     assert not [e for e in recs if e["type"] == "loop_detected"], \
         "clean coverage must NOT trip the spin-abort"
+    # per-lead hunt starts: the real per-lead agent_dispatch (carries lead_key).
+    # (Used to count the per-lead analyst->hunt phase_change flip, which no longer
+    # fires: the top-level phase now stays "hunt" across the hunt loop.)
     hunt_starts = [e for e in recs
-                   if e["type"] == "phase_change" and e["detail"].get("new") == "hunt"]
+                   if e["type"] == "agent_dispatch" and e["detail"].get("lead_key")]
     assert len(hunt_starts) > NO_PROGRESS_CAP      # worked past the old cap
     assert len(hunt_starts) >= len(seed_surface)   # all real seeds covered (always-on adds baseline leads on top)
 
@@ -1909,3 +1915,47 @@ def test_validate_body_xss_reject_on_escaped():
     body = _validate_body({"vuln_class": "xss", "url": "https://h/x"},
                           xss_evidence={"reflected": False, "escaped": True})
     assert "REJECT" in body
+
+
+# ---------------------------------------------------------------------------
+# Phase cohesion: per-lead analyst/senior sub-steps must not flip the pipeline phase
+# ---------------------------------------------------------------------------
+
+def test_hunt_loop_never_flips_phase_to_analyst_or_senior(tmp_path):
+    """Breaks if the per-lead analyst-intel step or senior consult flips the
+    top-level pipeline phase (phase_change -> 'analyst'/'senior'): that spams
+    events.jsonl, flickers the TUI strip and lands a non-canonical token in
+    state.json. The sub-steps stay observable via lead_analyst / consult events."""
+    from amaterasu.agent.telemetry import parse_events
+    from amaterasu.agent.config import PHASES
+
+    def runner_fn(tool, target):
+        return _Res("api.t.com\n") if tool == "subfinder" else _Res("")
+
+    provider = FakeProvider([
+        '```json\n[]\n```',   # payload_smith
+        '```json\n{"reason":"blocked","host":"api.t.com","vuln_class":"ssrf",'
+        '"signal":"500 on payload","tried":["curl x"],"question":"how bypass?"}\n```',
+        '```json\n{"assessment":"try a bypass"}\n```',   # senior
+        '```json\n[]\n```',                              # continued hunt
+    ])
+    seed = [{"url": "https://api.t.com/x", "param": "u", "vuln_class": "ssrf",
+             "impact_tier": 1}]
+    apex = run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
+               provider=provider, runner_fn=runner_fn, query_fn=lambda t: [],
+               seed_surface=seed, max_hunts=4, phases=["recon", "hunt"])
+    recs = parse_events(apex.dir / "events.jsonl")
+
+    new_phases = [e["detail"].get("new") for e in recs if e["type"] == "phase_change"]
+    assert "analyst" not in new_phases and "senior" not in new_phases
+    assert all(p in PHASES for p in new_phases)
+    assert apex.state["phase"] in PHASES or apex.state["phase"] == "init"
+    # no event stamps a non-canonical phase either
+    assert not [e for e in recs if e.get("phase") in ("analyst", "senior")]
+    # the work is still observable via its sub-events
+    la = [e for e in recs if e["type"] == "lead_analyst"]
+    assert la and la[0]["phase"] == "hunt" and la[0]["host"] == "api.t.com"
+    assert la[0]["detail"]["vuln_class"] == "ssrf"
+    consult = [e for e in recs if e["type"] == "consult"]
+    assert consult and consult[0]["phase"] == "hunt"
+    assert consult[0]["detail"]["role"] == "senior"

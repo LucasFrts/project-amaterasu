@@ -722,13 +722,24 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
     advice = cached
     # Telemetry identity (additive): one agent_id per senior engagement, tagging
     # every event it causes; the dispatch marker is this engagement's own parent.
+    # The senior consult is a per-lead SUB-STEP of hunt, not a top-level pipeline
+    # stage -- every event below carries phase="hunt" (never "senior") and a
+    # "role": "senior" detail marker instead, so the top-level pipeline phase
+    # (apex.state["phase"], the TUI phase strip, and each host/agent entity's
+    # displayed phase) stays stable at "hunt" through the whole engagement. This
+    # used to flip via set_phase("senior") -> set_phase("hunt") (the top-level
+    # phase_change channel) PLUS a literal phase="senior" on these three business
+    # events (which also drives the per-host/per-agent entity phase shown in the
+    # TUI roster, independently of phase_change) -- both landed the non-canonical
+    # "senior" token outside config.PHASES in telemetry/state. The real senior
+    # dispatch + continued hunt are unchanged; only the phase-channel flip and the
+    # literal is removed, with "senior" preserved in each event's own detail.
     _agent_id = _safe_agent_id(elog, "senior", sub["host"])
-    _dispatch_id = elog.emit("agent_dispatch", host=sub["host"], phase="senior",
+    _dispatch_id = elog.emit("agent_dispatch", host=sub["host"], phase="hunt",
                              detail={"reason": req.get("reason"),
                                      "vuln_class": item.get("vuln_class"),
-                                     "agent_id": _agent_id})
+                                     "agent_id": _agent_id, "role": "senior"})
     if advice is None:
-        set_phase("senior")
         fp = sd.state.get("fingerprint", {})
         senior_body = _senior_body(item, req, intel, fp)
         # Lever 1: route the senior gate to a distinct backend (Opus) when one
@@ -744,21 +755,21 @@ def _run_consult(item, req, key, apex, sub, sd, ledger, heavy, in_scope, provide
         advice = sres["data"] if isinstance(sres["data"], dict) else {}
         ledger.record(key)
         ledger.cache_put(req, advice)
-    elog.emit("decision", host=sub["host"], phase="senior",
+    elog.emit("decision", host=sub["host"], phase="hunt",
               agent_id=_agent_id, parent=_dispatch_id,
               detail={"action": "consult_opus", "reason": req.get("reason"),
-                      "vuln_class": item.get("vuln_class")})
-    set_phase("hunt")
+                      "vuln_class": item.get("vuln_class"), "role": "senior"})
     hres = run_agent("hunt", _hunt_body_with_advice(item, intel, advice, session=session),
                      in_scope, provider=provider,
                      model=pick("hunt", case=item.get("case"), seed=item.get("seed")),
                      vuln_class=item.get("vuln_class"),
                      thinking=think("hunt", case=item.get("case"), seed=item.get("seed")))
     cont = hres["data"] if isinstance(hres["data"], list) else []
-    elog.emit("consult", host=sub["host"], phase="senior",
+    elog.emit("consult", host=sub["host"], phase="hunt",
               agent_id=_agent_id, parent=_dispatch_id,
               detail={
                   "reason": req.get("reason"),
+                  "role": "senior",
                   "advice_summary": (str(advice.get("assessment") or advice.get("next_step")
                                          or advice or ""))[:200] if isinstance(advice, dict) else "",
                   "leads": [c.get("vuln_class") for c in cont if isinstance(c, dict)],
@@ -5045,20 +5056,25 @@ def _phase_hunt(rs: RunState) -> None:
                 ac_key = (sub["host"], item.get("vuln_class", ""))
                 fresh_intel = analyst_cache.get(ac_key)
                 if fresh_intel is None:
-                    # Only flip into "analyst" for the phase_change/graph telemetry
-                    # when there is real work to label — a cache HIT (repeat
-                    # host+vuln_class lead within/across waves, routine at
-                    # HUNT_WAVE_WIDTH>1) does zero analyst work, so leave the phase
-                    # at "hunt" rather than emit a same-second analyst->hunt no-op
-                    # pair. This was root-causing the hunt<->analyst oscillation
-                    # seen in telemetry (phase_change was ~22% of all events on a
-                    # live run) — analyst itself is pure RAG (no LLM, see
-                    # agent/analyst.py), so the flips never cost tokens, only
-                    # telemetry/graph-log noise.
-                    rs.set_phase("analyst")
+                    # analyst-intel is a per-lead SUB-STEP of hunt, not a top-level
+                    # pipeline stage -- the top-level phase stays "hunt" throughout
+                    # (no rs.set_phase("analyst")/"hunt" flip). That flip used to
+                    # fire the phase_change/graph telemetry channel once per
+                    # cache-miss lead, which is exactly what was root-causing the
+                    # hunt<->analyst oscillation seen in telemetry (phase_change
+                    # was ~22% of all events on a live run) and landing the
+                    # non-canonical "analyst" token in apex.state["phase"] (outside
+                    # config.PHASES) if a run died mid-flip. The real work (and the
+                    # cache-miss-only gating) is unchanged -- only the signal moves
+                    # from a top-level phase flip to this lead_analyst sub-event,
+                    # emitted exactly once per distinct analyst computation (cache
+                    # miss), same as before.
                     fresh_intel = analyst_mod.analyze(
                         f"{item.get('vuln_class','')} {tech}".strip(), query_fn=query_fn)
                     analyst_cache[ac_key] = fresh_intel
+                    elog.emit("lead_analyst", host=sub["host"], phase="hunt",
+                              detail={"vuln_class": item.get("vuln_class", ""),
+                                      "tech": tech, "hits": len(fresh_intel or [])})
                     # Ingest into RunMemory exactly once per distinct analyst
                     # computation (cache miss), not once per lead sharing this
                     # (host, vuln_class) ac_key — re-embedding the same text on
@@ -5069,11 +5085,11 @@ def _phase_hunt(rs: RunState) -> None:
                             intel_records(sub["host"], item.get("vuln_class", ""), fresh_intel))
                 cands_before = len(sd.state.get("candidates", []))
                 probes_before = len(sd.state.get("probe_memory", []))
-                # Emitted once per lead (not once per wave) so phase_change telemetry
-                # keeps its per-hunt granularity regardless of HUNT_WAVE_WIDTH. Only
-                # needed on the cache-miss path above (where phase actually moved to
-                # "analyst") — a cache hit never left "hunt", so re-emitting here
-                # would just be the other half of the same no-op noise pair.
+                # Re-assert "hunt" only if something ELSE moved the phase since the
+                # previous lead (the in-loop validate step sets "validate" and the
+                # next lead's hunt llm_calls must not be stamped with it). The
+                # analyst sub-step above no longer moves the phase, so on the
+                # common path this is a no-op and emits nothing.
                 if apex.state.get("phase") != "hunt":
                     rs.set_phase("hunt")
                 # Crash-durable carry: if a prior run died mid-chain on this exact lead,
