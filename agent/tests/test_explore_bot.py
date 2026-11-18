@@ -72,9 +72,10 @@ def test_goal_prefers_visible_dom_elements_over_guessed_urls():
                   sd=_FakeSubdomain(), run_loop_fn=fake_run_loop)
 
     goal = calls[0].lower()
-    assert "visible" in goal or "actually present" in goal or "currently shown" in goal
-    assert "guess" in goal or "invent" in goal
-    assert "uid" in goal or "selector" in goal
+    assert "you do not know this app's url structure" in goal
+    assert "do not guess or invent rest-ish paths" in goal
+    assert ("prefer clicking a link or button that is actually present and "
+            "visible in the current captured dom") in goal
 
 
 def test_goal_requires_filling_fields_before_submit():
@@ -92,10 +93,10 @@ def test_goal_requires_filling_fields_before_submit():
                   sd=_FakeSubdomain(), run_loop_fn=fake_run_loop)
 
     goal = calls[0].lower()
-    assert "fill" in goal or "type" in goal
-    assert "each" in goal
-    assert "submit" in goal
-    assert "navigation alone" in goal or "never creates" in goal or "navigating alone" in goal
+    assert "creating something requires filling in the form" in goal
+    assert "navigation alone never creates anything" in goal
+    assert "use `type` to fill each relevant input field" in goal
+    assert "then `submit` the form" in goal
 
 
 # --- B1: explore_bot request-body capture -----------------------------------
