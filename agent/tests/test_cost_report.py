@@ -107,6 +107,58 @@ def test_cost_report_names_every_skipped_battery_host_and_reason():
     assert "error" in text and "c.t.com" in text
 
 
+def test_cost_report_attributes_senior_consult_cost_via_agent_id():
+    """orchestrator b46fb54 retired set_phase("senior"); the senior consult now runs
+    with phase="hunt" and an agent_id prefixed "senior:". The dedicated senior-consult
+    cost line (previously the cost_by_phase["senior"] row) must be keyed off that
+    prefix instead of the retired phase, or it reads $0 forever while the cost hides
+    inside the ambient "hunt" bucket."""
+    events = [
+        {"type": "llm_call", "phase": "hunt", "host": "a.x", "agent_id": "hunt:a.x:1",
+         "detail": {"cost_usd": 0.05, "input_tokens": 200, "output_tokens": 40}},
+        {"type": "llm_call", "phase": "hunt", "host": "a.x", "agent_id": "senior:a.x:1",
+         "detail": {"cost_usd": 0.30, "input_tokens": 900, "output_tokens": 120,
+                    "cache_hit_tokens": 100}},
+    ]
+    r = analyze_run(events)
+    sc = r["senior_consult"]
+    assert sc["calls"] == 1
+    assert round(sc["cost_usd"], 4) == 0.30
+    assert sc["input_tokens"] == 900
+    assert sc["output_tokens"] == 120
+    # the hunt bucket still carries ONLY the hunt lead's own call, not the senior one
+    assert round(r["cost_by_phase"]["hunt"]["cost_usd"], 4) == 0.35  # phase sum unchanged
+    text = _format(r)
+    assert "senior consult" in text
+    assert "$0.3000" in text
+
+
+def test_cost_report_attributes_senior_consult_cost_via_role_detail():
+    """Fallback marker: an event carrying detail.role=="senior" counts even without
+    the agent_id prefix (the two markers are emitted together, but keying on either
+    keeps the line robust to one being absent)."""
+    events = [
+        {"type": "llm_call", "phase": "hunt",
+         "detail": {"cost_usd": 0.10, "role": "senior",
+                    "input_tokens": 50, "output_tokens": 20}},
+    ]
+    r = analyze_run(events)
+    assert r["senior_consult"]["calls"] == 1
+    assert round(r["senior_consult"]["cost_usd"], 4) == 0.10
+
+
+def test_cost_report_senior_line_absent_when_no_consult_ran():
+    """No senior consult -> the dedicated line must not render (an empty $0 line reads
+    as 'a consult ran and cost nothing', the opposite of 'none ran')."""
+    events = [
+        {"type": "llm_call", "phase": "hunt", "agent_id": "hunt:a.x:1",
+         "detail": {"cost_usd": 0.05, "input_tokens": 100, "output_tokens": 10}},
+    ]
+    r = analyze_run(events)
+    assert r["senior_consult"]["calls"] == 0
+    assert "senior consult" not in _format(r)
+
+
 def test_cost_report_battery_section_prints_even_when_nothing_was_sent():
     """Before T8, the battery section only printed when `sent` was truthy --
     a run where EVERY host was skipped (the stage never really ran) rendered

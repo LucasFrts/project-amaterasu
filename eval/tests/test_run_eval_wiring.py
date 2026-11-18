@@ -172,6 +172,93 @@ def test_reset_until_zero_raises_if_never_zeroes():
             wait=lambda: None, fetch_solved=lambda: ["Login Admin", "Database Schema"])
 
 
+def test_reset_until_zero_final_reap_recovers_host_side_orphan():
+    """`docker compose down -v` recreates the container but CANNOT stop a HOST-side
+    orphaned chrome-devtools-mcp browser that keeps re-solving challenges as fast as
+    we zero them — that needs a process reap, not a container reset. So when soft AND
+    hard reset both still show solved, a FINAL reap-then-recheck must run before
+    aborting: the real-incident cause (a killed prior run's surviving browser) then
+    self-heals instead of failing the whole benchmark. Here the first reap races the
+    orphan and misses; the escalated reap catches it."""
+    state = {"alive": True}
+    reaps = {"n": 0}
+    calls = []
+
+    def reap():
+        calls.append("reap")
+        reaps["n"] += 1
+        if reaps["n"] >= 2:            # first reap raced/missed; the escalated one wins
+            state["alive"] = False
+
+    def fetch_solved():
+        return ["Login Admin"] if state["alive"] else []
+
+    run_eval._reset_until_zero(
+        reap=reap, soft=lambda: calls.append("soft"),
+        hard=lambda: calls.append("hard"), wait=lambda: None,
+        fetch_solved=fetch_solved)
+    # reap, soft (still solved), hard (still solved), FINAL reap (kills it), soft (clean)
+    assert calls == ["reap", "soft", "hard", "reap", "soft"]
+    assert state["alive"] is False
+
+
+def test_reset_until_zero_still_raises_when_final_reap_cannot_zero():
+    """If even the escalated reap can't zero the target, the run must still abort —
+    the final reap is a recovery attempt, not a reason to proceed on a dirty target."""
+    with pytest.raises(RuntimeError, match="could not zero"):
+        run_eval._reset_until_zero(
+            reap=lambda: None, soft=lambda: None, hard=lambda: None,
+            wait=lambda: None, fetch_solved=lambda: ["Login Admin"])
+
+
+def test_kill_orphan_agents_reaps_mcp_and_eval_browser_by_pid():
+    """The name-match reap missed the real orphan: a KILLED prior run left a
+    chrome-devtools-mcp whose headless-chrome CHILD proc does not carry
+    'chrome-devtools-mcp' in its own argv, so it survived and kept re-solving
+    challenges. The reap now enumerates procs and kills, by PID: the MCP servers,
+    the chrome-devtools-mcp node proc, AND the browser child tied to amaterasu's own
+    launch signature — while leaving the operator's own browser and THIS process
+    untouched."""
+    import os
+    procs = [
+        (100, "node /n/chrome-devtools-mcp@1.5.0 --headless --proxyServer=http://127.0.0.1:8081"),
+        # the orphaned headless-chrome CHILD: no 'chrome-devtools-mcp' in argv, but it
+        # carries amaterasu's unique WebRTC-leak-guard flag set via --chromeArg.
+        (101, "/opt/chromium --type=renderer --headless "
+              "--force-webrtc-ip-handling-policy=disable_non_proxied_udp "
+              "--remote-debugging-port=0"),
+        (102, "python3 -m amaterasu.agent.mcp.memory_mcp_server"),
+        (103, "python3 -m amaterasu.agent.mcp.replay_mcp_server"),
+        # the operator's OWN chrome — plain browsing, no amaterasu signature: MUST live
+        (104, "/usr/bin/google-chrome --new-window https://news.example.com"),
+        # this very process — MUST never kill ourselves
+        (os.getpid(), "python3 -m amaterasu.eval.run_eval juice-shop --sha abc"),
+    ]
+    killed = []
+    run_eval._kill_orphan_agents(proc_lister=lambda: procs, killer=killed.append)
+    assert set(killed) == {100, 101, 102, 103}
+    assert 104 not in killed and os.getpid() not in killed
+
+
+def test_kill_orphan_agents_degrades_to_noop_when_proc_list_unavailable():
+    """ps absent / unsupported -> empty proc list -> no kills, never a raise."""
+    killed = []
+    run_eval._kill_orphan_agents(proc_lister=lambda: [], killer=killed.append)
+    assert killed == []
+
+
+def test_kill_orphan_agents_also_matches_eval_chrome_profile_path():
+    """A browser child launched against an eval chrome-profile user-data-dir is
+    reaped by that path signature too (belt-and-suspenders with the WebRTC flag)."""
+    procs = [
+        (200, "/opt/chromium --user-data-dir=/tmp/chrome-profile-localhost --headless"),
+        (201, "/opt/chromium --user-data-dir=/home/u/.config/google-chrome"),  # operator's
+    ]
+    killed = []
+    run_eval._kill_orphan_agents(proc_lister=lambda: procs, killer=killed.append)
+    assert killed == [200]
+
+
 def test_reset_fails_loudly_when_memory_wipe_incomplete(tmp_path, monkeypatch):
     """If the wipe leaves the apex dir behind (an orphaned MCP still holding chroma's
     sqlite lock), the reset must RAISE — never silently run on stale memory."""
