@@ -3,6 +3,8 @@ import json
 
 from amaterasu.agent.perceive_think_act import (
     _resolve_in_scope_target,
+    _trim_dom,
+    _RAW_REPLY_TAIL_CAP,
     Capture,
     Decision,
     LoopResult,
@@ -1033,6 +1035,125 @@ def test_resolver_keeps_authority_targets_verbatim():
     for t in ("//evil.com", "https://evil.com", "/\\evil.com", "https:evil.com"):
         assert _resolve_in_scope_target(t, _BASE) == t
     assert _resolve_in_scope_target("/a", _BASE) == "http://localhost:3005/a"
+
+
+# --- IIV blocker fix: raw degraded-reply instrumentation (Part 1) ----------
+
+
+def test_analyze_degraded_unparseable_carries_truncated_raw_tail():
+    # Breaks if a degraded (_R_UNPARSEABLE) Decision drops the raw reply: the
+    # live diagnosis had to GUESS what flash returned. The tail must carry the
+    # actual reply text AND the original length, bounded (never the whole blob).
+    blob = "garbage prose not json " * 100
+    provider = _FakeProvider(reply=blob)
+    decision = _analyze(_capture_fixture(), goal="g", history=[],
+                        provider=provider, model="m")
+    assert decision.action == "stop"
+    assert decision.rationale == "unparseable reply"
+    assert decision.raw_reply_tail is not None
+    assert "garbage prose" in decision.raw_reply_tail
+    assert f"len={len(blob)}" in decision.raw_reply_tail
+    # bounded: cap + a short "len=.. tail=" prefix, never the full blob
+    assert len(decision.raw_reply_tail) <= _RAW_REPLY_TAIL_CAP + 40
+    assert len(decision.raw_reply_tail) < len(blob)
+
+
+def test_analyze_degraded_missing_field_carries_raw_tail():
+    reply = '```json\n{"rationale": "no action field", "confidence": 0.5}\n```'
+    provider = _FakeProvider(reply=reply)
+    decision = _analyze(_capture_fixture(), goal="g", history=[],
+                        provider=provider, model="m")
+    assert decision.rationale  # degraded
+    assert decision.raw_reply_tail is not None
+    assert "no action field" in decision.raw_reply_tail
+
+
+def test_analyze_clean_decision_has_no_raw_tail():
+    reply = '```json\n{"action":"stop","rationale":"done","confidence":0.5}\n```'
+    provider = _FakeProvider(reply=reply)
+    decision = _analyze(_capture_fixture(), goal="g", history=[],
+                        provider=provider, model="m")
+    assert decision.action == "stop"
+    assert decision.raw_reply_tail is None
+
+
+def test_emit_step_surfaces_raw_reply_tail_on_degraded_only():
+    log = _FakeEventLog()
+    degraded = Decision(action="stop", target=None, value=None,
+                        rationale="unparseable reply", confidence=0.0,
+                        new_knowledge=[], raw_reply_tail="len=12 tail='xyz'")
+    _emit_step(log, host="x.test", agent_id=None, parent=None, step_index=0,
+               decision=degraded, acted=False, blocked_reason=None)
+    assert log.events[0][1]["detail"]["raw_reply_tail"] == "len=12 tail='xyz'"
+    # a clean decision carries no tail -> key is omitted entirely
+    clean = Decision(action="click", target="uid", value=None, rationale="ok",
+                     confidence=0.5, new_knowledge=[])
+    _emit_step(log, host="x.test", agent_id=None, parent=None, step_index=1,
+               decision=clean, acted=True, blocked_reason=None)
+    assert "raw_reply_tail" not in log.events[1][1]["detail"]
+
+
+def test_run_loop_degraded_step_emits_raw_reply_tail_into_events():
+    # End-to-end: a consistently-malformed provider leaves the raw reply tail
+    # on the explore_step event, so the NEXT eval run reveals the true failure
+    # mode straight from events.jsonl.
+    provider = _SequenceProvider(["totally not json, just prose"])
+    log = _FakeEventLog()
+    run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: _LoopBackend(), max_iterations=5,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+        analyze_attempts=1, event_log=log,
+    )
+    steps = [kw["detail"] for name, kw in log.events if name == "explore_step"]
+    assert any("raw_reply_tail" in d and "not json" in d["raw_reply_tail"]
+               for d in steps)
+
+
+# --- IIV blocker fix: DOM cap before the model prompt (Part 2) -------------
+
+
+def _dom_block_in(prompt: str) -> str:
+    return prompt.split("CURRENT DOM:\n", 1)[1].split("\n\nRECENT HISTORY", 1)[0]
+
+
+def test_trim_dom_bounds_minified_line_and_keeps_interactive_uid():
+    # Minified single-line DOM with an interactive node buried in the middle:
+    # the trim must stay within budget AND keep the uid-bearing node.
+    big = "x" * 50000 + '<input uid="fld-1" name="q">' + "y" * 50000
+    out = _trim_dom(big, 3000)
+    assert len(out) <= 3000
+    assert 'uid="fld-1"' in out
+
+
+def test_trim_dom_passthrough_when_within_budget():
+    dom = "<html><button uid='x'>go</button></html>"
+    assert _trim_dom(dom, 10000) == dom
+
+
+def test_analyze_trims_oversized_dom_but_keeps_interactive_node():
+    budget = 2000
+    filler = "<div>padding node nothing actionable here</div>\n" * 800
+    # interactive node placed DEEP so only the interactive-node scan can save it
+    dom = filler + '<button uid="submit-7">Place Order</button>\n' + filler
+    assert len(dom) > budget
+    provider = _FakeProvider(
+        reply='```json\n{"action":"stop","rationale":"x","confidence":0.1}\n```')
+    _analyze(Capture(url="u", dom=dom, network_tail=[], step_index=0),
+             goal="g", history=[], provider=provider, model="m",
+             dom_budget=budget)
+    dom_in_prompt = _dom_block_in(provider.last_prompt)
+    assert len(dom_in_prompt) <= budget
+    assert 'uid="submit-7"' in dom_in_prompt
+
+
+def test_analyze_small_dom_reaches_prompt_untouched():
+    dom = "<html><button uid='go-1'>go</button></html>"
+    provider = _FakeProvider(
+        reply='```json\n{"action":"stop","rationale":"x","confidence":0.1}\n```')
+    _analyze(Capture(url="u", dom=dom, network_tail=[], step_index=0),
+             goal="g", history=[], provider=provider, model="m")
+    assert dom in provider.last_prompt
 
 
 @pytest.mark.parametrize("target", [
