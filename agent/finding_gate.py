@@ -23,6 +23,9 @@ _FAMILY: dict[str, str] = {
     "info-disclosure": "disclosure", "security-misconfig": "disclosure",
     "lfi": "disclosure", "path-traversal": "disclosure", "cors": "disclosure",
     "host-header": "disclosure",
+    # file / directory exposure siblings — a dir listing and the files read out of
+    # it are the same underlying disclosure (see the exposure-cluster rule below).
+    "directory-listing": "disclosure", "sensitive-data-exposure": "disclosure",
 }
 
 _METHOD_PATH = re.compile(r"\b[A-Z]{3,7}\s+(?:https?://[^/\s]+)?(/[^\s?]*)")
@@ -62,6 +65,20 @@ def family_of(vc: str) -> str:
     return _FAMILY.get(canonical_finding_class(vc), canonical_finding_class(vc))
 
 
+def _canonical_hyphen_head(raw: str) -> str | None:
+    """The LONGEST canonical class that forms a hyphen-aligned PREFIX of `raw`
+    ("auth-bypass-sqli" -> "auth-bypass", "sqli-blind" -> "sqli"), or None. Head-only
+    (never a suffix) so a trailing token can never force a merge ("not-sqli",
+    "stored-xss" return None here and fall through to the regular scans)."""
+    from amaterasu.agent import vuln_catalog
+    segs = [s for s in raw.split("-") if s]
+    for i in range(len(segs) - 1, 0, -1):          # longest proper prefix first
+        head = normalize_vuln_class("-".join(segs[:i]))
+        if head in vuln_catalog.CANONICAL_CLASSES:
+            return head
+    return None
+
+
 def canonical_finding_class(vc: str) -> str:
     """Canonical class for a finding, read out of a FREE-TEXT label.
 
@@ -80,6 +97,15 @@ def canonical_finding_class(vc: str) -> str:
     head = normalize_vuln_class(head_raw)
     if head in vuln_catalog.CANONICAL_CLASSES:
         return head
+    # Hyphen-compound label like "auth-bypass-sqli" (an auth bypass POWERED BY sqli):
+    # the LEADING canonical class is the finding's real class, so the compound folds
+    # to its head ("auth-bypass"). Head-only (never a trailing token) so "not-sqli" /
+    # "stored-xss" are never force-merged on a suffix. Only attempted on a single
+    # hyphen-token (no spaces/slashes) so free-text labels fall through to the scans.
+    if "-" in head_raw and " " not in head_raw and "/" not in head_raw:
+        hhead = _canonical_hyphen_head(head_raw)
+        if hhead:
+            return hhead
     # The HEAD decides before the rest of the label does: in "sql injection
     # (authentication bypass -> admin account takeover)" the qualifier names two
     # other classes, and scanning the whole string first returns the impact
@@ -166,19 +192,49 @@ def _parent_path(path: str) -> str:
     return path.rstrip("/").rsplit("/", 1)[0]
 
 
+# Synthetic primitive marker for a plain (no-bypass-technique) disclosure read that
+# clusters only by the directory it lives under. Distinct from every real bypass
+# marker in _BYPASS_SIGNATURES, so a technique-bearing read (e.g. a %2500 null-byte
+# bypass) keeps its own signature and never joins this plain-exposure cluster.
+_EXPOSURE_CLUSTER_MARKER = "dir-exposure"
+
+
+def _exposure_cluster_dir(cand: dict, endpoint: str) -> str:
+    """The directory a disclosure-family finding clusters under. A directory-listing's
+    own path IS that directory ('/ftp'); any other exposure clusters under its PARENT
+    ('/ftp/x.kdbx' -> '/ftp'). '' (no cluster) for a bare top-level file or a listing
+    at '/' — trading a little recall for zero cross-directory over-merge."""
+    if canonical_finding_class(cand.get("vuln_class", "")) == "directory-listing":
+        return endpoint if endpoint.strip("/") else ""
+    return _parent_path(endpoint)
+
+
 def primitive_signature(cand: dict) -> tuple[str, str, str] | None:
-    """(family, bypass_signature, parent_path), or None when no bypass signature is
-    detected or no parent path exists. None means 'this candidate does not participate
-    in primitive-matching' — callers must treat None as never-equal, not as a wildcard."""
+    """(family, technique_marker, directory), or None when this candidate does not
+    participate in primitive-matching (callers must treat None as never-equal, never a
+    wildcard). Two sources of a signature:
+
+    1. A real bypass TECHNIQUE in the PoC (null-byte, path-traversal, union, ...) —
+       keyed on (family, that marker, parent-dir). This is what keeps a distinct
+       technique (e.g. a %2500 null-byte read) in its OWN cluster.
+    2. A plain disclosure-family exposure with NO bypass technique — keyed on
+       (family, "dir-exposure", directory): one exposed directory plus the files read
+       out of it collapse to a single finding (the dir listing is the anchor, the
+       files are evidence). Only the disclosure family clusters this way; injection/
+       auth/etc. still need an explicit technique marker to match."""
+    family = family_of(cand.get("vuln_class", ""))
+    endpoint = finding_endpoint(cand)
     sig = detect_bypass_signature(cand)
-    if not sig:
-        return None
-    cls = canonical_finding_class(cand.get("vuln_class", ""))
-    family = _FAMILY.get(cls, cls)
-    parent = _parent_path(finding_endpoint(cand))
-    if not parent:
-        return None
-    return (family, sig, parent)
+    if sig:
+        parent = _parent_path(endpoint)
+        if not parent:
+            return None
+        return (family, sig, parent)
+    if family == "disclosure":
+        cdir = _exposure_cluster_dir(cand, endpoint)
+        if cdir:
+            return (family, _EXPOSURE_CLUSTER_MARKER, cdir)
+    return None
 
 
 def find_primitive_match(cand: dict, confirmed: list[dict]) -> dict | None:
