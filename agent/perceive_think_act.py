@@ -135,6 +135,39 @@ def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, mode
     )
 
 
+def _analyze_with_retry(capture: Capture, *, goal: str, history: list[dict],
+                        provider, model: str, in_scope_hint: str | None,
+                        attempts: int, on_attempt=None) -> Decision:
+    """`_analyze` with a BOUNDED in-iteration retry on a degraded reply.
+
+    A single malformed/unparseable `_analyze` reply (DeepSeek-flash returning
+    junk JSON on the first call of an iteration) is transient LLM noise, not a
+    provider outage -- honoring its degraded `stop` makes the bot never act
+    (the dominant IIV body-capture blocker). So we re-ask up to `attempts`
+    TOTAL times whenever the Decision came back degraded (rationale in
+    `_DEGRADED_STOP_RATIONALES`: provider-error / unparseable / missing-field /
+    invalid-action), and return the first clean Decision.
+
+    A Decision that parsed cleanly -- INCLUDING a legitimate `stop` -- is never
+    retried (its rationale is model text, not a degraded sentinel), so a real
+    model give-up still ends the loop at once. If every attempt degrades (a
+    genuine outage), the last degraded Decision is returned and the caller
+    honors its stop: bounded attempts, no hang, no unbounded token burn.
+
+    `on_attempt()` is called once per `_analyze` call so the caller can account
+    each attempt's cost."""
+    decision = None
+    for _ in range(max(1, attempts)):
+        decision = _analyze(capture, goal=goal, history=history,
+                            provider=provider, model=model,
+                            in_scope_hint=in_scope_hint)
+        if on_attempt is not None:
+            on_attempt()
+        if decision.rationale not in _DEGRADED_STOP_RATIONALES:
+            return decision
+    return decision
+
+
 # ---------------------------------------------------------------------------
 # Act stage: scope gate, timing jitter, wander tracking, rate/cooldown.
 #
@@ -378,7 +411,8 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
              in_scope_hint: str | None = None, jitter_fn=None, rate_tracker=None,
              auth_ctx: dict | None = None, event_log=None, on_request=None,
              agent_id: str | None = None, parent: str | None = None,
-             min_acted_before_stop: int = 1, max_stop_rejections: int = 3) -> LoopResult:
+             min_acted_before_stop: int = 1, max_stop_rejections: int = 3,
+             analyze_attempts: int = 3) -> LoopResult:
     if jitter_fn is None:
         jitter_fn = default_jitter
     if rate_tracker is None:
@@ -438,13 +472,18 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
                             on_request(backend, _row)
                         except Exception:
                             pass
-            decision = _analyze(capture, goal=goal, history=history,
-                                 provider=provider, model=model_tier,
-                                 in_scope_hint=in_scope_hint)
             # TODO(cost tracking): no step-level cost API exists below this
             # layer yet beyond the provider's own last-call attribute; sum
-            # that if present, else 0.0 is an acceptable v1 default.
-            cost_usd += getattr(provider, "last_cost_usd", 0.0) or 0.0
+            # that per _analyze attempt (the bounded retry can make several),
+            # else 0.0 is an acceptable v1 default.
+            def _account_attempt_cost():
+                nonlocal cost_usd
+                cost_usd += getattr(provider, "last_cost_usd", 0.0) or 0.0
+
+            decision = _analyze_with_retry(
+                capture, goal=goal, history=history, provider=provider,
+                model=model_tier, in_scope_hint=in_scope_hint,
+                attempts=analyze_attempts, on_attempt=_account_attempt_cost)
 
             if decision.action == "stop":
                 # A DEGRADED stop (_analyze's failure fallback) is not a model
