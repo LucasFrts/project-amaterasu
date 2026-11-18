@@ -988,3 +988,20 @@ def test_resolver_keeps_authority_targets_verbatim():
     for t in ("//evil.com", "https://evil.com", "/\\evil.com", "https:evil.com"):
         assert _resolve_in_scope_target(t, _BASE) == t
     assert _resolve_in_scope_target("/a", _BASE) == "http://localhost:3005/a"
+
+
+@pytest.mark.parametrize("target", [
+    "https://evil.com\\@localhost", "http://evil.com\\@localhost",
+    "https://evil.com\\@localhost/path", "https://evil.com\twhatever@localhost",
+    "https://localhost\r\n@evil.com", "localhost:80.evil.com",
+    "javascript:alert(1)", " https://localhost/x",
+])
+def test_parser_differential_targets_failclosed_without_gate(target):
+    class _AllowAll:
+        def allows(self, x):
+            self.called = True
+            return True
+    gate = _AllowAll()
+    r, backend = _act_nav(target, gate=gate)
+    assert r["acted"] is False and r["blocked_reason"] == "out-of-scope"
+    assert backend.calls == [] and not hasattr(gate, "called")

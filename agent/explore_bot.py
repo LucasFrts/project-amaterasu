@@ -26,12 +26,14 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from amaterasu.agent import corpus as corpus_mod
 from amaterasu.agent import crawl as crawl_mod
 from amaterasu.agent.browser_backend import get_browser_backend
 from amaterasu.agent.config import MODEL_CHEAP
-from amaterasu.agent.perceive_think_act import RateTracker, default_jitter, run_loop
+from amaterasu.agent.targeturl import target_url
+from amaterasu.agent.perceive_think_act import _resolve_in_scope_target, RateTracker, default_jitter, run_loop
 
 _WRITE_ACTIONS = ("navigate", "submit")
 _SUBMIT_METHOD = "POST"
@@ -142,14 +144,22 @@ def _build_goal(n_wander: int) -> str:
     )
 
 
-def _step_to_endpoint(step: dict) -> dict | None:
+def _step_to_endpoint(step: dict, host: str | None = None) -> dict | None:
+    # navigate only: a submit's target is a DOM uid, not an endpoint (its real
+    # POST is captured by the on_request hook -> corpus). The URL recorded is the
+    # RESOLVED absolute one, never the raw (possibly relative) decision target.
     decision = step.get("decision")
     action = getattr(decision, "action", None)
     target = getattr(decision, "target", None)
-    if action not in _WRITE_ACTIONS or not target or not step.get("acted"):
+    if action != "navigate" or not target or not step.get("acted"):
         return None
-    method = _SUBMIT_METHOD if action == "submit" else _NAVIGATE_METHOD
-    ep = crawl_mod.to_endpoint({"method": method, "url": target})
+    try:
+        url = _resolve_in_scope_target(target, target_url(host) if host else None)
+    except Exception:
+        return None
+    if not urlsplit(url).netloc:
+        return None  # unresolved/host-less: not a real endpoint
+    ep = crawl_mod.to_endpoint({"method": _NAVIGATE_METHOD, "url": url})
     if ep is None:
         return None
     ep["discovered_via"] = "active_exploration"
@@ -207,7 +217,7 @@ def explore_host(host: str, *, scope_gate, provider, sd, auth_ctx=None,
         seen: set = set()
         new_surface: list[dict] = []
         for step in result.steps or []:
-            ep = _step_to_endpoint(step)
+            ep = _step_to_endpoint(step, host)
             if ep is None:
                 continue
             key = crawl_mod.endpoint_key(ep)

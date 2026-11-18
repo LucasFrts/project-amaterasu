@@ -203,6 +203,28 @@ def _rate_key(action: str, target: str | None) -> tuple:
     return (action, normalize_path(target) if target else "")
 
 
+def _is_unsafe_target(target) -> bool:
+    """True when the target must be refused WITHOUT consulting the scope gate.
+
+    The gate judges with Python urllib; the browser parses with WHATWG. They
+    disagree on backslashes (`https://evil.com\\@localhost` -> urllib host
+    localhost, browser host evil.com), control chars/tab/CR/LF (browser strips
+    them), edge whitespace, and malformed scheme-ish authorities
+    (`localhost:80.evil.com`). Any such target is fail-closed, never handed to
+    the gate. Only http/https schemes (or none) are acceptable."""
+    if not isinstance(target, str):
+        return True
+    if "\\" in target or target != target.strip():
+        return True
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in target):
+        return True
+    try:
+        scheme = urlsplit(target).scheme
+    except Exception:
+        return True
+    return bool(scheme) and scheme.lower() not in ("http", "https")
+
+
 def _resolve_in_scope_target(target: str, base: str | None) -> str:
     """Resolve a genuinely-relative target against the in-scope `base` so the
     scope gate sees a host. Anything that could carry an authority or scheme
@@ -212,7 +234,7 @@ def _resolve_in_scope_target(target: str, base: str | None) -> str:
     if not base or not isinstance(target, str):
         return target
     t = target.strip()
-    if "\\" in t or any(ord(c) < 32 for c in t):
+    if _is_unsafe_target(target):
         return target
     parts = urlsplit(t)
     if parts.scheme or parts.netloc or t.startswith("//"):
@@ -236,6 +258,11 @@ def _act(decision: Decision, backend, *, scope_gate, jitter_fn, rate_tracker,
 
     resolved = target
     if action in _NAVIGATE_LIKE and target:
+        # NOTE: for `submit` the target is normally a DOM uid, so the gate is
+        # intentionally near-vacuous there; the real controls are the capturer's
+        # on_request scope re-check and the post-PoC audit (click is ungated too).
+        if _is_unsafe_target(target):
+            return {"acted": False, "blocked_reason": "out-of-scope", "result": None}
         try:
             resolved = _resolve_in_scope_target(target, base)
             allowed = scope_gate.allows(resolved)

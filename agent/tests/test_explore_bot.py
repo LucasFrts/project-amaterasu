@@ -297,3 +297,20 @@ def test_explore_host_threads_stop_knobs_and_defaults_min_acted_to_1():
                  min_acted_before_stop=2, max_stop_rejections=5)
     assert seen[1]["min_acted_before_stop"] == 2
     assert seen[1]["max_stop_rejections"] == 5
+
+
+def test_step_to_endpoint_skips_submit_uid():
+    from amaterasu.agent.explore_bot import _step_to_endpoint
+    from amaterasu.agent.perceive_think_act import Decision
+    d = Decision(action="submit", target="e12", value=None, rationale="", confidence=0.5, new_knowledge=[])
+    assert _step_to_endpoint({"decision": d, "acted": True}, "localhost") is None
+
+
+def test_step_to_endpoint_resolves_relative_navigate(monkeypatch):
+    from amaterasu.agent.explore_bot import _step_to_endpoint
+    from amaterasu.agent.perceive_think_act import Decision
+    monkeypatch.setenv("AMATERASU_TARGET_BASE", "http://localhost:3005")
+    d = Decision(action="navigate", target="/app/login", value=None, rationale="", confidence=0.5, new_knowledge=[])
+    ep = _step_to_endpoint({"decision": d, "acted": True}, "localhost")
+    assert ep is not None
+    assert "localhost:3005" in str(ep.get("url")) and ep["url"] != "/app/login"
