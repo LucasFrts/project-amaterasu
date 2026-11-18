@@ -16,6 +16,7 @@ into the caller.
 from __future__ import annotations
 
 import random
+import re
 import time
 from urllib.parse import urljoin, urlsplit
 from dataclasses import dataclass, field
@@ -69,6 +70,87 @@ _DEGRADED_STOP_RATIONALES = frozenset({
     _R_PROVIDER_ERROR, _R_UNPARSEABLE, _R_MISSING_FIELD, _R_INVALID_ACTION})
 
 
+# How much of the raw provider reply to retain on a DEGRADED Decision, so a
+# later debugger can see WHAT the model actually returned instead of guessing.
+# Bounded + whitespace-collapsed — never an unbounded blob (see `_raw_reply_tail`).
+_RAW_REPLY_TAIL_CAP = 300
+
+# Prompt budget for the rendered DOM fed to `_analyze`. Juice-shop-class SPAs
+# render tens of KB of DOM; handing all of it to a one-shot flash-tier model
+# truncates/empties the reply (the dominant IIV body-capture blocker). Bounded
+# generically to this many chars (keep head + interactive nodes — see
+# `_trim_dom`); tunable per call via the `dom_budget` param. Default ~10 KB.
+_DOM_PROMPT_BUDGET = 10000
+# Per-chunk cap when the DOM is minified onto one huge line: isolate each tag so
+# an interactive node near the end of a long line still survives the trim.
+_CHUNK_CAP = 400
+# Generic (not framework-specific) interactive-node markers — the bot's whole
+# job is to click/type/submit, so these are the DOM parts worth keeping.
+_INTERACTIVE_MARKERS = (
+    "uid", "href", "<input", "<button", "<form", "<a ", "<select",
+    "<textarea", "<label", "<option", "[ref", "role=\"button\"",
+    "role='button'", "onclick", "contenteditable", "type=\"submit\"", "name=",
+)
+
+
+def _raw_reply_tail(text) -> str | None:
+    """A bounded, single-line snapshot of the raw provider reply, for degraded-
+    step telemetry. Never unbounded: whitespace is collapsed and the body is
+    capped at `_RAW_REPLY_TAIL_CAP` chars, with the ORIGINAL total length
+    prefixed so a debugger can tell an empty reply from a truncated one.
+    Returns None for a non-string (e.g. the provider-error path, where no reply
+    text exists)."""
+    if not isinstance(text, str):
+        return None
+    collapsed = " ".join(text.split())
+    return f"len={len(text)} tail={collapsed[:_RAW_REPLY_TAIL_CAP]!r}"
+
+
+def _dom_chunks(dom: str) -> list[str]:
+    """Split a DOM snapshot into trim candidates. Newline-structured snapshots
+    (accessibility trees) split on lines; a minified HTML line longer than
+    `_CHUNK_CAP` is further split so each `<tag ...>` is isolated as its own
+    chunk (otherwise an interactive node buried in a huge single line could
+    never be kept)."""
+    chunks: list[str] = []
+    for line in dom.split("\n"):
+        if len(line) <= _CHUNK_CAP:
+            chunks.append(line)
+        else:
+            chunks.extend(p for p in re.split(r"(<[^<>]+>)", line) if p)
+    return chunks
+
+
+def _trim_dom(dom: str, budget: int = _DOM_PROMPT_BUDGET) -> str:
+    """Bound the DOM fed to the model to `budget` chars, deterministically and
+    generically (no framework-specific selectors). A DOM already within budget
+    is returned UNTOUCHED. Otherwise keep a head slice (context) plus the
+    interactive nodes (elements carrying a uid/selector/form/input/button/
+    a[href]) from the remainder, up to the budget — so the bot still gets real
+    uids/selectors to act on. Guaranteed to return <= `budget` chars."""
+    if not isinstance(dom, str) or budget <= 0 or len(dom) <= budget:
+        return dom
+    head_budget = budget // 2
+    head = dom[:head_budget]
+    note = "\n<!-- dom-trimmed: head + interactive nodes kept -->\n"
+    used = len(head) + len(note)
+    kept: list[str] = []
+    seen: set[str] = set()
+    for chunk in _dom_chunks(dom[head_budget:]):
+        low = chunk.lower()
+        if not any(m in low for m in _INTERACTIVE_MARKERS):
+            continue
+        c = chunk if len(chunk) <= _CHUNK_CAP else chunk[:_CHUNK_CAP]
+        if c in seen:
+            continue
+        if used + len(c) + 1 > budget:
+            break
+        seen.add(c)
+        kept.append(c)
+        used += len(c) + 1
+    return head + note + "\n".join(kept)
+
+
 @dataclass
 class Decision:
     action: str
@@ -77,10 +159,15 @@ class Decision:
     rationale: str
     confidence: float
     new_knowledge: list[str]
+    # On a DEGRADED Decision (rationale in `_DEGRADED_STOP_RATIONALES`), a
+    # bounded tail of the raw provider reply (`_raw_reply_tail`); None on a
+    # cleanly-parsed Decision and on the provider-error path.
+    raw_reply_tail: str | None = None
 
 
 def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, model: str,
-             in_scope_hint: str | None = None) -> Decision:
+             in_scope_hint: str | None = None,
+             dom_budget: int = _DOM_PROMPT_BUDGET) -> Decision:
     tail = (history or [])[-_HISTORY_TAIL:]
     scope_line = (f"IN SCOPE: {in_scope_hint}. Only navigate to URLs on this host; "
                   "never navigate off it.\n\n" if in_scope_hint else "")
@@ -101,7 +188,7 @@ def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, mode
         f"{scope_line}"
         f"GOAL: {goal}\n\n"
         f"CURRENT URL: {capture.url}\n\n"
-        f"CURRENT DOM:\n{capture.dom}\n\n"
+        f"CURRENT DOM:\n{_trim_dom(capture.dom, dom_budget)}\n\n"
         f"RECENT HISTORY (last {_HISTORY_TAIL} steps):\n{tail}\n"
     )
     try:
@@ -111,20 +198,21 @@ def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, mode
     except Exception:
         return Decision(action="stop", target=None, value=None,
                         rationale=_R_PROVIDER_ERROR, confidence=0.0,
-                        new_knowledge=[])
+                        new_knowledge=[], raw_reply_tail=None)
+    reply_tail = _raw_reply_tail(text)
     if not isinstance(decision, dict):
         return Decision(action="stop", target=None, value=None,
                         rationale=_R_UNPARSEABLE, confidence=0.0,
-                        new_knowledge=[])
+                        new_knowledge=[], raw_reply_tail=reply_tail)
     if ("action" not in decision or "rationale" not in decision
             or "confidence" not in decision):
         return Decision(action="stop", target=None, value=None,
                         rationale=_R_MISSING_FIELD,
-                        confidence=0.0, new_knowledge=[])
+                        confidence=0.0, new_knowledge=[], raw_reply_tail=reply_tail)
     if decision.get("action") not in _ACTIONS:
         return Decision(action="stop", target=None, value=None,
                         rationale=_R_INVALID_ACTION, confidence=0.0,
-                        new_knowledge=[])
+                        new_knowledge=[], raw_reply_tail=reply_tail)
     return Decision(
         action=decision["action"],
         target=decision.get("target"),
@@ -137,7 +225,8 @@ def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, mode
 
 def _analyze_with_retry(capture: Capture, *, goal: str, history: list[dict],
                         provider, model: str, in_scope_hint: str | None,
-                        attempts: int, on_attempt=None) -> Decision:
+                        attempts: int, on_attempt=None,
+                        dom_budget: int = _DOM_PROMPT_BUDGET) -> Decision:
     """`_analyze` with a BOUNDED in-iteration retry on a degraded reply.
 
     A single malformed/unparseable `_analyze` reply (DeepSeek-flash returning
@@ -160,7 +249,7 @@ def _analyze_with_retry(capture: Capture, *, goal: str, history: list[dict],
     for _ in range(max(1, attempts)):
         decision = _analyze(capture, goal=goal, history=history,
                             provider=provider, model=model,
-                            in_scope_hint=in_scope_hint)
+                            in_scope_hint=in_scope_hint, dom_budget=dom_budget)
         if on_attempt is not None:
             on_attempt()
         if decision.rationale not in _DEGRADED_STOP_RATIONALES:
@@ -378,13 +467,20 @@ def _emit_step(event_log, *, host: str, agent_id, parent, step_index: int,
         rationale = getattr(decision, "rationale", None)
         if isinstance(rationale, str) and len(rationale) > _RATIONALE_CAP:
             rationale = rationale[:_RATIONALE_CAP]
+        detail = {"iteration": step_index,
+                  "action": getattr(decision, "action", None),
+                  "acted": acted, "blocked_reason": blocked_reason,
+                  "target": getattr(decision, "target", None),
+                  "rationale": rationale}
+        # On a degraded step, surface the bounded raw provider reply so the
+        # true failure mode (empty? truncated? non-JSON prose?) is visible in
+        # events.jsonl without re-reading source. Omitted when absent so a
+        # clean step's detail stays unchanged.
+        raw_reply_tail = getattr(decision, "raw_reply_tail", None)
+        if raw_reply_tail is not None:
+            detail["raw_reply_tail"] = raw_reply_tail
         event_log.emit("explore_step", host=host, phase="explore_bot",
-                       agent_id=agent_id, parent=parent,
-                       detail={"iteration": step_index,
-                               "action": getattr(decision, "action", None),
-                               "acted": acted, "blocked_reason": blocked_reason,
-                               "target": getattr(decision, "target", None),
-                               "rationale": rationale})
+                       agent_id=agent_id, parent=parent, detail=detail)
     except Exception:
         pass  # telemetry must never break the loop
 
@@ -412,7 +508,8 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
              auth_ctx: dict | None = None, event_log=None, on_request=None,
              agent_id: str | None = None, parent: str | None = None,
              min_acted_before_stop: int = 1, max_stop_rejections: int = 3,
-             analyze_attempts: int = 3) -> LoopResult:
+             analyze_attempts: int = 3,
+             dom_budget: int = _DOM_PROMPT_BUDGET) -> LoopResult:
     if jitter_fn is None:
         jitter_fn = default_jitter
     if rate_tracker is None:
@@ -483,7 +580,8 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
             decision = _analyze_with_retry(
                 capture, goal=goal, history=history, provider=provider,
                 model=model_tier, in_scope_hint=in_scope_hint,
-                attempts=analyze_attempts, on_attempt=_account_attempt_cost)
+                attempts=analyze_attempts, on_attempt=_account_attempt_cost,
+                dom_budget=dom_budget)
 
             if decision.action == "stop":
                 # A DEGRADED stop (_analyze's failure fallback) is not a model
