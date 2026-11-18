@@ -906,17 +906,62 @@ _FAILING = None
 
 def test_degraded_stop_is_not_rejected():
     # Breaks without the degraded-stop guard: a provider-error stop with
-    # acted_count==0 would be nudge-rejected 3x (3 wasted LLM calls) instead
-    # of ending the loop immediately.
+    # acted_count==0 must NOT be nudge-rejected 3x (that would burn
+    # max_stop_rejections extra LLM calls). It still ends the loop with a
+    # single honored step -- but only AFTER the bounded in-iteration retry
+    # (see test_persistent_malformed_analyze_terminates_bounded) has
+    # exhausted its attempts, so provider.calls == analyze_attempts, not 1.
     provider = _RaisingProvider()
     result = run_loop(
         "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
         backend_factory=lambda: _LoopBackend(), max_iterations=10,
         no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+        analyze_attempts=3,
     )
     assert len(result.steps) == 1
-    assert provider.calls == 1
+    assert provider.calls == 3   # bounded retry, then honor the degraded stop
     assert result.steps[0]["decision"].rationale == "provider-error"
+
+
+def test_degraded_analyze_retries_then_acts():
+    # The dominant IIV blocker: DeepSeek-flash returns malformed JSON on the
+    # FIRST _analyze() call of iteration 0 -> a degraded "stop" -> the bot
+    # would honor it and never act (0 captured bodies). A one-off malformed
+    # reply is transient LLM noise, not a provider outage: run_loop must RETRY
+    # _analyze within the same iteration and, on the retry's valid decision,
+    # actually act.
+    provider = _SequenceProvider([
+        "not json at all, just prose",                       # attempt 1: malformed
+        _reply_for("click", new_knowledge=["f"], target="uid"),  # attempt 2: valid
+    ])
+    backend = _LoopBackend()
+    result = run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: backend, max_iterations=1,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+        analyze_attempts=3,
+    )
+    assert provider.calls == 2                 # retried once, then got a valid reply
+    assert len(result.steps) == 1
+    assert result.steps[0]["acted"] is True    # the bot ACTED, did not degraded-stop
+    assert result.steps[0]["decision"].action == "click"
+    assert ("click", "uid") in backend.call_order
+
+
+def test_persistent_malformed_analyze_terminates_bounded():
+    # A real provider outage (every attempt degraded) must still terminate
+    # cleanly -- no hang, no unbounded token burn. The in-iteration retry is
+    # capped at analyze_attempts total; after that the degraded stop is honored.
+    provider = _SequenceProvider(["not json at all"])  # repeats forever
+    result = run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: _LoopBackend(), max_iterations=10,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+        analyze_attempts=2,
+    )
+    assert provider.calls == 2                 # exactly the cap -- bounded, no hang
+    assert len(result.steps) == 1              # honored the degraded stop, no nudges
+    assert result.steps[0]["decision"].rationale == "unparseable reply"
 
 
 # --- relative-target resolution before the scope gate (eval-found block) ---
