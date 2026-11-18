@@ -42,6 +42,7 @@ from amaterasu.agent import login as login_mod
 from amaterasu.agent import targeturl as targeturl_mod
 from amaterasu.agent import impact_validation
 from amaterasu.agent import xss_probe
+from amaterasu.agent import xss_dom_oracle
 from amaterasu.agent import validate_drain
 from amaterasu.agent import race_validation
 from amaterasu.agent import triage as triage_mod
@@ -403,7 +404,8 @@ def _hunt_body(item: dict, *, carry: str | None = None,
 def _validate_body(cand: dict, impact: dict | None = None,
                    xss_evidence: dict | None = None,
                    battery_evidence: dict | None = None,
-                   race_evidence: dict | None = None) -> str:
+                   race_evidence: dict | None = None,
+                   dom_evidence: dict | None = None) -> str:
     base = (f"Validate this candidate against the 7-Question Gate: {cand}. "
             "Re-test flaky signals. Return JSON "
             '{"confirmed": bool, "severity": str, "poc": str}.')
@@ -476,6 +478,27 @@ def _validate_body(cand: dict, impact: dict | None = None,
             f"  {v.get('why', '')}\n"
             "Confirm ONLY if this shows a genuine race window (confidence=strong); a "
             "no-signal or null burst is grounds to REJECT a race claim.")
+    if isinstance(dom_evidence, dict):
+        _url = dom_evidence.get("probe_url")
+        if dom_evidence.get("executed"):
+            # The benign context-breaking marker rendered into a LIVE tag in the
+            # browser's DOM (or a dialog fired) — this is the client-side/DOM-XSS
+            # PoC bar, observed EXECUTION in a real rendered page, which the
+            # server-body reflection probe structurally cannot see on a SPA.
+            block += (
+                "\nDETERMINISTIC DOM-RENDER PROBE (rendered-DOM ground truth, not a guess):\n"
+                f"  verdict: an inert context-breaking marker `\"><xss-MARKER>` rendered "
+                f"UNESCAPED into a LIVE DOM tag in a real browser at {_url}\n"
+                "This is observed execution in the client-rendered DOM — the client-side/"
+                "DOM-XSS PoC bar, which the server-body reflection probe cannot see on a "
+                "SPA. CONFIRM.")
+        else:
+            block += (
+                "\nDETERMINISTIC DOM-RENDER PROBE (rendered-DOM ground truth, not a guess):\n"
+                f"  verdict: the marker did NOT render unescaped into a live DOM tag at {_url} "
+                "(escaped, inert text, or absent)\n"
+                "A marker that does not execute in the rendered DOM is grounds to REJECT a "
+                "client-side/DOM-XSS claim.")
     return base + block if block else base
 
 
@@ -490,7 +513,8 @@ def _safe_agent_id(elog, role: str, host: str | None) -> str | None:
 
 def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                         think, elog, sd, strategist, identities, replay_send_fn,
-                        battery_evidence: dict | None = None) -> bool:
+                        battery_evidence: dict | None = None,
+                        dom_oracle_fn=None) -> bool:
     """Run the deterministic impact check (authz-class only), inject its verdict as
     evidence into the 7-Q gate, and promote on a confirmed + in-scope result. Returns
     True when the candidate was promoted. The 7-Q gate still owns the final decision;
@@ -606,6 +630,27 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
                       detail={"reflected": xss_evidence.get("reflected"),
                               "escaped": xss_evidence.get("escaped"),
                               "probe_url": xss_evidence.get("probe_url")})
+    dom_evidence = None
+    # Client-side / DOM XSS confirmation. The xss_probe above checks the raw HTTP
+    # body, so a SPA that writes the payload into the DOM AFTER render is invisible
+    # to it — exactly juice-shop's dom-xss/client-side challenges, which reached
+    # `detect` and died there because the live confirmation path did not exist.
+    # xss_dom_oracle navigates a scope-gated browser (dom_oracle_fn) to a benign
+    # marker probe and asserts over the RENDERED DOM. Injected (None under --mock /
+    # no browser -> skip), fail-closed on scope, never auto-confirms.
+    _dom_skip = xss_dom_oracle.skip_reason(cand, dom_oracle_fn=dom_oracle_fn)
+    elog.subsystem("xss_dom_oracle", host=sub["host"], phase="validate",
+                   agent_id=_agent_id, parent=parent,
+                   vuln_class=str(cand.get("vuln_class") or "")[:80],
+                   ran=_dom_skip is None, skipped=_dom_skip or "")
+    if _dom_skip is None:
+        dom_evidence = xss_dom_oracle.xss_dom_check(
+            cand, scope_gate=gate, dom_oracle_fn=dom_oracle_fn)
+        if dom_evidence is not None:
+            elog.emit("xss_dom_check", host=sub["host"], phase="validate", parent=parent,
+                      agent_id=_agent_id,
+                      detail={"executed": dom_evidence.get("executed"),
+                              "probe_url": dom_evidence.get("probe_url")})
     race_evidence = None
     # Same attributable-skip pattern. A race/anti-automation candidate otherwise has
     # no deterministic evidence (impact_validation is authz-only), so it died at
@@ -636,7 +681,8 @@ def _validate_candidate(cand, *, sub, parent, in_scope, gate, provider, pick,
     vres = run_agent("validate",
                      _validate_body(cand, impact=impact, xss_evidence=xss_evidence,
                                     battery_evidence=battery_evidence,
-                                    race_evidence=race_evidence),
+                                    race_evidence=race_evidence,
+                                    dom_evidence=dom_evidence),
                      in_scope, provider=provider, model=pick("validate"),
                      thinking=think("validate"), max_turns=VALIDATE_MAX_TURNS)
     vdata = vres["data"] if isinstance(vres["data"], dict) else {}
@@ -4135,7 +4181,7 @@ class _LeadProcessor:
     `process` returns (no_progress, outcome, surface_reached)."""
 
     def __init__(self, rs, *, sub, sd, worklist, pending, iv_ids, iv_send_fn,
-                 scanner_has_budget, scanner_reserve, ledger):
+                 scanner_has_budget, scanner_reserve, ledger, iv_dom_oracle_fn=None):
         self.rs = rs
         self.sub = sub
         self.sd = sd
@@ -4143,6 +4189,7 @@ class _LeadProcessor:
         self.pending = pending
         self.iv_ids = iv_ids
         self.iv_send_fn = iv_send_fn
+        self.iv_dom_oracle_fn = iv_dom_oracle_fn
         self.scanner_has_budget = scanner_has_budget
         self.scanner_reserve = scanner_reserve
         self.ledger = ledger
@@ -4186,6 +4233,7 @@ class _LeadProcessor:
         ledger = self.ledger
         _iv_ids = self.iv_ids
         _iv_send_fn = self.iv_send_fn
+        _iv_dom_oracle_fn = self.iv_dom_oracle_fn
         _scanner_has_budget = self.scanner_has_budget
         _scanner_reserve = self.scanner_reserve
         data = hres["data"]
@@ -4291,7 +4339,8 @@ class _LeadProcessor:
                 cand, sub=sub, parent=rid, in_scope=in_scope, gate=gate,
                 provider=_judgment_provider(senior_provider, provider), pick=pick, think=think, elog=elog, sd=sd,
                 strategist=strategist, identities=_iv_ids, replay_send_fn=_iv_send_fn,
-                battery_evidence=item.get("battery_evidence"))
+                battery_evidence=item.get("battery_evidence"),
+                dom_oracle_fn=_iv_dom_oracle_fn)
             if not promoted and _is_impact(cand.get("vuln_class")):
                 # Safety net: an impact-class candidate the validator rejected earns
                 # one forced senior consult before we discard it.
@@ -4343,7 +4392,8 @@ class _LeadProcessor:
                                 provider=_judgment_provider(senior_provider, provider), pick=pick, think=think, elog=elog,
                                 sd=sd, strategist=strategist, identities=_iv_ids,
                                 replay_send_fn=_iv_send_fn,
-                                battery_evidence=item.get("battery_evidence"))
+                                battery_evidence=item.get("battery_evidence"),
+                                dom_oracle_fn=_iv_dom_oracle_fn)
         # Enqueue pivots from the hunt reply and from probe response signals.
         new_leads = pivots_mod.merge(
             pivots_mod.from_agent(data, lead),
@@ -4405,7 +4455,8 @@ class _LeadProcessor:
                     pick=pick, think=think, elog=elog, sd=sd,
                     strategist=strategist, identities=_iv_ids,
                     replay_send_fn=_iv_send_fn,
-                    battery_evidence=item.get("battery_evidence"))
+                    battery_evidence=item.get("battery_evidence"),
+                    dom_oracle_fn=_iv_dom_oracle_fn)
         outcome, cut = _lead_outcome(data, made_progress,
                                      cands_after=len(sd.state.get("candidates", [])),
                                      cands_before=cands_before,
@@ -4623,6 +4674,38 @@ def _phase_hunt(rs: RunState) -> None:
         scanner_drive_budget(len(remaining)) if scanner_drive_enabled else 0)
     _pd_hosts_done = {"n": 0}   # run-scoped host counter for PARAM_DISCOVERY_HOST_CAP
     _strategy_calls = 0            # Phase 3: one source-grounded strategy brief per run
+    # DOM-render XSS oracle transport — the LIVE confirmation path for client-side /
+    # SPA XSS (dom-xss, client-side-xss) the server-body probe (xss_probe) is blind
+    # to: those challenges reach `detect` and die because the body never contains the
+    # marker even though the SPA renders it into the DOM. A real browser backend is
+    # opened LAZILY on the first xss/dom-xss candidate that reaches validate (a run
+    # with no XSS lead pays nothing), reused across all candidates, and torn down at
+    # phase end. Scope is enforced per-URL inside xss_dom_check (fail-closed) BEFORE
+    # this ever drives the browser. None under --mock / when no browser can be opened
+    # -> the DOM path stays inert, exactly like the other injectable validate seams.
+    _dom_box: dict = {}
+
+    def _dom_oracle_fn(url, marker):
+        if rs.mock or _dom_box.get("failed"):
+            return None
+        be = _dom_box.get("backend")
+        if be is None:
+            from amaterasu.agent import browser_backend as _bb
+            try:
+                # open_cdp_backend raises when chrome-devtools-mcp is unreachable
+                # (tests / no-browser hosts) -> latch failed, stay inert. Deliberately
+                # NOT get_browser_backend(): that could dial Lightpanda Cloud, a
+                # network side effect we never want implicit in validate.
+                be = _bb.open_cdp_backend(rs.apex_host, apex.dir, in_scope)
+            except Exception as exc:  # noqa: BLE001 - degrade, but attributably
+                elog.subsystem("xss_dom_backend", phase="validate",
+                               status="unavailable", error=repr(exc)[:160])
+                _dom_box["failed"] = True
+                return None
+            _dom_box["backend"] = be
+        from amaterasu.agent import browser_backend as _bb
+        return _bb.make_dom_oracle(be)(url, marker)
+
     _hi = 0
     while _hi < len(remaining):
         sub = remaining[_hi]
@@ -4914,6 +4997,7 @@ def _phase_hunt(rs: RunState) -> None:
         # Per-host lead processor (see _LeadProcessor): built after the worklist exists.
         proc = _LeadProcessor(rs, sub=sub, sd=sd, worklist=worklist, pending=pending,
                               iv_ids=_iv_ids, iv_send_fn=_iv_send_fn,
+                              iv_dom_oracle_fn=_dom_oracle_fn,
                               scanner_has_budget=_scanner_has_budget,
                               scanner_reserve=_scanner_reserve, ledger=ledger)
 
@@ -5300,6 +5384,14 @@ def _phase_hunt(rs: RunState) -> None:
                 remaining[_hi:], rs.strategist.current_theory,
                 score_fn=_host_score,
                 subdomain_state_fn=lambda h: apex.subdomain(h).state)
+    # Tear down the lazily-opened DOM-XSS browser backend (best-effort; never masks
+    # a hunt result). Leaving it open would orphan a chrome-devtools-mcp process.
+    _dom_be = _dom_box.get("backend")
+    if _dom_be is not None:
+        try:
+            _dom_be.close()
+        except Exception:
+            pass
 
 
 def _source_hypotheses(apex) -> list[dict]:

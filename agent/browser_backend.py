@@ -206,6 +206,27 @@ class LightpandaBackend:
             quota.record_seconds(elapsed)
 
 
+def make_dom_oracle(backend):
+    """Adapt a BrowserBackend into xss_dom_oracle's `dom_oracle_fn(url, marker)`
+    seam: navigate to `url` (the benign marker payload is already encoded in it)
+    and return the RENDERED DOM snapshot for the oracle to assert over. This is
+    what gives DOM/SPA XSS a live confirmation path the server-body probe cannot
+    provide — `snapshot_dom()` sees the DOM the client built, not the static body.
+
+    `marker` is unused here (deciding whether it executed is the oracle's job).
+    Returns None on ANY backend error -> the oracle reads that as UNKNOWN, never a
+    false confirm. The CALLER (xss_dom_check) scope-gates `url` fail-closed before
+    this ever runs, so this adapter never has to re-check scope."""
+    def _fn(url, marker):
+        try:
+            backend.navigate(url)
+            dom = backend.snapshot_dom()
+            return {"dialog_fired": False, "dom_html": str(dom or "")}
+        except Exception:
+            return None
+    return _fn
+
+
 def get_browser_backend(live=None, *, force: str | None = None):
     """Default browser-backend selector. Prefers Lightpanda Cloud (faster/
     lighter — see config.py) while LPD_TOKEN is set and the local free-tier
