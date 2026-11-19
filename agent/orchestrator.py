@@ -1443,9 +1443,21 @@ def _battery_brief(results: list[dict]) -> dict:
     a class that ran with neither -> cleared (so the hunt does not dogpile it).
     The 7-Q gate still owns promotion — nothing here lands in `confirmed`.
     """
+    from amaterasu.agent.xss_probe import _is_xss
     confirmed: list[str] = []
     signals: list[dict] = []
     staged: list[dict] = []
+    # Client-rendered (SPA / DOM) XSS the server-body reflection oracle is BLIND
+    # to: the marker never lands in the HTTP body (so `_reflection` returns `none`
+    # / "marker not reflected" or at most a server-inert `weak`), yet the SPA still
+    # writes it into the DOM after render. Those rows carry a concrete, live
+    # (endpoint_url, param) injection point — exactly what the already-wired
+    # `xss_dom_oracle` needs to navigate. Collected here and routed through the DOM
+    # oracle in `_battery_bridge`, which confirms ONLY on real in-DOM execution
+    # (never a false positive) and still hands the gate the final promote. Without
+    # this, no xss-class candidate ever reaches `_validate_candidate` on a SPA, so
+    # the DOM oracle fired on nothing and every SPA XSS died at `detect`.
+    dom_candidates: list[dict] = []
     ran: set[str] = set()
     # R9: a result row this stage never actually judged -- refused before
     # the oracle ran (payload-gate/scope denial) or refused BY the oracle's
@@ -1466,6 +1478,16 @@ def _battery_brief(results: list[dict]) -> dict:
             continue
         ran.add(cls)
         url = (r.get("request") or {}).get("url")
+        otype = getattr(o, "otype", None)
+        # SPA/DOM-XSS: a judged xss reflection row that did NOT prove out
+        # server-side (anything but a `strong` server-body reflection) still
+        # carries a live injection point the DOM oracle can confirm. Requires a
+        # clean endpoint URL + param (never the payload-baked request URL).
+        if (otype == "reflection" and _is_xss(cls) and r.get("tier") != "strong"
+                and r.get("endpoint_url") and r.get("param")):
+            dom_candidates.append({
+                "vuln_class": "xss", "url": r.get("endpoint_url"),
+                "param": r.get("param"), "source": "battery-dom-xss"})
         if r.get("tier") == "strong":
             if cls not in confirmed:
                 confirmed.append(cls)
@@ -1493,6 +1515,7 @@ def _battery_brief(results: list[dict]) -> dict:
     refused_classes = sorted(refused_only - ran)
     return {"confirmed_classes": sorted(set(confirmed)), "signals": signals,
             "cleared_classes": cleared, "staged_candidates": staged,
+            "dom_candidates": dom_candidates,
             "refused_classes": refused_classes,
             "results": [_battery_result_row(r) for r in results]}
 
@@ -1862,6 +1885,35 @@ def _route_authz_leads(cands, *, theory, identities, scope_gate, send_fn,
     return staged
 
 
+def _route_dom_xss_leads(cands, *, scope_gate, dom_oracle_fn, check_fn=None) -> list[dict]:
+    """Route SPA/DOM-XSS leads (server-body-blind reflections) through the live
+    DOM-render oracle and stage ONLY the ones whose benign marker actually
+    executed in the rendered DOM. Mirrors `_route_authz_leads`: a real,
+    code-verified oracle verdict becomes a staged candidate carrying that
+    evidence for the 7-Q gate.
+
+    Fail-closed and FP-free by construction: `xss_dom_check` enforces scope per
+    URL before navigating, fires one non-destructive context-breaking marker,
+    and returns executed=True only on real in-DOM execution; a non-executing
+    marker, an out-of-scope URL, or no backend yields no staged candidate. The
+    gate still owns the final promote."""
+    from amaterasu.agent import xss_dom_oracle
+    check_fn = check_fn or xss_dom_oracle.xss_dom_check
+    staged: list[dict] = []
+    if dom_oracle_fn is None:
+        return staged
+    for cand in cands or []:
+        res = check_fn(cand, scope_gate=scope_gate, dom_oracle_fn=dom_oracle_fn)
+        if res and res.get("executed"):
+            url = cand.get("url")
+            staged.append({
+                "vuln_class": "xss", "url": url, "param": cand.get("param"),
+                "source": "battery-dom-xss",
+                "battery_evidence": {"tier": "strong", "otype": "dom-xss",
+                                     "evidence": res, "url": url}})
+    return staged
+
+
 def _battery_bridge(sd, *, validate_fn, identities=None, **vkw) -> dict:
     """The hunt's opening brief: read the battery result BEFORE the hunt dispatches.
 
@@ -1913,6 +1965,23 @@ def _battery_bridge(sd, *, validate_fn, identities=None, **vkw) -> dict:
                 # (not just depth_capped_classes) so a later _battery_escalation
                 # lookup for this class finds the actual verdict, not nothing.
                 confirmed_authz.append(staged_authz)
+    # SPA/DOM-XSS leads: drive the live DOM oracle, stage only real in-DOM
+    # executions, and gate them like any staged candidate. This is the only
+    # deterministic path that gets a client-rendered XSS candidate to the 7-Q
+    # gate — the server-body probe is blind to it, so without this every SPA XSS
+    # stalled at `detect`.
+    dom_cands = brief.get("dom_candidates") or []
+    _dom_oracle_fn = vkw.get("dom_oracle_fn")
+    if dom_cands and _dom_oracle_fn is not None:
+        for staged_dom in _route_dom_xss_leads(
+                dom_cands, scope_gate=vkw.get("gate"), dom_oracle_fn=_dom_oracle_fn):
+            validated += 1
+            if validate_fn(staged_dom, sd=sd, identities=identities,
+                           battery_evidence=staged_dom.get("battery_evidence"), **vkw):
+                confirmed += 1
+                dcls = normalize_vuln_class(staged_dom.get("vuln_class", ""))
+                if dcls not in capped:
+                    capped.append(dcls)
     if capped:
         brief = dict(brief)
         brief["depth_capped_classes"] = sorted(
@@ -4995,7 +5064,7 @@ def _phase_hunt(rs: RunState) -> None:
                 sd, validate_fn=_validate_candidate, identities=_iv_ids,
                 sub=sub, parent=None, in_scope=in_scope, gate=gate, provider=provider,
                 pick=pick, think=think, elog=elog, strategist=rs.strategist,
-                replay_send_fn=_iv_send_fn)
+                replay_send_fn=_iv_send_fn, dom_oracle_fn=_dom_oracle_fn)
             _battery_capped = set(_bridge["depth_capped_classes"])
             _battery_brief = sd.state.get("battery") or {}
             elog.subsystem("battery_bridge", host=sub["host"], phase="hunt",
