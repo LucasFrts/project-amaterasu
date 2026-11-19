@@ -61,12 +61,38 @@ class TargetTheory:
         return {str(c).strip().lower() for c in dp if str(c).strip()} \
             if isinstance(dp, list) else set()
 
+    def attack_hypothesis_pairs(self, limit: int = 3) -> list[tuple[dict, str]]:
+        """(hypothesis dict, attack-idea string) pairs — "what to try next + why",
+        distinct from the gate-status probe ledger. A hypothesis with no concrete
+        next_move is dropped (a status note, not an idea). Pure rendering of
+        reasoning the reflection already produced, so it costs no extra LLM call."""
+        out: list[tuple[dict, str]] = []
+        for h in (self.hypotheses or []):
+            if not isinstance(h, dict):
+                continue
+            claim = str(h.get("claim", "")).strip()
+            move = str(h.get("next_move", "")).strip()
+            if not claim or not move:
+                continue
+            vc = str(h.get("vuln_class", "")).strip()
+            conf = h.get("confidence")
+            tag = f"[{vc}] " if vc else ""
+            suffix = f" (confidence {conf})" if conf is not None else ""
+            out.append((h, f"{tag}{claim} → try: {move}{suffix}"))
+            if len(out) >= max(1, limit):
+                break
+        return out
+
+    def attack_hypotheses(self, limit: int = 3) -> list[str]:
+        return [idea for _, idea in self.attack_hypothesis_pairs(limit)]
+
     def briefing(self) -> str:
         focus = self._focus()
         why = str(self.strategy.get("why", "")).strip()
         bet_claim = str(self.impact_bet.get("claim", "")).strip()
         bet_need = str(self.impact_bet.get("needs_to_confirm", "")).strip()
-        if not focus and not bet_claim:
+        ideas = self.attack_hypotheses()
+        if not focus and not bet_claim and not ideas:
             return ""
         lines = ["BRIEFING (from the Strategist — your current theory of this target):"]
         if focus:
@@ -75,6 +101,9 @@ class TargetTheory:
         if bet_claim:
             lines.append(f"- impact_bet to prove: {bet_claim}"
                          + (f" — confirm by: {bet_need}" if bet_need else ""))
+        if ideas:
+            lines.append("- hypotheses to test next (attack idea + expected oracle):")
+            lines.extend(f"    * {idea}" for idea in ideas)
         return "\n".join(lines) + "\n"
 
     def to_record(self, host: str, ts: str) -> MemoryRecord:
@@ -186,11 +215,15 @@ def reflect_body(host: str, digest: str, recall_hits: list[dict]) -> str:
         f"WHAT MEMORY RECALLS (retrieval-mediated — a `[stale]` hit is from an older "
         f"run, re-check not trust):\n{_render_hits(recall_hits)}\n\n"
         "Update the theory. Return a single ```json``` object with this shape:\n"
-        '{"hypotheses":[{"claim":str,"evidence_for":str,"evidence_against":str,'
-        '"confidence":number,"next_move":str}],'
+        '{"hypotheses":[{"claim":str,"vuln_class":str,"evidence_for":str,'
+        '"evidence_against":str,"confidence":number,"next_move":str}],'
         '"strategy":{"focus_class":str,"why":str,"deprioritized":[str]},'
         '"impact_bet":{"claim":str,"needs_to_confirm":str},'
         '"next_leads":[{"host":str,"url":str,"param":str,"vuln_class":str,"why":str}]}\n'
+        "Each hypothesis is a REAL attack idea, not a status note: its `next_move` MUST "
+        "name the concrete thing to try next — the injection point (url+param), the "
+        "technique/payload, and the EXPECTED ORACLE that would confirm it (what a success "
+        "looks like). Tag each with its `vuln_class`.\n"
         "Pick ONE focus_class the hunter should pursue next and the impact_bet worth "
         "proving. In next_leads, name at most a few CONCRETE probes to hunt next — each "
         "may target ANY in-scope host you already have evidence for. Be concrete and short."
@@ -306,6 +339,23 @@ class Strategist:
                                            "trigger": trigger})
                 except Exception as exc:
                     print(f"strategist: reflection emit failed ({exc}) — skipped")
+                # Surface the theory's ideation as `hypothesis` events carrying REAL
+                # attack-idea text (idea + vuln_class + confidence, source=strategist),
+                # distinct from the orchestrator's gate-status hypothesis ledger
+                # ({vuln_class, reason}). No extra LLM call — the reflection already
+                # produced these; they are advisory (brief the hunter), never a
+                # confirmation.
+                try:
+                    for hd, idea in theory.attack_hypothesis_pairs():
+                        self.elog.emit(
+                            "hypothesis", host=host, phase="hunt",
+                            detail={"source": "strategist", "idea": idea,
+                                    "vuln_class": str(hd.get("vuln_class", "")
+                                                      or theory.strategy.get("focus_class", "")),
+                                    "confidence": hd.get("confidence"),
+                                    "trigger": trigger})
+                except Exception as exc:
+                    print(f"strategist: hypothesis emit failed ({exc}) — skipped")
             return theory
         except Exception as exc:   # spec §6 — the reasoning layer is never load-bearing
             print(f"strategist: reflect failed ({exc}) — hunt continues without a new theory")
