@@ -37,6 +37,46 @@ def list_sessions(apex_dir: Path) -> list[str]:
     return sorted(p.stem for p in d.glob("*.json"))
 
 
+def _norm_identity(name: str) -> str:
+    """Case/separator-insensitive identity key: lowercase, strip, drop [-_ .]."""
+    s = str(name or "").strip().lower()
+    for ch in "-_ .":
+        s = s.replace(ch, "")
+    return s
+
+
+def canonical_identity(name: str, registered: list[str]):
+    """Map a free-text identity label the hunt agent supplied to the ONE canonical
+    registered session name it means, or None when it can't be resolved unambiguously
+    (item 8). Resolution, in order: exact name; equal normalized form; a UNIQUE
+    normalized suffix match (``userA`` -> ``eval-user-a``); a UNIQUE normalized
+    substring match. Anything ambiguous or unmatched returns None — a cross-account
+    test that quietly ran as the wrong (or no) identity would misattribute its result,
+    so we never guess. ``""``/``none`` (explicit unauth) also return None; the caller
+    owns the unauth path."""
+    raw = str(name or "").strip()
+    if not raw or raw.lower() == "none":
+        return None
+    reg = [r for r in (registered or []) if r]
+    if raw in reg:
+        return raw
+    target = _norm_identity(raw)
+    if not target:
+        return None
+    normed = [(r, _norm_identity(r)) for r in reg]
+    exact = [r for r, n in normed if n == target]
+    if len(exact) == 1:
+        return exact[0]
+    if len(target) >= 4:
+        suffix = [r for r, n in normed if n.endswith(target) or target.endswith(n)]
+        if len(suffix) == 1:
+            return suffix[0]
+        substr = [r for r, n in normed if target in n or n in target]
+        if len(substr) == 1:
+            return substr[0]
+    return None
+
+
 def cookie_header(ctx: dict) -> str:
     return "; ".join(f"{k}={v}" for k, v in (ctx.get("cookies") or {}).items() if k)
 

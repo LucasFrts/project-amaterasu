@@ -4009,9 +4009,25 @@ def _phase_auth_hunt(rs: RunState) -> None:
                     print(f"auth_hunt {sub['host']}: assembly failed ({exc!r}); skipped")
                     authed = []
                 auth_hunt_mod.merge_authed_surface(sd, authed)
-                worklist = [it for it in sd.state.get("surface", [])
-                            if it.get("auth_level") == "authed"
-                            and not sd.is_tested(_authed_key(it))]
+                _authed_untested = [it for it in sd.state.get("surface", [])
+                                    if it.get("auth_level") == "authed"
+                                    and not sd.is_tested(_authed_key(it))]
+                # Items 5 + 7: keep auth_hunt on object-scoped / authz surface. A
+                # non-authz, non-object-scoped lead (payload fuzz) is the hunt phase's
+                # job; a non-authz lead on an already-confirmed endpoint is re-work.
+                # An authz-class lead on a confirmed endpoint (cross-account test) is
+                # kept. Skips are emitted so the budget-save is auditable.
+                worklist, _authz_skipped = auth_hunt_mod.select_authz_worklist(
+                    _authed_untested, sd.state.get("confirmed", []))
+                for _sk in _authz_skipped:
+                    _skit = _sk["item"]
+                    sd.mark_tested(_authed_key(_skit))   # resolved — don't re-weigh next run
+                    rs.elog.emit("auth_hunt_lead_skipped", host=sub["host"],
+                                 phase="auth_hunt",
+                                 detail={"reason": _sk["reason"],
+                                         "vuln_class": _skit.get("vuln_class"),
+                                         "url": _skit.get("url", ""),
+                                         "param": _skit.get("param", "")})
                 for item in worklist:
                     if a_hunts >= auth_budget:
                         break

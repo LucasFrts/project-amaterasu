@@ -41,7 +41,14 @@ def _resolve_identity(name: str):
     result (false IDOR negative / bogus baseline)."""
     if not name or name == "none":
         return None, None
-    ctx = session_mod.load(_apex_dir(), name)
+    apex = _apex_dir()
+    # Item 8: normalize the label to the canonical registered session name before
+    # loading, so an abbreviated/misspelled identity (userA, eval_user_a) binds to
+    # the real session (eval-user-a) and telemetry stays consistent, instead of
+    # refusing. An unresolvable label falls through to the raw name -> the same
+    # unknown-identity refusal as before (a wrong guess is never silently accepted).
+    canon = session_mod.canonical_identity(name, session_mod.list_sessions(apex)) or name
+    ctx = session_mod.load(apex, canon)
     if ctx is None:
         return None, {"refused": f"unknown-identity:{name}"}
     return ctx, None
@@ -65,12 +72,21 @@ def _replay(url, method="GET", as_identity="none", headers=None, body=None,
     if err:
         return err
     inst = {"method": method, "url": url, "headers": headers or {}, "body": body}
+    gate = _scope_gate()
+    # Per-endpoint replay cap (item 6): a single endpoint can be replayed at most
+    # REPLAY_PER_ENDPOINT_CAP times per run — this is what stops the 336x
+    # same-endpoint hammer. Only an IN-SCOPE attempt consumes the budget (an
+    # out-of-scope url is refused by the engine below and must not spend it), and
+    # a refusal here is returned once, never retried.
+    if gate.allows(url) and not _REPLAY_ENDPOINT_BUDGET.take(
+            replay_mod.endpoint_budget_key(method, url)):
+        return {"refused": "endpoint-budget-exhausted"}
     send_fn = replay_mod.build_send_fn()
     # confirm keys off the justification (not a re-derived method check), so the
     # replay engine's OWN destructive gate stays a real second line of defense:
     # a mutating request still refuses at the engine if no justification reached it.
     resp = replay_mod.replay(inst, identity=ident,
-                             scope_gate=_scope_gate(), send_fn=send_fn,
+                             scope_gate=gate, send_fn=send_fn,
                              confirm=bool(justification.strip()))
     return _bounded(resp)
 
@@ -137,12 +153,17 @@ def replay_race(url: str, method: str, justification: str, mode: str = "burst",
 # `.take()` shape, no other call-site change needed.
 _PROBE_MANY_PACER = replay_mod.ProcessMinIntervalPacer()
 _PROBE_MANY_BUDGET = replay_mod.RunBudget()
+# Per-endpoint replay ceiling (item 6), SHARED across the `replay` and `probe_many`
+# tools in this run-scoped process so neither path can be used to evade the other's
+# count. Module-level == per-run, same reasoning as the pacer/run-budget above.
+_REPLAY_ENDPOINT_BUDGET = replay_mod.PerEndpointBudget()
 
 
 def _probe_many(requests: list) -> list[dict]:
     send_fn = replay_mod.build_send_fn()
     return replay_mod.probe_many(requests or [], scope_gate=_scope_gate(), send_fn=send_fn,
-                                 pacer=_PROBE_MANY_PACER, budget=_PROBE_MANY_BUDGET)
+                                 pacer=_PROBE_MANY_PACER, budget=_PROBE_MANY_BUDGET,
+                                 endpoint_budget=_REPLAY_ENDPOINT_BUDGET)
 
 
 @mcp.tool()

@@ -514,6 +514,18 @@ PROBE_MANY_MIN_INTERVAL_S = 0.5   # 2 req/s — matches this repo's other single
 PROBE_MANY_RUN_BUDGET = 400        # total probe_many sends admitted per
                                    # orchestrator run (process-wide), regardless
                                    # of how many MCP calls/hunt turns spend it
+# Per-endpoint replay ceiling (item 6, 2026-11-19). A single auth_hunt agent
+# re-hammered ONE already-confirmed endpoint (/rest/products/search sqli) 336
+# times with payload variants in a measured run — 68% of the phase's replay
+# traffic, 0 conversion. A legitimate cross-account authz test of one endpoint
+# is the 3-way own/cross/unauth matrix plus a couple of header/param variations
+# = well under 10 replays; 336 is 33x that. 10 keeps every honest variation
+# while making a hammer impossible. Enforced process-wide (one replay_mcp_server
+# process == one run) across both the `replay` and `probe_many` MCP tools, keyed
+# on the normalized (method, templated-path) endpoint so ?q=a / ?q=b and
+# /Users/1 / /Users/2 collapse to one bucket. A refused-over-cap replay is
+# recorded once (refused: "endpoint-budget-exhausted"), never retried.
+REPLAY_PER_ENDPOINT_CAP = 10
 
 # ── SP3 §4.8 authenticated-hunt budget ────────────────────────────────────────
 AUTH_HUNT_PER_CONTEXT = 4       # authed hunts allotted per live AuthContext

@@ -445,3 +445,47 @@ def test_probe_many_drops_body_on_a_read_only_send():
     assert rows[0]["refused"] is None
     assert len(calls) == 1
     assert calls[0]["body"] is None
+
+
+# ── item 6: per-endpoint replay cap (PerEndpointBudget) ───────────────────────
+
+def test_endpoint_budget_key_collapses_query_and_numeric_ids():
+    # ?q=a / ?q=b -> one bucket; /Users/1 vs /Users/2 -> one bucket.
+    k1 = replay.endpoint_budget_key("GET", "https://x.test/rest/products/search?q=a")
+    k2 = replay.endpoint_budget_key("get", "https://x.test/rest/products/search?q=bbbb")
+    assert k1 == k2
+    u1 = replay.endpoint_budget_key("GET", "https://x.test/api/Users/1")
+    u2 = replay.endpoint_budget_key("GET", "https://x.test/api/Users/22")
+    assert u1 == u2
+    # method and path still distinguish
+    assert replay.endpoint_budget_key("POST", "https://x.test/api/Users/1") != u1
+    assert replay.endpoint_budget_key("GET", "https://x.test/api/Baskets/1") != u1
+
+
+def test_per_endpoint_budget_admits_up_to_cap_then_refuses():
+    b = replay.PerEndpointBudget(per_endpoint=3)
+    key = "GET /rest/products/search"
+    assert [b.take(key) for _ in range(3)] == [True, True, True]
+    assert b.take(key) is False          # cap+1 refused
+    assert b.take(key) is False          # stays refused
+    # a different endpoint has its own independent budget
+    assert b.take("GET /api/Users/:id") is True
+
+
+def test_per_endpoint_budget_is_threadsafe_count():
+    import threading
+    b = replay.PerEndpointBudget(per_endpoint=50)
+    key = "GET /x"
+    admitted = []
+    lock = threading.Lock()
+
+    def worker():
+        ok = b.take(key)
+        with lock:
+            admitted.append(ok)
+    ts = [threading.Thread(target=worker) for _ in range(200)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert sum(1 for a in admitted if a) == 50     # exactly cap admitted, no over-admit

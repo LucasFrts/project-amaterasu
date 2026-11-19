@@ -13,7 +13,8 @@ from amaterasu.agent.config import (MAX_REPLAY_INSTANCES, NON_IDEMPOTENT_METHODS
                                      PROBE_MANY_MAX_REQUESTS, PROBE_MANY_MIN_INTERVAL_S,
                                      PROBE_MANY_RUN_BUDGET, RACE_BURST_N, RACE_TIMEOUT,
                                      REPLAY_EXPECTED_MAX_SUCCESS, REPLAY_HTTP_TIMEOUT,
-                                     REPLAY_MAX_CONCURRENCY, SEQUENCE_MAX_STEPS)
+                                     REPLAY_MAX_CONCURRENCY, REPLAY_PER_ENDPOINT_CAP,
+                                     SEQUENCE_MAX_STEPS)
 
 PROBE_MANY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})   # read-only by construction
 # Verb-tampering headers: a server that honors one of these processes the WIRE
@@ -127,6 +128,42 @@ class RunBudget:
             return self._remaining
 
 
+def endpoint_budget_key(method: str, url: str) -> str:
+    """Normalized (method, path) key for the per-endpoint replay cap. Query string
+    is dropped and numeric/uuid path segments are templated (crawl.normalize_path),
+    so `?q=a`/`?q=b` and `/Users/1`/`/Users/2` collapse to one bucket — otherwise a
+    hammer could evade the cap just by varying the query or the object id. Pure."""
+    from urllib.parse import urlparse
+    path = urlparse(str(url or "")).path or "/"
+    return f"{str(method or 'GET').upper()} {crawl_mod.normalize_path(path)}"
+
+
+class PerEndpointBudget:
+    """Process-wide, thread-safe per-ENDPOINT replay ceiling (item 6, 2026-11-19).
+    `take(key)` admits up to `per_endpoint` sends for each normalized endpoint key
+    and returns False once a given endpoint is exhausted — the K_HAMMER equivalent
+    for the replay/probe_many path (perceive_think_act's K_HAMMER does NOT cover
+    replay). One replay_mcp_server process serves exactly one orchestrator run, so a
+    module-level instance IS the per-run scope, same pattern as RunBudget above."""
+
+    def __init__(self, per_endpoint: int = REPLAY_PER_ENDPOINT_CAP):
+        self._cap = max(0, int(per_endpoint))
+        self._counts: dict = {}
+        self._lock = threading.Lock()
+
+    def take(self, key: str) -> bool:
+        with self._lock:
+            n = self._counts.get(key, 0)
+            if n >= self._cap:
+                return False
+            self._counts[key] = n + 1
+            return True
+
+    def count(self, key: str) -> int:
+        with self._lock:
+            return self._counts.get(key, 0)
+
+
 def _default_probe_sleep() -> None:
     """Legacy no-pacer-injected fallback spacing between probe_many entries —
     kept only for a caller that passes neither `pacer=` nor `sleep_fn=`;
@@ -137,7 +174,7 @@ def _default_probe_sleep() -> None:
 
 
 def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None,
-               sleep_fn=None, pacer=None, budget=None) -> list[dict]:
+               sleep_fn=None, pacer=None, budget=None, endpoint_budget=None) -> list[dict]:
     """Bounded, read-only multi-URL probe: send up to `cap` GET/HEAD/OPTIONS
     requests in one call and return one row per request with status/length/timing
     only (no bodies — a big fanout must never flood the hunt's context). Each
@@ -247,6 +284,15 @@ def probe_many(requests: list, *, scope_gate, send_fn, cap: int | None = None,
                 row["refused"] = "out-of-scope-host-header"
                 out.append(row)
                 continue
+        # Per-endpoint replay cap (item 6): refuse once a single normalized
+        # endpoint has been probed REPLAY_PER_ENDPOINT_CAP times this run, so a
+        # hammer can't launder itself through the many-URL probe either. Checked
+        # AFTER the scope gate so an out-of-scope hammer never consumes budget.
+        if endpoint_budget is not None and not endpoint_budget.take(
+                endpoint_budget_key(method, url)):
+            row["refused"] = "endpoint-budget-exhausted"
+            out.append(row)
+            continue
         start = time.monotonic()
         # Drop any entry["body"] — probe_many's contract is read-only
         # (GET/HEAD/OPTIONS only, enforced above); forwarding a body on a
