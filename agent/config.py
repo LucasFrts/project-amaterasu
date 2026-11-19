@@ -1105,6 +1105,10 @@ DISTILL_MIN_REFLECTIONS = 2   # a run with fewer reflections + no confirmed isn'
 
 # --- Recon-Strategist (checklist-depth reasoning, Part 3) --------------------
 RECON_STRATEGIST_FLOOR_SECONDS = 45   # min seconds between recon-strategist calls
+# Below this many discovered endpoints a host's post-triage surface is "thin": the
+# recon-strategist is nudged to propose a deeper passive-URL/param-discovery stage
+# (those dispatch without the --content-discovery opt-in). Advisory only.
+RECON_THIN_SURFACE_ENDPOINTS = 10
 
 
 def recon_strategist_budget(live_hosts: int) -> int:
