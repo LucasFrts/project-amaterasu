@@ -164,6 +164,77 @@ def merge_authed_surface(sd, authed_items: list[dict]) -> int:
     return n
 
 
+# ── items 5 + 7: authz-focused worklist selection ─────────────────────────────
+# auth_hunt's budget is for AUTHENTICATED, object-scoped testing (IDOR/BOLA/privesc,
+# tested cross-account). A measured run spent 68% of its replay traffic re-fuzzing ONE
+# already-confirmed non-authz sqli endpoint (/rest/products/search) under the authed
+# persona — payload fuzzing that is the HUNT phase's job, 0 conversion. These pure
+# filters keep only authz-eligible leads out of the sweep and skip the non-authz
+# re-fuzz of an already-confirmed endpoint, while still allowing an authz-class
+# re-test of that same endpoint FROM A DIFFERENT IDENTITY (that IS the authz test).
+
+
+def is_authz_class(item: dict) -> bool:
+    """True when the lead's vuln_class is an authorization claim (IDOR/BAC/privesc/
+    auth-bypass/ATO) — the only classes the cross-account authz replay can prove."""
+    from amaterasu.agent import impact_validation as iv
+    return iv._is_authz(item.get("vuln_class"))
+
+
+def is_object_scoped_item(item: dict) -> bool:
+    """True when the lead's URL carries an object reference — a numeric/uuid id path
+    segment, or a ref-looking query param. Generic (reuses crawl.is_object_scoped /
+    config.OBJECT_REF_KEYS), never a target-specific endpoint list."""
+    from amaterasu.agent import crawl as _crawl
+    from amaterasu.agent.endpoint_matrix import url_to_endpoint
+    try:
+        ep = url_to_endpoint(str(item.get("url", "") or ""))
+    except Exception:
+        return False
+    params = list(ep.get("params") or [])
+    p = str(item.get("param", "") or "").strip()
+    # the item's own param may be a query KEY not already in the URL — include it so a
+    # `?id=` style ref carried only on the surface item still counts as object-scoped.
+    if p and not p.isdigit():
+        params = params + [p]
+    ep["params"] = params
+    return _crawl.is_object_scoped(ep)
+
+
+def authz_eligible(item: dict) -> bool:
+    """Should this lead be worked by auth_hunt at all? Eligible when it is an
+    authz-class lead, OR object-scoped (an id/ref to test cross-account), OR a
+    replay-sweep case (source='replay' — cross-account surface by construction).
+    A non-authz, non-object-scoped lead (sqli/xss payload fuzz on a search box)
+    is NOT eligible — that is the hunt phase's work."""
+    if str(item.get("source", "")) == "replay":
+        return True
+    return is_authz_class(item) or is_object_scoped_item(item)
+
+
+def select_authz_worklist(items: list[dict], confirmed: list[dict]):
+    """Partition an authed worklist into (kept, skipped). `skipped` carries a reason
+    per dropped lead for telemetry:
+      - 'not_authz_surface' (item 7): not authz-eligible — payload fuzz, not auth_hunt's job.
+      - 'confirmed_nonauthz' (item 5): endpoint already a confirmed finding AND the lead
+        is non-authz — re-fuzzing confirmed surface. An AUTHZ lead on the same confirmed
+        endpoint is a valid cross-account test and is KEPT."""
+    from amaterasu.agent.finding_gate import is_duplicate_finding
+    kept: list[dict] = []
+    skipped: list[dict] = []
+    conf = confirmed or []
+    for it in items or []:
+        if not authz_eligible(it):
+            skipped.append({"item": it, "reason": "not_authz_surface"})
+            continue
+        if not is_authz_class(it) and is_duplicate_finding(
+                {"vuln_class": it.get("vuln_class", ""), "url": it.get("url", "")}, conf):
+            skipped.append({"item": it, "reason": "confirmed_nonauthz"})
+            continue
+        kept.append(it)
+    return kept, skipped
+
+
 def retag_needs_session(sd) -> int:
     """Feedback edge (§4.8): an unauth surface item whose probe_memory shows a
     login wall / 401 is re-tagged authed so auth_hunt picks it up. Returns the count

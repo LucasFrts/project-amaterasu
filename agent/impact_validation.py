@@ -74,6 +74,15 @@ def _resolve_identities(cand: dict, identities: list) -> tuple:
     if not ids:
         return None, None
     prefer = str(cand.get("identity") or cand.get("as_identity") or "").strip()
+    if prefer:
+        # Item 8: normalize an abbreviated/misspelled label (userA) to the canonical
+        # registered identity name (eval-user-a) so the owner binds to the intended
+        # account instead of silently falling through to ids[0].
+        from amaterasu.agent import session as session_mod
+        canon = session_mod.canonical_identity(
+            prefer, [str(c.get("name", "")) for c in ids])
+        if canon:
+            prefer = canon
     owner = next((c for c in ids if str(c.get("name", "")) == prefer), None) if prefer else None
     if owner is None:
         owner = ids[0]
