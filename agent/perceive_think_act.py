@@ -15,6 +15,7 @@ into the caller.
 """
 from __future__ import annotations
 
+import json
 import random
 import re
 import time
@@ -165,6 +166,225 @@ class Decision:
     raw_reply_tail: str | None = None
 
 
+# ---------------------------------------------------------------------------
+# Tolerant JSON extraction for the explore `_analyze` reply.
+#
+# Live evidence (a `raw_reply_tail`-instrumented eval run) showed DeepSeek-flash
+# returning a CORRECT, actionable decision that was NOT valid JSON — the sole
+# defect being an UNQUOTED string value, e.g.:
+#     { "action":"type", "target":"input[name='name']", "value":Test User One, ...
+# The shared, strict `extract_json` (pure `json.loads`) rejects this, the model
+# re-makes the same class of quoting error on retry, and the explore bot
+# degrade-stops at iteration 0 → 0 POST bodies captured → the IIV battery is
+# starved. The repair below is SCOPED TO THE EXPLORE LOOP (it is not wired into
+# the shared `extract_json` used by the main hunt's `run_agent`, so hunt/promote
+# behavior is unchanged). It is pure text→JSON repair: it NEVER evals/executes
+# the reply, and the repaired dict still goes through `_analyze`'s existing
+# field/action validation, so a bad repair just degrades as before — it can
+# never synthesize an unsafe action.
+#
+# Malformations repaired (deterministic, dependency-free, stdlib only):
+#   * an UNQUOTED scalar string value after `"key":` (spaces, no quotes) → quoted
+#   * single-quote-delimited strings → double-quoted (JSON requires double)
+#   * trailing commas before `}`/`]`
+#   * a TRUNCATED / cut-off object (reply ran out mid-value): the fields that DID
+#     parse are salvaged by closing the object at the last complete key/value
+#     pair — so action/target/value (the fields that matter for acting) survive a
+#     tail that got cut.
+
+
+def _rebuild_json_scalars(s: str) -> str:
+    """Rewrite `s` so single-quoted strings become double-quoted and any UNQUOTED
+    scalar string value after a `:` is wrapped in double quotes. Numbers / true /
+    false / null are left bare. Double-quoted strings (and single quotes nested
+    INSIDE them, e.g. `input[name='name']`) are copied verbatim. Pure string
+    transform — no parsing, no eval."""
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    expect_value = False  # True right after a structural ':'
+    while i < n:
+        c = s[i]
+        if c == '"':
+            # Copy a double-quoted string verbatim, honoring backslash escapes.
+            j = i + 1
+            buf = ['"']
+            while j < n:
+                if s[j] == '\\' and j + 1 < n:
+                    buf.append(s[j:j + 2]); j += 2; continue
+                buf.append(s[j])
+                if s[j] == '"':
+                    j += 1; break
+                j += 1
+            out.append(''.join(buf)); i = j; expect_value = False; continue
+        if c == "'":
+            # Single-quoted string → double-quoted (escape inner double quotes).
+            j = i + 1
+            inner: list[str] = []
+            while j < n:
+                if s[j] == '\\' and j + 1 < n:
+                    inner.append(s[j:j + 2]); j += 2; continue
+                if s[j] == "'":
+                    j += 1; break
+                inner.append(s[j]); j += 1
+            text = ''.join(inner).replace('"', '\\"')
+            out.append('"' + text + '"'); i = j; expect_value = False; continue
+        if c == ':':
+            out.append(c); i += 1; expect_value = True; continue
+        if c == ',':
+            out.append(c); i += 1; expect_value = False; continue
+        if c in ' \t\r\n':
+            out.append(c); i += 1; continue  # whitespace keeps expect_value as-is
+        if c in '{[}]':
+            out.append(c); i += 1; expect_value = False; continue
+        if expect_value:
+            # A value that is not a string/object/array: read the raw token up to
+            # the next top-level `,`/`}`/`]`. Keep it bare if it is a JSON scalar
+            # (number/true/false/null); otherwise it is an unquoted string → quote.
+            j = i
+            depth = 0
+            while j < n:
+                cj = s[j]
+                if depth == 0 and cj in ',}]':
+                    break
+                if cj in '{[':
+                    depth += 1
+                elif cj in '}]':
+                    depth -= 1
+                j += 1
+            raw = s[i:j].strip()
+            if _is_json_scalar(raw):
+                out.append(raw)
+            else:
+                out.append('"' + raw.replace('\\', '\\\\').replace('"', '\\"') + '"')
+            i = j; expect_value = False; continue
+        out.append(c); i += 1  # stray char outside a value position: copy as-is
+    return ''.join(out)
+
+
+def _is_json_scalar(raw: str) -> bool:
+    """True if `raw` is a bare JSON scalar (number / true / false / null) that
+    must NOT be wrapped in quotes."""
+    if raw in ("true", "false", "null"):
+        return True
+    try:
+        float(raw)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def _strip_trailing_commas(s: str) -> str:
+    return re.sub(r",(\s*[}\]])", r"\1", s)
+
+
+def _balanced_object_prefix(s: str) -> str | None:
+    """The substring from the first `{` through its matching `}` (ignoring braces
+    inside strings), or None if the object is never closed (truncated)."""
+    start = s.find('{')
+    if start == -1:
+        return None
+    depth = 0; in_str = False; esc = False
+    for idx in range(start, len(s)):
+        c = s[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == '\\':
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0:
+                return s[start:idx + 1]
+    return None
+
+
+def _truncation_candidates(s: str):
+    """For a `{...` that never closes (truncated reply), yield closeable prefixes:
+    cut at each top-level comma (latest first) and append `}`, salvaging every
+    complete key/value pair that landed before the cut-off field."""
+    depth = 0; in_str = False; esc = False
+    cuts: list[int] = []
+    for idx, c in enumerate(s):
+        if in_str:
+            if esc:
+                esc = False
+            elif c == '\\':
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c in '{[':
+            depth += 1
+        elif c in '}]':
+            depth -= 1
+        elif c == ',' and depth == 1:
+            cuts.append(idx)
+    for idx in reversed(cuts):
+        yield s[:idx] + '}'
+
+
+def _repair_and_load(text: str) -> dict | None:
+    """Deterministically repair a near-valid object reply into a dict, or None.
+    Repairs unquoted scalar string values, single quotes, trailing commas, and a
+    truncated tail (see module note above). Returns None for genuinely garbage
+    with no recoverable object — so tolerance never masks a real failure."""
+    if not isinstance(text, str):
+        return None
+    start = text.find('{')
+    if start == -1:
+        return None
+    rebuilt = _rebuild_json_scalars(text[start:])
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(c: str):
+        c = c.strip()
+        if c and c not in seen:
+            seen.add(c)
+            candidates.append(c)
+
+    bp = _balanced_object_prefix(rebuilt)
+    for base in ([bp] if bp else []) + [rebuilt]:
+        _add(base)
+        _add(_strip_trailing_commas(base))
+    for t in _truncation_candidates(rebuilt):
+        _add(t)
+        _add(_strip_trailing_commas(t))
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def _tolerant_extract_json(text):
+    """Explore-scoped JSON extraction: strict `extract_json` first; on failure,
+    a deterministic repair pass (`_repair_and_load`). Returns the strict result
+    when it is a dict (unchanged behavior for valid replies), the repaired dict
+    when a near-valid reply could be salvaged, else the strict result (None /
+    non-dict) so the caller degrades exactly as before."""
+    strict = extract_json(text)
+    if isinstance(strict, dict):
+        return strict
+    repaired = _repair_and_load(text)
+    if repaired is not None:
+        return repaired
+    return strict
+
+
 def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, model: str,
              in_scope_hint: str | None = None,
              dom_budget: int = _DOM_PROMPT_BUDGET) -> Decision:
@@ -180,6 +400,10 @@ def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, mode
         '"rationale":"<one line>", "confidence":<0.0-1.0>, '
         '"new_knowledge":["<fact learned this step, if any>"]}. '
         'Use "stop" when the goal is met or you are stuck. '
+        "Return a SINGLE strict JSON object and nothing else -- no prose, no "
+        "code fence, no text before or after it. EVERY string value MUST be "
+        'wrapped in double quotes (e.g. "value":"Test User One", never '
+        '"value":Test User One). '
         "Choosing to navigate to an adjacent or intermediate in-scope screen "
         "instead of the most direct path toward the goal is a legitimate "
         "decision, not a failure to find the shortest route -- non-linear "
@@ -194,7 +418,7 @@ def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, mode
     try:
         text = provider.complete(prompt, model=model or "", max_turns=1,
                                  timeout=120, tools_on=False)
-        decision = extract_json(text)
+        decision = _tolerant_extract_json(text)
     except Exception:
         return Decision(action="stop", target=None, value=None,
                         rationale=_R_PROVIDER_ERROR, confidence=0.0,
