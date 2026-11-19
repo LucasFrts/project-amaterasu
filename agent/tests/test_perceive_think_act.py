@@ -3,6 +3,8 @@ import json
 
 from amaterasu.agent.perceive_think_act import (
     _resolve_in_scope_target,
+    _tolerant_extract_json,
+    _repair_and_load,
     _trim_dom,
     _RAW_REPLY_TAIL_CAP,
     Capture,
@@ -1154,6 +1156,145 @@ def test_analyze_small_dom_reaches_prompt_untouched():
     _analyze(Capture(url="u", dom=dom, network_tail=[], step_index=0),
              goal="g", history=[], provider=provider, model="m")
     assert dom in provider.last_prompt
+
+
+# --- IIV blocker fix: tolerant JSON repair for the explore reply ------------
+
+# The EXACT malformed reply DeepSeek-flash returned in a live eval run, captured
+# off the degraded explore_step's raw_reply_tail. A correct, actionable decision
+# whose ONLY defect is the UNQUOTED string value `"value":Test User One`. The
+# sample is truncated at the final `confidence` field (the tail was cut off).
+_UNQUOTED_BLOB_TRUNCATED = (
+    '{ "action":"type", "target":"input[name=\'name\']", '
+    '"value":Test User One, '
+    '"rationale":"Start filling the name field with a plausible fake value '
+    'to begin exploring forms.", "confidence": '
+)
+
+# Same reply, but the cut-off lands AFTER confidence, mid-`new_knowledge` — a
+# fully-usable decision once the truncated trailing field is dropped.
+_UNQUOTED_BLOB_TRUNCATED_AFTER_CONF = (
+    '{ "action":"type", "target":"input[name=\'name\']", '
+    '"value":Test User One, '
+    '"rationale":"Start filling the name field.", '
+    '"confidence":0.6, "new_knowledge":["the signup form is pres'
+)
+
+# A complete (not truncated) version of the same malformed reply.
+_UNQUOTED_BLOB_COMPLETE = (
+    '{ "action":"type", "target":"input[name=\'name\']", '
+    '"value":Test User One, '
+    '"rationale":"Start filling the name field.", '
+    '"confidence":0.6, "new_knowledge":[] }'
+)
+
+
+def test_tolerant_parser_repairs_unquoted_value_blob():
+    # (a) the tolerant parser turns the unquoted-value blob into the correct
+    # dict with value == "Test User One". The exact live sample is truncated at
+    # confidence, so the salvage keeps action/target/value/rationale.
+    parsed = _repair_and_load(_UNQUOTED_BLOB_TRUNCATED)
+    assert isinstance(parsed, dict)
+    assert parsed["action"] == "type"
+    assert parsed["target"] == "input[name='name']"
+    assert parsed["value"] == "Test User One"
+
+
+def test_tolerant_parser_truncated_after_confidence_yields_usable_decision():
+    # (b1) truncated mid-new_knowledge (confidence intact) salvages a usable
+    # action/target/value/confidence decision.
+    parsed = _repair_and_load(_UNQUOTED_BLOB_TRUNCATED_AFTER_CONF)
+    assert isinstance(parsed, dict)
+    assert parsed["action"] == "type"
+    assert parsed["value"] == "Test User One"
+    assert parsed["confidence"] == 0.6
+
+
+def test_tolerant_parser_repairs_single_quotes_and_trailing_comma():
+    parsed = _repair_and_load(
+        "{'action':'click', 'target':'uid-3', 'rationale':'go', "
+        "'confidence':0.4, 'new_knowledge':[],}")
+    assert parsed["action"] == "click"
+    assert parsed["target"] == "uid-3"
+    assert parsed["confidence"] == 0.4
+
+
+def test_tolerant_parser_returns_none_for_genuine_garbage():
+    assert _repair_and_load("not json at all, just prose") is None
+    assert _repair_and_load("I was thinking { the answer is maybe") is None
+
+
+def test_tolerant_extract_json_prefers_strict_for_valid_reply():
+    reply = '```json\n{"action":"stop","rationale":"done","confidence":0.5}\n```'
+    assert _tolerant_extract_json(reply) == {
+        "action": "stop", "rationale": "done", "confidence": 0.5}
+
+
+def test_analyze_repairs_unquoted_value_into_type_decision():
+    # (c) _analyze with a provider returning the malformed-but-complete blob now
+    # returns a clean `type` Decision (NOT a degraded _R_UNPARSEABLE stop).
+    provider = _FakeProvider(reply=_UNQUOTED_BLOB_COMPLETE)
+    decision = _analyze(_capture_fixture(), goal="g", history=[],
+                        provider=provider, model="m")
+    assert decision.action == "type"
+    assert decision.target == "input[name='name']"
+    assert decision.value == "Test User One"
+    assert decision.rationale == "Start filling the name field."
+
+
+def test_analyze_truncated_after_confidence_acts_not_degrades():
+    provider = _FakeProvider(reply=_UNQUOTED_BLOB_TRUNCATED_AFTER_CONF)
+    decision = _analyze(_capture_fixture(), goal="g", history=[],
+                        provider=provider, model="m")
+    assert decision.action == "type"
+    assert decision.value == "Test User One"
+
+
+def test_analyze_truncated_at_confidence_degrades_cleanly_not_unparseable():
+    # (b2) truncated BEFORE confidence completes: the structure is salvaged but a
+    # required field (confidence) is missing, so _analyze degrades on the
+    # missing field -- NOT _R_UNPARSEABLE. Tolerance recovered the object; the
+    # existing field validation still owns the verdict.
+    from amaterasu.agent.perceive_think_act import _R_MISSING_FIELD, _R_UNPARSEABLE
+    provider = _FakeProvider(reply=_UNQUOTED_BLOB_TRUNCATED)
+    decision = _analyze(_capture_fixture(), goal="g", history=[],
+                        provider=provider, model="m")
+    assert decision.action == "stop"
+    assert decision.rationale == _R_MISSING_FIELD
+    assert decision.rationale != _R_UNPARSEABLE
+
+
+def test_analyze_genuine_garbage_still_degrades_unparseable():
+    # (d) tolerance must not mask a real failure: an un-recoverable reply still
+    # degrades to _R_UNPARSEABLE.
+    from amaterasu.agent.perceive_think_act import _R_UNPARSEABLE
+    provider = _FakeProvider(reply="not json at all, just prose")
+    decision = _analyze(_capture_fixture(), goal="g", history=[],
+                        provider=provider, model="m")
+    assert decision.action == "stop"
+    assert decision.rationale == _R_UNPARSEABLE
+
+
+def test_analyze_strict_valid_reply_parses_unchanged():
+    # (e) a strict-valid reply is still parsed by the strict path, unchanged.
+    reply = (
+        '```json\n{"action":"click","target":"uid-5","value":null,'
+        '"rationale":"ok","confidence":0.8,"new_knowledge":["x"]}\n```')
+    provider = _FakeProvider(reply=reply)
+    decision = _analyze(_capture_fixture(), goal="g", history=[],
+                        provider=provider, model="m")
+    assert decision.action == "click"
+    assert decision.target == "uid-5"
+    assert decision.value is None
+    assert decision.new_knowledge == ["x"]
+
+
+def test_analyze_prompt_hardens_double_quote_instruction():
+    provider = _FakeProvider(
+        reply='```json\n{"action":"stop","rationale":"x","confidence":0.1}\n```')
+    _analyze(_capture_fixture(), goal="g", history=[], provider=provider, model="m")
+    assert "double quotes" in provider.last_prompt
+    assert "single" not in provider.last_prompt.lower() or "double quotes" in provider.last_prompt
 
 
 @pytest.mark.parametrize("target", [
