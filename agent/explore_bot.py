@@ -191,7 +191,8 @@ def explore_host(host: str, *, scope_gate, provider, sd, auth_ctx=None,
                  no_progress_limit: int = 4, flow_cap: int = 2,
                  max_iterations: int = 25, run_loop_fn=run_loop, apex_dir=None,
                  agent_id: str | None = None, parent: str | None = None,
-                 min_acted_before_stop: int = 1, max_stop_rejections: int = 3) -> dict:
+                 min_acted_before_stop: int = 1, min_submits_before_stop: int = 1,
+                 max_stop_rejections: int = 3) -> dict:
     goal = _build_goal(n_wander)
     # When an apex_dir is given, capture the request bodies of the writes the bot
     # fires (reduced to body_shape) so the post-explore_bot IIV battery pass can
@@ -215,6 +216,7 @@ def explore_host(host: str, *, scope_gate, provider, sd, auth_ctx=None,
             auth_ctx=auth_ctx, event_log=event_log, on_request=on_request,
             agent_id=agent_id, parent=parent, in_scope_hint=host,
             min_acted_before_stop=min_acted_before_stop,
+            min_submits_before_stop=min_submits_before_stop,
             max_stop_rejections=max_stop_rejections,
         )
         last_result = result

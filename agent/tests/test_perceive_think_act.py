@@ -6,6 +6,7 @@ from amaterasu.agent.perceive_think_act import (
     _tolerant_extract_json,
     _repair_and_load,
     _trim_dom,
+    _dom_has_form,
     _RAW_REPLY_TAIL_CAP,
     Capture,
     Decision,
@@ -1295,6 +1296,139 @@ def test_analyze_prompt_hardens_double_quote_instruction():
     _analyze(_capture_fixture(), goal="g", history=[], provider=provider, model="m")
     assert "double quotes" in provider.last_prompt
     assert "single" not in provider.last_prompt.lower() or "double quotes" in provider.last_prompt
+
+
+# --- IIV body-capture: submit-attempt floor + form-aware steer (levers 1-3) --
+
+
+class _FormBackend(_LoopBackend):
+    """DOM always shows a fillable form -> the submit-floor applies and the
+    `_analyze` form steer fires. Generic markup, not framework-specific."""
+
+    def snapshot_dom(self):
+        self.call_order.append(("snapshot_dom",))
+        return ('<form action="/create">'
+                '<input uid="name-1" name="name">'
+                '<button uid="go" type="submit">Save</button></form>')
+
+
+def test_dom_has_form_detects_form_elements_generically():
+    assert _dom_has_form('<input name="q">')
+    assert _dom_has_form("<TEXTAREA></TEXTAREA>")          # case-insensitive
+    assert _dom_has_form("<select><option>a</option></select>")
+    assert _dom_has_form('<div contenteditable="true"></div>')
+    assert _dom_has_form('<button type="submit">x</button>')
+    assert not _dom_has_form("<html><p>just prose, no form</p></html>")
+    assert not _dom_has_form("")
+    assert not _dom_has_form(None)
+
+
+def test_stop_held_until_submit_attempted_when_form_present():
+    # Lever 1: a wander/navigate satisfies the acted-floor, but with a form on
+    # screen and NO submit tried, the stop must be nudged (not honored) until a
+    # `submit` is attempted -- and the scripted type->submit must actually run.
+    provider = _RecordingSequenceProvider([
+        _reply_for("navigate", new_knowledge=["k1"], target="https://x.test/a"),
+        _reply_for("navigate", new_knowledge=["k2"], target="https://x.test/b"),
+        _reply_for("stop"),                         # premature: acted, never submitted
+        _reply_for("type", target="name-1"),
+        _reply_for("submit", target="go"),
+        _reply_for("stop"),                         # now honored: a submit happened
+    ])
+    backend = _FormBackend()
+    result = run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: backend, max_iterations=25,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(k=100),
+        min_acted_before_stop=1, min_submits_before_stop=1, max_stop_rejections=3,
+    )
+    assert result.status == "completed"
+    # the type -> submit sequence actually executed on the backend, in order
+    assert ("fill", "name-1", None) in backend.call_order
+    assert ("click", "go") in backend.call_order
+    assert (backend.call_order.index(("fill", "name-1", None))
+            < backend.call_order.index(("click", "go")))
+    # the premature stop (4th prompt onward) carried the submit-nudge
+    assert any("premature-stop" in p for p in provider.prompts[3:])
+
+
+def test_form_present_but_unsubmittable_terminates_bounded_not_hang():
+    # Lever 1 bound: a bot that acts but can never get a submit through still
+    # stops honestly within max_stop_rejections -- no hang, honest "why".
+    provider = _SequenceProvider([
+        _reply_for("navigate", new_knowledge=["k"], target="https://x.test/a"),
+        _reply_for("stop"),   # repeats forever -> never submits
+    ])
+    backend = _FormBackend()
+    result = run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: backend, max_iterations=25,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(k=100),
+        min_acted_before_stop=1, min_submits_before_stop=1, max_stop_rejections=3,
+    )
+    assert result.status == "stopped"
+    assert "without submitting a form" in result.why
+    # navigate + 3 nudged stops + 1 honest stop = 5, well under max_iterations=25
+    assert len(result.steps) == 5
+
+
+def test_submit_floor_does_not_apply_on_formless_screen():
+    # A formless screen cannot be submitted to -> the submit-floor must NOT nudge
+    # there; one real acted step lets a stop be honored at once (no false hang).
+    provider = _SequenceProvider([
+        _reply_for("navigate", new_knowledge=["k"], target="https://x.test/b"),
+        _reply_for("stop"),
+    ])
+    result = run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: _LoopBackend(), max_iterations=10,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(),
+        min_acted_before_stop=1, min_submits_before_stop=1,
+    )
+    assert result.status == "completed"
+    assert len(result.steps) == 2
+
+
+def test_analyze_injects_form_fill_steer_when_form_present():
+    # Lever 2: with a form on screen, the prompt explicitly tells the model to
+    # type into a field then submit, not navigate away.
+    form_dom = '<form><input uid="f1" name="q"></form>'
+    provider = _FakeProvider(
+        reply='```json\n{"action":"stop","rationale":"x","confidence":0.1}\n```')
+    _analyze(Capture(url="u", dom=form_dom, network_tail=[], step_index=0),
+             goal="g", history=[], provider=provider, model="m")
+    assert "FORM or input field is PRESENT" in provider.last_prompt
+    assert "submit" in provider.last_prompt.lower()
+
+
+def test_analyze_omits_form_steer_when_no_form_present():
+    # Back-compat: a formless screen's prompt is unchanged (no form steer).
+    provider = _FakeProvider(
+        reply='```json\n{"action":"stop","rationale":"x","confidence":0.1}\n```')
+    _analyze(Capture(url="u", dom="<html><p>just prose</p></html>",
+                     network_tail=[], step_index=0),
+             goal="g", history=[], provider=provider, model="m")
+    assert "FORM or input field is PRESENT" not in provider.last_prompt
+
+
+def test_trim_dom_preserves_form_input_textarea_select_submit_nodes():
+    # Lever 3: a large DOM whose form elements sit deep must still surface them
+    # (and a uid on an input) in the trimmed prompt -- the bot can only type into
+    # a field it can see.
+    big = ("x" * 40000
+           + '<form action="/create">'
+           + '<input uid="in-1" name="title">'
+           + '<textarea uid="ta-1" name="body"></textarea>'
+           + '<select uid="sel-1" name="cat"></select>'
+           + '<button uid="btn-1" type="submit">Save</button>'
+           + "</form>"
+           + "y" * 40000)
+    out = _trim_dom(big, 3000)
+    assert len(out) <= 3000
+    assert 'uid="in-1"' in out        # the input's uid survives (can be typed into)
+    assert "<textarea" in out
+    assert "<select" in out
+    assert 'type="submit"' in out or "<button" in out
 
 
 @pytest.mark.parametrize("target", [

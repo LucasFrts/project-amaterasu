@@ -341,6 +341,25 @@ def test_explore_host_threads_stop_knobs_and_defaults_min_acted_to_1():
     assert seen[1]["max_stop_rejections"] == 5
 
 
+def test_explore_host_threads_min_submits_before_stop_default_1():
+    # Breaks if explore_host drops the submit-floor threading or flips its
+    # production default of min_submits_before_stop away from 1.
+    seen = []
+
+    def fake_run_loop(host, goal, **kwargs):
+        seen.append(kwargs)
+        return LoopResult(status="completed", steps=[], knowledge=[],
+                           cost_usd=0.0, why="x")
+
+    explore_host("x.test", scope_gate=_FakeScopeGate(), provider=_FakeProvider(),
+                 sd=_FakeSubdomain(), run_loop_fn=fake_run_loop)
+    assert seen[0]["min_submits_before_stop"] == 1
+    explore_host("x.test", scope_gate=_FakeScopeGate(), provider=_FakeProvider(),
+                 sd=_FakeSubdomain(), run_loop_fn=fake_run_loop,
+                 min_submits_before_stop=0)
+    assert seen[1]["min_submits_before_stop"] == 0
+
+
 def test_step_to_endpoint_skips_submit_uid():
     from amaterasu.agent.explore_bot import _step_to_endpoint
     from amaterasu.agent.perceive_think_act import Decision

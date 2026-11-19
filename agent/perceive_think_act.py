@@ -93,6 +93,29 @@ _INTERACTIVE_MARKERS = (
     "role='button'", "onclick", "contenteditable", "type=\"submit\"", "name=",
 )
 
+# Generic (framework-agnostic) markers of a FILLABLE/SUBMITTABLE form on the
+# current screen. Used two ways: (1) `_analyze` injects a "fill-then-submit, do
+# not navigate away" steer when one is present, and (2) `run_loop`'s stop-floor
+# only pushes the bot toward a `submit` when a form is actually on-screen (so a
+# formless dead end still stops honestly instead of being nudged forever). Kept
+# deliberately generic — any SPA/any framework — never a juice-shop/Angular
+# selector (see memory feedback_generic_over_juiceshop).
+_FORM_MARKERS = (
+    "<input", "<textarea", "<select", "<form", "type=\"submit\"",
+    "type='submit'", "role=\"textbox\"", "role='textbox'", "contenteditable",
+)
+
+
+def _dom_has_form(dom) -> bool:
+    """True when the captured DOM shows a fillable/submittable form element
+    (input/textarea/select/form/submit-button/contenteditable), generically.
+    Runs on the FULL captured DOM, not the trimmed prompt slice, so detection
+    never depends on what survived `_trim_dom`."""
+    if not isinstance(dom, str) or not dom:
+        return False
+    low = dom.lower()
+    return any(m in low for m in _FORM_MARKERS)
+
 
 def _raw_reply_tail(text) -> str | None:
     """A bounded, single-line snapshot of the raw provider reply, for degraded-
@@ -391,6 +414,17 @@ def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, mode
     tail = (history or [])[-_HISTORY_TAIL:]
     scope_line = (f"IN SCOPE: {in_scope_hint}. Only navigate to URLs on this host; "
                   "never navigate off it.\n\n" if in_scope_hint else "")
+    # Per-screen bias (IIV body-capture lever 2): when a fillable form is on the
+    # current screen, the correct next move is almost always to fill a field and
+    # submit it -- NOT to navigate away. A submit is what fires the POST/PUT the
+    # IIV battery needs a body from, so steer the model hard toward it here.
+    form_line = (
+        "A FORM or input field is PRESENT on this screen. Unless you have already "
+        "submitted it, the correct next move is to `type` a plausible, realistic "
+        "value into a visible input field on this screen (set target to that "
+        "field's uid or selector) and then `submit` the form (or click its submit "
+        "button) -- do NOT navigate away from a fillable form before submitting "
+        "it.\n\n" if _dom_has_form(capture.dom) else "")
     prompt = (
         "You are hunting one goal in a web application, one step at a time. "
         "Return ONE next decision as JSON, nothing else. Schema: "
@@ -410,6 +444,7 @@ def _analyze(capture: Capture, *, goal: str, history: list[dict], provider, mode
         "navigation is a valid option when it helps you learn the app or "
         "reach the goal another way.\n\n"
         f"{scope_line}"
+        f"{form_line}"
         f"GOAL: {goal}\n\n"
         f"CURRENT URL: {capture.url}\n\n"
         f"CURRENT DOM:\n{_trim_dom(capture.dom, dom_budget)}\n\n"
@@ -731,8 +766,8 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
              in_scope_hint: str | None = None, jitter_fn=None, rate_tracker=None,
              auth_ctx: dict | None = None, event_log=None, on_request=None,
              agent_id: str | None = None, parent: str | None = None,
-             min_acted_before_stop: int = 1, max_stop_rejections: int = 3,
-             analyze_attempts: int = 3,
+             min_acted_before_stop: int = 1, min_submits_before_stop: int = 1,
+             max_stop_rejections: int = 3, analyze_attempts: int = 3,
              dom_budget: int = _DOM_PROMPT_BUDGET) -> LoopResult:
     if jitter_fn is None:
         jitter_fn = default_jitter
@@ -766,6 +801,7 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
     no_progress = 0
     out_of_scope_blocks = 0
     acted_count = 0
+    submits_attempted = 0
     stop_rejections = 0
     # Identities of every ACTED target seen so far in this call. Reaching a
     # NEVER-SEEN target counts as progress even with empty new_knowledge. Keyed
@@ -812,7 +848,23 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
                 # give-up: never nudge/retry it (a dead provider would burn up
                 # to max_stop_rejections more LLM calls) -- end immediately.
                 degraded = decision.rationale in _DEGRADED_STOP_RATIONALES
-                if degraded or acted_count >= min_acted_before_stop:
+                # Submit-attempt floor (IIV body-capture lever 1): a mere
+                # wander/navigate satisfies min_acted_before_stop but produces NO
+                # POST body, so the IIV battery stays starved. When a fillable
+                # form is on the CURRENT screen, the goal is not "satisfied" until
+                # the bot has actually attempted a `submit` -- so hold the stop
+                # (nudge toward fill+submit) while a form is right there and no
+                # submit has been tried yet. A formless screen cannot be submitted
+                # to, so the submit floor does not apply there and the acted floor
+                # alone governs (no false nudge-hang on a genuine dead end). Both
+                # paths stay bounded by max_stop_rejections below.
+                submit_floor_pending = (
+                    min_submits_before_stop > 0
+                    and submits_attempted < min_submits_before_stop
+                    and _dom_has_form(capture.dom))
+                floor_met = (acted_count >= min_acted_before_stop
+                             and not submit_floor_pending)
+                if degraded or floor_met:
                     step = {"capture_summary": capture.url, "decision": decision,
                             "acted": False, "blocked_reason": None}
                     steps.append(step)
@@ -860,8 +912,12 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
                           step_index=i, decision=decision, acted=False,
                           blocked_reason=None)
                 status = "stopped"
-                why = (f"stopped without any in-scope action after "
-                       f"{stop_rejections} nudges")
+                if acted_count == 0:
+                    why = (f"stopped without any in-scope action after "
+                           f"{stop_rejections} nudges")
+                else:
+                    why = (f"stopped without submitting a form after "
+                           f"{stop_rejections} nudges")
                 break
 
             act_result = _act(decision, backend, scope_gate=scope_gate,
@@ -902,6 +958,11 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
             if act_result["acted"]:
                 out_of_scope_blocks = 0  # cap is for CONSECUTIVE off-scope steps
                 acted_count += 1
+                # A dispatched `submit` is the move that actually fires the
+                # POST/PUT the IIV battery captures a body from -- count it so the
+                # stop-floor (lever 1) knows the bot has tried to submit a form.
+                if decision.action == "submit":
+                    submits_attempted += 1
             is_new_target = False
             if act_result["acted"] and decision.target is not None:
                 ident = _target_identity(str(decision.target))
