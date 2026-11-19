@@ -1446,3 +1446,171 @@ def test_parser_differential_targets_failclosed_without_gate(target):
     r, backend = _act_nav(target, gate=gate)
     assert r["acted"] is False and r["blocked_reason"] == "out-of-scope"
     assert backend.calls == [] and not hasattr(gate, "called")
+
+
+# --- IIV round 2: deterministic forced-submit of a filled-but-unsubmitted form
+#
+# Live diagnosis (second IIV fix round): the explore_bot now `type`s into form
+# fields (the submit-floor + form steer landed) but then navigates/clicks away
+# or exhausts its iteration budget WITHOUT ever issuing a `submit`, so no
+# POST/PUT/PATCH fires and `battery_iiv_bodies` stays 0. The fix: once the bot
+# has typed into a form, run_loop deterministically forces exactly ONE `submit`
+# of that form (through the SAME scope/rate/safety _act gate) before honoring a
+# move that leaves the form (navigate/wait/stop) AND at iteration-budget
+# exhaustion. `_FormBackend` (above) renders a form with a submit button
+# uid="go"; _find_submit_target picks that button, not the "name-1" input.
+
+from amaterasu.agent.perceive_think_act import _find_submit_target  # noqa: E402
+
+
+def test_find_submit_target_picks_the_submit_button_not_the_input():
+    # Generic (no juice-shop selectors): the <button type=submit> uid is
+    # returned, never the preceding <input>'s uid.
+    dom = ('<form><input uid="fld-1" name="q">'
+           '<button uid="btn-1" type="submit">Go</button></form>')
+    assert _find_submit_target(dom) == "btn-1"
+    # the production _FormBackend form resolves to its submit button
+    assert _find_submit_target(_FormBackend().snapshot_dom()) == "go"
+    # a11y-tree style node on its own line with a role=button marker
+    assert _find_submit_target('row\nbutton "Save" uid="b7" role="button"\nrow') == "b7"
+    # no submittable control present -> None (caller falls back to typed field)
+    assert _find_submit_target('<div><input uid="x1"></div>') is None
+    assert _find_submit_target("") is None
+    assert _find_submit_target(None) is None
+
+
+def test_type_then_navigate_forces_submit_before_leaving_form():
+    # The exact live gap: type into a form, then try to navigate away. A `submit`
+    # (click on the form's submit button) MUST be dispatched; the navigate-away
+    # is intercepted (not honored this step).
+    backend = _FormBackend()
+    provider = _SequenceProvider([
+        _reply_for("type", target="name-1"),
+        _reply_for("navigate", target="https://x.test/elsewhere"),
+        _reply_for("stop"),
+    ])
+    result = run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: backend, max_iterations=10,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(k=100),
+    )
+    assert ("fill", "name-1", None) in backend.call_order
+    assert ("click", "go") in backend.call_order            # forced submit fired
+    assert (backend.call_order.index(("fill", "name-1", None))
+            < backend.call_order.index(("click", "go")))    # fill, THEN submit
+    # the navigate-away was intercepted, not dispatched
+    assert ("navigate", "https://x.test/elsewhere") not in backend.call_order
+    assert any(getattr(s["decision"], "action", None) == "submit"
+               for s in result.steps)
+
+
+def test_type_then_budget_exhaustion_forces_final_submit():
+    # The bot types into the form every iteration and never submits; when the
+    # iteration budget runs out, a final forced submit must still fire.
+    backend = _FormBackend()
+    provider = _SequenceProvider([_reply_for("type", target="name-1")])
+    result = run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: backend, max_iterations=3,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(k=100),
+    )
+    assert result.status == "stopped"
+    assert ("click", "go") in backend.call_order            # final forced submit
+    assert sum(1 for s in result.steps
+               if getattr(s["decision"], "action", None) == "submit") == 1
+
+
+def test_forced_submit_refused_by_scope_is_recorded_and_does_not_loop():
+    # A scope/safety-refused forced submit is recorded (acted=False, out-of-scope)
+    # and never retried in a loop.
+    backend = _FormBackend()
+    provider = _SequenceProvider([
+        _reply_for("type", target="name-1"),
+        _reply_for("wait"),
+    ])
+    gate = _FakeGate(allowed=False)
+    result = run_loop(
+        "x.test", "g", scope_gate=gate, provider=provider,
+        backend_factory=lambda: backend, max_iterations=4,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(k=100),
+    )
+    assert ("click", "go") not in backend.call_order        # refused: never dispatched
+    forced = [s for s in result.steps
+              if getattr(s["decision"], "action", None) == "submit"]
+    assert len(forced) == 1                                  # one attempt, no loop
+    assert forced[0]["acted"] is False
+    assert forced[0]["blocked_reason"] == "out-of-scope"
+    assert len(result.steps) <= 4                            # bounded, no hang
+
+
+def test_no_type_means_no_forced_submit():
+    # Without any type (nothing filled), no spurious submit is forced even across
+    # navigate -> stop on a formless screen.
+    backend = _LoopBackend()  # default dom has no form
+    provider = _SequenceProvider([
+        _nav_reply("https://x.test/a", kn=["k1"]),
+        _reply_for("stop"),
+    ])
+    result = run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: backend, max_iterations=6,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(k=100),
+    )
+    assert not any(getattr(s["decision"], "action", None) == "submit"
+                   for s in result.steps)
+    assert ("click", "go") not in backend.call_order
+    assert result.status == "completed"
+
+
+def test_forced_submit_post_body_is_offered_to_on_request():
+    # End-to-end: the POST fired by the forced submit is observed and offered to
+    # the on_request body-capture hook (this is what feeds battery_iiv_bodies).
+    class _SubmitEmittingBackend(_FormBackend):
+        def __init__(self):
+            super().__init__()
+            self._net = []
+
+        def observe_network(self, since=None):
+            return list(self._net)
+
+        def click(self, uid):
+            super().click(uid)
+            self._net.append({"reqid": 99, "method": "POST",
+                              "url": "https://x.test/api/thing", "status": 200})
+
+    backend = _SubmitEmittingBackend()
+    seen = []
+    provider = _SequenceProvider([
+        _reply_for("type", target="name-1"),
+        _reply_for("navigate", target="https://x.test/elsewhere"),
+        _reply_for("stop"),
+    ])
+    run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: backend, max_iterations=10,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(k=100),
+        on_request=lambda b, row: seen.append(row),
+    )
+    assert any(r.get("method") == "POST" and r.get("reqid") == 99 for r in seen)
+
+
+def test_model_chosen_submit_clears_pending_no_double_submit():
+    # If the model itself submits after typing, pending is cleared -> the loop
+    # does NOT force a second (duplicate) submit afterwards.
+    backend = _FormBackend()
+    provider = _SequenceProvider([
+        _reply_for("type", target="name-1"),
+        _reply_for("submit", target="go"),
+        _reply_for("navigate", target="https://x.test/next"),
+        _reply_for("stop"),
+    ])
+    result = run_loop(
+        "x.test", "g", scope_gate=_gate_allow_all(), provider=provider,
+        backend_factory=lambda: backend, max_iterations=10,
+        no_progress_limit=10, jitter_fn=lambda: 0, rate_tracker=RateTracker(k=100),
+    )
+    # exactly one submit step total (the model's own), no forced duplicate
+    assert sum(1 for s in result.steps
+               if getattr(s["decision"], "action", None) == "submit") == 1
+    # the navigate after the real submit IS honored (pending was cleared)
+    assert ("navigate", "https://x.test/next") in backend.call_order

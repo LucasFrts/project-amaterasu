@@ -117,6 +117,56 @@ def _dom_has_form(dom) -> bool:
     return any(m in low for m in _FORM_MARKERS)
 
 
+# Generic (framework-agnostic) markers of a SUBMIT CONTROL in the captured DOM
+# -- a real submit button, a submit-typed input, or an element with the button
+# role. `_find_submit_target` uses these to pick the handle the deterministic
+# forced-submit clicks. Never a juice-shop/Angular selector (memory
+# feedback_generic_over_juiceshop).
+_SUBMIT_CONTROL_MARKERS = (
+    "type=\"submit\"", "type='submit'", "<button", "</button",
+    "role=\"button\"", "role='button'",
+)
+
+
+def _find_submit_target(dom):
+    """Best-effort, generic scan of the captured DOM for a submit control's
+    handle (uid/ref), so the deterministic forced-submit clicks the FORM'S
+    SUBMIT BUTTON rather than the text field the bot just filled.
+
+    Each DOM line is examined tag-by-tag (so an `<input>` and a neighbouring
+    `<button type=submit>` on the same minified line are isolated -- the input's
+    uid is never mistaken for the button's), while a line with no tags (an
+    accessibility-tree node such as `button "Save" uid=b7`) is examined whole.
+    The FIRST element carrying a submit marker AND a uid/ref token wins. Returns
+    None when no submittable control can be identified -- the caller then falls
+    back to the last-typed field's own target, so a `submit` is always still
+    dispatched. Framework-agnostic; never raises."""
+    if not isinstance(dom, str) or not dom:
+        return None
+    for line in dom.split("\n"):
+        parts = re.split(r"(<[^<>]+>)", line) if "<" in line else [line]
+        for part in parts:
+            if not part:
+                continue
+            low = part.lower()
+            if not any(m in low for m in _SUBMIT_CONTROL_MARKERS):
+                continue
+            for pat in (r'uid="([^"]+)"', r"uid='([^']+)'", r'uid=([^\s>"\']+)',
+                        r'\[ref=([^\]]+)\]', r'\bref="([^"]+)"', r"\bref='([^']+)'"):
+                m = re.search(pat, part, re.I)
+                if m:
+                    return m.group(1)
+    return None
+
+
+# Decisions that LEAVE a form (abandon it without submitting). When a field has
+# been filled but not yet submitted, run_loop deterministically fires one
+# `submit` of that form before honoring any of these (IIV body-capture lever 3).
+_FORCE_SUBMIT_BEFORE = ("navigate", "wait", "stop")
+_FORCED_SUBMIT_RATIONALE = (
+    "forced-submit: deterministic submit of a filled-but-unsubmitted form")
+
+
 def _raw_reply_tail(text) -> str | None:
     """A bounded, single-line snapshot of the raw provider reply, for degraded-
     step telemetry. Never unbounded: whitespace is collapsed and the body is
@@ -812,8 +862,61 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
     # without resetting (nothing prior to differ from), preserving the
     # pre-existing no-progress-on-first-repeated-step semantics.
     seen_targets: set = set()
+    # A form field has been filled this run but not yet submitted. Holds the
+    # handle the deterministic forced-submit will click (preferring the form's
+    # submit button, else the filled field itself) and the value last typed.
+    # Set on a successful `type` onto a form; cleared the moment a submit (forced
+    # or model-chosen) is dispatched -- so at most ONE forced submit per filled
+    # form (IIV body-capture lever 3).
+    pending_submit_target: str | None = None
+    pending_submit_value: str | None = None
     status = "stopped"
     why = f"reached max_iterations={max_iterations}"
+
+    def _harvest_writes(cap):
+        """Offer every observed WRITE row in `cap` to the on_request body hook
+        (inert when on_request is None; never raises)."""
+        if on_request is None:
+            return
+        for _row in (cap.network_tail or []):
+            if str((_row or {}).get("method", "")).upper() in _WRITE_METHODS:
+                try:
+                    on_request(backend, _row)
+                except Exception:
+                    pass
+
+    def _flush_pending_submit(step_index):
+        """Fire exactly ONE `submit` of a filled-but-unsubmitted form through the
+        SAME scope/rate/safety `_act` gate, then clear the pending handle so it
+        is never retried in a loop. A gate-refused submit is recorded (acted
+        False) and dropped, never retried. Clicking the form's discovered submit
+        button is what fires the POST/PUT the IIV battery captures a body from;
+        the resulting write is harvested immediately (there may be no next
+        iteration -- e.g. at budget exhaustion). No-op when nothing is pending."""
+        nonlocal pending_submit_target, pending_submit_value
+        nonlocal acted_count, submits_attempted, out_of_scope_blocks
+        if pending_submit_target is None:
+            return
+        target, value = pending_submit_target, pending_submit_value
+        pending_submit_target = None   # one forced submit per filled form
+        pending_submit_value = None
+        forced = Decision(action="submit", target=target, value=value,
+                          rationale=_FORCED_SUBMIT_RATIONALE, confidence=0.0,
+                          new_knowledge=[])
+        fr = _act(forced, backend, scope_gate=scope_gate, jitter_fn=jitter_fn,
+                  rate_tracker=rate_tracker, wander_state={}, base=target_url(host))
+        fstep = {"capture_summary": target, "decision": forced,
+                 "acted": fr["acted"], "blocked_reason": fr["blocked_reason"]}
+        steps.append(fstep)
+        history.append(fstep)
+        _emit_step(event_log, host=host, agent_id=agent_id, parent=parent,
+                  step_index=step_index, decision=forced, acted=fr["acted"],
+                  blocked_reason=fr["blocked_reason"])
+        if fr["acted"]:
+            acted_count += 1
+            submits_attempted += 1
+            out_of_scope_blocks = 0
+            _harvest_writes(_capture(backend, step_index=step_index))
 
     try:
         for i in range(max_iterations):
@@ -822,13 +925,7 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
             # `on_request(backend, row)` so a caller (explore_bot) can fetch its
             # body and persist a shape. Best-effort — never breaks the loop,
             # inert when on_request is None.
-            if on_request is not None:
-                for _row in (capture.network_tail or []):
-                    if str((_row or {}).get("method", "")).upper() in _WRITE_METHODS:
-                        try:
-                            on_request(backend, _row)
-                        except Exception:
-                            pass
+            _harvest_writes(capture)
             # TODO(cost tracking): no step-level cost API exists below this
             # layer yet beyond the provider's own last-call attribute; sum
             # that per _analyze attempt (the bounded retry can make several),
@@ -842,6 +939,19 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
                 model=model_tier, in_scope_hint=in_scope_hint,
                 attempts=analyze_attempts, on_attempt=_account_attempt_cost,
                 dom_budget=dom_budget)
+
+            # IIV body-capture lever 3: once the bot has typed into a form, it
+            # cannot be trusted to CHOOSE `submit` on its own (the live run showed
+            # it `type`ing 5 times then wandering off, 0 submits). Before honoring
+            # any move that LEAVES the form (navigate/wait/stop), deterministically
+            # fire one submit of the filled form first, so the POST actually fires
+            # and the body is captured. The leave-move is re-decided next iteration
+            # (by then a submit has been attempted, so a stop is honored normally).
+            # A model-chosen `submit`/`type` is handled by the paths below, not here.
+            if (pending_submit_target is not None
+                    and decision.action in _FORCE_SUBMIT_BEFORE):
+                _flush_pending_submit(i)
+                continue
 
             if decision.action == "stop":
                 # A DEGRADED stop (_analyze's failure fallback) is not a model
@@ -963,6 +1073,18 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
                 # stop-floor (lever 1) knows the bot has tried to submit a form.
                 if decision.action == "submit":
                     submits_attempted += 1
+                    # the model submitted the form itself: clear any pending
+                    # forced-submit so lever 3 never fires a duplicate.
+                    pending_submit_target = None
+                    pending_submit_value = None
+                elif decision.action == "type" and _dom_has_form(capture.dom):
+                    # a field was filled on a form screen: remember to force a
+                    # submit (prefer the form's discovered submit button, else
+                    # the filled field's own handle) before the bot leaves this
+                    # form (lever-3 intercept) or the iteration budget runs out.
+                    pending_submit_target = (_find_submit_target(capture.dom)
+                                             or decision.target)
+                    pending_submit_value = decision.value
             is_new_target = False
             if act_result["acted"] and decision.target is not None:
                 ident = _target_identity(str(decision.target))
@@ -974,10 +1096,17 @@ def run_loop(host: str, goal: str, *, scope_gate, provider, model_tier=MODEL_CHE
             else:
                 no_progress += 1
                 if no_progress >= no_progress_limit:
+                    # stuck with a filled-but-unsubmitted form -> fire it first
+                    # so the POST still lands before the run ends.
+                    _flush_pending_submit(i)
                     status = "stopped"
                     why = f"no new knowledge for {no_progress_limit} steps"
                     break
         else:
+            # budget exhausted mid-form (the exact live failure: the bot wandered
+            # out of iterations with a field filled and never submitted) -> fire
+            # one final forced submit so the IIV battery is not starved.
+            _flush_pending_submit(max_iterations)
             status = "stopped"
             why = f"reached max_iterations={max_iterations}"
     finally:
