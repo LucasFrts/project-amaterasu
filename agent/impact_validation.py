@@ -365,3 +365,131 @@ def forge_differential(cand: dict, *, base_identity, forged_identity,
         }
     except Exception:
         return None
+
+
+# --- mass-assignment privilege-escalation differential ----------------------
+# Additive, self-contained path for a MASS-ASSIGNMENT escalation (the battery
+# `iiv-privileged-field` probe set `role`/`isAdmin`/`admin` on the agent's OWN
+# object via a minimal-write). The `invalid-accepted` oracle already proves the
+# field was ACCEPTED/persisted -- it does NOT prove authorization CHANGED. This
+# arm proves that with a TEMPORAL differential on the SAME agent identity: read a
+# privileged endpoint BEFORE the escalating write (pre-escalation baseline) and
+# AFTER it (escalated), and confirm ONLY when the escalated read unlocks a
+# privileged response the pre-escalation read was DENIED or got a lesser body for.
+# Same verdict shape + FP bar as the JWT `forge_differential` above; the
+# "escalation" here lives in server STATE, not a forged credential, so the
+# contrast is pre-write vs post-write rather than forged-identity vs base-identity.
+# ROE: the only write is the probe's own minimal-write on the agent's OWN object
+# (performed by the injected `escalate_fn`); every replay leg is an idempotent
+# READ of the privileged endpoint.
+
+
+def _mass_assign_verdict(instance: dict, escalated: dict, base: dict,
+                         unauth: dict | None = None) -> dict:
+    """Confirm a mass-assignment ONLY on the unlocked-privilege differential.
+    Deterministic. Mirrors `_forge_verdict`: `base` is the pre-escalation read,
+    `escalated` is the post-escalation read of the SAME privileged endpoint as
+    the SAME agent identity.
+
+    strong  iff the post-escalation read is AUTHORIZED (2xx with a body) AND the
+            pre-escalation read did NOT reach the same authorized response -- i.e.
+            pre was denied (4xx) OR got a materially different (lesser) body.
+    none    when the escalated side is not authorized (escalation bought nothing),
+            when the pre-escalation read was never established (we could not test
+            the differential), or when pre reaches the SAME authorized response
+            (the field was accepted but authorization DID NOT change). "2xx on the
+            PATCH" / field accepted alone is NEVER a confirm.
+    """
+    from amaterasu.agent import diff as diff_mod
+    from amaterasu.agent.config import BODY_SIM_THRESHOLD, DENY_STATUS
+
+    es, eb = _fv_status(escalated), _fv_body(escalated)
+    bs, bb = _fv_status(base), _fv_body(base)
+    ev = {"vuln_class": "mass-assignment", "escalated_status": es, "base_status": bs}
+
+    if not (200 <= es < 300) or not eb:
+        return {**ev, "confidence": "none",
+                "why": f"escalation did not unlock privileged access (status {es})"}
+    # The pre-escalation contrast MUST have been genuinely established; a
+    # refused/empty pre-read means we could NOT test the differential.
+    if not isinstance(base, dict) or base.get("refused") or "body" not in base:
+        return {**ev, "confidence": "none",
+                "why": "pre-escalation baseline not established; differential untestable"}
+
+    sim = diff_mod.body_similarity(eb, bb)
+    ev["base_escalated_body_sim"] = round(sim, 3)
+    if (200 <= bs < 300) and sim >= BODY_SIM_THRESHOLD:
+        # the pre-escalation identity already reaches the same authorized
+        # response: the field was accepted but authorization DID NOT change.
+        return {**ev, "confidence": "none",
+                "why": "pre-escalation identity reaches the same response; authz unchanged"}
+
+    base_denied = bs in DENY_STATUS or bs >= 400
+    materially_lesser = sim < BODY_SIM_THRESHOLD
+    if base_denied or materially_lesser:
+        ua = _fv_status(unauth) if unauth else None
+        return {**ev, "confidence": "strong", "unauth_status": ua,
+                "replay_as": "mass-assignment-privesc-diff",
+                "why": (f"mass-assignment of a privileged field unlocked privileged "
+                        f"access (status {es}) the pre-escalation identity (status "
+                        f"{bs}, body sim {sim:.2f}) could not reach")}
+    return {**ev, "confidence": "none",
+            "why": "no privilege differential before vs after the mass-assignment"}
+
+
+def mass_assign_differential(cand: dict, *, identity, escalate_fn, priv_cand=None,
+                             scope_gate, send_fn) -> dict | None:
+    """Differential confirmation for a mass-assignment privilege escalation.
+
+    Reads a privileged endpoint as the agent's OWN identity, runs `escalate_fn`
+    (the probe's minimal-write that sets the privileged field on the agent's own
+    object -- ROE: own object only), re-reads the SAME privileged endpoint, then
+    applies `_mass_assign_verdict`. The read target is `priv_cand` when supplied
+    (a distinct privileged/admin resource, reusing the authz candidate surface),
+    else `cand` itself; the read is always forced to an idempotent GET -- the
+    differential tests READ access to a privileged resource, never re-fires the
+    target's own write verb.
+
+    Returns a verdict dict when the check RAN (verdict may be `confidence=none`),
+    or None when it could not run (no `escalate_fn`, un-buildable instance, the
+    pre-escalation read was refused / established no baseline, or the escalating
+    write was rejected / not performed). Never raises; egress-only transport."""
+    try:
+        if escalate_fn is None:
+            return None
+        target = priv_cand if isinstance(priv_cand, dict) else cand
+        instance = _build_instance(target, seed_url=str((target or {}).get("seed_url", "")))
+        if instance is None:
+            return None
+        # Force an idempotent GET read of the privileged endpoint (never re-fire
+        # the write verb): we are testing READ access the escalation unlocks.
+        read_instance = {**instance, "method": "GET", "body": None}
+        base = replay_mod.replay(read_instance, identity=identity,
+                                 scope_gate=scope_gate, send_fn=send_fn, confirm=False)
+        if not isinstance(base, dict) or base.get("refused") or "body" not in base:
+            # pre-escalation read out-of-scope / refused / no response -> the
+            # differential is untestable -> fall back (never a false strong).
+            return None
+        # Perform the escalating minimal-write on the agent's OWN object. A falsy
+        # return means the privileged field was NOT accepted -> no escalation to
+        # confirm. Fail-safe: a raising escalate_fn is treated as "not performed".
+        try:
+            wrote = escalate_fn()
+        except Exception:
+            wrote = None
+        if not wrote:
+            return None
+        escalated = replay_mod.replay(read_instance, identity=identity,
+                                      scope_gate=scope_gate, send_fn=send_fn, confirm=False)
+        if not isinstance(escalated, dict) or escalated.get("refused") \
+                or "body" not in escalated:
+            return None
+        verdict = _mass_assign_verdict(read_instance, escalated, base)
+        return {
+            "ran": True,
+            "mass_assign": True,
+            "top": verdict,
+            "identity_used": (identity or {}).get("name"),
+        }
+    except Exception:
+        return None
