@@ -6177,6 +6177,14 @@ def _build_parser() -> argparse.ArgumentParser:
                         "exposed it parses the paths+methods+params and seeds them into "
                         "the hunt worklist (recon/openapi_catalog.json). Same egress gate "
                         "as JS mining.")
+    p.add_argument("--no-nxdomain-probe", dest="nxdomain_probe", action="store_false",
+                   default=True,
+                   help="skip the NXDOMAIN internal-vhost recon probe. By default recon "
+                        "takes in-scope hostnames that do NOT resolve in public DNS and "
+                        "sends each as a Host: header to the apex's edge IP; a materially "
+                        "+ repeatably different response from the edge default is a "
+                        "reachable internal vhost, seeded into the hunt surface. Needs the "
+                        "egress proxy up (reaches the edge IP over it).")
     p.add_argument("--browser-driver", choices=["agent-browser", "chrome-devtools"],
                    default="agent-browser",
                    help="browser driver (default agent-browser; chrome-devtools = fallback)")
@@ -6493,6 +6501,14 @@ def main(argv: list[str] | None = None) -> int:
                                         in_scope=in_scope, out_scope=out_scope)
         if oa_seed:
             crawl_seed = (crawl_seed or []) + oa_seed
+    # NXDOMAIN internal-vhost recon probe (default-on; the "Dennys" tip). Needs the
+    # egress proxy (reaches the edge IP over it), so gated to egress on and skipped
+    # under --mock. Off with --no-nxdomain-probe. Scope-gated + read-only.
+    if getattr(args, "nxdomain_probe", True) and not args.mock and eff_egress != "off":
+        nx_seed = _nxdomain_seed_surface(args.apex, apex_dir=apex_dir_resolved,
+                                         in_scope=in_scope, out_scope=out_scope)
+        if nx_seed:
+            crawl_seed = (crawl_seed or []) + nx_seed
     # Grey-box Capability A (always-on when --source-dir given; skipped by --sandbox).
     # Emits the source_read provenance event for the eval invariant either way.
     from amaterasu.agent.telemetry import EventLog as _EventLog
@@ -7069,6 +7085,63 @@ def _openapi_seed_surface(apex_host, *, apex_dir, in_scope, out_scope=None,
     surface = om.catalog_to_surface(catalog, apex_host, base_url=base)
     print(f"openapi-spec: parsed {res.get('spec_url')} -> "
           f"{len(catalog)} endpoints, {len(surface)} surface items")
+    return surface or None
+
+
+def _edge_ip(apex_host: str) -> str | None:  # pragma: no cover - network seam
+    """First A record of the apex — the edge IP the NXDOMAIN vhost probe sends its
+    Host: headers to. None when the apex itself does not resolve."""
+    import socket
+    try:
+        infos = socket.getaddrinfo(apex_host, None)
+    except Exception:
+        return None
+    for fam, *_rest, sockaddr in infos:
+        ip = sockaddr[0]
+        if ip:
+            return ip
+    return None
+
+
+def _nxdomain_seed_surface(apex_host, *, apex_dir, in_scope, out_scope=None,
+                           edge_ip_fn=None, http_fn=None, resolver_fn=None,
+                           edge_ip=None) -> list[dict] | None:
+    """Recon surface-expansion (the "Dennys" tip): in-scope hostnames that do NOT
+    resolve in public DNS can still be live INTERNAL vhosts served behind the
+    apex's edge IP. Resolve the apex's edge IP, then probe each in-scope NXDOMAIN
+    hostname as a `Host:` header against it; a materially + repeatably different
+    response from the edge default is a reachable internal vhost, seeded into the
+    hunt worklist (same shape the js/openapi miners emit, tagged
+    `source=nxdomain-probe`). Scope-gated + fail-closed end to end (no `allow_fn`
+    -> nothing probed). Read-only. Fail-open: no edge IP / no candidate / any
+    error -> None so the hunt still runs on the fingerprint surface."""
+    from amaterasu.agent import nxdomain_probe as nx
+    from amaterasu.agent.scope_gate import ScopeGate
+    eip = edge_ip or (edge_ip_fn or _edge_ip)(apex_host)
+    if not eip:
+        return None
+    gate = ScopeGate(in_scope, out_scope or [])
+    try:
+        surface = nx.seed_surface(
+            in_scope, eip,
+            http_fn=http_fn or nx.edge_get,
+            allow_fn=gate.allows,
+            resolver_fn=resolver_fn or nx.default_resolves,
+            apex=apex_host)
+    except Exception as exc:
+        print(f"nxdomain-probe: probing {apex_host} failed ({exc!r}); fingerprint surface only")
+        return None
+    if surface:
+        try:
+            recon_dir = Path(apex_dir) / "recon"
+            recon_dir.mkdir(parents=True, exist_ok=True)
+            import json as _json
+            (recon_dir / "nxdomain_vhosts.json").write_text(
+                _json.dumps({"edge_ip": eip, "surface": surface}, indent=1),
+                encoding="utf-8")
+        except Exception:
+            pass
+    print(f"nxdomain-probe: edge {eip} -> {len(surface or [])} internal-vhost surface item(s)")
     return surface or None
 
 
