@@ -2271,6 +2271,13 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         # all", and without this check it was defeated for the IIV templates.
         if rs.battery_enabled:
             _phase_iiv_explore_battery(rs)
+            # The XML/SOAP twin: the XXE battery class (content-type-gated to
+            # xml/soap endpoints) can only match a LIVE endpoint once an
+            # observed XML/SOAP request body exists -- and explore_bot's
+            # capture rows are the only source of one, exactly like IIV. Gated
+            # on the SAME "explore_bot" phase token + `rs.battery_enabled`
+            # (sends live minimal-write POSTs through the same executor path).
+            _phase_xxe_explore_battery(rs)
 
     # cve_analyst: tool-enabled confirmation of the deterministic CVE candidates +
     # the tool playbook -> definitive CVEs (confirmed ones seed the hunt).
@@ -3256,7 +3263,8 @@ def _phase_explore_bot(rs: RunState) -> None:
     print(f"explore_bot: ran on {n_explore_bot} host(s)")
 
 
-def _merge_battery_brief(prior: dict | None, new: dict | None) -> dict:
+def _merge_battery_brief(prior: dict | None, new: dict | None,
+                          *, results_key: str = "iiv") -> dict:
     """Merge a second battery pass's brief INTO a prior one -- additive,
     never a replacement (`sd.set_battery` itself just assigns
     `self.state["battery"] = brief` wholesale, so a caller that wants to
@@ -3271,9 +3279,12 @@ def _merge_battery_brief(prior: dict | None, new: dict | None) -> dict:
     class the IIV pass newly confirms/signals is dropped from `cleared` even
     if the phase-4 pass had cleared it. `authz_candidates` is left as
     whatever the prior brief already carried -- the IIV pass never produces
-    any. `results`/`scenario_stats` are kept under IIV's own `iiv_results`/
-    `iiv_scenario_stats` keys, so the second pass's raw rows/stats are never
-    confused with -- or silently overwrite -- the phase-4 battery's own.
+    any. `results`/`scenario_stats` are kept under the second pass's own
+    `<results_key>_results`/`<results_key>_scenario_stats` keys (default
+    `iiv_*`; the XXE explore pass passes `results_key="xxe"`), so a second
+    pass's raw rows/stats are never confused with -- or silently overwrite --
+    the phase-4 battery's own OR a sibling explore pass's own (IIV and XXE
+    both merge onto the SAME phase-4 brief, each under its own key).
     """
     prior = dict(prior) if prior else {}
     new = new or {}
@@ -3314,8 +3325,8 @@ def _merge_battery_brief(prior: dict | None, new: dict | None) -> dict:
         merged["results"] = prior["results"]
     if "scenario_stats" in prior:
         merged["scenario_stats"] = prior["scenario_stats"]
-    merged["iiv_results"] = new.get("results", [])
-    merged["iiv_scenario_stats"] = new.get("scenario_stats", {})
+    merged[f"{results_key}_results"] = new.get("results", [])
+    merged[f"{results_key}_scenario_stats"] = new.get("scenario_stats", {})
     return merged
 
 
@@ -3330,6 +3341,89 @@ def _content_type_is_non_json(content_type: str | None) -> bool:
     if not content_type:
         return False
     return "json" not in str(content_type).lower()
+
+
+def _content_type_is_xml_soap(content_type: str | None) -> bool:
+    """True only for an OBSERVED XML or SOAP request content-type -- the two
+    XXE templates (`agent/battery/templates/xxe/*.yaml`) are
+    `content_type_profile: [xml, soap]` and bind SOLELY on this signal
+    (`loader.match_templates`' content-type gate; XXE reads no `body_shape`,
+    `param`, or `class_profile`). This is the exact inverse of
+    `_content_type_is_non_json`: the XXE explore route keeps precisely the
+    records IIV skips. An absent/unknown content-type does NOT qualify -- XXE
+    must never fire on a host that never spoke XML (the content-type gate is
+    the whole reason the class is safe to run unsupervised: it fires only
+    where the server actually parses XML, never on the bare apex)."""
+    if not content_type:
+        return False
+    ct = str(content_type).lower()
+    return "xml" in ct or "soap" in ct
+
+
+def _explore_xxe_records(host: str, rows: list[dict], *,
+                          gate=None) -> tuple[list, int]:
+    """The deduped, XML/SOAP-body `RequestRecord`s explore_bot captured for
+    ONE host, from `_explore_capture_rows`' flat output -- plus a count of
+    records skipped for a non-XML/SOAP observed content-type, so the caller
+    can fold it into the `battery_xxe` telemetry instead of silently dropping
+    it.
+
+    The exact XML/SOAP twin of `_explore_iiv_records` (see its docstring for
+    why this bypasses both `_build_corpus_items_by_host`'s
+    classify()-by-param-name harvest and `_corpus_endpoints`/
+    `_corpus_safe_endpoints`, the latter of which refuses every POST outright
+    before `assemble()` ever sees it regardless of a template's own
+    `safety=="minimal-write"`). `from_capture` (one record per row) + `merge`
+    (cross-row dedup/union) is the whole pipeline the XXE class needs: it
+    binds on the request's observed content-type alone, and the real
+    write-safety gate lives in `executor.run` (`_write_gate`, keyed on the
+    template's own `safety`), never here.
+
+    Keeps ONLY records whose observed content-type is XML/SOAP AND that
+    carried a real body (`body_shape` -- a bodyless request under an XML
+    content-type is not an XML submission worth probing). `gate`, when given,
+    re-checks each record's URL (defense in depth -- explore_bot's own
+    dispatch is already scope-gated pre-capture)."""
+    from amaterasu.agent import corpus as corpus_mod
+
+    host_rows = [r for r in rows
+                 if _bare_host(urlparse(r.get("url") or "").netloc) == host]
+    records = corpus_mod.merge(
+        corpus_mod.from_capture(row, source="explore") for row in host_rows)
+    out = []
+    skipped_non_xml = 0
+    for rec in records:
+        if not _content_type_is_xml_soap(getattr(rec, "content_type", None)):
+            skipped_non_xml += 1
+            continue
+        if not rec.body_shape:
+            continue
+        if gate is not None and not gate.allows(rec.url):
+            continue
+        out.append(rec)
+    return out, skipped_non_xml
+
+
+def _xxe_endpoint_from_record(rec, idx: int) -> dict:
+    """One XXE-bindable endpoint dict from an XML/SOAP-body `RequestRecord`.
+
+    The XXE templates bind SOLELY on `content_type` (`loader.match_templates`'
+    content-type gate), so `content_type` + `inject_at: body` are the fields
+    that matter; `vuln_class`/`param`/`params`/`body_shape` are not read on
+    the XXE binding path (no XXE template declares a `class_profile`/
+    `param_profile`), but `content_type` and a body injection point ARE. The
+    template supplies its own payload body on the wire, never the captured
+    one, so no captured user data leaves this process. `corpus_rank` carries
+    order the same way a corpus-sourced item does."""
+    return {
+        "method": rec.method,
+        "path": urlparse(rec.url).path or "/",
+        "url": rec.url,
+        "inject_at": "body",
+        "content_type": rec.content_type,
+        "vuln_class": "xxe",
+        "corpus_rank": idx,
+    }
 
 
 def _explore_iiv_records(host: str, rows: list[dict], *,
@@ -3575,6 +3669,127 @@ def _phase_iiv_explore_battery(rs: RunState) -> None:
                           bodies_without_scenarios=bodies_without_scenarios,
                           writes_used=write_ledger.used)
     print(f"battery_iiv: {total_bodies} captured bod"
+          f"{'y' if total_bodies == 1 else 'ies'}, ran on {hosts_ran} host(s)")
+
+
+def _phase_xxe_explore_battery(rs: RunState) -> None:
+    """The post-explore_bot XXE-only battery pass -- the XML/SOAP twin of
+    `_phase_iiv_explore_battery`.
+
+    explore_bot's capture rows (`replay/explore/<host>.jsonl`) are the only
+    source of an OBSERVED request content-type in this pipeline, and the two
+    XXE templates (`agent/battery/templates/xxe/*.yaml`) bind SOLELY on an
+    endpoint whose observed content-type is XML/SOAP
+    (`loader.match_templates`' content-type gate). Nothing upstream routed
+    such an endpoint into `assemble()`: `_corpus_safe_endpoints` drops every
+    non-idempotent (POST) corpus endpoint, and `_explore_iiv_records` skips
+    every non-JSON observed body -- so the XXE class, though fully wired +
+    tested through match/scenario/run, never matched a LIVE endpoint. This
+    pass closes that gap.
+
+    Builds each host's XXE corpus DIRECTLY from the capture rows
+    (`_explore_xxe_records`/`_xxe_endpoint_from_record`), keeping ONLY the
+    XML/SOAP records, then runs the SAME `assemble()`/`executor.run()`
+    machinery `_run_battery`/`_phase_iiv_explore_battery` use, filtering the
+    assembled scenarios to `vuln_class == "xxe"` (assemble() also emits the
+    path/no-profile templates -- cors/host-header/info-disclosure -- that
+    phase 4 already owns).
+
+    Safety: the XXE POST is declared `safety: minimal-write`; the executor's
+    fail-closed `_write_gate` permits exactly a minimal-write POST (the single
+    bounded, non-destructive external-entity read probe) and still refuses
+    DELETE / any non-minimal-write verb. No gate is loosened here -- scope is
+    enforced by `battery_run(in_scope=...)` + `_explore_xxe_records`' per-URL
+    gate re-check, and the write-safety decision stays in `executor.run`,
+    keyed on the template's own `safety`.
+
+    Shares the run-wide `WriteLedger` (`rs.battery_write_ledger`) with the
+    phase-4 battery + the IIV pass so `BATTERY_MAX_WRITES_PER_RUN` bounds all
+    three together. MERGES into the existing brief under its own `xxe_results`
+    key (`_merge_battery_brief(..., results_key="xxe")`) -- never replaces the
+    phase-4 or IIV rows. Per-host idempotent (a brief already carrying
+    `xxe_results` is skipped unless `rs.battery_refresh`), so a resume never
+    re-fires the same XXE probe at the same captured endpoint. Emits a loud
+    `battery_xxe` subsystem event carrying `battery_xxe_bodies` even at 0, so
+    a run with no XML surface is a visible no-op, never a silent one.
+
+    Like `rank`/the IIV pass, a deterministic sub-step of the explore_bot
+    phase -- does NOT call `rs.set_phase(...)`; the apex's recorded phase stays
+    "explore_bot" (events still tag `phase="battery_xxe"` for telemetry)."""
+    send_fn = rs.battery_send_fn or replay_mod.build_send_fn()
+    write_ledger = getattr(rs, "battery_write_ledger", None)
+    if write_ledger is None:
+        from amaterasu.agent.battery.executor import WriteLedger as _WriteLedger
+        write_ledger = _WriteLedger()
+        rs.battery_write_ledger = write_ledger
+
+    from amaterasu.agent.battery.assemble import assemble
+    from amaterasu.agent.battery.executor import run as battery_run
+
+    refresh = getattr(rs, "battery_refresh", False)
+    all_rows = _explore_capture_rows(rs.apex.dir)
+    total_bodies = 0
+    hosts_with_bodies = 0
+    hosts_ran = 0
+    scenarios_executed_total = 0
+    bodies_skipped_non_xml = 0
+    hosts_skipped = 0
+
+    for sub in rs.apex.state.get("subdomains", []):
+        host = sub["host"]
+        sd = rs.apex.subdomain(host)
+        existing_brief = sd.state.get("battery") or {}
+        if "xxe_results" in existing_brief and not refresh:
+            hosts_skipped += 1
+            if rs.elog is not None:
+                rs.elog.emit("battery_xxe_skipped", host=host, phase="battery_xxe",
+                              detail={"reason": "already-ran"})
+            continue
+        records, skipped_non_xml = _explore_xxe_records(
+            host, all_rows, gate=getattr(rs, "gate", None))
+        bodies_skipped_non_xml += skipped_non_xml
+        if not records:
+            continue
+        total_bodies += len(records)
+        hosts_with_bodies += 1
+
+        base_url = _host_seed_url(host)
+        xxe_endpoints = [_xxe_endpoint_from_record(rec, idx)
+                         for idx, rec in enumerate(records)]
+        fp = sd.state.get("fingerprint", {}) or {}
+        stats: dict = {}
+        scenarios = assemble(host=base_url, fingerprint=fp, endpoints=xxe_endpoints,
+                             suspected=[], in_scope=rs.in_scope, forge_ctx=None, stats=stats)
+        # XXE-ONLY: assemble() also matches every path/no-profile template
+        # (cors-reflect-origin, host-header-xfh-reflect, the info-disclosure
+        # path_profile trio) unconditionally -- phase 4 already covers those;
+        # this pass's own job is strictly the two XXE templates that could not
+        # bind until a real XML/SOAP endpoint existed.
+        scenarios = [s for s in scenarios if s.vuln_class == "xxe"]
+        if not scenarios:
+            continue
+        results = battery_run(scenarios, send_fn=send_fn, in_scope=rs.in_scope,
+                              elog=rs.elog, write_ledger=write_ledger)
+        hosts_ran += 1
+        scenarios_executed_total += len(results)
+
+        xxe_brief = _battery_brief(results)
+        xxe_brief["scenario_stats"] = stats
+        merged = _merge_battery_brief(sd.state.get("battery"), xxe_brief,
+                                      results_key="xxe")
+        sd.set_battery(merged)
+
+    bodies_without_scenarios = hosts_with_bodies - hosts_ran
+    if rs.elog is not None:
+        rs.elog.subsystem("battery_xxe", phase="battery_xxe",
+                          battery_xxe_bodies=total_bodies,
+                          hosts_with_bodies=hosts_with_bodies,
+                          hosts_ran=hosts_ran,
+                          scenarios_executed=scenarios_executed_total,
+                          bodies_skipped_non_xml=bodies_skipped_non_xml,
+                          bodies_without_scenarios=bodies_without_scenarios,
+                          writes_used=write_ledger.used)
+    print(f"battery_xxe: {total_bodies} XML/SOAP bod"
           f"{'y' if total_bodies == 1 else 'ies'}, ran on {hosts_ran} host(s)")
 
 
