@@ -1639,6 +1639,69 @@ def _corpus_safe_endpoints(endpoints: list[dict]) -> tuple[list[dict], int]:
     return safe, refused
 
 
+def _identifier_from_jwt(ctx: dict) -> str | None:
+    """A login identifier (email/username/sub) decoded from a JWT in the session's
+    Authorization header or cookies. Generic: `jwt_forge.decode_jwt` reads any JWT's
+    payload; we look top-level AND one level nested (e.g. juice-shop's `data.email`).
+    None when no JWT or no identifier field is present. Never raises."""
+    import re
+    toks: list[str] = []
+    auth = str((ctx.get("headers") or {}).get("Authorization") or "")
+    m = re.search(r"[Bb]earer\s+(\S+)", auth)
+    if m:
+        toks.append(m.group(1))
+    for v in (ctx.get("cookies") or {}).values():
+        if isinstance(v, str) and v.count(".") == 2:
+            toks.append(v)
+    try:
+        from amaterasu.agent.battery import jwt_forge as _jwt
+    except Exception:
+        return None
+    _ID_FIELDS = ("email", "username", "preferred_username", "sub", "login", "user")
+    for tok in toks:
+        try:
+            _h, payload, _s = _jwt.decode_jwt(tok)
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        for container in (payload, payload.get("data"), payload.get("user")):
+            if isinstance(container, dict):
+                for f in _ID_FIELDS:
+                    val = container.get(f)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+    return None
+
+
+def _session_valid_identifier(apex_dir) -> str | None:
+    """A KNOWN-VALID login identifier (email/username) from a captured session, for
+    the account-enum paired existence probe. Prefers a plain identity field on the
+    session dict; else decodes a JWT in its cookies/headers (generic). None when
+    nothing usable is present — the account-enum scenarios then self-skip. Never
+    raises. This is the source that actually exists in the eval + CDP-capture flows,
+    which write `targets/<apex>/sessions/*.json` (not credentials.json)."""
+    try:
+        from amaterasu.agent import session as _sess
+        names = _sess.list_sessions(apex_dir)
+    except Exception:
+        return None
+    _ID_FIELDS = ("email", "username", "login", "identity", "user")
+    for name in names or []:
+        try:
+            ctx = _sess.load(apex_dir, name) or {}
+        except Exception:
+            continue
+        for f in _ID_FIELDS:
+            val = ctx.get(f)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        ident = _identifier_from_jwt(ctx)
+        if ident:
+            return ident
+    return None
+
+
 def _mass_assign_leads(results: list[dict]) -> list[dict]:
     """Turn a battery privileged-field IIV hit (the `iiv-privileged-field` probe
     accepted a privileged field on the agent's own object) into a mass-assignment
@@ -1796,9 +1859,15 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
     from amaterasu.agent.battery.executor import WriteLedger
     write_ledger = write_ledger if write_ledger is not None else WriteLedger()
     # The KNOWN-VALID identifier for the account-enum paired probe = the operator's
-    # OWN account (credentials.json, the vault that already seeds assisted capture).
-    # Read once per phase; None when no credentials are configured (the account-enum
+    # OWN account. Prefer a captured SESSION identity (the eval + every CDP-capture
+    # flow seed sessions/, not credentials.json), falling back to the credentials
+    # vault. Read once per phase; None when nothing usable exists (the account-enum
     # scenarios then self-skip — never fabricating an account).
+    if valid_identifier is None:
+        try:
+            valid_identifier = _session_valid_identifier(apex.dir)
+        except Exception:
+            valid_identifier = None
     if valid_identifier is None:
         try:
             _store = credentials_mod.load(apex.dir)
@@ -2549,7 +2618,18 @@ def _subdomain_takeover_scan(rs: RunState) -> None:
     phase untouched; never claims/registers the dangling resource (ROE)."""
     hosts = [s["host"] for s in rs.apex.state["subdomains"]
              if not s.get("variant_of")]
+    # Always emit a subsystem event (wiring doctrine): a silent "0 findings" must be
+    # distinguishable from "the scan never ran / errored". `ran`/`error` carry that.
+    def _emit(ran: bool, *, scanned: int, findings: int, promoted: int, error=None):
+        try:
+            rs.elog.subsystem("subdomain_takeover",
+                              host=getattr(rs, "apex_host", None) or "",
+                              phase="fingerprint", ran=ran, hosts_scanned=scanned,
+                              findings=findings, promoted=promoted, error=error)
+        except Exception:
+            pass
     if not hosts:
+        _emit(False, scanned=0, findings=0, promoted=0, error="no-hosts")
         return
     egress_ok = rs.egress == "off" or rs.vpn_check_fn()
     try:
@@ -2557,6 +2637,7 @@ def _subdomain_takeover_scan(rs: RunState) -> None:
             hosts, in_scope_fn=rs.gate.allows, egress_ok=bool(egress_ok))
     except Exception as exc:  # fail-open: the sweep never sinks fingerprint
         print(f"subdomain-takeover: scan failed ({exc!r}); skipped")
+        _emit(False, scanned=len(hosts), findings=0, promoted=0, error=repr(exc)[:200])
         return
     promoted = 0
     for f in findings:
@@ -2582,6 +2663,7 @@ def _subdomain_takeover_scan(rs: RunState) -> None:
     if findings:
         print(f"subdomain-takeover: {promoted}/{len(findings)} confirmed "
               f"dangling-CNAME takeover(s) promoted")
+    _emit(True, scanned=len(hosts), findings=len(findings), promoted=promoted)
 
 
 def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn,
