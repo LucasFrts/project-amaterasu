@@ -225,3 +225,48 @@ def test_scan_hosts_returns_only_confirmed():
     hosts = {f["host"] for f in findings}
     assert hosts == {"take.example.com"}          # only the confirmed one
     assert all(f["vuln_class"] == "subdomain-takeover" for f in findings)
+
+
+# --- run_scan: production entry (egress gate + injected seams) --------------
+
+def test_run_scan_confirms_with_injected_seams():
+    cname = {"take.example.com": "b.s3.amazonaws.com",
+             "plain.example.com": "lb.corp.example.com"}
+    bodies = {"take.example.com": "NoSuchBucket"}
+    findings = sdt.run_scan(
+        ["take.example.com", "plain.example.com", "take.example.com"],
+        in_scope_fn=lambda u: True,
+        resolve_cname=_resolver(cname),
+        http_get=_http(bodies),
+        resolve_a=_a({}))
+    assert {f["host"] for f in findings} == {"take.example.com"}
+    assert findings[0]["confidence"] == "strong"
+
+
+def test_run_scan_egress_down_skips_http_signature_path():
+    # Egress down: no bare-IP GET -> the HTTP-signature path cannot confirm.
+    # A provider that is ONLY http-signature-vulnerable (not nxdomain) yields nothing.
+    cname = {"take.example.com": "b.s3.amazonaws.com"}  # s3 = http-signature only
+    findings = sdt.run_scan(
+        ["take.example.com"], in_scope_fn=lambda u: True, egress_ok=False,
+        resolve_cname=_resolver(cname), resolve_a=_a({}))
+    assert findings == []
+
+
+def test_run_scan_egress_down_still_confirms_dns_dangling():
+    # DNS-dangling path needs no HTTP: a heroku (nxdomain_vulnerable) CNAME whose
+    # target no longer resolves confirms even with egress down.
+    cname = {"gone.example.com": "app.herokuapp.com"}
+    findings = sdt.run_scan(
+        ["gone.example.com"], in_scope_fn=lambda u: True, egress_ok=False,
+        resolve_cname=_resolver(cname), resolve_a=_a({}))  # herokuapp target NXDOMAIN
+    assert {f["host"] for f in findings} == {"gone.example.com"}
+    assert findings[0]["detection_path"] == "dns-dangling"
+
+
+def test_run_scan_out_of_scope_host_never_probed():
+    findings = sdt.run_scan(
+        ["take.example.com"], in_scope_fn=lambda u: False,
+        resolve_cname=_resolver({"take.example.com": "b.s3.amazonaws.com"}),
+        http_get=_http({"take.example.com": "NoSuchBucket"}), resolve_a=_a({}))
+    assert findings == []

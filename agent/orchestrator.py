@@ -37,6 +37,7 @@ from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import replay as replay_mod
 from amaterasu.agent import revocation as revocation_mod
 from amaterasu.agent import session_fixation as session_fixation_mod
+from amaterasu.agent import subdomain_takeover as subdomain_takeover_mod
 from amaterasu.agent import host_budget as host_budget_mod
 from amaterasu.agent import session as session_mod
 from amaterasu.agent import credentials as credentials_mod
@@ -2483,6 +2484,52 @@ def _phase_fingerprint(rs: RunState) -> None:
                         tech=len(tech))
                     print(f"fingerprint {host}: tech={tech} "
                           f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
+
+    _subdomain_takeover_scan(rs)
+
+
+def _subdomain_takeover_scan(rs: RunState) -> None:
+    """Deterministic dangling-CNAME subdomain-takeover sweep over every enumerated
+    in-scope host (runs once at the end of fingerprint). A confirmed takeover is a
+    complete 2-fact detection-only finding on its own — no exploitation to hunt, no
+    LLM judgment to apply — so a scope-audited confirm is promoted directly, the
+    same spirit as the other deterministic oracles. Fail-open: any error leaves the
+    phase untouched; never claims/registers the dangling resource (ROE)."""
+    hosts = [s["host"] for s in rs.apex.state["subdomains"]
+             if not s.get("variant_of")]
+    if not hosts:
+        return
+    egress_ok = rs.egress == "off" or rs.vpn_check_fn()
+    try:
+        findings = subdomain_takeover_mod.run_scan(
+            hosts, in_scope_fn=rs.gate.allows, egress_ok=bool(egress_ok))
+    except Exception as exc:  # fail-open: the sweep never sinks fingerprint
+        print(f"subdomain-takeover: scan failed ({exc!r}); skipped")
+        return
+    promoted = 0
+    for f in findings:
+        fhost = f.get("host") or ""
+        # Layer-3 scope audit on the finding's OWN poc+url before promoting.
+        if scope_audit(str(f.get("poc", "")) + " " + str(f.get("url", "")), rs.gate):
+            continue
+        try:
+            added = rs.apex.subdomain(fhost).confirm({
+                "vuln_class": "subdomain-takeover",
+                "severity": f.get("severity", "medium"),
+                "poc": f.get("poc", ""),
+                "evidence": f.get("evidence", ""),
+            })
+        except Exception:
+            added = False
+        if added:
+            promoted += 1
+        rs.elog.emit("subdomain_takeover", host=fhost, phase="fingerprint",
+                     detail={"confirmed": added, "provider": f.get("provider"),
+                             "detection_path": f.get("detection_path"),
+                             "severity": f.get("severity")})
+    if findings:
+        print(f"subdomain-takeover: {promoted}/{len(findings)} confirmed "
+              f"dangling-CNAME takeover(s) promoted")
 
 
 def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn,

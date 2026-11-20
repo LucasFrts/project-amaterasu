@@ -323,3 +323,92 @@ def scan_hosts(hosts, *, resolve_cname, http_get, resolve_a=None,
         if r is not None and r.confirmed:
             out.append(as_finding(r))
     return out
+
+
+# ── network seams (not used by tests — all injected there) ────────────────────
+
+import os  # noqa: E402
+
+_PROXY = os.environ.get("AMATERASU_BROWSER_PROXY", "http://127.0.0.1:8888")
+_UA = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+}
+
+
+def default_resolve_cname(host: str) -> str | None:  # pragma: no cover - network seam
+    """The host's CNAME target via `dig +short CNAME`, or None when the host has
+    no CNAME (an apex A-record host) / dig is unavailable / any error. Resolving
+    a CNAME is a plain public-DNS lookup (recon already does DNS); it reveals
+    nothing an attacker could not query themselves."""
+    import subprocess
+    try:
+        out = subprocess.run(["dig", "+short", "CNAME", host],
+                             capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    for line in (out.stdout or "").splitlines():
+        v = line.strip().rstrip(".")
+        if v:
+            return v
+    return None
+
+
+def default_resolve_a(name: str) -> list[str]:  # pragma: no cover - network seam
+    """A records for `name` ([] on NXDOMAIN / any resolver error). Shared notion
+    of "resolves" with `nxdomain_probe.default_resolves`: an empty list is the
+    dangling-CNAME signal the DNS-path confirmation keys on."""
+    import socket
+    try:
+        infos = socket.getaddrinfo(name, None)
+    except socket.gaierror:
+        return []
+    except Exception:
+        return []
+    return sorted({i[4][0] for i in infos})
+
+
+def default_http_get(url: str, *, timeout: int = 15):  # pragma: no cover - network seam
+    """GET `url` over the egress proxy (host has NO VPN). Returns (status, body)
+    or None on connection failure. Read-only; a single GET against the in-scope
+    host. TLS verification disabled — a de-provisioned provider often serves a
+    mismatched/absent cert, and we judge the body signature, not the cert."""
+    import ssl
+    import urllib.request
+    op = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": _PROXY, "https": _PROXY}),
+        urllib.request.HTTPSHandler(context=ssl._create_unverified_context()),
+    )
+    req = urllib.request.Request(url, headers=dict(_UA))
+    try:
+        r = op.open(req, timeout=timeout)  # noqa: S310
+        return (r.getcode(), r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        return (e.code, (e.read() or b"").decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def run_scan(hosts, *, in_scope_fn, egress_ok: bool = True,
+             resolve_cname=None, http_get=None, resolve_a=None,
+             providers=PROVIDERS) -> list[dict]:
+    """Production entry: scan enumerated subdomains for dangling-CNAME takeover
+    and return CONFIRMED findings (finding shape). Fail-closed on egress (no
+    bare-IP HTTP when the egress pool is down — DNS-only confirmation still runs,
+    but the HTTP-signature path is skipped by handing it a no-op `http_get`).
+    Fail-open everywhere else: any seam error drops that host, never raises.
+
+    Seams default to the real DNS/HTTP ones; tests inject fakes."""
+    rc = resolve_cname or default_resolve_cname
+    ra = resolve_a if resolve_a is not None else default_resolve_a
+    if http_get is not None:
+        hg = http_get
+    elif egress_ok:
+        hg = default_http_get
+    else:
+        hg = lambda _url: None  # noqa: E731 - egress down: no bare-IP GET, DNS path only
+    try:
+        return scan_hosts(hosts, resolve_cname=rc, http_get=hg, resolve_a=ra,
+                          in_scope_fn=in_scope_fn, providers=providers)
+    except Exception:
+        return []
