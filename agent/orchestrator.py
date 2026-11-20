@@ -1639,6 +1639,43 @@ def _corpus_safe_endpoints(endpoints: list[dict]) -> tuple[list[dict], int]:
     return safe, refused
 
 
+def _mass_assign_leads(results: list[dict]) -> list[dict]:
+    """Turn a battery privileged-field IIV hit (the `iiv-privileged-field` probe
+    accepted a privileged field on the agent's own object) into a mass-assignment
+    authz candidate carrying the escalation descriptor. The candidate routes through
+    the EXISTING impact_validation replay (needs a session), where `mass_assign_arm`
+    re-issues the minimal-write and confirms ONLY on the before/after unlocked-
+    privilege differential -- "field accepted" alone is never a confirm. This is the
+    live battery->impact_validation seam for the mass-assignment class; a run with no
+    session simply never confirms it (the arm self-skips without identities)."""
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for r in results or []:
+        if not str(r.get("scenario_id") or "").startswith("iiv-privileged-field"):
+            continue
+        o = r.get("oracle")
+        tier = getattr(o, "tier", r.get("tier"))
+        if tier not in ("strong", "weak"):
+            continue
+        ev = getattr(o, "evidence", {}) or {}
+        field = ev.get("field")
+        url = r.get("endpoint_url") or (r.get("request") or {}).get("url")
+        if not field or not url:
+            continue
+        key = (url, field)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "vuln_class": "privilege-escalation", "url": url, "seed_url": url,
+            "method": "GET", "source": "battery-mass-assign",
+            "escalation": {"field": field, "value": ev.get("injected_value"),
+                           "method": (r.get("request") or {}).get("method") or "POST",
+                           "url": url},
+        })
+    return out
+
+
 def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
                   budget: int | None = None, pacer=None,
                   corpus_items: list[dict] | None = None, elog=None,
@@ -1722,7 +1759,8 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
     try:
         from amaterasu.agent.battery.authz_leads import detect as _authz_detect
         from amaterasu.agent.battery.loader import host_tech as _host_tech
-        brief["authz_candidates"] = _authz_detect(authz_endpoints, host_tech=_host_tech(fp))
+        brief["authz_candidates"] = (_authz_detect(authz_endpoints, host_tech=_host_tech(fp))
+                                     + _mass_assign_leads(results))
     except Exception:
         brief["authz_candidates"] = []
     sd.set_battery(brief)

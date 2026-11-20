@@ -261,6 +261,19 @@ def _run(cand, instance, owner, other, theory, scope_gate, send_fn) -> dict | No
         mv = None
     if mv is not None:
         verdicts = [mv] + list(verdicts)
+    # Mass-assignment privilege-escalation arm. Additive: fires ONLY when the
+    # candidate carries a battery-detected escalation descriptor (never a
+    # speculative privileged-field write on a generic authz lead). The single
+    # sanctioned minimal-write is on the owner's OWN object; confirmation is the
+    # before/after unlocked-privilege differential. Leads the verdict list on a
+    # strong confirm. Fail-safe: never sinks the run.
+    ma = None
+    try:
+        ma = mass_assign_arm(cand, instance, owner, scope_gate=scope_gate, send_fn=send_fn)
+    except Exception:
+        ma = None
+    if ma is not None:
+        verdicts = [ma] + list(verdicts)
     bet_claim = ""
     if theory is not None:
         try:
@@ -277,6 +290,7 @@ def _run(cand, instance, owner, other, theory, scope_gate, send_fn) -> dict | No
         "refused": refused,
         "spoof_header": spoof,
         "method_version": mv,
+        "mass_assign": ma,
     }
 
 
@@ -511,6 +525,64 @@ def mass_assign_differential(cand: dict, *, identity, escalate_fn, priv_cand=Non
         }
     except Exception:
         return None
+
+
+def _mass_assign_write_instance(instance: dict, esc: dict) -> dict | None:
+    """The minimal-write that sets the privileged field on the OWNER's OWN object
+    (ROE: own object only). Built from the battery-detected escalation descriptor
+    `esc` = {field, value, method?, url?, body?}; defaults to a JSON PATCH of
+    {field: value} against the candidate's own URL. None when no field is named."""
+    field = str((esc or {}).get("field") or "").strip()
+    if not field:
+        return None
+    method = str((esc or {}).get("method") or "PATCH").upper()
+    url = str((esc or {}).get("url") or (instance or {}).get("url") or "").strip()
+    if not url:
+        return None
+    body = esc.get("body")
+    if body is None:
+        import json as _json
+        body = _json.dumps({field: esc.get("value")})
+    headers = dict((instance or {}).get("headers") or {})
+    headers.setdefault("Content-Type", "application/json")
+    return {"method": method, "url": url, "headers": headers, "body": body}
+
+
+def mass_assign_arm(cand, instance, owner, *, scope_gate, send_fn) -> dict | None:
+    """Mass-assignment privilege-escalation differential arm, wired into `_run`.
+
+    Fires ONLY when the candidate carries a battery-detected escalation descriptor
+    (`cand['escalation']` = {field, value, ...}) — a generic authz lead never
+    triggers a speculative privileged-field write. Builds the escalate_fn (the
+    minimal-write setting that field on the owner's OWN object) and runs
+    `mass_assign_differential`, which reads the privileged endpoint before/after
+    and confirms ONLY on the unlocked-privilege differential. Returns the strong
+    verdict (to lead the verdict list) or None. Never raises here (caller guards)."""
+    esc = cand.get("escalation") if isinstance(cand, dict) else None
+    if not isinstance(esc, dict) or not esc.get("field"):
+        return None
+    write_instance = _mass_assign_write_instance(instance, esc)
+    if write_instance is None:
+        return None
+
+    def _escalate():
+        # The single sanctioned minimal-write on the owner's own object. True only
+        # when the privileged field was ACCEPTED (2xx); a refused/non-2xx write
+        # means there is no escalation to confirm.
+        r = replay_mod.replay(write_instance, identity=owner, scope_gate=scope_gate,
+                              send_fn=send_fn, confirm=True)
+        if not isinstance(r, dict) or r.get("refused"):
+            return False
+        return 200 <= _fv_status(r) < 300
+
+    res = mass_assign_differential(cand, identity=owner, escalate_fn=_escalate,
+                                   scope_gate=scope_gate, send_fn=send_fn)
+    if not isinstance(res, dict):
+        return None
+    top = res.get("top") or {}
+    if top.get("confidence") != "strong":
+        return None
+    return dict(top)
 
 
 # --- method / API-version confusion authz differential ----------------------
