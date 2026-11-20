@@ -209,7 +209,9 @@ def test_victim_id_prefers_explicit_id_then_name():
     assert iv._victim_id({}) == ""
 
 
-# ── read-only: the spoof arm sends GET only, never a mutating verb ────────────
+# ── read-only: impact_check sends only read-only verbs, never a mutating one ───
+# (GET from the spoof/replay arms; the method/version-confusion arm may also fire
+# a read-only HEAD wire swap — both are non-mutating, which is the real invariant.)
 
 def test_spoof_arm_sends_no_mutating_traffic():
     send = _spoof_send_fn(_trusting_server)
@@ -218,4 +220,4 @@ def test_spoof_arm_sends_no_mutating_traffic():
         theory=None,
         identities=[_idty("alice", "own"), _idty("victim", "oth", user_id="4242")],
         scope_gate=_Gate(), send_fn=send)
-    assert all(m == "GET" for (m, _u, _h) in send.calls)
+    assert all(m in ("GET", "HEAD") for (m, _u, _h) in send.calls)
