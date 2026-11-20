@@ -35,6 +35,7 @@ from amaterasu.agent import tool_playbook as tool_playbook_mod
 from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import replay as replay_mod
+from amaterasu.agent import revocation as revocation_mod
 from amaterasu.agent import host_budget as host_budget_mod
 from amaterasu.agent import session as session_mod
 from amaterasu.agent import credentials as credentials_mod
@@ -4035,6 +4036,30 @@ def _phase_auth_hunt(rs: RunState) -> None:
                     print(f"auth_hunt {sub['host']}: assembly failed ({exc!r}); skipped")
                     authed = []
                 auth_hunt_mod.merge_authed_surface(sd, authed)
+                # Broken session revocation (deterministic, pillar-2): does a
+                # captured token still authenticate AFTER logout? Reuses the replay
+                # harness; only ever logs out our OWN registered test sessions
+                # (self-test traffic, never a victim's). Degrades to a no-op when no
+                # logout endpoint is discoverable or no session is live.
+                try:
+                    _rev_cases = revocation_mod.run_host(
+                        sub["host"], apex_dir=rs.apex.dir, scope_gate=rs.gate,
+                        send_fn=send_fn, live_ctxs=live_ctxs,
+                        surface=sd.state.get("surface", []))
+                except Exception as _rexc:  # fail-open: never sinks the phase
+                    print(f"auth_hunt {sub['host']}: revocation check "
+                          f"failed ({_rexc!r}); skipped")
+                    _rev_cases = []
+                for _rc in _rev_cases:
+                    rs.elog.emit("revocation_check", host=sub["host"],
+                                 phase="auth_hunt",
+                                 detail={k: _rc.get(k) for k in
+                                         ("ran", "confirmed", "reason", "identity",
+                                          "url", "logout_url", "pre_status",
+                                          "logout_status", "post_status")})
+                _rev_surface = revocation_mod.cases_to_surface(_rev_cases, sub["host"])
+                if _rev_surface:
+                    auth_hunt_mod.merge_authed_surface(sd, _rev_surface)
                 _authed_untested = [it for it in sd.state.get("surface", [])
                                     if it.get("auth_level") == "authed"
                                     and not sd.is_tested(_authed_key(it))]

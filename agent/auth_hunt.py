@@ -207,7 +207,10 @@ def authz_eligible(item: dict) -> bool:
     replay-sweep case (source='replay' — cross-account surface by construction).
     A non-authz, non-object-scoped lead (sqli/xss payload fuzz on a search box)
     is NOT eligible — that is the hunt phase's work."""
-    if str(item.get("source", "")) == "replay":
+    # 'replay' = cross-account replay surface; 'revocation' = a deterministically
+    # confirmed broken-session-revocation case — both are session/authz surface by
+    # construction, so keep them even though their vuln_class/url isn't object-scoped.
+    if str(item.get("source", "")) in ("replay", "revocation"):
         return True
     return is_authz_class(item) or is_object_scoped_item(item)
 
