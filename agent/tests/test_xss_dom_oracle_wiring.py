@@ -24,9 +24,9 @@ class _DenyGate:
 
 # --- the orchestration seam ------------------------------------------------
 def test_xss_dom_check_confirms_when_marker_executes():
-    # Fake backend echoes the (orchestration-generated) marker back inside a LIVE
-    # tag in the rendered DOM -> executed.
-    fn = lambda url, marker: {"dialog_fired": False, "dom_html": f"<{marker} x>"}
+    # Fake backend reports a real execution side-effect (the injected handler set
+    # the window global, read back via the JS context) -> executed.
+    fn = lambda url, probe: {"global_set": True}
     out = xss_dom_oracle.xss_dom_check(
         {"vuln_class": "dom-xss", "url": "https://h.t/app?q=v", "param": "q"},
         scope_gate=_AllowGate(), dom_oracle_fn=fn)
@@ -35,16 +35,19 @@ def test_xss_dom_check_confirms_when_marker_executes():
 
 
 def test_xss_dom_check_dialog_fired_is_executed():
-    fn = lambda url, marker: {"dialog_fired": True, "dom_html": ""}
+    fn = lambda url, probe: {"dialog_fired": True}
     out = xss_dom_oracle.xss_dom_check(
         {"vuln_class": "xss", "url": "https://h.t/app?q=v", "param": "q"},
         scope_gate=_AllowGate(), dom_oracle_fn=fn)
     assert out["executed"] is True
 
 
-def test_xss_dom_check_no_execution_when_escaped():
-    # Marker reflected only as escaped text in the DOM -> NOT executed, still ran.
-    fn = lambda url, marker: {"dialog_fired": False, "dom_html": f"&lt;{marker}&gt;"}
+def test_xss_dom_check_reflected_but_not_executed_is_not_confirmed():
+    # THE FP GUARD: the backend reports the marker present in the DOM text but NO
+    # execution side-effect (global never set) -> ran, but NOT executed. Reflection
+    # alone must never confirm.
+    fn = lambda url, probe: {"global_set": False, "dom_present": True,
+                             "dom_html": "<img src=x onerror=alert(1)> reflected"}
     out = xss_dom_oracle.xss_dom_check(
         {"vuln_class": "xss", "url": "https://h.t/app?q=v", "param": "q"},
         scope_gate=_AllowGate(), dom_oracle_fn=fn)
@@ -53,7 +56,7 @@ def test_xss_dom_check_no_execution_when_escaped():
 
 def test_xss_dom_check_out_of_scope_refused_never_navigates():
     navigated = []
-    fn = lambda url, marker: navigated.append(url) or {"dialog_fired": True, "dom_html": ""}
+    fn = lambda url, probe: navigated.append(url) or {"global_set": True}
     out = xss_dom_oracle.xss_dom_check(
         {"vuln_class": "xss", "url": "https://evil.test/app?q=v", "param": "q"},
         scope_gate=_DenyGate(), dom_oracle_fn=fn)
@@ -77,7 +80,7 @@ def test_xss_dom_check_backend_unknown_is_none():
 
 
 def test_xss_dom_check_non_xss_is_none():
-    fn = lambda url, marker: {"dialog_fired": True, "dom_html": ""}
+    fn = lambda url, probe: {"global_set": True}
     out = xss_dom_oracle.xss_dom_check(
         {"vuln_class": "idor", "url": "https://h.t/app?q=v", "param": "q"},
         scope_gate=_AllowGate(), dom_oracle_fn=fn)
@@ -157,7 +160,7 @@ def test_validate_candidate_injects_dom_xss_evidence_into_gate(monkeypatch):
     monkeypatch.setattr(orchestrator, "scope_audit", lambda *a, **k: False)
     monkeypatch.setattr(orchestrator.impact_validation, "impact_check", lambda cand, **kw: None)
     sd, elog = _SD(), _Elog()
-    fn = lambda url, marker: {"dialog_fired": False, "dom_html": f"<{marker} x>"}
+    fn = lambda url, probe: {"global_set": True}
     promoted = orchestrator._validate_candidate(
         {"vuln_class": "dom-xss", "url": "https://h.t/app?q=v", "param": "q", "poc": "p"},
         sub={"host": "h.t"}, parent="rid", in_scope=lambda u: True, gate=_AllowGate(),
@@ -176,7 +179,7 @@ def test_validate_candidate_no_dom_evidence_when_out_of_scope(monkeypatch):
     monkeypatch.setattr(orchestrator.impact_validation, "impact_check", lambda cand, **kw: None)
     sd, elog = _SD(), _Elog()
     navigated = []
-    fn = lambda url, marker: navigated.append(url) or {"dialog_fired": True, "dom_html": ""}
+    fn = lambda url, probe: navigated.append(url) or {"global_set": True}
     orchestrator._validate_candidate(
         {"vuln_class": "dom-xss", "url": "https://evil.test/app?q=v", "param": "q", "poc": "p"},
         sub={"host": "evil.test"}, parent="rid", in_scope=lambda u: True, gate=_DenyGate(),

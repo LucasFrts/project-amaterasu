@@ -2,53 +2,83 @@
 
 The server-body reflection check (`xss_probe`) cannot see client-rendered XSS:
 a SPA writes the payload into the DOM after the HTML arrives, so a body that does
-not contain the marker can still execute it. This oracle asserts over a RENDERED
-DOM snapshot instead.
+not contain the marker can still execute it. This oracle confirms over the LIVE
+page instead.
 
-The browser is NOT built here. `dom_oracle_fn(url, marker)` is an injected seam
-(mirrors `xss_probe`'s `send_fn`): a fake in tests, and in a real run the agent's
-chrome-MCP rendered-DOM snapshot (or a thin CDP client). It returns
-`{"dialog_fired": bool, "dom_html": str}` or `None` when no backend is available.
-The assertion over that snapshot is deterministic; `None` always reads as
-"unknown", never a confirmation.
+CONFIRMATION REQUIRES A REAL EXECUTION SIDE-EFFECT, never reflection-in-text.
+The classic DOM-XSS false positive is "the marker string is present in the
+rendered DOM / a11y tree, therefore it executed" — that is REFLECTION, not
+execution (an inert custom element `<xss-MARKER>`, an escaped entity, or plain
+text all put the marker in the DOM while running NOTHING). So this oracle never
+inspects DOM/HTML/a11y text for the marker. It fires a benign payload that, WHEN
+IT EXECUTES, produces an observable side-effect in the page's JS context — it
+sets a unique `window` global to a unique token — and then reads that side-effect
+back via the browser's `Runtime.evaluate` seam. Reflection cannot set the global,
+so reflection can never confirm. This is FP-safe by construction.
+
+The browser is NOT built here. `dom_oracle_fn(url, probe)` is an injected seam
+(mirrors `xss_probe`'s `send_fn`): a fake in tests, and in a real run the
+browser-backend adapter (`browser_backend.make_dom_oracle`). `probe` is an opaque
+execution descriptor `{"global": <js global name>, "expect": <unique token>}`.
+The seam navigates a scope-gated browser to `url` and returns a side-effect
+report `{"global_set": bool, "console_seen": bool, "dialog_fired": bool}` (any
+true channel == executed), or `None` when no backend is available / on error.
+`None` always reads as "unknown", never a confirmation.
 """
 from __future__ import annotations
 
-import re
 import secrets
 
-
-def _marker_unescaped(dom_html: str, marker: str) -> bool:
-    """True when the marker sits inside a LIVE tag — a raw `<` with no intervening
-    `>` before the marker (tag name / attribute / event handler). Marker that
-    landed as element TEXT (`<div>...marker</div>`) or entity-escaped
-    (`&lt;...marker...&gt;`) is inert -> False. This is context-scoped, so a stray
-    `<` elsewhere in the snapshot neither false-confirms nor false-negates."""
-    if not marker or marker not in dom_html:
-        return False
-    return re.search(r"<[^>]*" + re.escape(marker), dom_html) is not None
+_EXEC_PREFIX = "__amat_xss_"
 
 
-def dom_marker_executed(url: str, marker: str, *, dom_oracle_fn=None) -> bool | None:
-    """Did `marker` execute in the rendered DOM at `url`?
+def _exec_global(nonce: str) -> str:
+    """The unique `window` global the benign payload sets when it executes."""
+    return f"{_EXEC_PREFIX}{nonce}__"
 
-    `True`  — a dialog/console exec fired, or the marker is present un-escaped in a
-              live tag.
-    `False` — the snapshot shows the marker only escaped/as text, or absent.
+
+def _exec_payload(gname: str, token: str) -> str:
+    """A BENIGN, non-destructive execution-proof payload.
+
+    It breaks out of an attribute/tag and fires an `onerror` handler that assigns
+    a unique token to a unique `window` global — no attack, no DOM/state change,
+    no network beyond a 404 on the bogus `src`. An `onerror` handler executes even
+    when the markup is injected via `innerHTML` (where a `<script>` element would
+    NOT run), which is exactly the client-side SPA sink the server-body reflection
+    probe is structurally blind to. The assigned token is read back out-of-band via
+    the page's JS context (`Runtime.evaluate`), so confirmation depends on
+    EXECUTION, never on the payload text appearing anywhere in the DOM."""
+    return f"\"><img src=x onerror=\"window['{gname}']='{token}'\">"
+
+
+def _executed(snap: dict) -> bool:
+    """Any observed EXECUTION side-effect -> executed. Deliberately reads ONLY the
+    side-effect channels (global set / console nonce / real dialog). It never looks
+    at reflected text — reflection is not execution."""
+    return bool(snap.get("global_set") or snap.get("console_seen")
+                or snap.get("dialog_fired"))
+
+
+def dom_marker_executed(url: str, probe, *, dom_oracle_fn=None) -> bool | None:
+    """Did the benign payload EXECUTE in the live page at `url`?
+
+    `probe` is the opaque execution descriptor forwarded to the backend.
+    `True`  — an execution side-effect was observed via CDP (the global holds the
+              expected token, a console nonce landed, or a real dialog fired).
+    `False` — the page loaded but NO execution side-effect was observed (reflected
+              text alone is NOT execution and is never inspected here).
     `None`  — no backend / error (`dom_oracle_fn` missing or returned None):
               UNKNOWN, never a false confirm.
     Never raises."""
     if dom_oracle_fn is None:
         return None
     try:
-        snap = dom_oracle_fn(url, marker)
+        snap = dom_oracle_fn(url, probe)
     except Exception:
         return None
     if not isinstance(snap, dict):
         return None
-    if snap.get("dialog_fired"):
-        return True
-    return _marker_unescaped(str(snap.get("dom_html") or ""), marker)
+    return _executed(snap)
 
 
 def skip_reason(cand: dict, *, dom_oracle_fn) -> str | None:
@@ -59,7 +89,7 @@ def skip_reason(cand: dict, *, dom_oracle_fn) -> str | None:
     impact_validation stayed dark before they got this telemetry)."""
     # Injection-point extraction is shared with the server-body probe — a DOM-XSS
     # lead is injected at the same place (a query key or an unresolved path
-    # template), just asserted over the RENDERED DOM instead of the raw body.
+    # template), just confirmed by live EXECUTION instead of the raw body.
     from amaterasu.agent.xss_probe import _injection_point, _is_xss
     if dom_oracle_fn is None:
         return "no_backend"
@@ -74,15 +104,15 @@ def skip_reason(cand: dict, *, dom_oracle_fn) -> str | None:
 
 
 def xss_dom_check(cand: dict, *, scope_gate, dom_oracle_fn) -> dict | None:
-    """Live DOM-render confirmation for a client-side / SPA XSS candidate.
+    """Live-execution confirmation for a client-side / SPA XSS candidate.
 
-    Mirrors `xss_probe.xss_check`, but asserts over the browser's RENDERED DOM
-    instead of the raw HTTP body — the only path that can confirm a
+    Mirrors `xss_probe.xss_check`, but confirms by OBSERVED EXECUTION in a real
+    browser instead of server-body reflection — the only path that can confirm a
     client-rendered XSS the server-body oracle is blind to (the payload lands in
-    the DOM after the HTML arrives, so a body missing the marker can still run
-    it). Fires ONE benign, non-destructive context-breaking marker
-    (`"><xss-MARKER>` — no `<script>`, no event handler, no side effect; same
-    inert probe `xss_probe` uses) and navigates a scope-gated browser to it.
+    the DOM after the HTML arrives, so a body missing the marker can still run it).
+    Fires ONE benign, non-destructive execution-proof payload (an `onerror` that
+    sets a unique `window` global to a unique token — no attack, no state change)
+    and navigates a scope-gated browser to it, then reads the side-effect back.
 
     Scope is enforced HERE, fail-closed, BEFORE the oracle ever drives the
     browser — an out-of-scope URL returns None and nothing is navigated.
@@ -108,18 +138,20 @@ def xss_dom_check(cand: dict, *, scope_gate, dom_oracle_fn) -> dict | None:
         if not scope_gate.allows(url):
             return None
         kind, key = point
-        marker = "ama" + secrets.token_hex(4)
-        payload = f'"><xss-{marker}>'
+        nonce = secrets.token_hex(8)
+        token = secrets.token_hex(8)        # read-back sentinel; NOT in the probe
+        gname = _exec_global(nonce)         # readback expr, so a source-echoing
+        payload = _exec_payload(gname, token)  # evaluate can never false-confirm.
         probe_url = _probe_url(url, kind, key, payload)
         # Re-gate the fully-built probe URL (defense in depth — a crafted param
         # value must never smuggle the navigation off an in-scope host).
         if not scope_gate.allows(probe_url):
             return None
-        verdict = dom_marker_executed(probe_url, f"xss-{marker}",
-                                      dom_oracle_fn=dom_oracle_fn)
+        probe = {"global": gname, "expect": token}
+        verdict = dom_marker_executed(probe_url, probe, dom_oracle_fn=dom_oracle_fn)
         if verdict is None:
             return None   # backend UNKNOWN — never a confirmation
         return {"ran": True, "executed": bool(verdict),
-                "marker": marker, "probe_url": probe_url}
+                "marker": nonce, "probe_url": probe_url}
     except Exception:
         return None

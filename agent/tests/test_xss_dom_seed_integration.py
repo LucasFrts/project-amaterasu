@@ -86,14 +86,15 @@ class _Gate:
         return self._allow
 
 
-def _executing_oracle(url, marker):
-    # the SPA rendered the benign marker into a LIVE tag -> executed.
-    return {"dialog_fired": False, "dom_html": f"<img src=x {marker}>"}
+def _executing_oracle(url, probe):
+    # the injected benign handler ran in the live page and set the window global.
+    return {"global_set": True, "console_seen": False, "dialog_fired": False}
 
 
-def _inert_oracle(url, marker):
-    # marker landed escaped / as plain text -> NOT executed.
-    return {"dialog_fired": False, "dom_html": f"&lt;{marker}&gt; harmless text"}
+def _inert_oracle(url, probe):
+    # marker landed escaped / as plain reflected text -> NO execution side-effect.
+    return {"global_set": False, "console_seen": False, "dialog_fired": False,
+            "dom_present": True, "dom_html": "&lt;img&gt; harmless reflected text"}
 
 
 def _apex_from_real_brief(tmp_path, send_fn=_spa_send):

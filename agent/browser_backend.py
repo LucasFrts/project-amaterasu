@@ -207,23 +207,57 @@ class LightpandaBackend:
 
 
 def make_dom_oracle(backend):
-    """Adapt a BrowserBackend into xss_dom_oracle's `dom_oracle_fn(url, marker)`
-    seam: navigate to `url` (the benign marker payload is already encoded in it)
-    and return the RENDERED DOM snapshot for the oracle to assert over. This is
-    what gives DOM/SPA XSS a live confirmation path the server-body probe cannot
-    provide — `snapshot_dom()` sees the DOM the client built, not the static body.
+    """Adapt a BrowserBackend into xss_dom_oracle's `dom_oracle_fn(url, probe)`
+    seam: navigate to `url` (the benign execution-proof payload is already encoded
+    in it) and report whether the payload actually EXECUTED in the page's JS
+    context — NOT whether its text appears in the DOM.
 
-    `marker` is unused here (deciding whether it executed is the oracle's job).
-    Returns None on ANY backend error -> the oracle reads that as UNKNOWN, never a
-    false confirm. The CALLER (xss_dom_check) scope-gates `url` fail-closed before
-    this ever runs, so this adapter never has to re-check scope."""
-    def _fn(url, marker):
+    `probe` is `{"global": <js global name>, "expect": <unique token>}`. When the
+    injected `onerror` handler runs, it assigns `expect` to `window[global]`; this
+    adapter reads that back out-of-band via the browser's `Runtime.evaluate` seam
+    (`backend.evaluate`) and confirms ONLY when the evaluate result carries the
+    `expect` token. Reflection (the payload landing as inert text / an escaped
+    entity / an inert custom element in the DOM) never runs the handler, so the
+    global stays unset and `global_set` is False — this is the FP guard: reflection
+    cannot confirm.
+
+    The read-back sentinel (`expect`) is a SEPARATE random token that never appears
+    in the read-back expression's own source, so even a backend that echoed its
+    evaluate source back could not spuriously match it.
+
+    Returns `{"global_set": bool, "console_seen": bool, "dialog_fired": bool}`, or
+    None on ANY backend error (navigation or evaluate) -> the oracle reads None as
+    UNKNOWN, never a false confirm. The CALLER (xss_dom_check) scope-gates `url`
+    fail-closed before this ever runs, so this adapter never re-checks scope.
+
+    CDP backend note: of the execution side-effect channels, only `Runtime.evaluate`
+    (global read-back) is wired here — it is the most robust and least intrusive
+    (non-blocking, non-destructive). `console_seen`/`dialog_fired` are part of the
+    contract for a backend that captures console messages / `Page.javascriptDialog-
+    Opening`, but the chrome-devtools-mcp CDPBackend exposes neither as a passive
+    channel today (a dialog also BLOCKS the page), so this adapter reports them
+    False and relies on the global channel. A fake backend in tests can script any
+    channel."""
+    def _fn(url, probe):
+        gname = (probe or {}).get("global") if isinstance(probe, dict) else None
+        expect = (probe or {}).get("expect") if isinstance(probe, dict) else None
+        if not gname or not expect:
+            return None
         try:
             backend.navigate(url)
-            dom = backend.snapshot_dom()
-            return {"dialog_fired": False, "dom_html": str(dom or "")}
         except Exception:
             return None
+        try:
+            # Read the global's value back as the return value of a JS expression.
+            # Only a real execution of the injected handler can have set it to
+            # `expect`; the expression's own source contains `gname` but NOT
+            # `expect`, so a source-echoing evaluate can never false-confirm.
+            raw = backend.evaluate("() => (window[%r] || '')" % gname)
+        except Exception:
+            return None
+        global_set = str(expect) in str(raw or "")
+        return {"global_set": global_set, "console_seen": False,
+                "dialog_fired": False}
     return _fn
 
 
