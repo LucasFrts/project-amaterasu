@@ -1642,7 +1642,8 @@ def _corpus_safe_endpoints(endpoints: list[dict]) -> tuple[list[dict], int]:
 def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
                   budget: int | None = None, pacer=None,
                   corpus_items: list[dict] | None = None, elog=None,
-                  write_ledger=None, collaborator=None) -> dict:
+                  write_ledger=None, collaborator=None,
+                  valid_identifier: str | None = None) -> dict:
     """Seed-only (zero-LLM) deterministic battery for one host; writes + returns the brief.
 
     `corpus_items` (Task 5's ranked corpus, when a run has one) is UNIONED
@@ -1695,7 +1696,7 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
     stats: dict = {}
     scenarios = assemble(host=base_url, fingerprint=fp, endpoints=endpoints,
                          suspected=suspected, in_scope=in_scope, forge_ctx=None,
-                         budget=budget, stats=stats)
+                         budget=budget, valid_identifier=valid_identifier, stats=stats)
     stats["corpus_refused_destructive"] = corpus_refused
     if pacer is not None:
         send_fn = pacer.wrap(send_fn)
@@ -1731,7 +1732,8 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
 def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
                     budget: int | None = None, refresh: bool = False,
                     pacer=None, corpus_items_by_host: dict | None = None,
-                    write_ledger=None, collaborator=None) -> int:
+                    write_ledger=None, collaborator=None,
+                    valid_identifier: str | None = None) -> int:
     """Run the battery on every subdomain (idempotent: skips an already-battered
     host, unless refresh=True re-runs it and replaces the prior brief wholesale).
 
@@ -1755,6 +1757,17 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
     # per-host one (a per-call counter would allow 10 x hosts real writes).
     from amaterasu.agent.battery.executor import WriteLedger
     write_ledger = write_ledger if write_ledger is not None else WriteLedger()
+    # The KNOWN-VALID identifier for the account-enum paired probe = the operator's
+    # OWN account (credentials.json, the vault that already seeds assisted capture).
+    # Read once per phase; None when no credentials are configured (the account-enum
+    # scenarios then self-skip — never fabricating an account).
+    if valid_identifier is None:
+        try:
+            _store = credentials_mod.load(apex.dir)
+            _u = credentials_mod.pick(_store)
+            valid_identifier = ((_u or {}).get("username") or "").strip() or None
+        except Exception:
+            valid_identifier = None
     for sub in apex.state.get("subdomains", []):
         sd = apex.subdomain(sub["host"])
         if sd.state.get("battery") and not refresh:
@@ -1770,7 +1783,8 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
         try:
             brief = _run_battery(sd, base_url=base_url, in_scope=in_scope, send_fn=send_fn,
                                   budget=budget, pacer=pacer, corpus_items=host_corpus, elog=elog,
-                                  write_ledger=write_ledger, collaborator=collaborator)
+                                  write_ledger=write_ledger, collaborator=collaborator,
+                                  valid_identifier=valid_identifier)
         except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
             if elog:
                 elog.emit("battery_error", host=sub["host"], phase="battery",
