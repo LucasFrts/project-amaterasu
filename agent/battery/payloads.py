@@ -101,6 +101,30 @@ PAYLOADS: dict[str, str] = {
         '"http://{{oob_domain}}/{{oob_token}}.dtd"> %ext;]>'
         '<data>probe</data>'
     ),
+    # --- graphql --------------------------------------------------------------
+    # Single benign introspection query. We select `types{name}` so a server
+    # with introspection ENABLED reflects its own schema: the `types` list always
+    # enumerates the introspection META-types (`__Schema`, `__Type`, `__TypeKind`,
+    # `__Directive`, ...). The signature oracle keys on THOSE capitalized meta-type
+    # names -- none of which appear in THIS query (only the LOWERCASE operational
+    # tokens `__schema`/`queryType`/`types`/`name`), so a server that merely
+    # ECHOES our query back can never satisfy the oracle. One read-only query, no
+    # mutation, no flood.
+    "graphql/introspection": (
+        '{"query":"{__schema{queryType{name} types{name}}}"}'
+    ),
+    # Alias-batch: N aliased copies of `__typename` (a schema-free meta-field that
+    # resolves on ANY GraphQL server, even with introspection disabled) in ONE
+    # operation. ADVISORY-only rate-limit-bypass / query-cost-amplification
+    # SIGNAL: a server with no per-operation alias/batch-cost limit resolves all N
+    # aliases (every `amtbatchK` key echoed in `data`). N is BOUNDED at 10 (the
+    # documented cap) -- deliberately tiny so this is a probe, never a flood/DoS
+    # (ROE). The `graphql-alias-batch` oracle caps the result at `weak`.
+    "graphql/alias-batch": (
+        '{"query":"{'
+        + " ".join(f"amtbatch{i}:__typename" for i in range(10))
+        + '}"}'
+    ),
 }
 
 

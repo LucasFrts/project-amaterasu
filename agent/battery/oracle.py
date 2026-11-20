@@ -440,6 +440,35 @@ def _signature(spec, baseline, responses, marker) -> OracleResult:
     return OracleResult(False, "none", "signature", {})
 
 
+def _graphql_alias_batch(spec, baseline, responses, marker) -> OracleResult:
+    """ADVISORY-only GraphQL alias-batch oracle -- NEVER returns `strong`.
+
+    Signals that a GraphQL endpoint resolved MANY aliased copies of one field in
+    a single operation without any per-operation alias/batch-cost limit -- a
+    rate-limit-bypass / query-cost-amplification SIGNAL, not a confirmed exploit
+    (we send a tiny, BOUNDED N and never flood -- ROE). The battery must treat
+    this as a lead to investigate, so it is capped at `weak` by construction.
+
+    `spec.expect` is the LAST alias key we sent (e.g. `amtbatch9`). If it is
+    echoed in a <400 response body the server resolved the whole aliased batch.
+    A >=400 response (400/429/...) means the server DID enforce a limit, so it is
+    not an amplification signal -- skipped. `strong` is unreachable here by
+    design: even a body carrying file-read / schema tokens cannot promote it.
+    """
+    want = str(spec.expect or "").strip()
+    if not want:
+        return OracleResult(False, "none", "graphql-alias-batch", {})
+    for r in responses:
+        if int(r.get("status", 0)) >= 400:
+            continue
+        if want in _body(r):
+            return OracleResult(
+                True, "weak", "graphql-alias-batch",
+                {"alias_batch_resolved": want,
+                 "note": "advisory: no per-operation alias/batch-cost limit observed"})
+    return OracleResult(False, "none", "graphql-alias-batch", {})
+
+
 def _header(spec, baseline, responses, marker) -> OracleResult:
     resp = responses[0] if responses else {}
     rule = spec.expect or ""
@@ -748,6 +777,7 @@ _DISPATCH = {
     "time": _time,
     "diff": _diff,
     "signature": _signature,
+    "graphql-alias-batch": _graphql_alias_batch,
     "header": _header,
     "invalid-accepted": _invalid_accepted,
 }

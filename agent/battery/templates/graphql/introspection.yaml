@@ -1,0 +1,37 @@
+# GraphQL introspection ENABLED. Sends a single benign introspection query
+# (`{__schema{queryType{name} types{name}}}`) and confirms via the deterministic
+# signature oracle on the server's OWN schema-reflection meta-type names
+# (`__Schema`/`__Type`/`__TypeKind`/`__Directive`) -- these are emitted by the
+# introspection machinery in the `types` list of a real response.
+#
+# FP-safe BY DESIGN: the query we send (payloads.py `graphql/introspection`)
+# contains only the LOWERCASE operational tokens `__schema`/`queryType`/`types`/
+# `name` -- it carries NONE of the capitalized meta-type signatures. So a server
+# that merely ECHOES our query (or a WAF/error page quoting it) can never satisfy
+# the oracle; a hit proves the schema-reflection actually ran. The oracle also
+# skips any >=400 response ("introspection is disabled" errors answer 400).
+#
+# Endpoint-conditional: binds ONLY to the canonical GraphQL paths (path_profile),
+# never the bare apex `/`. One read-only query; rides a POST, so safety is
+# minimal-write (the executor's write gate is HTTP-method-based, not semantic --
+# same as the XXE POST template; the body is a bounded, non-destructive query).
+id: graphql-introspection-enabled
+vuln_class: graphql
+impact_tier: low
+match:
+  tech_sig: ["*"]
+  path_profile: ["/graphql", "/api/graphql"]
+send:
+  method: POST
+  inject_at: body
+  content_type: application/json
+  payload_ref: graphql/introspection
+oracle:
+  type: signature
+  expect:
+    - "__Schema"      # introspection meta-type (never in our query)
+    - "__Type"
+    - "__TypeKind"
+    - "__Directive"
+tier: strong
+safety: minimal-write

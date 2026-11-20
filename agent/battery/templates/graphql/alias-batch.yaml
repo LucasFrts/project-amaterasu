@@ -1,0 +1,35 @@
+# GraphQL alias-batch -- ADVISORY rate-limit-bypass / query-cost-amplification
+# SIGNAL (never a confirmed finding). Sends a small, BOUNDED number of aliased
+# `__typename` fields (N = 10, the documented cap) in ONE operation. A GraphQL
+# server with no per-operation alias/batch-cost limit resolves all N aliases at
+# the cost of a single request -- the primitive behind rate-limit bypass (e.g.
+# N login/OTP attempts in one HTTP call) and cost-amplification DoS.
+#
+# ROE: N is capped at 10 -- deliberately tiny. This is a PROBE, never a flood or
+# DoS. `__typename` is a schema-free meta-field that resolves on any GraphQL
+# server (no introspection required). The `graphql-alias-batch` oracle confirms
+# on the LAST alias key (`amtbatch9`) echoed in a <400 response and is capped at
+# `weak` by construction: a lead to investigate, never auto-promoted.
+#
+# To RAISE N, edit BOTH `payloads.py:graphql/alias-batch` (the aliases) AND this
+# oracle's `expect` (the last alias key) together, and keep N <= 10.
+#
+# Endpoint-conditional: binds ONLY to the canonical GraphQL paths, never the bare
+# apex `/`. Rides a POST -> safety minimal-write (method-based write gate; the
+# body is a bounded, non-destructive read-only query).
+id: graphql-alias-batch
+vuln_class: graphql
+impact_tier: low
+match:
+  tech_sig: ["*"]
+  path_profile: ["/graphql", "/api/graphql"]
+send:
+  method: POST
+  inject_at: body
+  content_type: application/json
+  payload_ref: graphql/alias-batch
+oracle:
+  type: graphql-alias-batch
+  expect: "amtbatch9"   # last of the 10 (N-1) aliases; all-resolved marker
+tier: weak
+safety: minimal-write
