@@ -78,6 +78,13 @@ class Scenario:
     # file) is expected to never hand the executor this shape in the first
     # place, but the executor does not trust that alone.
     base_body: str | None = None
+    # Account-enumeration: the KNOWN-VALID identifier (operator's own account /
+    # an in-scope observed identifier) the paired existence probe contrasts a
+    # random-invalid one against. GENERIC CONTRACT (account_enum.build_probe_payloads):
+    # it MUST come from captured session / surface -- the executor NEVER
+    # fabricates one. None -> the account-enum scenario self-skips
+    # (`account-enum-no-identifier`), never inventing a 'valid' account.
+    valid_identifier: str | None = None
 
     @classmethod
     def from_forge(cls, d: dict, *, base_url: str) -> "Scenario":
@@ -597,6 +604,39 @@ def _stored_view_url(sc: "Scenario") -> str:
     return urljoin(sc.url, vp)
 
 
+def _run_account_enum(sc: "Scenario", send_fn, in_scope: list[str], budget: int,
+                      *, rounds: int = 2) -> tuple[list[dict], int]:
+    """Fire the paired valid/invalid identifier existence probe and return
+    (responses, sends_performed). READ-ONLY by construction: every leg is forced
+    to an idempotent GET with the identifier swapped into `sc.param`, so no
+    password-reset email / no state change is ever triggered (that is why this
+    path refuses anything but a param-injected read). The identifiers alternate
+    [valid, invalid1, valid, invalid2, ...] (account_enum.build_probe_payloads),
+    so `account_enum.judge` sees whole rounds. No valid_identifier -> no payloads
+    -> `[]` (the caller then refuses the scenario, never fabricating an account).
+    Each leg is scope-gated; a refused/over-budget leg stops the probe (a partial
+    round simply yields fewer rounds for the oracle, never a false confirm)."""
+    import secrets
+    from . import account_enum as _ae
+    tokens = [secrets.token_hex(4) for _ in range(max(1, rounds))]
+    payloads = _ae.build_probe_payloads(sc.valid_identifier, tokens=tokens)
+    responses: list[dict] = []
+    sent = 0
+    for ident in payloads:
+        if sent >= budget:
+            break
+        _m, url, headers, _b = _inject(sc, ident)
+        gd = {"payload": ident, "request": _raw_request("GET", url, headers, None)}
+        if sc.source == "library" and not pf.scope_filter([gd], in_scope)[0]:
+            break  # out of scope -> stop (never send bare)
+        resp = _timed_send(send_fn, "GET", url, headers, None)
+        sent += 1
+        if isinstance(resp, dict) and resp.get("refused"):
+            break
+        responses.append(resp)
+    return responses, sent
+
+
 def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
         max_scenarios: int = DEFAULT_MAX_SCENARIOS,
         collaborator: OOBCollaborator | None = None,
@@ -683,6 +723,29 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
             if not allowed:
                 results.append(_refused_result(sc, gd, "out-of-scope"))
                 continue
+
+        # Account-enumeration: a paired valid/invalid identifier existence probe
+        # (READ-ONLY, GET only). Handled as its own branch -- it builds its own
+        # alternating sends via `_run_account_enum` instead of the single
+        # baseline/primary/confirm path below. Self-skips fail-closed when no
+        # KNOWN-VALID identifier was plumbed in (never fabricates an account).
+        if otype == "account-enum":
+            if not sc.valid_identifier:
+                results.append(_refused_result(
+                    sc, {"method": method, "url": url}, "account-enum-no-identifier"))
+                continue
+            ae_responses, n = _run_account_enum(sc, send_fn, in_scope, max_scenarios - sent)
+            sent += n
+            verdict = oracle_mod.evaluate(sc.oracle, baseline=None, responses=ae_responses,
+                                          marker=sc.marker, payload="")
+            results.append({"scenario_id": sc.template_id, "vuln_class": sc.vuln_class,
+                            "tier": verdict.tier, "oracle": verdict,
+                            "request": {"method": "GET", "url": url},
+                            "endpoint_url": sc.url, "param": sc.param or "",
+                            "refused": None})
+            if verdict.tier == "strong":
+                confirmed_templates.add(_base_template_id(sc.template_id))
+            continue
 
         # Commit the write bound AFTER the gates above pass, immediately
         # before the real send (finding 6) -- never on a scope/payload-

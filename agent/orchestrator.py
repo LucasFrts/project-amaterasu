@@ -37,6 +37,7 @@ from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import replay as replay_mod
 from amaterasu.agent import revocation as revocation_mod
 from amaterasu.agent import session_fixation as session_fixation_mod
+from amaterasu.agent import subdomain_takeover as subdomain_takeover_mod
 from amaterasu.agent import host_budget as host_budget_mod
 from amaterasu.agent import session as session_mod
 from amaterasu.agent import credentials as credentials_mod
@@ -1638,10 +1639,48 @@ def _corpus_safe_endpoints(endpoints: list[dict]) -> tuple[list[dict], int]:
     return safe, refused
 
 
+def _mass_assign_leads(results: list[dict]) -> list[dict]:
+    """Turn a battery privileged-field IIV hit (the `iiv-privileged-field` probe
+    accepted a privileged field on the agent's own object) into a mass-assignment
+    authz candidate carrying the escalation descriptor. The candidate routes through
+    the EXISTING impact_validation replay (needs a session), where `mass_assign_arm`
+    re-issues the minimal-write and confirms ONLY on the before/after unlocked-
+    privilege differential -- "field accepted" alone is never a confirm. This is the
+    live battery->impact_validation seam for the mass-assignment class; a run with no
+    session simply never confirms it (the arm self-skips without identities)."""
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for r in results or []:
+        if not str(r.get("scenario_id") or "").startswith("iiv-privileged-field"):
+            continue
+        o = r.get("oracle")
+        tier = getattr(o, "tier", r.get("tier"))
+        if tier not in ("strong", "weak"):
+            continue
+        ev = getattr(o, "evidence", {}) or {}
+        field = ev.get("field")
+        url = r.get("endpoint_url") or (r.get("request") or {}).get("url")
+        if not field or not url:
+            continue
+        key = (url, field)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "vuln_class": "privilege-escalation", "url": url, "seed_url": url,
+            "method": "GET", "source": "battery-mass-assign",
+            "escalation": {"field": field, "value": ev.get("injected_value"),
+                           "method": (r.get("request") or {}).get("method") or "POST",
+                           "url": url},
+        })
+    return out
+
+
 def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
                   budget: int | None = None, pacer=None,
                   corpus_items: list[dict] | None = None, elog=None,
-                  write_ledger=None, collaborator=None) -> dict:
+                  write_ledger=None, collaborator=None,
+                  valid_identifier: str | None = None) -> dict:
     """Seed-only (zero-LLM) deterministic battery for one host; writes + returns the brief.
 
     `corpus_items` (Task 5's ranked corpus, when a run has one) is UNIONED
@@ -1694,7 +1733,7 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
     stats: dict = {}
     scenarios = assemble(host=base_url, fingerprint=fp, endpoints=endpoints,
                          suspected=suspected, in_scope=in_scope, forge_ctx=None,
-                         budget=budget, stats=stats)
+                         budget=budget, valid_identifier=valid_identifier, stats=stats)
     stats["corpus_refused_destructive"] = corpus_refused
     if pacer is not None:
         send_fn = pacer.wrap(send_fn)
@@ -1720,7 +1759,8 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
     try:
         from amaterasu.agent.battery.authz_leads import detect as _authz_detect
         from amaterasu.agent.battery.loader import host_tech as _host_tech
-        brief["authz_candidates"] = _authz_detect(authz_endpoints, host_tech=_host_tech(fp))
+        brief["authz_candidates"] = (_authz_detect(authz_endpoints, host_tech=_host_tech(fp))
+                                     + _mass_assign_leads(results))
     except Exception:
         brief["authz_candidates"] = []
     sd.set_battery(brief)
@@ -1730,7 +1770,8 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
 def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
                     budget: int | None = None, refresh: bool = False,
                     pacer=None, corpus_items_by_host: dict | None = None,
-                    write_ledger=None, collaborator=None) -> int:
+                    write_ledger=None, collaborator=None,
+                    valid_identifier: str | None = None) -> int:
     """Run the battery on every subdomain (idempotent: skips an already-battered
     host, unless refresh=True re-runs it and replaces the prior brief wholesale).
 
@@ -1754,6 +1795,17 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
     # per-host one (a per-call counter would allow 10 x hosts real writes).
     from amaterasu.agent.battery.executor import WriteLedger
     write_ledger = write_ledger if write_ledger is not None else WriteLedger()
+    # The KNOWN-VALID identifier for the account-enum paired probe = the operator's
+    # OWN account (credentials.json, the vault that already seeds assisted capture).
+    # Read once per phase; None when no credentials are configured (the account-enum
+    # scenarios then self-skip — never fabricating an account).
+    if valid_identifier is None:
+        try:
+            _store = credentials_mod.load(apex.dir)
+            _u = credentials_mod.pick(_store)
+            valid_identifier = ((_u or {}).get("username") or "").strip() or None
+        except Exception:
+            valid_identifier = None
     for sub in apex.state.get("subdomains", []):
         sd = apex.subdomain(sub["host"])
         if sd.state.get("battery") and not refresh:
@@ -1769,7 +1821,8 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
         try:
             brief = _run_battery(sd, base_url=base_url, in_scope=in_scope, send_fn=send_fn,
                                   budget=budget, pacer=pacer, corpus_items=host_corpus, elog=elog,
-                                  write_ledger=write_ledger, collaborator=collaborator)
+                                  write_ledger=write_ledger, collaborator=collaborator,
+                                  valid_identifier=valid_identifier)
         except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
             if elog:
                 elog.emit("battery_error", host=sub["host"], phase="battery",
@@ -2483,6 +2536,52 @@ def _phase_fingerprint(rs: RunState) -> None:
                         tech=len(tech))
                     print(f"fingerprint {host}: tech={tech} "
                           f"cve={fp['server']['cve']} js={len(fp['js']['endpoints'])}")
+
+    _subdomain_takeover_scan(rs)
+
+
+def _subdomain_takeover_scan(rs: RunState) -> None:
+    """Deterministic dangling-CNAME subdomain-takeover sweep over every enumerated
+    in-scope host (runs once at the end of fingerprint). A confirmed takeover is a
+    complete 2-fact detection-only finding on its own — no exploitation to hunt, no
+    LLM judgment to apply — so a scope-audited confirm is promoted directly, the
+    same spirit as the other deterministic oracles. Fail-open: any error leaves the
+    phase untouched; never claims/registers the dangling resource (ROE)."""
+    hosts = [s["host"] for s in rs.apex.state["subdomains"]
+             if not s.get("variant_of")]
+    if not hosts:
+        return
+    egress_ok = rs.egress == "off" or rs.vpn_check_fn()
+    try:
+        findings = subdomain_takeover_mod.run_scan(
+            hosts, in_scope_fn=rs.gate.allows, egress_ok=bool(egress_ok))
+    except Exception as exc:  # fail-open: the sweep never sinks fingerprint
+        print(f"subdomain-takeover: scan failed ({exc!r}); skipped")
+        return
+    promoted = 0
+    for f in findings:
+        fhost = f.get("host") or ""
+        # Layer-3 scope audit on the finding's OWN poc+url before promoting.
+        if scope_audit(str(f.get("poc", "")) + " " + str(f.get("url", "")), rs.gate):
+            continue
+        try:
+            added = rs.apex.subdomain(fhost).confirm({
+                "vuln_class": "subdomain-takeover",
+                "severity": f.get("severity", "medium"),
+                "poc": f.get("poc", ""),
+                "evidence": f.get("evidence", ""),
+            })
+        except Exception:
+            added = False
+        if added:
+            promoted += 1
+        rs.elog.emit("subdomain_takeover", host=fhost, phase="fingerprint",
+                     detail={"confirmed": added, "provider": f.get("provider"),
+                             "detection_path": f.get("detection_path"),
+                             "severity": f.get("severity")})
+    if findings:
+        print(f"subdomain-takeover: {promoted}/{len(findings)} confirmed "
+              f"dangling-CNAME takeover(s) promoted")
 
 
 def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn,
@@ -6130,6 +6229,14 @@ def _build_parser() -> argparse.ArgumentParser:
                         "exposed it parses the paths+methods+params and seeds them into "
                         "the hunt worklist (recon/openapi_catalog.json). Same egress gate "
                         "as JS mining.")
+    p.add_argument("--no-nxdomain-probe", dest="nxdomain_probe", action="store_false",
+                   default=True,
+                   help="skip the NXDOMAIN internal-vhost recon probe. By default recon "
+                        "takes in-scope hostnames that do NOT resolve in public DNS and "
+                        "sends each as a Host: header to the apex's edge IP; a materially "
+                        "+ repeatably different response from the edge default is a "
+                        "reachable internal vhost, seeded into the hunt surface. Needs the "
+                        "egress proxy up (reaches the edge IP over it).")
     p.add_argument("--browser-driver", choices=["agent-browser", "chrome-devtools"],
                    default="agent-browser",
                    help="browser driver (default agent-browser; chrome-devtools = fallback)")
@@ -6446,6 +6553,14 @@ def main(argv: list[str] | None = None) -> int:
                                         in_scope=in_scope, out_scope=out_scope)
         if oa_seed:
             crawl_seed = (crawl_seed or []) + oa_seed
+    # NXDOMAIN internal-vhost recon probe (default-on; the "Dennys" tip). Needs the
+    # egress proxy (reaches the edge IP over it), so gated to egress on and skipped
+    # under --mock. Off with --no-nxdomain-probe. Scope-gated + read-only.
+    if getattr(args, "nxdomain_probe", True) and not args.mock and eff_egress != "off":
+        nx_seed = _nxdomain_seed_surface(args.apex, apex_dir=apex_dir_resolved,
+                                         in_scope=in_scope, out_scope=out_scope)
+        if nx_seed:
+            crawl_seed = (crawl_seed or []) + nx_seed
     # Grey-box Capability A (always-on when --source-dir given; skipped by --sandbox).
     # Emits the source_read provenance event for the eval invariant either way.
     from amaterasu.agent.telemetry import EventLog as _EventLog
@@ -7022,6 +7137,63 @@ def _openapi_seed_surface(apex_host, *, apex_dir, in_scope, out_scope=None,
     surface = om.catalog_to_surface(catalog, apex_host, base_url=base)
     print(f"openapi-spec: parsed {res.get('spec_url')} -> "
           f"{len(catalog)} endpoints, {len(surface)} surface items")
+    return surface or None
+
+
+def _edge_ip(apex_host: str) -> str | None:  # pragma: no cover - network seam
+    """First A record of the apex — the edge IP the NXDOMAIN vhost probe sends its
+    Host: headers to. None when the apex itself does not resolve."""
+    import socket
+    try:
+        infos = socket.getaddrinfo(apex_host, None)
+    except Exception:
+        return None
+    for fam, *_rest, sockaddr in infos:
+        ip = sockaddr[0]
+        if ip:
+            return ip
+    return None
+
+
+def _nxdomain_seed_surface(apex_host, *, apex_dir, in_scope, out_scope=None,
+                           edge_ip_fn=None, http_fn=None, resolver_fn=None,
+                           edge_ip=None) -> list[dict] | None:
+    """Recon surface-expansion (the "Dennys" tip): in-scope hostnames that do NOT
+    resolve in public DNS can still be live INTERNAL vhosts served behind the
+    apex's edge IP. Resolve the apex's edge IP, then probe each in-scope NXDOMAIN
+    hostname as a `Host:` header against it; a materially + repeatably different
+    response from the edge default is a reachable internal vhost, seeded into the
+    hunt worklist (same shape the js/openapi miners emit, tagged
+    `source=nxdomain-probe`). Scope-gated + fail-closed end to end (no `allow_fn`
+    -> nothing probed). Read-only. Fail-open: no edge IP / no candidate / any
+    error -> None so the hunt still runs on the fingerprint surface."""
+    from amaterasu.agent import nxdomain_probe as nx
+    from amaterasu.agent.scope_gate import ScopeGate
+    eip = edge_ip or (edge_ip_fn or _edge_ip)(apex_host)
+    if not eip:
+        return None
+    gate = ScopeGate(in_scope, out_scope or [])
+    try:
+        surface = nx.seed_surface(
+            in_scope, eip,
+            http_fn=http_fn or nx.edge_get,
+            allow_fn=gate.allows,
+            resolver_fn=resolver_fn or nx.default_resolves,
+            apex=apex_host)
+    except Exception as exc:
+        print(f"nxdomain-probe: probing {apex_host} failed ({exc!r}); fingerprint surface only")
+        return None
+    if surface:
+        try:
+            recon_dir = Path(apex_dir) / "recon"
+            recon_dir.mkdir(parents=True, exist_ok=True)
+            import json as _json
+            (recon_dir / "nxdomain_vhosts.json").write_text(
+                _json.dumps({"edge_ip": eip, "surface": surface}, indent=1),
+                encoding="utf-8")
+        except Exception:
+            pass
+    print(f"nxdomain-probe: edge {eip} -> {len(surface or [])} internal-vhost surface item(s)")
     return surface or None
 
 

@@ -719,3 +719,56 @@ def test_to_scenarios_privileged_field_single_variant_back_compat():
     assert len(scenarios) == 1
     assert scenarios[0].oracle.iv_field == "isAdmin"
     assert scenarios[0].template_id.startswith("iiv-privileged-field-old")
+
+
+# --- account-enumeration paired-send branch (READ-ONLY, GET only) ----------
+
+def _ae_scenario(valid="victim@h.com", url="http://h/check-email"):
+    return ex.Scenario(template_id="acct-enum", vuln_class="account-enumeration",
+                       tier="weak", method="GET", url=url, inject_at="param",
+                       param="email", oracle=OracleSpec(type="account-enum"),
+                       valid_identifier=valid, source="library")
+
+
+def _ae_send(calls, *, distinguishable=True):
+    def send_fn(method, url, headers, body):
+        calls.append((method, url, headers, body))
+        invalid = "nonexistent-" in url
+        if distinguishable and invalid:
+            return {"status": 404, "headers": {}, "body": "no such account"}
+        return {"status": 200, "headers": {}, "body": "account exists, reset sent"}
+    return send_fn
+
+
+def test_account_enum_strong_on_repeatable_status_diff():
+    calls = []
+    results = ex.run([_ae_scenario()], send_fn=_ae_send(calls),
+                     in_scope=["h"], max_scenarios=50)
+    assert len(results) == 1
+    assert results[0]["oracle"].tier == "strong"
+    # 2 rounds x (valid+invalid) = 4 GETs, all READ (never a write verb)
+    assert len(calls) == 4
+    assert all(c[0] == "GET" for c in calls)
+
+
+def test_account_enum_no_identifier_refused_no_sends():
+    calls = []
+    results = ex.run([_ae_scenario(valid=None)], send_fn=_ae_send(calls),
+                     in_scope=["h"], max_scenarios=50)
+    assert results[0]["refused"] == "account-enum-no-identifier"
+    assert calls == []
+
+
+def test_account_enum_indistinguishable_not_confirmed():
+    calls = []
+    results = ex.run([_ae_scenario()], send_fn=_ae_send(calls, distinguishable=False),
+                     in_scope=["h"], max_scenarios=50)
+    assert results[0]["oracle"].tier == "none"
+
+
+def test_account_enum_out_of_scope_sends_nothing():
+    calls = []
+    results = ex.run([_ae_scenario(url="http://evil.example/check-email")],
+                     send_fn=_ae_send(calls), in_scope=["h"], max_scenarios=50)
+    assert calls == []
+    assert results[0]["oracle"].tier != "strong"

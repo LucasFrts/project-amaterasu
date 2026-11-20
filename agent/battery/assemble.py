@@ -203,17 +203,65 @@ def _effective_budget(*, budget: int | None, cap: int | None, forge_ctx: ForgeCt
             else config.BATTERY_SCENARIO_BUDGET)
 
 
+def account_enum_scenarios(endpoints: list[dict], *, base_url: str,
+                           valid_identifier: str | None,
+                           cap: int = 4) -> list[Scenario]:
+    """Account/username-enumeration scenarios for auth-adjacent endpoints that
+    expose an identifier param, bound to a KNOWN-VALID identifier.
+
+    Produced OUTSIDE the template/loader system (like `authz_leads.detect`): the
+    account-enum oracle is a paired valid/invalid existence probe, not a single
+    payload the template matcher expresses. READ-ONLY -- every scenario is a GET
+    with the identifier swapped into the param, so no password-reset email / state
+    change is ever triggered. No valid_identifier -> [] (the executor would
+    self-skip anyway; this just avoids assembling dead scenarios -- never
+    fabricates an account). Capped to the first `cap` matching endpoints."""
+    from .account_enum import is_auth_adjacent_param, is_auth_adjacent_path
+    from .oracle import OracleSpec
+    if not valid_identifier:
+        return []
+    out: list[Scenario] = []
+    seen: set[tuple] = set()
+    for ep in endpoints or []:
+        url = ep.get("url")
+        path = ep.get("path") or url or ""
+        if not url or not is_auth_adjacent_path(path):
+            continue
+        params = [str(p) for p in (ep.get("params") or [])]
+        id_param = next((p for p in params if is_auth_adjacent_param(p)), None)
+        if not id_param:
+            continue
+        key = (url, id_param)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(Scenario(
+            template_id="acct-enum", vuln_class="account-enumeration", tier="weak",
+            method="GET", url=url, inject_at="param", param=id_param,
+            oracle=OracleSpec(type="account-enum"), valid_identifier=valid_identifier,
+            source="library"))
+        if len(out) >= cap:
+            break
+    return out
+
+
 def assemble(*, host: str, fingerprint: dict, endpoints: list[dict],
              suspected: list[str], in_scope: list[str],
              forge_ctx: ForgeCtx | None = None,
              template_root: Path | None = None,
              budget: int | None = None, cap: int | None = None,
+             valid_identifier: str | None = None,
              stats: dict | None = None) -> list[Scenario]:
     base_url = _base_url(host)
     ht = loader.host_tech(fingerprint)
     templates = loader.load_templates(template_root)
     matched = loader.match_templates(templates, host_tech=ht, endpoints=endpoints)
     lib = to_scenarios(matched, base_url=base_url)
+    # Account-enumeration scenarios (outside the template system; read-only paired
+    # existence probe). Only produced when an operator-controlled valid identifier
+    # was plumbed in from the captured session.
+    lib = lib + account_enum_scenarios(endpoints, base_url=base_url,
+                                       valid_identifier=valid_identifier)
     covered = {normalize_vuln_class(t.vuln_class) for (t, _) in matched}
 
     # candidate classes for forge gap-fill: suspected ∪ endpoint-classified
