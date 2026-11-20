@@ -1,0 +1,26 @@
+# JWT alg:none forgery. Strip the signature and set the header `alg` to a "none"
+# spelling, then escalate a privilege claim. A server that trusts an unsigned
+# token accepts the forged claims outright.
+#
+# Confirmation is NEVER "token accepted / 200": it is DIFFERENTIAL through
+# `impact_validation.forge_differential` -- the forged token must UNLOCK a
+# privileged response the SAME token un-escalated (the base identity) cannot
+# reach. A server that ignores the forged claims (base gets the same authorized
+# body) does not confirm. The PoC forges a token and replays a READ only -- no
+# writes (ROE).
+id: jwt-alg-none
+vuln_class: jwt-forgery
+technique: alg-none
+impact_tier: high
+# Generic privilege markers to escalate. The forge merges these over the real
+# token's claims; any no-op (the claim already held) simply never produces a
+# differential and is dropped by the oracle.
+escalate_claims:
+  role: admin
+  isAdmin: true
+  admin: true
+  is_admin: true
+# `alg` header spellings to try -- servers differ on case-sensitivity of the
+# none check; each spelling is one forged-token variant.
+alg_variants: [none, None, NONE, nOnE]
+safety: read-only

@@ -143,3 +143,108 @@ def _run(cand, instance, owner, other, theory, scope_gate, send_fn) -> dict | No
         "bet_claim": bet_claim,
         "refused": refused,
     }
+
+
+# --- forged-credential privilege-escalation differential --------------------
+# Additive, self-contained path for a FORGED-token / spoofed-identity escalation
+# (JWT alg:none or weak-HS256, re-signed via battery/jwt_forge). It does NOT
+# reuse diff.classify: that oracle proves IDOR/BAC (an UNAUTHORIZED replay sees
+# the OWNER's data), the OPPOSITE direction. Here the claim is "a forged
+# credential UNLOCKS privileged access the base credential cannot reach", so the
+# verdict is a direct forged-vs-base response differential.
+
+
+def _fv_status(resp) -> int:
+    try:
+        return int((resp or {}).get("status") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _fv_body(resp) -> str:
+    return str((resp or {}).get("body", "") or "")
+
+
+def _forge_verdict(instance: dict, forged: dict, base: dict,
+                   unauth: dict | None = None) -> dict:
+    """Confirm a forge ONLY on the unlocked-privilege differential. Deterministic.
+
+    strong  iff the forged response is AUTHORIZED (2xx with a body) AND the base
+            identity does NOT reach the same authorized response -- i.e. base is
+            denied (4xx) OR gets a materially different (lesser) body.
+    none    when the forged side is not authorized (forge bought nothing), when
+            the base response was never established (we could not test the
+            differential), or when the base reaches the SAME authorized response
+            (the server IGNORED the forged credential -> not a forge). "Forged
+            token accepted / 200" alone is NEVER a confirm.
+    """
+    from amaterasu.agent import diff as diff_mod
+    from amaterasu.agent.config import BODY_SIM_THRESHOLD, DENY_STATUS
+
+    fs, fb = _fv_status(forged), _fv_body(forged)
+    bs, bb = _fv_status(base), _fv_body(base)
+    ev = {"vuln_class": "jwt-forgery", "forged_status": fs, "base_status": bs}
+
+    if not (200 <= fs < 300) or not fb:
+        return {**ev, "confidence": "none",
+                "why": f"forged credential did not unlock access (status {fs})"}
+    # The base contrast MUST have been genuinely established; a refused/empty
+    # base means we could NOT test the differential -> never a false strong.
+    if not isinstance(base, dict) or base.get("refused") or "body" not in base:
+        return {**ev, "confidence": "none",
+                "why": "base response not established; differential untestable"}
+
+    sim = diff_mod.body_similarity(fb, bb)
+    ev["base_forged_body_sim"] = round(sim, 3)
+    if (200 <= bs < 300) and sim >= BODY_SIM_THRESHOLD:
+        # base reaches the same authorized response: the forged claims were
+        # ignored, or the base is already privileged -> not a forge.
+        return {**ev, "confidence": "none",
+                "why": "base credential reaches the same response; forge not honored"}
+
+    base_denied = bs in DENY_STATUS or bs >= 400
+    materially_lesser = sim < BODY_SIM_THRESHOLD
+    if base_denied or materially_lesser:
+        ua = _fv_status(unauth) if unauth else None
+        return {**ev, "confidence": "strong", "unauth_status": ua,
+                "why": (f"forged credential unlocked privileged access (status {fs}) "
+                        f"the base credential (status {bs}, body sim {sim:.2f}) "
+                        f"cannot reach")}
+    return {**ev, "confidence": "none",
+            "why": "no privilege differential between forged and base credential"}
+
+
+def forge_differential(cand: dict, *, base_identity, forged_identity,
+                       scope_gate, send_fn) -> dict | None:
+    """Differential confirmation for a forged-credential privilege escalation.
+
+    Replays the SAME request as the forged identity, the base identity, and
+    unauth, then applies `_forge_verdict`. Returns a verdict dict when the check
+    RAN (verdict may be `confidence=none`), or None when it could not run (no
+    forged identity, un-buildable instance, or the forged replay was refused /
+    established no baseline). Never raises; egress-only transport."""
+    try:
+        if forged_identity is None:
+            return None
+        instance = _build_instance(cand, seed_url=str(cand.get("seed_url", "")))
+        if instance is None:
+            return None
+        forged = replay_mod.replay(instance, identity=forged_identity,
+                                   scope_gate=scope_gate, send_fn=send_fn, confirm=False)
+        if not isinstance(forged, dict) or forged.get("refused") or "body" not in forged:
+            # forged replay out-of-scope / refused / no response -> fall back
+            return None
+        base = replay_mod.replay(instance, identity=base_identity,
+                                 scope_gate=scope_gate, send_fn=send_fn, confirm=False)
+        unauth = replay_mod.replay(instance, identity=None,
+                                   scope_gate=scope_gate, send_fn=send_fn, confirm=False)
+        verdict = _forge_verdict(instance, forged, base, unauth)
+        return {
+            "ran": True,
+            "forge": True,
+            "top": verdict,
+            "identities_used": {"forged": (forged_identity or {}).get("name"),
+                                "base": (base_identity or {}).get("name")},
+        }
+    except Exception:
+        return None

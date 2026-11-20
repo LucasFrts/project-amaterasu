@@ -1968,6 +1968,29 @@ def _battery_bridge(sd, *, validate_fn, identities=None, **vkw) -> dict:
                 # (not just depth_capped_classes) so a later _battery_escalation
                 # lookup for this class finds the actual verdict, not nothing.
                 confirmed_authz.append(staged_authz)
+    # JWT-forgery leads: forge a token (alg:none / weak-HS256) from a real
+    # session JWT, then confirm it DIFFERENTIALLY through impact_validation —
+    # the forged token must unlock privileged access the base token cannot
+    # reach. Reuses the authz candidate surface (id-bearing privileged
+    # endpoints) as forge targets; needs a session, like the authz path.
+    if authz and identities:
+        from amaterasu.agent.battery import jwt_forge as _jwt_forge
+        _base_ident = next((c for c in identities
+                            if isinstance(c, dict)
+                            and _jwt_forge.extract_jwt_from_identity(c)), None)
+        if _base_ident is not None:
+            _specs = _jwt_forge.load_forge_specs()
+            for staged_jwt in _jwt_forge.route_forge_leads(
+                    authz, _specs, base_identity=_base_ident,
+                    scope_gate=vkw.get("gate"), send_fn=vkw.get("replay_send_fn")):
+                validated += 1
+                if validate_fn(staged_jwt, sd=sd, identities=identities,
+                               battery_evidence=staged_jwt.get("battery_evidence"), **vkw):
+                    confirmed += 1
+                    jcls = normalize_vuln_class(staged_jwt.get("vuln_class", ""))
+                    if jcls not in capped:
+                        capped.append(jcls)
+                    confirmed_authz.append(staged_jwt)
     # SPA/DOM-XSS leads: drive the live DOM oracle, stage only real in-DOM
     # executions, and gate them like any staged candidate. This is the only
     # deterministic path that gets a client-rendered XSS candidate to the 7-Q
