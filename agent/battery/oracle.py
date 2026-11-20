@@ -348,6 +348,66 @@ def _reflection(spec: OracleSpec, baseline, responses, marker, payload: str = ""
     return OracleResult(True, "weak", "reflection", {"context": "inert", "survived_chars": survived})
 
 
+def _stored_xss(spec, baseline, responses, marker, payload: str = "") -> OracleResult:
+    """Confirm STORED/persistent XSS by a roundtrip, never by reflection.
+
+    `responses[0]` is the store POST's own response; `responses[-1]` is a
+    DISTINCT, later GET of the render/view endpoint. The executable-context
+    proof is applied ONLY to that view response -- the exact same proof logic
+    `_reflection` uses (a <script>-element escape, or a contiguous unencoded
+    tag-breakout the injected payload itself placed), but on the second trip.
+
+    Why reflected != stored (three independent FP guards):
+      1. We judge `responses[-1]` (the view GET), never `responses[0]` (the
+         POST echo). A marker that only comes back in the POST response is a
+         reflected finding; it never satisfies this oracle.
+      2. A roundtrip that produced no view response (len < 2) is refused --
+         the store step alone can never confirm stored.
+      3. The marker is per-lead UNIQUE (executor mints `secrets.token_hex`),
+         so stored content left by a PRIOR lead (a different marker) can never
+         stand in for THIS lead's readback.
+    """
+    if not marker:
+        return OracleResult(False, "none", "stored-xss", {"why": "no marker"})
+    # Guard 2: the roundtrip must have a SECOND (view) response. A single
+    # response is the POST alone -- reflected territory, never stored.
+    if len(responses) < 2:
+        return OracleResult(False, "none", "stored-xss",
+                            {"why": "no view response (roundtrip incomplete)"})
+    if marker in _body(baseline):
+        return OracleResult(False, "none", "stored-xss",
+                            {"why": "marker pre-exists in view baseline"})
+    view = _body(responses[-1])
+    if marker not in view:
+        # Guard 1/3: not in the DISTINCT view response -> not persisted-and-
+        # rendered (reflected-only, or a unique marker that never landed).
+        return OracleResult(False, "none", "stored-xss",
+                            {"why": "marker not in view response (reflected-only or not stored)"})
+
+    # Same proof as _reflection, but on the view (second-trip) body.
+    executable = _executable_context(view, marker)
+    idx = view.index(marker)
+    decoded_payload = _decode(payload or "")
+    survived = _positional_breakout(decoded_payload, marker, view, idx)
+    breakout = bool(survived)
+    exec_proof = False
+    if executable:
+        span = next(((s, e) for (s, e) in _script_spans(view) if s <= idx < e), None)
+        quote_state = _in_unclosed_js_string(view[span[0]:span[1]], idx - span[0]) if span else None
+        exec_proof = quote_state is None
+    if exec_proof or breakout:
+        return OracleResult(True, "strong", "stored-xss",
+                            {"context": "executable" if exec_proof else "tag-breakout",
+                             "survived_chars": survived, "roundtrip": True})
+    if executable:
+        return OracleResult(True, "weak", "stored-xss",
+                            {"context": "executable", "survived_chars": survived,
+                             "roundtrip": True,
+                             "why": "stored-reflection-still-trapped-in-quoted-js-string"})
+    return OracleResult(True, "weak", "stored-xss",
+                        {"context": "inert", "survived_chars": survived, "roundtrip": True})
+
+
 def _sql_error(spec, baseline, responses, marker) -> OracleResult:
     for r in responses:
         m = _SQL_ERRORS.search(_body(r))
@@ -792,6 +852,20 @@ def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
         # of status. Needs the `payload` kwarg (the not-in-request FP guard),
         # which the dispatch table can't carry — hence this dedicated branch.
         return _ssrf_metadata(spec, baseline, responses, marker, payload=payload)
+    if otype == "stored-xss":
+        # Roundtrip oracle: judges the VIEW response (responses[-1]), and needs
+        # the `payload` kwarg to anchor a tag-breakout -- same dedicated-branch
+        # reason as reflection. A `strong` roundtrip proof bypasses the
+        # not-judgeable gate (the browser renders this EXACT view body); a
+        # weaker verdict is still gated on the VIEW response, not the POST.
+        result = _stored_xss(spec, baseline, responses, marker, payload=payload)
+        if result.tier == "strong":
+            return result
+        if len(responses) >= 2:
+            judgeable, reason = response_is_judgeable(responses[-1])
+            if not judgeable:
+                return OracleResult(False, "none", "stored-xss", {"why": f"not-judgeable:{reason}"})
+        return result
     if otype == "reflection":
         # F2 (A1/A2/A3): the gate's old exemption covered ONLY the executable
         # branch, so a genuine, PROVEN breakout (a surviving tag-breakout, or

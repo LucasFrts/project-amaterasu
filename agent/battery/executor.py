@@ -207,7 +207,8 @@ def to_scenarios(matched: list[tuple[Template, dict]], *, base_url: str,
         spec = OracleSpec(type=oracle_mod.normalize_type(t.oracle.type),
                           expect=t.oracle.expect,
                           marker=spec_marker,
-                          confirm=t.oracle.confirm)
+                          confirm=t.oracle.confirm,
+                          view_path=t.oracle.view_path)
         try:
             base_payload = payloads_mod.resolve(t.send, marker=marker)
         except KeyError:
@@ -584,6 +585,18 @@ def _wire_oob(sc: "Scenario", collaborator: OOBCollaborator) -> None:
     sc.marker = token
 
 
+def _stored_view_url(sc: "Scenario") -> str:
+    """The render/view URL a stored-xss roundtrip GETs to read the marker back.
+
+    `sc.oracle.view_path` relative -> resolved against the store URL; absolute
+    URL -> used verbatim (still scope-gated at the call site). None -> re-GET
+    the store URL itself (the generic collection re-read)."""
+    vp = getattr(sc.oracle, "view_path", None)
+    if not vp:
+        return sc.url
+    return urljoin(sc.url, vp)
+
+
 def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
         max_scenarios: int = DEFAULT_MAX_SCENARIOS,
         collaborator: OOBCollaborator | None = None,
@@ -781,6 +794,25 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
                 _emit_minimal_write_audit(elog, sc, method, "primary")
 
             responses = [primary]
+            # Stored-XSS roundtrip: after the store POST, GET the render/view
+            # endpoint so the executable-context oracle judges a DISTINCT,
+            # LATER response (`responses[-1]`), never the POST's own echo
+            # (reflected != stored). READ only -- no write ledger, no audit,
+            # no write-budget spend. Skipped if the store send was refused.
+            if (otype == "stored-xss"
+                    and sent < max_scenarios
+                    and not (isinstance(primary, dict) and primary.get("refused"))):
+                vurl = _stored_view_url(sc)
+                vheaders = dict(sc.base_headers or {})
+                vok, _vwhy = _leg_gate(sc, "GET", vheaders, None)
+                if vok:
+                    vgd = {"payload": "", "request": _raw_request("GET", vurl, vheaders, None)}
+                    view_ok = sc.source != "library" or (
+                        payload_gate.filter_scenarios([vgd])[0]
+                        and pf.scope_filter([vgd], in_scope)[0])
+                    if view_ok:
+                        responses.append(_timed_send(send_fn, "GET", vurl, vheaders, None))
+                        sent += 1
             for c in ([] if is_write else sc.oracle.confirm):
                 cp = c.get("payload")
                 if cp is None or sent >= max_scenarios:

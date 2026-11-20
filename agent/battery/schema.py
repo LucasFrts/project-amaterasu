@@ -99,6 +99,13 @@ class OracleSpec:
     # structural claim to verify).
     iv_field: str | None = None
     iv_value: Any = None
+    # stored-xss ONLY: the render/view endpoint the roundtrip GETs to read the
+    # stored marker back. A relative path (`/comments`, `?show=1`) is resolved
+    # against the store URL; an absolute URL is used verbatim (still scope-
+    # gated). None (the default for every other oracle) means the executor
+    # re-GETs the store URL itself -- the generic collection re-read that a
+    # comment/review/profile store endpoint renders its content back on.
+    view_path: str | None = None
 
 
 @dataclass
