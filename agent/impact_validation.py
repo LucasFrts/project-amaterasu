@@ -8,6 +8,22 @@ final promote. Fully deterministic, fail-safe (never raises), egress-only transp
 from __future__ import annotations
 
 from amaterasu.agent import replay as replay_mod, diff as diff_mod
+from amaterasu.agent.config import BODY_SIM_THRESHOLD, DENY_STATUS
+
+# Trusted-identity headers: headers an app MIGHT (wrongly) trust to establish the
+# caller's identity instead of doing real auth. Sending one claiming the VICTIM,
+# from the OWNER's own session, and getting the victim's data back = broken access
+# control via a trusted header ("Dennys" / header-only-auth). Distinct from byp4xx,
+# which only covers forbidden-PATH bypass (405/403 verb tricks) — NOT identity trust.
+TRUSTED_IDENTITY_HEADERS = (
+    "X-User-Id", "X-User", "X-Forwarded-User", "X-Forwarded-For",
+    "X-Remote-User", "X-Authenticated-User",
+)
+# Victim-identifier fields, most-specific first: an explicit id beats a username
+# beats a display name. Generic — read off the registered AuthContext, never a
+# target-specific constant.
+_VICTIM_ID_FIELDS = ("user_id", "uid", "id", "account_id", "sub", "username",
+                     "email", "name")
 
 # Exact canonical tokens (cheap path) …
 _AUTHZ_CLASSES = {
@@ -108,6 +124,93 @@ def impact_check(cand: dict, *, theory, identities, scope_gate, send_fn) -> dict
         return None
 
 
+def _victim_id(other: dict) -> str:
+    """The victim's identity value to assert via a trusted header, read off the
+    OTHER (victim) AuthContext. Prefers an explicit id, falls back to a
+    username/name. "" when nothing usable is present (arm then self-skips)."""
+    for k in _VICTIM_ID_FIELDS:
+        v = (other or {}).get(k)
+        if v not in (None, ""):
+            return str(v)
+    return ""
+
+
+def _spoofed_instance(instance: dict, header: str, value: str) -> dict:
+    """The owner's own request, plus a trusted-identity header claiming the victim.
+    Everything else (method/url/body/base headers) is the owner's — only identity
+    is being spoofed via the header."""
+    inst = dict(instance)
+    inst["headers"] = {**(instance.get("headers") or {}), header: value}
+    return inst
+
+
+def _score_spoof(header, victim_id, own_body, victim_body, spoofed) -> dict | None:
+    """3-way-differential verdict for ONE trusted header. CONFIRMED (strong) only
+    when the spoofed response (S) is a 2xx that (a) DIFFERS from the owner's own
+    baseline (O) — the header was honored, not ignored — AND (b) MATCHES the
+    victim's own legit response (V) — we got the victim's real object, not an error
+    page that merely echoed the header. Returns None otherwise (FP-safe)."""
+    if not isinstance(spoofed, dict) or spoofed.get("refused"):
+        return None
+    status = int(spoofed.get("status", 0) or 0)
+    if not (200 <= status < 300) or status in DENY_STATUS:
+        return None  # a 401/403/denial means the header was NOT trusted
+    s_body = str(spoofed.get("body", "") or "")
+    sim_vs_own = diff_mod.body_similarity(s_body, own_body)       # must be LOW
+    sim_vs_victim = diff_mod.body_similarity(s_body, victim_body)  # must be HIGH
+    if not (sim_vs_own < BODY_SIM_THRESHOLD
+            and sim_vs_victim >= BODY_SIM_THRESHOLD):
+        return None
+    return {
+        "vuln_class": "broken-access-control",
+        "replay_as": "spoofed-identity-header",
+        "header": header,
+        "victim_id": victim_id,
+        "confidence": "strong",
+        "replay_status": status,
+        "sim_vs_own": round(sim_vs_own, 3),
+        "sim_vs_victim": round(sim_vs_victim, 3),
+        "why": (f"as the OWNER with '{header}: {victim_id}' the server returned the "
+                f"VICTIM's data (body sim {sim_vs_victim:.2f} vs victim, "
+                f"{sim_vs_own:.2f} vs own) -> identity trusted from a request header "
+                f"-> broken access control (header-only-auth)"),
+    }
+
+
+def spoof_header_arm(instance, owner, other, *, own_body, cross_resp,
+                     scope_gate, send_fn) -> dict | None:
+    """Spoofed-identity-header (trusted-header BOLA) arm. Replays the owner's own
+    request adding each trusted-identity header claiming the VICTIM, and confirms on
+    a 3-way differential (own baseline O vs spoofed S vs victim's legit data V).
+    Reuses the already-sent own (O) + cross (V) responses from the replay matrix —
+    only the spoofed leg sends new traffic, and only GET/idempotent (confirm=False).
+    Degrades to None when there is no victim identity / id, no victim legit baseline,
+    or no real per-identity differential to prove. Never raises here (caller guards)."""
+    if other is None:
+        return None
+    victim_id = _victim_id(other)
+    if not victim_id:
+        return None
+    # V: the victim's OWN authenticated response at this endpoint (the cross leg).
+    if not isinstance(cross_resp, dict) or cross_resp.get("refused") \
+            or "body" not in cross_resp:
+        return None
+    victim_body = str(cross_resp.get("body", "") or "")
+    # A real per-identity differential must exist: if the owner and the victim see
+    # the SAME data at this endpoint (O ~ V), it is identity-agnostic (public /
+    # same-for-all) and no spoof could be PROVEN — only guessed. Refuse to confirm.
+    if diff_mod.body_similarity(own_body, victim_body) >= BODY_SIM_THRESHOLD:
+        return None
+    for header in TRUSTED_IDENTITY_HEADERS:
+        spoofed = replay_mod.replay(
+            _spoofed_instance(instance, header, victim_id),
+            identity=owner, scope_gate=scope_gate, send_fn=send_fn, confirm=False)
+        v = _score_spoof(header, victim_id, own_body, victim_body, spoofed)
+        if v is not None:
+            return v
+    return None
+
+
 def _run(cand, instance, owner, other, theory, scope_gate, send_fn) -> dict | None:
     matrix = replay_mod.replay_matrix(
         instance, owner_identity=owner, other_identity=other,
@@ -128,6 +231,19 @@ def _run(cand, instance, owner, other, theory, scope_gate, send_fn) -> dict | No
     verdicts = diff_mod.classify(
         instance=instance, baseline_body=str(own.get("body", "")),
         cross=matrix.get("cross"), unauth=matrix.get("unauth"))
+    # Spoofed-identity-header (trusted-header BOLA) arm. Additive: reuses the own
+    # baseline + the already-sent cross (victim) response; the only new traffic is
+    # the idempotent spoofed leg. A confirmed header-trust finding is top-severity,
+    # so it leads the verdict list (becomes `top`). Fail-safe: never sinks the run.
+    spoof = None
+    try:
+        spoof = spoof_header_arm(
+            instance, owner, other, own_body=str(own.get("body", "")),
+            cross_resp=matrix.get("cross"), scope_gate=scope_gate, send_fn=send_fn)
+    except Exception:
+        spoof = None
+    if spoof is not None:
+        verdicts = [spoof] + list(verdicts)
     bet_claim = ""
     if theory is not None:
         try:
@@ -142,6 +258,7 @@ def _run(cand, instance, owner, other, theory, scope_gate, send_fn) -> dict | No
                             "other": (other or {}).get("name")},
         "bet_claim": bet_claim,
         "refused": refused,
+        "spoof_header": spoof,
     }
 
 
