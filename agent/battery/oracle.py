@@ -420,10 +420,23 @@ def _diff(spec, baseline, responses, marker) -> OracleResult:
 
 
 def _signature(spec, baseline, responses, marker) -> OracleResult:
-    want = spec.expect or ""
+    # `expect` may be a single signature string OR a list of alternative
+    # signatures (any-of) -- e.g. the XXE file-read oracle accepts the Linux
+    # /etc/passwd marker `root:x:0:` OR a Windows win.ini marker, so one
+    # template confirms a file read on either OS. A bare string keeps the
+    # original single-signature behaviour unchanged.
+    raw = spec.expect
+    wants = list(raw) if isinstance(raw, (list, tuple)) else [raw]
+    wants = [w for w in wants if w]
+    if not wants:
+        return OracleResult(False, "none", "signature", {})
     for r in responses:
-        if want and want in _body(r) and int(r.get("status", 0)) < 400:
-            return OracleResult(True, "strong", "signature", {"match": want})
+        if int(r.get("status", 0)) >= 400:
+            continue
+        body = _body(r)
+        for want in wants:
+            if want in body:
+                return OracleResult(True, "strong", "signature", {"match": want})
     return OracleResult(False, "none", "signature", {})
 
 

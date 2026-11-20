@@ -70,6 +70,7 @@ def load_template_file(path: Path) -> Template:
         param_profile=list(m.get("param_profile") or []),
         path_profile=list(m.get("path_profile") or []),
         class_profile=class_profile,
+        content_type_profile=list(m.get("content_type_profile") or []),
     )
     send = Send(
         method=str(s.get("method", "GET")).upper(),
@@ -209,6 +210,20 @@ def match_templates(templates: list[Template], *, host_tech: dict,
     out: list[tuple[Template, dict]] = []
     for t in templates:
         if not _tech_matches(t.match.tech_sig, host_tech):
+            continue
+        if t.match.content_type_profile:
+            # Endpoint-conditional content-type gate (XXE): bind ONLY to an
+            # endpoint whose observed content_type contains one of the wanted
+            # substrings (xml/soap). This is the SOLE gate when set -- never
+            # the apex-`/` else-branch below -- so an XML-body class fires only
+            # where the server actually speaks that format, not on every host.
+            wanted_cts = [str(c).lower() for c in t.match.content_type_profile]
+            for ep in endpoints:
+                ct = str(ep.get("content_type") or "").lower()
+                if ct and any(w in ct for w in wanted_cts):
+                    bound = dict(ep)
+                    bound["bound_param"] = ep.get("param") or None
+                    out.append((t, bound))
             continue
         if t.match.param_profile or t.match.class_profile:
             _seen: set[int] = set()

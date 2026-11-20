@@ -30,6 +30,16 @@ class Match:
     # always silently unsent. `param_profile` remains a ranking boost
     # (`corpus_rank.py`'s own `_has_signal_param`), never the only gate.
     class_profile: list[str] = field(default_factory=list)
+    # Minimal endpoint-conditional content-type gate (XXE and any future
+    # body-format-specific class). When non-empty, the template binds ONLY to
+    # an endpoint whose observed `content_type` contains one of these
+    # substrings (lowercased, e.g. `xml`/`soap`) -- never a JSON endpoint and
+    # never the bare apex `/`. Empty (the default) for every pre-existing
+    # template, which keeps binding via param/path/class profile exactly as
+    # before. This is the sole gate when set: a content-type template does not
+    # also fall through to the apex-`/` else-branch (which would fire XXE
+    # blindly on every host).
+    content_type_profile: list[str] = field(default_factory=list)
 
 
 @dataclass
