@@ -1640,7 +1640,7 @@ def _corpus_safe_endpoints(endpoints: list[dict]) -> tuple[list[dict], int]:
 def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
                   budget: int | None = None, pacer=None,
                   corpus_items: list[dict] | None = None, elog=None,
-                  write_ledger=None) -> dict:
+                  write_ledger=None, collaborator=None) -> dict:
     """Seed-only (zero-LLM) deterministic battery for one host; writes + returns the brief.
 
     `corpus_items` (Task 5's ranked corpus, when a run has one) is UNIONED
@@ -1709,7 +1709,7 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
     max_scenarios = min(eff_budget, DEFAULT_MAX_SCENARIOS)
     results = battery_run(scenarios, send_fn=send_fn, in_scope=in_scope,
                           max_scenarios=max_scenarios, elog=elog,
-                          write_ledger=write_ledger)
+                          write_ledger=write_ledger, collaborator=collaborator)
     brief = _battery_brief(results)
     brief["scenario_stats"] = stats
     # Authz surface: id-bearing endpoints become authz candidates the hunt-entry
@@ -1729,7 +1729,7 @@ def _run_battery(sd, *, base_url: str, in_scope: list[str], send_fn,
 def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
                     budget: int | None = None, refresh: bool = False,
                     pacer=None, corpus_items_by_host: dict | None = None,
-                    write_ledger=None) -> int:
+                    write_ledger=None, collaborator=None) -> int:
     """Run the battery on every subdomain (idempotent: skips an already-battered
     host, unless refresh=True re-runs it and replaces the prior brief wholesale).
 
@@ -1768,7 +1768,7 @@ def _battery_phase(apex, *, in_scope: list[str], send_fn, elog=None,
         try:
             brief = _run_battery(sd, base_url=base_url, in_scope=in_scope, send_fn=send_fn,
                                   budget=budget, pacer=pacer, corpus_items=host_corpus, elog=elog,
-                                  write_ledger=write_ledger)
+                                  write_ledger=write_ledger, collaborator=collaborator)
         except Exception as exc:  # noqa: BLE001 - a bad host never sinks the phase
             if elog:
                 elog.emit("battery_error", host=sub["host"], phase="battery",
@@ -2962,6 +2962,43 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn,
     return out
 
 
+def _build_oob_collaborator(rs: RunState):
+    """Build the battery's out-of-band collaborator, EGRESS-GATED and
+    FAIL-CLOSED. An OOB callback travels the network, so the real
+    interactsh-backed collaborator is built only when egress is actually on and
+    masking the operator's IP (`rs.vpn_check_fn`); every other case -- egress
+    off, an offline/mock run, no interactsh server configured, or any error --
+    yields a NullCollaborator (every OOB arm stays weak, a lead never EVIDENCE).
+    `build_collaborator` itself never raises; this wrapper adds the egress
+    verdict + proxy routing and is belt-and-braces wrapped too."""
+    try:
+        from amaterasu.agent.battery.collaborator import build_collaborator
+        from amaterasu.agent.provider import FakeProvider
+        offline = bool(getattr(rs, "mock", False)) or isinstance(
+            getattr(rs, "provider", None), FakeProvider)
+        tier = getattr(rs, "egress", "off") or "off"
+        egress_safe = False
+        if not offline and tier != "off":
+            vcf = getattr(rs, "vpn_check_fn", None)
+            try:
+                egress_safe = bool(vcf()) if callable(vcf) else False
+            except Exception:
+                egress_safe = False
+        # Route interactsh register/poll through the egress proxy (never the
+        # operator's bare IP) when on the proxy tier.
+        proxy = None
+        if egress_safe and tier == "proxy":
+            try:
+                from amaterasu.arsenal.egress.config import PROXY_URL
+                proxy = PROXY_URL
+            except Exception:
+                proxy = None
+        return build_collaborator(egress_safe=egress_safe, proxy=proxy)
+    except Exception:
+        from amaterasu.agent.battery.oracle import NullCollaborator
+        return NullCollaborator()
+
+
 def _phase_battery(rs: RunState) -> None:
     """battery: the deterministic pre-hunt exploit battery (seed-only, zero-LLM).
 
@@ -3000,10 +3037,12 @@ def _phase_battery(rs: RunState) -> None:
     # run-wide BATTERY_MAX_WRITES_PER_RUN across BOTH passes.
     from amaterasu.agent.battery.executor import WriteLedger as _WriteLedger
     rs.battery_write_ledger = _WriteLedger()
+    collaborator = _build_oob_collaborator(rs)
     n_battery = _battery_phase(rs.apex, in_scope=rs.in_scope, send_fn=bsend, elog=rs.elog,
                                 refresh=rs.battery_refresh, pacer=pacer,
                                 write_ledger=rs.battery_write_ledger,
-                                corpus_items_by_host=corpus_items_by_host)
+                                corpus_items_by_host=corpus_items_by_host,
+                                collaborator=collaborator)
     print(f"battery: ran on {n_battery} host(s)")
     _emit_corpus_event_with_bound_sent(rs, _capture, corpus_items_by_host)
 
