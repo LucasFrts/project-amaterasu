@@ -1,0 +1,25 @@
+# Webhook-style (direct-response) SSRF via a JSON request body. Drives the
+# cloud-metadata URL into the common server-side-fetch field names at once
+# (url/callback/webhook/dest/uri/target); a server honoring any one of them
+# fetches IMDS and reflects it back, which the `ssrf-metadata` body-signature
+# oracle confirms. Rides a POST, so it is `minimal-write` (the executor's
+# write-gate denies POST/PUT/PATCH unless a template declares this). Body intent
+# is read-only -- a benign JSON object pointing at the metadata endpoint, no
+# destructive content. FP-safe on the same basis as the param arm: the metadata
+# signature tokens are absent from this body, so a server echoing the body back
+# can never spoof a hit.
+id: ssrf-metadata-webhook-body
+vuln_class: ssrf
+impact_tier: high
+match:
+  tech_sig: ["*"]
+  param_profile: [url, uri, callback, webhook, dest, target, notify, hook, endpoint, forward]
+send:
+  method: POST
+  inject_at: body
+  content_type: application/json
+  payload_ref: ssrf/metadata-webhook-body
+oracle:
+  type: ssrf-metadata
+tier: strong
+safety: minimal-write

