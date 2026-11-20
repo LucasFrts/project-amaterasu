@@ -535,6 +535,55 @@ def _confirm_get(sc: "Scenario", write_resp: dict | None, send_fn,
     return resp, 1
 
 
+def _wire_oob(sc: "Scenario", collaborator: OOBCollaborator) -> None:
+    """Substitute a wired collaborator's unguessable per-lead token + callback
+    host into an out-of-band scenario's payload, and set the oracle marker to
+    that exact token so `oracle._oob` confirms `strong` ONLY on a callback
+    carrying it.
+
+    Handles both placeholder styles the seed OOB templates use, and both end
+    with ``sc.marker == token`` (the one value injected AND polled):
+
+    * ``{{oob_domain}}`` / ``{{oob_token}}`` — the host + token are injected
+      directly. Used by the blind-SSRF callback arm (`ssrf/url-param`,
+      ``http://{{oob_token}}.{{oob_domain}}/``) and the XXE external-DTD exfil
+      arm (`xxe/oob-exfil`, ``http://{{oob_domain}}/{{oob_token}}.dtd``).
+    * ``<marker>.oob`` — the command-injection OOB-DNS polyglot, whose per-lead
+      random marker was already substituted as the leftmost DNS label at
+      `to_scenarios` time against the PLACEHOLDER ``.oob`` zone. That whole
+      ``<marker>.oob`` label is rewritten to ``<token>.<host>`` so the benign
+      DNS/HTTP callout actually resolves at the registered collaborator, and
+      the polled marker becomes the collaborator's own token.
+
+    Fail-safe / fail-closed: a no-op (payload and marker untouched) when no
+    placeholder is present, when the collaborator mints nothing (a
+    `NullCollaborator` returns ``("", "")``), or on any malformed value — the
+    oob oracle then caps at weak, a lead and never EVIDENCE. Never raises.
+    """
+    payload = sc.payload or ""
+    has_domain = "{{oob_domain}}" in payload
+    zone_label = f"{sc.marker}.oob" if sc.marker else None
+    has_zone = bool(zone_label) and zone_label in payload
+    if not (has_domain or has_zone):
+        return
+    try:
+        token, callback_host = collaborator.new_token()
+    except Exception:
+        return
+    if not (token and callback_host):
+        return
+    host = str(callback_host).strip().strip(".")
+    token = str(token).strip()
+    if not (token and host):
+        return
+    if has_domain:
+        payload = payload.replace("{{oob_domain}}", host).replace("{{oob_token}}", token)
+    if has_zone:
+        payload = payload.replace(zone_label, f"{token}.{host}")
+    sc.payload = payload
+    sc.marker = token
+
+
 def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
         max_scenarios: int = DEFAULT_MAX_SCENARIOS,
         collaborator: OOBCollaborator | None = None,
@@ -578,24 +627,8 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
             continue
 
         otype = oracle_mod.normalize_type(sc.oracle.type)
-        # OOB token wiring: for a blind/out-of-band template whose payload
-        # declares the collaborator placeholders ({{oob_domain}}/{{oob_token}}
-        # -- today only the XXE external-DTD exfil template), mint an
-        # unguessable per-lead token + callback host from the wired
-        # collaborator and substitute both into the payload, and set the
-        # oracle marker to that token so `_oob` can match the callback. Gated
-        # on the placeholders being present, so a static-destination oob
-        # template (ssrf/metadata) is untouched; with no collaborator (or a
-        # NullCollaborator returning ("","")) the placeholders stay literal and
-        # the oob oracle caps at weak -- a lead, never EVIDENCE.
-        if (otype == "oob" and collaborator is not None
-                and "{{oob_domain}}" in (sc.payload or "")):
-            token, callback_host = collaborator.new_token()
-            if token and callback_host:
-                sc.payload = (sc.payload
-                              .replace("{{oob_domain}}", callback_host)
-                              .replace("{{oob_token}}", token))
-                sc.marker = token
+        if otype == "oob" and collaborator is not None:
+            _wire_oob(sc, collaborator)
 
         method, url, headers, body = _inject(sc, sc.payload)
         method = _coerce_method(method)
