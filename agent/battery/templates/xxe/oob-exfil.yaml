@@ -1,0 +1,27 @@
+# Blind / out-of-band XXE: a parameter entity forces the parser to fetch an
+# attacker-hosted external DTD. There is no in-band reflection to judge, so
+# confirmation is purely the OOB oracle: strong ONLY when the collaborator
+# reports a callback carrying the unguessable per-lead token. `executor.run`
+# mints that token + callback host from the wired collaborator and substitutes
+# the {{oob_domain}}/{{oob_token}} placeholders into the payload; with no
+# collaborator wired the oracle caps at weak (a lead, never EVIDENCE). A
+# callback cannot be produced by reflecting the payload -- only a parser that
+# actually dereferenced the external DTD reaches the collaborator.
+#
+# Read-only: ONE external parameter entity, no entity-expansion / DoS. Binds
+# ONLY to XML/SOAP endpoints; the POST is minimal-write for the write gate.
+id: xxe-oob-exfil
+vuln_class: xxe
+impact_tier: high
+match:
+  tech_sig: ["*"]
+  content_type_profile: [xml, soap]
+send:
+  method: POST
+  inject_at: body
+  content_type: application/xml
+  payload_ref: xxe/oob-exfil
+oracle:
+  type: oob
+tier: weak
+safety: minimal-write

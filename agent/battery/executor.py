@@ -577,9 +577,28 @@ def run(scenarios: list[Scenario], *, send_fn, in_scope: list[str],
             # tagged id so variants stay write-independent.
             continue
 
+        otype = oracle_mod.normalize_type(sc.oracle.type)
+        # OOB token wiring: for a blind/out-of-band template whose payload
+        # declares the collaborator placeholders ({{oob_domain}}/{{oob_token}}
+        # -- today only the XXE external-DTD exfil template), mint an
+        # unguessable per-lead token + callback host from the wired
+        # collaborator and substitute both into the payload, and set the
+        # oracle marker to that token so `_oob` can match the callback. Gated
+        # on the placeholders being present, so a static-destination oob
+        # template (ssrf/metadata) is untouched; with no collaborator (or a
+        # NullCollaborator returning ("","")) the placeholders stay literal and
+        # the oob oracle caps at weak -- a lead, never EVIDENCE.
+        if (otype == "oob" and collaborator is not None
+                and "{{oob_domain}}" in (sc.payload or "")):
+            token, callback_host = collaborator.new_token()
+            if token and callback_host:
+                sc.payload = (sc.payload
+                              .replace("{{oob_domain}}", callback_host)
+                              .replace("{{oob_token}}", token))
+                sc.marker = token
+
         method, url, headers, body = _inject(sc, sc.payload)
         method = _coerce_method(method)
-        otype = oracle_mod.normalize_type(sc.oracle.type)
 
         # 0: write-safety gate (fail-closed; a READ-ONLY check here -- no
         # mutation of write_sent/ledger/elog yet. That mutation happens
