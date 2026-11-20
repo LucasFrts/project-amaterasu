@@ -249,6 +249,34 @@ def match_templates(templates: list[Template], *, host_tech: dict,
                         bound["bound_param"] = sorted(hit)[0]
                         out.append((t, bound))
                         _seen.add(id(ep))
+                # Corpus-empirical override: a corpus-sourced endpoint carries its
+                # OWN observed injection signal -- `rank_corpus` bucketed it from a
+                # real param_echo/reflection PROBE, not a name guess. Bind this
+                # param-injection template to that endpoint's own param when the
+                # corpus bucketed it for THIS template's class, even if the param
+                # NAME is outside `param_profile` (observed behavior beats a name
+                # allowlist -- the 2026-11-20 corpus `bound=0` despite xss/sqli
+                # param_echo buckets, because juice-shop's reflecting params --
+                # email/key/... -- are not in any profile). Scoped to corpus
+                # endpoints (`corpus_rank` set) so mined endpoints are never
+                # over-bound; class-matched so an xss param gets only xss templates.
+                # FP-safety unchanged (the oracle still judges real reflection/
+                # error/timing); ROE unchanged (same read probe).
+                _t_class = normalize_vuln_class(str(t.vuln_class or ""))
+                for ep in endpoints:
+                    if id(ep) in _seen:
+                        continue
+                    if ep.get("corpus_rank") is None or ep.get("inject_at") != "param":
+                        continue
+                    ep_param = ep.get("param")
+                    if not ep_param:
+                        continue
+                    if normalize_vuln_class(str(ep.get("vuln_class") or "")) != _t_class:
+                        continue
+                    bound = dict(ep)
+                    bound["bound_param"] = ep_param
+                    out.append((t, bound))
+                    _seen.add(id(ep))
             if t.match.class_profile:
                 wanted_classes = {normalize_vuln_class(c) for c in t.match.class_profile}
                 for ep in endpoints:

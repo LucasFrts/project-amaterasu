@@ -1530,16 +1530,48 @@ def _battery_endpoints(sd, base_url: str) -> list[dict]:
     """Endpoint dicts for the battery: mined surface URLs + a root fallback."""
     from amaterasu.agent import endpoint_matrix
     eps: list[dict] = []
-    seen: set[str] = set()
+    by_url: dict[str, dict] = {}
     for s in sd.state.get("surface", []) or []:
         u = s.get("url")
-        if not u or u in seen:
+        if not u:
             continue
-        seen.add(u)
+        item_params = ([str(p) for p in (s.get("params") or [])]
+                       + ([str(s.get("param"))] if s.get("param") else []))
+        existing = by_url.get(u)
+        if existing is not None:
+            # Same URL seen again (e.g. /api/Challenges once bare, once with
+            # ?key=): UNION its params instead of keep-first, so a param variant
+            # is never dropped by dedup (that silently under-bound the battery).
+            existing["params"] = list(dict.fromkeys(
+                list(existing.get("params") or []) + item_params))
+            for _k in ("body_shape", "content_type", "vuln_class"):
+                if not existing.get(_k) and s.get(_k):
+                    existing[_k] = s.get(_k)
+            continue
         try:
-            eps.append(endpoint_matrix.url_to_endpoint(u, s.get("method", "GET")))
+            ep = endpoint_matrix.url_to_endpoint(u, s.get("method", "GET"))
         except Exception:
             continue
+        by_url[u] = ep
+        # `url_to_endpoint` parses ONLY the URL's query string, but mined / js /
+        # openapi / crawl surface items carry their params (and body_shape /
+        # content_type / vuln_class) in dedicated FIELDS, not baked into the URL
+        # (e.g. {"url": "/api/Challenges", "params": ["key"]}). Merging them in is
+        # what lets the battery bind param-profile templates (sqli/xss/ssti/redirect)
+        # and body templates (IIV/XXE). Without this merge the battery saw
+        # param-LESS endpoints and bound only tech-sig templates — the 2026-11-20
+        # impact crash: 64 param-carrying surface items -> 0 battery params ->
+        # no injection/IIV/XXE binding -> no authz candidates -> impact_validation
+        # starved -> 2% (`_battery_endpoints` regression, proven deterministically).
+        merged = list(dict.fromkeys(
+            [str(p) for p in (ep.get("params") or [])]
+            + [str(p) for p in (s.get("params") or [])]
+            + ([str(s.get("param"))] if s.get("param") else [])))
+        ep["params"] = merged
+        for _k in ("body_shape", "content_type", "vuln_class"):
+            if not ep.get(_k) and s.get(_k):
+                ep[_k] = s.get(_k)
+        eps.append(ep)
     if not eps:
         eps.append({"method": "GET", "path": "/", "params": [], "url": base_url})
     return eps
