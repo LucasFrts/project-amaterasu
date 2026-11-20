@@ -103,6 +103,56 @@ def test_bridge_persists_real_authz_evidence_into_staged_candidates(tmp_path, mo
     assert ev != {"tier": "strong", "otype": "battery-confirmed"}
 
 
+def test_bridge_routes_jwt_forge_leads_when_session_carries_jwt(tmp_path, monkeypatch):
+    """The battery bridge must forge-and-confirm JWT leads over the authz surface
+    when an identity carries a JWT. A strong differential stages a jwt-forgery
+    candidate and depth-caps the class."""
+    _JWT = ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI3Iiwicm9sZSI6InVzZXIifQ."
+            "c2lnbmF0dXJldmFsdWVoZXJl")
+    apex = _apex(tmp_path)
+    sd = apex.subdomain("h")
+    brief = sd.state["battery"]
+    brief["authz_candidates"] = [{"vuln_class": "idor", "url": "http://h/api/admin"}]
+    sd.save()
+
+    from amaterasu.agent.battery import jwt_forge as jf
+
+    def fake_route(cands, specs, *, base_identity, scope_gate, send_fn, **kw):
+        assert jf.extract_jwt_from_identity(base_identity) == _JWT  # real JWT passed
+        assert {s["technique"] for s in specs} >= {"alg-none", "weak-secret-hs256"}
+        return [{"vuln_class": "jwt-forgery", "url": "http://h/api/admin",
+                 "source": "battery-jwt-forge",
+                 "battery_evidence": {"tier": "strong", "otype": "jwt-forge-authz-diff",
+                                      "technique": "alg-none", "url": "http://h/api/admin"}}]
+
+    monkeypatch.setattr(jf, "route_forge_leads", fake_route)
+
+    ident = {"name": "u", "headers": {"Authorization": f"Bearer {_JWT}"}}
+    summary = orch._battery_bridge(sd, validate_fn=lambda *a, **k: True,
+                                   identities=[ident])
+    assert "jwt-forgery" in summary["depth_capped_classes"]
+    staged_classes = {c.get("vuln_class")
+                      for c in apex.subdomain("h").state["battery"]["staged_candidates"]}
+    assert "jwt-forgery" in staged_classes
+
+
+def test_bridge_skips_jwt_forge_when_no_jwt_identity(tmp_path, monkeypatch):
+    apex = _apex(tmp_path)
+    sd = apex.subdomain("h")
+    brief = sd.state["battery"]
+    brief["authz_candidates"] = [{"vuln_class": "idor", "url": "http://h/api/admin"}]
+    sd.save()
+
+    from amaterasu.agent.battery import jwt_forge as jf
+    called = []
+    monkeypatch.setattr(jf, "route_forge_leads",
+                        lambda *a, **k: called.append(1) or [])
+
+    orch._battery_bridge(sd, validate_fn=lambda *a, **k: True,
+                         identities=[{"name": "no-jwt", "headers": {}}])
+    assert called == []  # no JWT on any identity -> forge route never invoked
+
+
 def test_hunt_body_carries_escalation_instruction():
     body = orch._hunt_body(item={"escalate": True,
                                  "battery_evidence": {"otype": "reflection"},
