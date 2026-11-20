@@ -18,18 +18,25 @@ def test_ssrf_template_loads():
     ts = load_templates(SSRF_DIR)
     ids = {t.id for t in ts}
     assert "ssrf-url-param" in ids
-    assert all(t.oracle.type == "oob" for t in ts)
+    # the OOB (blind) arm uses the `oob` oracle; the direct-response arm uses
+    # the `ssrf-metadata` body-signature oracle (added alongside it).
+    assert {t.oracle.type for t in ts} <= {"oob", "ssrf-metadata"}
+    assert any(t.oracle.type == "oob" for t in ts)
+
+
+def _oob_template():
+    return next(t for t in load_templates(SSRF_DIR) if t.oracle.type == "oob")
 
 
 def test_ssrf_weak_without_collaborator():
-    t = load_templates(SSRF_DIR)[0]
+    t = _oob_template()
     resp = {"status": 200, "headers": {}, "body": ""}
     r = evaluate(t.oracle, baseline=None, responses=[resp], marker=None, collaborator=NullCollaborator())
     assert r.tier != "strong"
 
 
 def test_ssrf_strong_on_oob_callback():
-    t = load_templates(SSRF_DIR)[0]
+    t = _oob_template()
     resp = {"status": 200, "headers": {}, "body": ""}
     r = evaluate(t.oracle, baseline=None, responses=[resp], marker="tok", collaborator=_HitCollaborator())
     assert r.hit and r.tier == "strong"

@@ -453,6 +453,55 @@ def _header(spec, baseline, responses, marker) -> OracleResult:
     return OracleResult(False, "none", "header", {"why": f"unknown header rule {rule!r}"})
 
 
+# Deterministic cloud-metadata-service RESPONSE signatures. Each token appears
+# in a metadata endpoint's own response body (AWS IMDS directory listing / IAM
+# credentials path; GCP computeMetadata path + required `Metadata-Flavor`; Azure
+# instance-metadata path) and NOT in the request URL the battery injects
+# (`http://169.254.169.254/latest/meta-data/`). That asymmetry is the whole
+# FP-safety basis for the non-blind arm: a page that merely echoes our payload
+# can never contain one of these, so a match proves the server actually FETCHED
+# the metadata endpoint. Matched case-sensitively (these are emitted verbatim by
+# the services) and only when the token is absent from BOTH our own request and
+# the app's baseline.
+_SSRF_METADATA_SIGNATURES = (
+    "iam/security-credentials/",  # AWS IMDS IAM role credentials path (highest signal)
+    "ami-id",                      # AWS IMDS directory tokens
+    "instance-id",
+    "instance-type",
+    "computeMetadata",             # GCP metadata path segment
+    "Metadata-Flavor",             # GCP required request/response header token
+    "/metadata/instance",          # Azure instance metadata path
+)
+
+
+def _ssrf_metadata(spec, baseline, responses, marker, payload: str = "") -> OracleResult:
+    """Non-blind (direct-response) SSRF: the app fetched a cloud-metadata
+    endpoint and reflected the metadata into its OWN response body.
+
+    `strong` iff a metadata-service signature token appears in a response body
+    AND that token is absent from BOTH the request payload we sent and the
+    app's baseline body. The not-in-request guard is the core FP defense: mere
+    reflection of our injected URL (`.../latest/meta-data/`) carries none of
+    these tokens, and even a payload that happened to contain one is suppressed
+    because the proof must come from the metadata service, not from us.
+    """
+    base = _body(baseline)
+    sent = payload or ""
+    sent_decoded = _decode(sent) if sent else ""
+    for r in responses:
+        body = _body(r)
+        for sig in _SSRF_METADATA_SIGNATURES:
+            if sig not in body:
+                continue
+            if sig in base:
+                continue  # app legitimately shows this token already -> not SSRF-induced
+            if sig in sent or sig in sent_decoded:
+                continue  # token came from OUR request (reflection) -> not proof
+            return OracleResult(True, "strong", "ssrf-metadata",
+                                {"signature": sig, "status": _status_int(r)})
+    return OracleResult(False, "none", "ssrf-metadata", {})
+
+
 def _oob(spec, baseline, responses, marker, collaborator) -> OracleResult:
     if collaborator is not None and marker and collaborator.polled(marker):
         return OracleResult(True, "strong", "oob", {"token": marker})
@@ -723,6 +772,13 @@ def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
     # 403/404/500 in-band even when the OOB side-channel fired clean.
     if otype == "oob":
         return _oob(spec, baseline, responses, marker, collaborator)
+    if otype == "ssrf-metadata":
+        # exempt from the judgeable gate, same rationale as oob: a non-blind
+        # SSRF very often surfaces the fetched metadata inside a 403/404/500
+        # error body, and the signature token itself is the proof regardless
+        # of status. Needs the `payload` kwarg (the not-in-request FP guard),
+        # which the dispatch table can't carry — hence this dedicated branch.
+        return _ssrf_metadata(spec, baseline, responses, marker, payload=payload)
     if otype == "reflection":
         # F2 (A1/A2/A3): the gate's old exemption covered ONLY the executable
         # branch, so a genuine, PROVEN breakout (a surviving tag-breakout, or

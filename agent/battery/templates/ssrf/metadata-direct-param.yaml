@@ -1,0 +1,22 @@
+# Non-blind (direct-response) SSRF via a query-string URL param. The app fetches
+# the cloud-metadata endpoint and reflects the metadata into its OWN response
+# body; the `ssrf-metadata` oracle confirms on a deterministic metadata-service
+# signature (AWS IMDS `ami-id`/`instance-id`/`iam/security-credentials/`, GCP
+# `computeMetadata`/`Metadata-Flavor`, Azure `/metadata/instance`) -- no OOB
+# collaborator needed. FP-safe: those tokens never appear in the request URL we
+# inject, so a page merely echoing the payload can't match. The blind arm lives
+# in `url-param.yaml` (type: oob) alongside this.
+id: ssrf-metadata-direct-param
+vuln_class: ssrf
+impact_tier: high
+match:
+  tech_sig: ["*"]
+  param_profile: [url, uri, host, ip, dns, callback, next, dest, destination, feed, proxy, target, domain, fetch, load, site, page, webhook]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: ssrf/metadata
+oracle:
+  type: ssrf-metadata
+tier: strong
+safety: read-only
