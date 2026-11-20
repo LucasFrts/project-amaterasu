@@ -21,6 +21,17 @@ PAYLOADS: dict[str, str] = {
     "xss/attr-breakout": '"><x{{marker}}>',
     # breaks out of a single-quoted JS string literal.
     "xss/js-string-breakout": "';x{{marker}}//",
+    # STORED / persistent XSS roundtrip marker. A benign injected <img> element
+    # carrying the per-lead UNIQUE marker: the leading `">` breaks out of a
+    # double-quoted attribute, `<img ... >` injects a real element, and the
+    # marker rides in an attribute value so the stored-xss oracle can anchor a
+    # tag-breakout (the whole `<img ...marker>` surviving unencoded in the VIEW
+    # response) or an executable-context escape. Deliberately benign: `onerror`
+    # references the undefined identifier `x{{marker}}` -- it throws, never
+    # alerts, exfiltrates, or writes. No destructive content (ROE). The proof
+    # is the browser-executable CONTEXT the marker lands in on readback, not
+    # any server-side script execution.
+    "xss/stored-marker": '"><img src=x onerror=x{{marker}}>',
     # --- sqli ---
     "sqli/error-quote": "'",
     "sqli/bool-true": "' OR '1'='1",

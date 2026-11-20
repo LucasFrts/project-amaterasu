@@ -1,0 +1,26 @@
+id: xss-stored-roundtrip
+vuln_class: xss
+impact_tier: high
+match:
+  tech_sig: ["*"]
+  # Bind GENERICALLY to comment/review/profile-style store endpoints by their
+  # body FIELD name (matched against an endpoint's observed params). Not the
+  # xss query-param bucket (reflected.yaml owns that) -- `class_profile: []`
+  # disables class binding so this fires only where a store-style field exists,
+  # never on every xss-reflected GET surface.
+  class_profile: []
+  param_profile: [comment, comments, message, body, content, review, feedback,
+                  bio, description, post, text, title, subject, note, reply]
+send:
+  method: POST
+  inject_at: body
+  payload_ref: xss/stored-marker
+  content_type: text/plain
+oracle:
+  # Roundtrip oracle: POST the marker, then GET the render endpoint and apply
+  # the executable-context proof to the SECOND response. view_path omitted ->
+  # the executor re-GETs the store URL itself (the generic collection re-read).
+  type: stored-xss
+  marker: "{{rand_marker}}"
+tier: strong
+safety: minimal-write

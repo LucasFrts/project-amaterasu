@@ -90,6 +90,7 @@ def load_template_file(path: Path) -> Template:
         expect=o.get("expect"),
         marker=o.get("marker"),
         confirm=list(o.get("confirm") or []),
+        view_path=o.get("view_path"),
     )
     return Template(
         id=str(raw["id"]),
