@@ -77,14 +77,15 @@ def test_brief_row_without_param_not_a_dom_candidate():
 
 # --- _route_dom_xss_leads: oracle-gated staging, no FP, scope fail-closed ------
 
-def _executing_oracle(url, marker):
-    # the SPA rendered our marker into a LIVE tag -> executed.
-    return {"dialog_fired": False, "dom_html": f"<img src=x {marker}>"}
+def _executing_oracle(url, probe):
+    # the injected handler ran in the live page and set the window global -> executed.
+    return {"global_set": True, "console_seen": False, "dialog_fired": False}
 
 
-def _inert_oracle(url, marker):
-    # marker landed escaped / as text -> NOT executed.
-    return {"dialog_fired": False, "dom_html": f"&lt;{marker}&gt; plain text"}
+def _inert_oracle(url, probe):
+    # marker landed escaped / as reflected text -> NO execution side-effect.
+    return {"global_set": False, "console_seen": False, "dialog_fired": False,
+            "dom_present": True, "dom_html": "&lt;img&gt; plain reflected text"}
 
 
 def test_route_executed_marker_stages_candidate():

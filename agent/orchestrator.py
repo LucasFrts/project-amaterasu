@@ -481,23 +481,26 @@ def _validate_body(cand: dict, impact: dict | None = None,
     if isinstance(dom_evidence, dict):
         _url = dom_evidence.get("probe_url")
         if dom_evidence.get("executed"):
-            # The benign context-breaking marker rendered into a LIVE tag in the
-            # browser's DOM (or a dialog fired) — this is the client-side/DOM-XSS
-            # PoC bar, observed EXECUTION in a real rendered page, which the
-            # server-body reflection probe structurally cannot see on a SPA.
+            # A benign execution-proof payload (an onerror that sets a unique window
+            # global to a unique token) actually RAN in the live page — read back
+            # out-of-band via Runtime.evaluate (or a real dialog fired). This is
+            # OBSERVED EXECUTION, not reflected text, which the server-body
+            # reflection probe structurally cannot see on a SPA.
             block += (
-                "\nDETERMINISTIC DOM-RENDER PROBE (rendered-DOM ground truth, not a guess):\n"
-                f"  verdict: an inert context-breaking marker `\"><xss-MARKER>` rendered "
-                f"UNESCAPED into a LIVE DOM tag in a real browser at {_url}\n"
-                "This is observed execution in the client-rendered DOM — the client-side/"
-                "DOM-XSS PoC bar, which the server-body reflection probe cannot see on a "
-                "SPA. CONFIRM.")
+                "\nDETERMINISTIC DOM-RENDER PROBE (live-execution ground truth, not a guess):\n"
+                f"  verdict: a benign execution-proof marker EXECUTED in the live page at "
+                f"{_url} — its injected handler set a unique window global that was read "
+                "back via the browser JS context (a real execution side-effect, not "
+                "reflected text)\n"
+                "This is observed client-side execution — the client-side/DOM-XSS PoC bar, "
+                "which the server-body reflection probe cannot see on a SPA. CONFIRM.")
         else:
             block += (
-                "\nDETERMINISTIC DOM-RENDER PROBE (rendered-DOM ground truth, not a guess):\n"
-                f"  verdict: the marker did NOT render unescaped into a live DOM tag at {_url} "
-                "(escaped, inert text, or absent)\n"
-                "A marker that does not execute in the rendered DOM is grounds to REJECT a "
+                "\nDETERMINISTIC DOM-RENDER PROBE (live-execution ground truth, not a guess):\n"
+                f"  verdict: the benign marker did NOT execute in the live page at {_url} "
+                "(no execution side-effect observed — the global was never set). The marker "
+                "merely appearing as reflected DOM text is NOT execution.\n"
+                "A marker that does not execute in the live page is grounds to REJECT a "
                 "client-side/DOM-XSS claim.")
     return base + block if block else base
 
