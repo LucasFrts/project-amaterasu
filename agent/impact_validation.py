@@ -244,6 +244,23 @@ def _run(cand, instance, owner, other, theory, scope_gate, send_fn) -> dict | No
         spoof = None
     if spoof is not None:
         verdicts = [spoof] + list(verdicts)
+    # Method / API-version-confusion arm. Additive: reuses the already-sent
+    # canonical responses from the matrix (unauth preferred over cross — an
+    # unauth bypass is the stronger impact), only the read-only variant legs send
+    # new traffic. A confirmed bypass is top-severity, so it leads the verdict
+    # list. Fail-safe: never sinks the run.
+    mv = None
+    try:
+        for cand_identity, canonical_slot in ((None, "unauth"), (other, "cross")):
+            canonical_resp = matrix.get(canonical_slot)
+            mv = method_version_arm(instance, cand_identity, canonical_resp=canonical_resp,
+                                    scope_gate=scope_gate, send_fn=send_fn)
+            if mv is not None:
+                break
+    except Exception:
+        mv = None
+    if mv is not None:
+        verdicts = [mv] + list(verdicts)
     bet_claim = ""
     if theory is not None:
         try:
@@ -259,6 +276,7 @@ def _run(cand, instance, owner, other, theory, scope_gate, send_fn) -> dict | No
         "bet_claim": bet_claim,
         "refused": refused,
         "spoof_header": spoof,
+        "method_version": mv,
     }
 
 
@@ -362,6 +380,254 @@ def forge_differential(cand: dict, *, base_identity, forged_identity,
             "top": verdict,
             "identities_used": {"forged": (forged_identity or {}).get("name"),
                                 "base": (base_identity or {}).get("name")},
+        }
+    except Exception:
+        return None
+
+
+# --- method / API-version confusion authz differential ----------------------
+# Additive, self-contained path mirroring forge_differential above. The claim:
+# an authz control enforced on the CANONICAL request is BYPASSED by a different
+# HTTP method, a method-override header, or a different API-version / mount path.
+# We replay the object request across READ-ONLY variants and confirm ONLY on a
+# differential — a variant REACHES authorized object data (2xx + object body)
+# that the canonical request is DENIED (4xx / DENY_STATUS, or a materially
+# lesser body, body_similarity < BODY_SIM_THRESHOLD).
+#
+# READ-ONLY ROE (CLAUDE.md Safety): confirmation fires only GET/HEAD wire
+# methods, method-override headers carrying READ values (GET/HEAD), and
+# version/mount path swaps. A write-verb variant (PUT/DELETE/PATCH/POST, or an
+# override header naming one) would MUTATE state, so it is NEVER auto-fired —
+# it is surfaced in `suggested_human_variants` as a human-run next step
+# (arsenal/runner.py run <tool> --confirm), exactly as the aggressive-tool
+# playbooks are. replay()'s own destructive gate (NON_IDEMPOTENT_METHODS +
+# confirm=False) is the belt to this suspenders: a write wire method is refused
+# before any bytes leave even if a bug let one through here.
+
+# Read-only wire-method swaps (GET -> HEAD). OPTIONS omitted: it rarely returns
+# object data and only adds noise.
+MV_READ_METHOD_SWAPS = ("HEAD",)
+# Method-override headers an app MIGHT route on while the authz middleware keys
+# off the literal wire method — the classic override-confusion bypass.
+MV_OVERRIDE_HEADERS = ("X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method")
+# ONLY read verbs are auto-sent as override values (ROE). Write verbs go to the
+# human-suggested list, never fired.
+MV_OVERRIDE_READ_VALUES = ("HEAD",)
+MV_WRITE_VERBS = ("PUT", "DELETE", "PATCH", "POST")
+# Common API mount swaps: a parallel mount of the same resource whose authz was
+# never ported. Ordered pairs (from -> to).
+MV_MOUNT_PAIRS = (("api", "rest"), ("rest", "api"), ("api", "internal"),
+                  ("v1", "internal"))
+# Version segments to try when the canonical path carries a /vN/ segment.
+MV_VERSION_TARGETS = (1, 2, 3)
+MV_MAX_VARIANTS = 12   # bound the traffic per candidate
+
+
+def _mv_split_version(path: str):
+    """(prefix, version_number, suffix) for the FIRST `/vN/` path segment, else
+    None. Self-contained (does not import api_version's private helper) so this
+    block stays localized and immune to sibling edits there."""
+    import re as _re
+    segs = str(path or "").split("/")
+    for i, seg in enumerate(segs):
+        m = _re.match(r"^v(\d+)$", seg)
+        if m:
+            return "/".join(segs[:i]), int(m.group(1)), "/".join(segs[i + 1:])
+    return None
+
+
+def _mv_rebuild(parts, new_path: str) -> str:
+    from urllib.parse import urlunsplit
+    if not parts.scheme and not parts.netloc:
+        return new_path
+    return urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+
+
+def _mv_path_variants(url: str) -> list:
+    """Read-only version/mount path swaps for `url`: (new_url, label) pairs. Pure;
+    never includes the original path. Bounded, deduped."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(str(url or ""))
+    path = parts.path or ""
+    out: list = []
+    seen = set()
+
+    def _emit(new_path, label):
+        if not new_path or new_path == path:
+            return
+        u = _mv_rebuild(parts, new_path)
+        if u in seen:
+            return
+        seen.add(u)
+        out.append((u, label))
+
+    sv = _mv_split_version(path)
+    if sv is not None:
+        prefix, cur, suffix = sv
+        for target in MV_VERSION_TARGETS + (cur - 1, cur + 1):
+            if target >= 1 and target != cur:
+                np = f"{prefix}/v{target}" + (f"/{suffix}" if suffix else "")
+                _emit(np, f"version v{cur}->v{target}")
+    for a, b in MV_MOUNT_PAIRS:
+        seg = f"/{a}/"
+        if seg in path:
+            _emit(path.replace(seg, f"/{b}/", 1), f"mount /{a}->/{b}")
+    return out
+
+
+def _mv_read_only_variants(instance: dict):
+    """Yield (variant_instance, meta) for every READ-ONLY method/override/version
+    variant of `instance`. meta = {"kind": "method"|"override"|"version", "label"}.
+    Never yields a write wire method or a write-verb override value (ROE)."""
+    base_method = str(instance.get("method", "GET")).upper()
+    base_url = str(instance.get("url", "") or "")
+    base_headers = dict(instance.get("headers") or {})
+    body = instance.get("body")
+    count = 0
+
+    def _mk(method, url, headers, meta):
+        return ({"method": method, "url": url, "headers": headers, "body": body}, meta)
+
+    # 1) wire-method swaps (GET -> HEAD)
+    for m in MV_READ_METHOD_SWAPS:
+        if m != base_method and count < MV_MAX_VARIANTS:
+            yield _mk(m, base_url, dict(base_headers),
+                      {"kind": "method", "label": f"{base_method}->{m}"})
+            count += 1
+    # 2) method-override headers with READ values only
+    for hdr in MV_OVERRIDE_HEADERS:
+        for val in MV_OVERRIDE_READ_VALUES:
+            if count >= MV_MAX_VARIANTS:
+                return
+            h = dict(base_headers)
+            h[hdr] = val
+            yield _mk(base_method, base_url, h,
+                      {"kind": "override", "label": f"{hdr}:{val}"})
+            count += 1
+    # 3) version / mount path swaps (wire method unchanged, still read-only)
+    for u, label in _mv_path_variants(base_url):
+        if count >= MV_MAX_VARIANTS:
+            return
+        yield _mk(base_method, u, dict(base_headers), {"kind": "version", "label": label})
+        count += 1
+
+
+def _mv_human_variants(instance: dict) -> list:
+    """Write-verb variants a HUMAN should run (never auto-fired). Advisory strings
+    only — they describe the mutating method/override to try with
+    `arsenal/runner.py run <tool> --confirm`, per the ROE above."""
+    base_method = str(instance.get("method", "GET")).upper()
+    url = str(instance.get("url", "") or "")
+    out: list = []
+    for verb in MV_WRITE_VERBS:
+        out.append(f"wire {verb} {url} (human-run --confirm; mutating)")
+    for hdr in MV_OVERRIDE_HEADERS:
+        for verb in MV_WRITE_VERBS:
+            out.append(f"{base_method} {url} with {hdr}: {verb} (human-run --confirm; mutating)")
+    return out
+
+
+def _mv_verdict(instance: dict, canonical: dict, variant: dict, meta: dict) -> dict:
+    """Confirm a method/version-confusion bypass ONLY on the differential.
+    Deterministic, mirrors `_forge_verdict`.
+
+    strong  iff the VARIANT reaches authorized object data (2xx + non-empty body)
+            AND the CANONICAL is denied for it:
+              - version/mount variant: canonical HARD-denied (4xx / DENY_STATUS).
+                A different version legitimately returns a different representation,
+                so a merely-smaller 2xx canonical is NOT enough — that would FP.
+              - method/override variant (SAME path): canonical HARD-denied OR a
+                materially LESSER 2xx body (sim < threshold AND shorter) — a
+                redacted/partial canonical that the variant unlocks in full.
+    none    when the variant is not authorized, when the variant returns the SAME
+            data as canonical (sim >= threshold -> control applies uniformly /
+            variant bought nothing), when the canonical was never established
+            (refused), or when the canonical is a full 2xx that is not materially
+            lesser (no denial to bypass). "Variant returned 200" alone is NEVER a
+            confirm.
+    """
+    kind = str((meta or {}).get("kind", ""))
+    cs, cb = _fv_status(canonical), _fv_body(canonical)
+    vs, vb = _fv_status(variant), _fv_body(variant)
+    ev = {"vuln_class": "broken-access-control",
+          "replay_as": "method-version-confusion", "variant": meta,
+          "canonical_status": cs, "variant_status": vs}
+
+    if not (200 <= vs < 300) or not vb:
+        return {**ev, "confidence": "none",
+                "why": f"variant did not reach object data (status {vs})"}
+    if not isinstance(canonical, dict) or canonical.get("refused") or "body" not in canonical:
+        return {**ev, "confidence": "none",
+                "why": "canonical response not established; differential untestable"}
+
+    sim = diff_mod.body_similarity(cb, vb)
+    ev["canonical_variant_body_sim"] = round(sim, 3)
+    if sim >= BODY_SIM_THRESHOLD:
+        # variant == canonical: the control (if any) applies to the variant too,
+        # or the endpoint is uniformly accessible -> nothing was bypassed.
+        return {**ev, "confidence": "none",
+                "why": "variant returns the same data as canonical; no bypass"}
+
+    canonical_denied = cs in DENY_STATUS or cs >= 400
+    materially_lesser = (200 <= cs < 300) and sim < BODY_SIM_THRESHOLD and len(cb) < len(vb)
+    # version/mount swaps change the resource representation legitimately, so only
+    # a HARD-denied canonical proves a bypass there; same-path method/override
+    # variants may also confirm on a materially-lesser canonical.
+    confirm = canonical_denied if kind == "version" else (canonical_denied or materially_lesser)
+    if confirm:
+        return {**ev, "confidence": "strong",
+                "why": (f"a {meta.get('label', kind)} variant reached object data "
+                        f"(status {vs}, {len(vb)} bytes) the canonical request is "
+                        f"denied (status {cs}, body sim {sim:.2f}) -> authz control "
+                        f"bypassed by method/version confusion (broken access control)")}
+    return {**ev, "confidence": "none",
+            "why": "no authz differential between canonical and variant"}
+
+
+def method_version_arm(instance: dict, identity, *, canonical_resp, scope_gate,
+                       send_fn) -> dict | None:
+    """Method/version-confusion arm. Given the already-sent CANONICAL response for
+    `identity` (reused from the replay matrix — no re-send), fire each READ-ONLY
+    variant for the SAME identity and return the FIRST strong `_mv_verdict`, else
+    None. Degrades to None when no canonical baseline was established. Never raises
+    here (callers also guard). ROE: only read-only variants are sent; write-verb
+    variants ride along as `suggested_human_variants` on a confirmed verdict."""
+    if not isinstance(canonical_resp, dict) or canonical_resp.get("refused") \
+            or "body" not in canonical_resp:
+        return None
+    for vinst, meta in _mv_read_only_variants(instance):
+        resp = replay_mod.replay(vinst, identity=identity, scope_gate=scope_gate,
+                                 send_fn=send_fn, confirm=False)
+        v = _mv_verdict(instance, canonical_resp, resp, meta)
+        if v.get("confidence") == "strong":
+            v["identity"] = (identity or {}).get("name") if identity else "unauth"
+            v["suggested_human_variants"] = _mv_human_variants(instance)
+            return v
+    return None
+
+
+def method_version_differential(cand: dict, *, identity, scope_gate, send_fn) -> dict | None:
+    """Standalone differential for a method/API-version-confusion authz bypass
+    (mirrors `forge_differential`). Sends the CANONICAL object request as
+    `identity`, then runs the read-only variant arm. Returns a verdict dict when
+    the check RAN (verdict may be `confidence=none`), or None when it could not
+    run (un-buildable instance, or the canonical replay was refused / established
+    no baseline -> fall back to pure-LLM validate). Never raises; egress-only."""
+    try:
+        instance = _build_instance(cand, seed_url=str(cand.get("seed_url", "")))
+        if instance is None:
+            return None
+        canonical = replay_mod.replay(instance, identity=identity,
+                                      scope_gate=scope_gate, send_fn=send_fn, confirm=False)
+        if not isinstance(canonical, dict) or canonical.get("refused") or "body" not in canonical:
+            return None
+        verdict = method_version_arm(instance, identity, canonical_resp=canonical,
+                                     scope_gate=scope_gate, send_fn=send_fn)
+        return {
+            "ran": True,
+            "method_version": True,
+            "top": verdict,
+            "identity": (identity or {}).get("name") if identity else "unauth",
         }
     except Exception:
         return None
