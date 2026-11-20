@@ -36,6 +36,7 @@ from amaterasu.agent import fingerprint as fingerprint_mod
 from amaterasu.agent import recon as recon_mod
 from amaterasu.agent import replay as replay_mod
 from amaterasu.agent import revocation as revocation_mod
+from amaterasu.agent import session_fixation as session_fixation_mod
 from amaterasu.agent import host_budget as host_budget_mod
 from amaterasu.agent import session as session_mod
 from amaterasu.agent import credentials as credentials_mod
@@ -4060,6 +4061,31 @@ def _phase_auth_hunt(rs: RunState) -> None:
                 _rev_surface = revocation_mod.cases_to_surface(_rev_cases, sub["host"])
                 if _rev_surface:
                     auth_hunt_mod.merge_authed_surface(sd, _rev_surface)
+                # Session fixation (deterministic, pillar-2): is the session id NOT
+                # rotated across the login boundary? Mirror of the revocation check on
+                # the LOGIN side — drives our OWN test login (self-test traffic, never a
+                # victim's) via the credentials.json login descriptor. Degrades to a
+                # no-op when there is no driveable login flow or no live session.
+                try:
+                    _fx_cases = session_fixation_mod.run_host(
+                        sub["host"], apex_dir=rs.apex.dir, scope_gate=rs.gate,
+                        send_fn=send_fn, live_ctxs=live_ctxs,
+                        surface=sd.state.get("surface", []))
+                except Exception as _fxexc:  # fail-open: never sinks the phase
+                    print(f"auth_hunt {sub['host']}: session-fixation check "
+                          f"failed ({_fxexc!r}); skipped")
+                    _fx_cases = []
+                for _fc in _fx_cases:
+                    rs.elog.emit("session_fixation_check", host=sub["host"],
+                                 phase="auth_hunt",
+                                 detail={k: _fc.get(k) for k in
+                                         ("ran", "confirmed", "reason", "identity",
+                                          "url", "login_url", "session_cookie",
+                                          "rotated", "pre_auth_status",
+                                          "login_status", "post_status")})
+                _fx_surface = session_fixation_mod.cases_to_surface(_fx_cases, sub["host"])
+                if _fx_surface:
+                    auth_hunt_mod.merge_authed_surface(sd, _fx_surface)
                 _authed_untested = [it for it in sd.state.get("surface", [])
                                     if it.get("auth_level") == "authed"
                                     and not sd.is_tested(_authed_key(it))]
