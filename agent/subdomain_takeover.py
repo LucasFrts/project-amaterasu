@@ -264,7 +264,7 @@ def _poc(r: TakeoverResult) -> str:
             f"# -> {r.host} dangles at a de-provisioned {r.provider} resource.",
         ]
     lines.append(
-        "# DETECTION ONLY — the dangling resource was NOT claimed/registered (ROE).")
+        "# DETECTION ONLY — the dangling resource was NOT claimed (ROE).")
     return "\n".join(lines)
 
 
