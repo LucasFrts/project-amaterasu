@@ -1,7 +1,14 @@
-# The internal/metadata target sits in the query-string VALUE, which the scope
-# gate treats as payload aimed AT the in-scope destination (not a destination),
-# so it is not dropped. Strong proof needs an out-of-band callback; with no
-# collaborator wired the oracle stays a weak signal (a lead for the hunt).
+# Blind (out-of-band) SSRF: an attacker-controlled callback URL sits in the
+# query-string VALUE, which the scope gate treats as payload aimed AT the
+# in-scope destination (not a destination of its own), so it is not dropped. A
+# server that fetches it calls back to the collaborator carrying the unguessable
+# per-lead token -> strong. `executor._wire_oob` substitutes the collaborator's
+# token + callback host into the `{{oob_token}}`/`{{oob_domain}}` placeholders
+# and sets the oracle marker to that token; with no collaborator wired the
+# placeholders stay literal and the oracle stays a weak signal (a lead for the
+# hunt), never EVIDENCE. The direct-response metadata arm lives separately in
+# metadata-direct-param.yaml / metadata-webhook-body.yaml (body-signature
+# oracle), so this arm is the pure blind-callback path, not a duplicate.
 id: ssrf-url-param
 vuln_class: ssrf
 impact_tier: high
@@ -11,7 +18,7 @@ match:
 send:
   method: GET
   inject_at: param
-  payload_ref: ssrf/metadata
+  payload_ref: ssrf/oob-callback
 oracle:
   type: oob
 tier: weak
