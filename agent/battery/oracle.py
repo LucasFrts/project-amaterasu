@@ -18,6 +18,7 @@ from typing import Protocol
 from urllib.parse import unquote
 
 from .. import evidence
+from . import account_enum as _account_enum_mod
 from .schema import OracleSpec
 
 
@@ -830,6 +831,25 @@ def _invalid_accepted(spec, baseline, responses, marker, *,
                         {**ev, "why": "accepted-not-structurally-confirmed"})
 
 
+def _account_enum(spec, baseline, responses, marker) -> OracleResult:
+    """Account/username enumeration: a repeatable STRUCTURAL diff between the
+    response to a KNOWN-VALID identifier and a RANDOM-INVALID one. Logic lives
+    in `account_enum.py` (pure); this is the thin dispatch wrapper.
+
+    `spec.marker` (NOT the per-send token `marker`) carries the optional
+    valid/invalid-distinguishing string. `spec.expect`, if a float, overrides
+    the body-similarity threshold. Timing is ignored — structural only.
+    """
+    threshold = _account_enum_mod.ENUM_SIM_DIFF_THRESHOLD
+    if spec.expect is not None:
+        try:
+            threshold = float(spec.expect)
+        except (TypeError, ValueError):
+            pass
+    v = _account_enum_mod.judge(responses, marker=spec.marker, threshold=threshold)
+    return OracleResult(v["hit"], v["tier"], "account-enum", v["evidence"])
+
+
 _DISPATCH = {
     # "reflection" is NOT here — evaluate() intercepts and dispatches it to
     # _reflection directly (it needs the `payload` kwarg this table can't carry).
@@ -840,6 +860,7 @@ _DISPATCH = {
     "graphql-alias-batch": _graphql_alias_batch,
     "header": _header,
     "invalid-accepted": _invalid_accepted,
+    "account-enum": _account_enum,
 }
 
 
@@ -924,7 +945,11 @@ def evaluate(spec: OracleSpec, *, baseline: dict | None, responses: list[dict],
     # stays exempt here too: a blocked/404/WAF response still carries real
     # latency, so a timing signal is meaningful even when the body itself is
     # dead-end boilerplate the gate would otherwise refuse to score.
-    if otype != "time" and responses:
+    # account-enum is exempt too: its enumeration signal legitimately lives in
+    # a denial status (a 401 "wrong password" for a VALID account vs a 404 "no
+    # such user" for an invalid one), and it does its own structural judging
+    # across re-tested pairs — the single-response gate would wrongly discard it.
+    if otype not in ("time", "account-enum") and responses:
         judgeable, reason = response_is_judgeable(responses[0])
         if not judgeable:
             return OracleResult(False, "none", otype, {"why": f"not-judgeable:{reason}"})
