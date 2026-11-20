@@ -5795,6 +5795,13 @@ def _build_parser() -> argparse.ArgumentParser:
                         "site's JS bundles for the endpoint templates the SPA compiles in "
                         "(money/PII-first) and seeds them into the hunt worklist "
                         "(recon/api_catalog.json). Needs the egress proxy up.")
+    p.add_argument("--no-openapi-mine", dest="openapi_mine", action="store_false", default=True,
+                   help="skip OpenAPI/Swagger spec mining. By default recon probes the "
+                        "well-known spec paths (/swagger.json, /openapi.json, "
+                        "/v2/api-docs, /v3/api-docs, /api-docs); when an in-scope spec is "
+                        "exposed it parses the paths+methods+params and seeds them into "
+                        "the hunt worklist (recon/openapi_catalog.json). Same egress gate "
+                        "as JS mining.")
     p.add_argument("--browser-driver", choices=["agent-browser", "chrome-devtools"],
                    default="agent-browser",
                    help="browser driver (default agent-browser; chrome-devtools = fallback)")
@@ -6103,6 +6110,14 @@ def main(argv: list[str] | None = None) -> int:
         js_seed, js_libs_seed = _js_catalog_seed_surface(args.apex, apex_dir=apex_dir_resolved)
         if js_seed:
             crawl_seed = (crawl_seed or []) + js_seed
+    # OpenAPI/Swagger spec mining (default-on, same egress gate as js-mine): when an
+    # in-scope spec is exposed, parse it and seed its endpoints into the worklist.
+    # Off with --no-openapi-mine or under --mock. Scope-gated + read-only.
+    if getattr(args, "openapi_mine", True) and not args.mock and (eff_egress != "off" or _loopback()):
+        oa_seed = _openapi_seed_surface(args.apex, apex_dir=apex_dir_resolved,
+                                        in_scope=in_scope, out_scope=out_scope)
+        if oa_seed:
+            crawl_seed = (crawl_seed or []) + oa_seed
     # Grey-box Capability A (always-on when --source-dir given; skipped by --sandbox).
     # Emits the source_read provenance event for the eval invariant either way.
     from amaterasu.agent.telemetry import EventLog as _EventLog
@@ -6634,6 +6649,52 @@ def _js_catalog_seed_surface(apex_host, *, apex_dir, fetch_fn=None,
           f"{len(res.get('catalog', []))} endpoints, {len(surface)} surface items, "
           f"api hosts: {', '.join(res.get('hosts', [])) or '(none)'}")
     return surface or None, (res.get("js_libs") or {})
+
+
+def _openapi_seed_surface(apex_host, *, apex_dir, in_scope, out_scope=None,
+                          fetch_fn=None, base_url=None) -> list[dict] | None:
+    """Recon surface-expansion: when an in-scope Swagger/OpenAPI spec is exposed
+    (`/swagger.json`, `/openapi.json`, `/v2/api-docs`, `/v3/api-docs`,
+    `/api-docs`), PARSE it and seed its endpoints (paths + methods + params)
+    into the hunt worklist — ranked money/PII-first, the same way JS-bundle
+    mining does. The battery's `api-docs.yaml` only DETECTS the spec; this
+    consumes it.
+
+    Scope-gated + read-only: every candidate spec URL is checked against the
+    fail-closed `ScopeGate` before a single GET; a loopback target is fetched
+    directly (the egress proxy can't see localhost:PORT), everything else over
+    the egress proxy (host has NO VPN). Writes recon/openapi_catalog.json for
+    the report + later runs. Fail-open: any fetch/parse error returns None so
+    the hunt still runs on the fingerprint surface."""
+    import json as _json
+    from amaterasu.agent import openapi_miner as om
+    from amaterasu.agent.scope_gate import ScopeGate
+    from amaterasu.agent.targeturl import loopback_host_egress, target_url
+    base = (base_url or target_url(apex_host)).rstrip("/")
+    if fetch_fn is not None:
+        fetch = fetch_fn
+    else:
+        fetch = om._direct_get if loopback_host_egress(base) else om._proxy_get
+    gate = ScopeGate(in_scope, out_scope or [])
+    try:
+        res = om.mine_host(base, body_fn=fetch, allow_fn=gate.allows)
+    except Exception as exc:
+        print(f"openapi-spec: mining {apex_host} failed ({exc!r}); fingerprint surface only")
+        return None
+    catalog = res.get("catalog") or []
+    if not catalog:
+        return None
+    try:
+        recon_dir = Path(apex_dir) / "recon"
+        recon_dir.mkdir(parents=True, exist_ok=True)
+        (recon_dir / "openapi_catalog.json").write_text(
+            _json.dumps(res, indent=1), encoding="utf-8")
+    except Exception:
+        pass
+    surface = om.catalog_to_surface(catalog, apex_host, base_url=base)
+    print(f"openapi-spec: parsed {res.get('spec_url')} -> "
+          f"{len(catalog)} endpoints, {len(surface)} surface items")
+    return surface or None
 
 
 def _analog_cache_dir() -> Path:
