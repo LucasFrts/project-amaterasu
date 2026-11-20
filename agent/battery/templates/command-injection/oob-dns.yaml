@@ -1,0 +1,36 @@
+# OOB command-injection / RCE confirmation.
+#
+# A benign shell callout (nslookup/curl of the collaborator) carrying an
+# UNGUESSABLE per-lead token is injected across every common context
+# (`;` `|` `&&` `$(...)` backtick newline). Proof = that exact token observed
+# OUT OF BAND at the collaborator -> code executed. The oracle NEVER inspects
+# the response body, so an app that merely echoes the payload can never mint a
+# confirm (FP=0 by construction).
+#
+# `oracle.marker: "{{rand_marker}}"` makes the executor mint a fresh random
+# canary per lead, substitute it into the payload (`{{marker}}`) AND set it as
+# the token the OOB oracle polls -- one token, both places. With no
+# collaborator wired (the default today, same as ssrf/url-param) the oracle
+# stays a WEAK signal, never EVIDENCE; it promotes to `strong` only on a real
+# callback.
+id: command-injection-oob
+vuln_class: command-injection
+impact_tier: critical
+match:
+  tech_sig: ["*"]
+  # No `command-injection` param_patterns bucket exists -- corpus endpoints are
+  # bucketed `rce` -- so bind on the `rce` class explicitly (regardless of the
+  # param's own name), plus a name-boost profile of common command params.
+  class_profile: [rce]
+  param_profile: [cmd, command, exec, execute, run, ping, host, ip, domain, dns,
+                  nslookup, process, cli, shell, system, func, action, daemon,
+                  option, target, query, name, file, path]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: command-injection/oob-dns
+oracle:
+  type: oob
+  marker: "{{rand_marker}}"
+tier: weak
+safety: read-only

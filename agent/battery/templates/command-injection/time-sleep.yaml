@@ -1,0 +1,35 @@
+# Time-based command-injection / RCE fallback (when OOB egress is blocked).
+#
+# A bounded `sleep 5` differential against a measured baseline, RE-TESTED
+# across the other injection contexts and a `ping -c` variant (for hosts with
+# no /bin/sleep) via the confirm list. The `time` oracle requires >= 2
+# responses over `baseline + 0.8*threshold` to call `strong` -- a single slow
+# response is only a weak lead -- which kills network-jitter false positives.
+# The oracle judges LATENCY ONLY, never the response body, so an app that
+# echoes the sleep payload can never mint a confirm.
+#
+# Every payload is <= PAYLOAD_SLEEP_MAX_S (10s) and non-destructive; a longer
+# sleep would be a DoS and is refused by payload_gate.
+id: command-injection-time
+vuln_class: command-injection
+impact_tier: critical
+match:
+  tech_sig: ["*"]
+  class_profile: [rce]
+  param_profile: [cmd, command, exec, execute, run, ping, host, ip, domain, dns,
+                  nslookup, process, cli, shell, system, func, action, daemon,
+                  option, target, query, name, file, path]
+send:
+  method: GET
+  inject_at: param
+  payload_ref: command-injection/time-sleep
+oracle:
+  type: time
+  expect: "5000"
+  confirm:
+    - payload: "|sleep 5"
+    - payload: "$(sleep 5)"
+    - payload: "`sleep 5`"
+    - payload: "&&ping -c 6 127.0.0.1"
+tier: strong
+safety: read-only
