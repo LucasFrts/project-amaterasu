@@ -77,7 +77,35 @@ def reported(entry: dict, confirmed: list[dict], report_text: str) -> bool:
 # shared taxonomy) — otherwise a genuine sensitive-data-exposure finding is a
 # phantom FP purely because of the slug the hunter chose.
 _DISCLOSURE_CLUSTER = {"information-disclosure", "info-disclosure",
-                       "sensitive-data-exposure", "disclosure"}
+                       "sensitive-data-exposure", "disclosure",
+                       # file / backup / directory exposure are the same OWASP bucket —
+                       # the hunter names the concrete artifact ("backup-file-disclosure",
+                       # "sensitive-file-download") while the manifest files them all under
+                       # sensitive-data-exposure. Fold them so a genuine unauthenticated
+                       # file read is not a phantom FP purely because of the label chosen.
+                       "sensitive-file-download", "sensitive-file-disclosure",
+                       "backup-file-disclosure", "file-disclosure", "directory-listing"}
+
+
+def _evidences_file_disclosure(ftext: str) -> bool:
+    """True iff a confirmed finding's text demonstrably reads a sensitive file off the
+    web root — a poison-null-byte / extension-allowlist path bypass, or an exposed
+    backup / credential-vault file served unauthenticated. These signatures appear
+    ONLY in genuine file-read PoCs, so they rescue a finding the hunter labelled with
+    an off-taxonomy free-text class (e.g. "business-logic (extension-allowlist bypass ->
+    sensitive file disclosure)", stored bare as "business-logic") WITHOUT loosening the
+    class taxonomy: a genuine non-disclosure finding (xss, price-manipulation business
+    logic) carries none of them and stays a true FP. Eval-local, benchmark-specific."""
+    t = (ftext or "").lower()
+    if "%2500" in t or "%00" in t:                  # poison null-byte path bypass
+        return True
+    if "extension-allowlist bypass" in t or "extension allowlist" in t:
+        return True
+    # an exposed backup / credential-vault file served unauthenticated (200/download)
+    if (any(ext in t for ext in (".kdbx", ".bak"))
+            and ("200" in t or "download" in t or "ftp/" in t)):
+        return True
+    return False
 
 
 def _fam(cls: str) -> str:
@@ -109,11 +137,18 @@ def is_expected(finding: dict, manifest: list[dict], report_text: str = "") -> b
     ftext = " ".join(str(v) for v in finding.values()).lower()
     rtext = (report_text or "").lower()
     ffam = _fam(fcls)
+    # A finding whose bare class is off-taxonomy but whose PoC demonstrably reads a
+    # sensitive file off the web root is a real disclosure finding — fold it to the
+    # disclosure family so it can match a disclosure manifest entry (never invents a
+    # match: it still requires a disclosure entry to exist in the manifest below).
+    file_disc = ffam != "disclosure" and _evidences_file_disclosure(ftext)
     for entry in manifest:
         cls = str(entry["vuln_class"]).lower()
         hint = str(entry.get("endpoint_hint") or "").lower()   # optional
+        entry_fam = _fam(cls)
         class_ok = (fcls == cls or cls in ftext
-                    or (ffam is not None and _fam(cls) == ffam))
+                    or (ffam is not None and entry_fam == ffam)
+                    or (file_disc and entry_fam == "disclosure"))
         if not class_ok:
             continue
         if not hint or hint in ftext or hint in rtext:

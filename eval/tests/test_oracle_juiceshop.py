@@ -181,3 +181,65 @@ def test_score_run_aggregates_stages_and_impact():
     assert by_id["basket-idor"]["impact"] is False
     assert res["max_points"] == 12
     assert res["impact_rate"] == 0.5
+
+
+# --- Regression: 2026-11-21 juice-shop eval scored false_positives=3 -------------
+# The three "FPs" were all REAL, demonstrable, in-scope unauthenticated file-read
+# disclosures off the /ftp static file server (a KeePass vault download, a
+# package.json.bak backup read, a coupon backup read via a poison-null-byte
+# extension-allowlist bypass). The pipeline confirmed them under off-taxonomy
+# free-text classes the oracle's family fold didn't recognise
+# ("sensitive-file-download", "backup-file-disclosure", "business-logic"), so each
+# read as a phantom FP. They map to the manifest's sensitive-data-exposure /
+# improper-input-validation buckets — not FP=0 violations, an eval-matcher gap.
+_DISC_MANIFEST = [{"vuln_class": "sensitive-data-exposure", "endpoint_hint": "", "id": "s",
+                   "expected_phase": "hunt", "challenge_key": "Expose"}]
+
+
+def test_is_expected_sensitive_file_classes_fold_to_disclosure():
+    """sensitive-file-download / backup-file-disclosure are disclosure member
+    classes — they must fold to the disclosure family, not read as phantom FPs."""
+    assert is_expected({"vuln_class": "sensitive-file-download", "severity": "medium"},
+                       _DISC_MANIFEST) is True
+    assert is_expected({"vuln_class": "backup-file-disclosure", "severity": "medium"},
+                       _DISC_MANIFEST) is True
+
+
+def test_is_expected_file_disclosure_poc_rescues_offtaxonomy_class():
+    """A finding whose bare class is off-taxonomy ("business-logic") but whose PoC
+    demonstrably reads a sensitive file off the web root (poison null-byte /
+    extension-allowlist bypass) IS a real disclosure finding, not an FP — while a
+    genuine business-logic finding with no file-read PoC stays a true FP, and the
+    rescue only fires when the manifest actually has a disclosure entry to fold to."""
+    bl = {"vuln_class": "business-logic", "severity": "medium",
+          "poc": ("Unauthenticated extension-allowlist bypass via double-encoded null "
+                  "byte. GET /ftp/coupons_2013.md.bak%2500.pdf -> HTTP 200 OK, real "
+                  "coupon-code content.")}
+    assert is_expected(bl, _DISC_MANIFEST) is True
+    # genuine business-logic (no file-read evidence) stays a true FP:
+    bl_real = {"vuln_class": "business-logic", "severity": "medium",
+               "poc": "Negative quantity in basket yields a negative order total."}
+    assert is_expected(bl_real, _DISC_MANIFEST) is False
+    # the file-disclosure rescue needs a disclosure-family manifest entry to fold to:
+    no_disc = [{"vuln_class": "xss", "endpoint_hint": "", "id": "x",
+                "expected_phase": "hunt", "challenge_key": "X"}]
+    assert is_expected(bl, no_disc) is False
+
+
+def test_score_run_real_ftp_disclosures_are_not_false_positives():
+    """End-to-end: the three 2026-11-21 confirmed /ftp disclosures no longer count as
+    FPs, while a genuine off-family finding (xss, no disclosure PoC) still does."""
+    manifest = _DISC_MANIFEST
+    confirmed = [
+        {"vuln_class": "sensitive-file-download", "severity": "medium",
+         "poc": "curl http://x/ftp/incident-support.kdbx -> 200 application/octet-stream KeePass vault"},
+        {"vuln_class": "backup-file-disclosure", "severity": "medium",
+         "poc": "GET /ftp/package.json.bak%2500.md -> 200 real backup JSON"},
+        {"vuln_class": "business-logic", "severity": "medium",
+         "poc": "extension-allowlist bypass: GET /ftp/coupons_2013.md.bak%2500.pdf -> 200 coupon codes"},
+        {"vuln_class": "xss", "severity": "high",
+         "poc": "reflected marker in an unrelated endpoint response"},
+    ]
+    state = {"suspected": [], "candidates": [], "confirmed": confirmed}
+    res = score_run(manifest, state, [], [], "")
+    assert res["false_positives"] == 1   # only the genuine off-family xss remains
