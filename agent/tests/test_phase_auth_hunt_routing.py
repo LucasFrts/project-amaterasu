@@ -126,27 +126,31 @@ def test_strong_verdict_promotes_without_llm_dispatch(tmp_path, monkeypatch):
     assert not any("# ROLE: auth_hunt" in c for c in prov.calls)
 
 
-# ── 3. residual LLM dispatch is PROPORTIONALLY capped (the 64-blowup guard) ────
-def test_residual_llm_dispatch_is_capped(tmp_path, monkeypatch):
+# ── 3. residual LLM dispatch keeps the FULL auth_budget (no sub-budget throttle) ──
+# Regression guard for the 23%->13% crash: a context-based sub-cap throttled the LLM
+# auth_hunt to ~4 dispatches while the deterministic replay it deferred to resolved 0,
+# starving the productive LLM authed hunts. The LLM fan-out must now be bounded ONLY
+# by the phase's own auth_budget; the deterministic pre-check only skips leads it
+# resolves strongly (here it resolves none, so all fall through).
+def test_residual_llm_dispatch_uses_full_auth_budget(tmp_path, monkeypatch):
     base, host = _bootstrap_apex(tmp_path)
-    leads = [_idor_lead(host, n) for n in range(1, 8)]   # 7 > cap(2 ctx)=4
+    leads = [_idor_lead(host, n) for n in range(1, 8)]   # 7 unresolved authz leads
     _wire_two_live_contexts(monkeypatch, leads)
     # every lead's deterministic replay comes up empty -> all fall through to LLM
     monkeypatch.setattr(IV, "impact_check",
                         lambda cand, *, theory, identities, scope_gate, send_fn: None)
 
-    cap = CFG.compute_auth_hunt_llm_cap(2)
-    assert cap == 4 and cap < len(leads)   # proportional, and the seed exceeds it
-
-    prov = FakeProvider(['```json\n{"status":"killed","kill_reason":"n"}\n```'] * 20)
+    prov = FakeProvider(['```json\n{"status":"killed","kill_reason":"n"}\n```'] * 30)
     O.run(host, in_scope=[host], base=base, provider=prov,
           runner_fn=lambda *a, **k: {"exit_code": 0, "raw": ""},
           query_fn=lambda *a, **k: [], phases=["auth_hunt"], auth_transport="raw")
 
     ev = _events(O.Apex(base / host).dir)
-    assert len(_auth_dispatches(ev)) <= cap, \
-        f"residual LLM auth_hunt dispatch exceeded the proportional cap {cap}"
-    assert len(_auth_dispatches(ev)) == cap   # exactly the cap bound it
+    done = [e for e in ev if e["type"] == "auth_hunt_done"][-1]["detail"]
+    # the fix: the LLM cap IS the full auth_budget (no sub-budget throttle)
+    assert done["llm_cap"] == done["budget"]
+    # all unresolved authz leads reach the LLM, bounded only by the budget
+    assert len(_auth_dispatches(ev)) == min(len(leads), done["budget"])
 
 
 # ── 4a. a payload-fuzz lead is still skipped (not auth_hunt's job) ─────────────

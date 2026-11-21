@@ -62,7 +62,7 @@ from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (auth_hunt_turns, AUTH_HUNT_COMPACT,
-                                     compute_auth_hunt_budget, compute_auth_hunt_llm_cap,
+                                     compute_auth_hunt_budget,
                                      compute_hunt_budget,
                                      CRAWL_UNAUTH_MAX_PAGES, CVE_PRO_ON_SIGNAL,
                                      cve_analyst_model,
@@ -4593,7 +4593,13 @@ def _phase_auth_hunt(rs: RunState) -> None:
             # dispatch. The LLM cap is proportional (not a tiny constant) so stateful
             # authed leads the single-request replay can't express don't starve.
             _iv_ids, _iv_send_fn = _build_iv_identities(rs.apex.dir)
-            _llm_cap = min(auth_budget, compute_auth_hunt_llm_cap(len(live_ctxs)))
+            # The deterministic replay runs FIRST and `continue`s a lead it resolves
+            # strongly (saving that LLM dispatch). The residual LLM path keeps the FULL
+            # auth_budget -- it must NOT be throttled below it, or productive stateful
+            # authed hunts (which convert via hunt->validate, NOT via impact_check) are
+            # starved. A sub-budget context cap did exactly that (64->4 dispatch) and
+            # regressed impact 23%->13% while the deterministic route resolved 0.
+            _llm_cap = auth_budget
             a_hunts = 0            # LLM auth_hunt dispatches spent (capped by _llm_cap)
             a_det = 0             # authz leads resolved deterministically (uncapped)
             for sub in rs.apex.state["subdomains"]:
