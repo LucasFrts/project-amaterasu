@@ -42,6 +42,21 @@ _AUTHZ_PHRASES = (
     "account takeover", "account-takeover",
     "auth bypass", "auth-bypass",
     "authentication bypass", "authorization bypass",
+    # Missing-auth BAC family. A measured run (19% eval, 64f95da) skipped a
+    # candidate labelled "missing-authentication / sensitive info disclosure
+    # (admin config endpoint unauth)" as not_authz while its byte-for-byte twin
+    # "...broken-access-control (missing auth on admin endpoint)" RAN — the matcher
+    # keyed on the wording, not the vuln. These phrasings are the SAME BAC the
+    # own/cross/unauth replay proves directly (an unauthenticated leg that reads
+    # protected data IS the impact evidence). Specific enough that no injection/XSS
+    # label matches; the replay stays FP-safe (confirms only on a real differential).
+    # Full-word forms only: a truncated "missing auth" would also match the config
+    # note "missing authorization header", which test_impact_validation_reach pins as
+    # NOT an authz-class finding — the whole word "authentication"/"unauthenticated"
+    # keeps the match specific to a real missing-auth BAC.
+    "missing authentication", "missing-authentication",
+    "unauthenticated access", "unauthenticated admin", "unauthenticated api",
+    "forced browsing", "insecure direct object",
 )
 
 
