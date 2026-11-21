@@ -2938,24 +2938,49 @@ def _build_corpus_items_by_host(rs: RunState, *, pacer, send_fn,
                 detail["param_echo"] = param_echo_count
                 detail["probe_refused"] = probe_refused
 
+                # A subdomain host (`localhost`, `a.t.com`) and the host its
+                # URLs actually carry can DIFFER: `--target-base` resolves
+                # `localhost` to `127.0.0.1:<port>` (every loopback eval), so
+                # every harvested/catalog/probed URL is keyed under `127.0.0.1`
+                # while `_battery_phase` -- and the bound/sent summation in
+                # `_emit_corpus_event_with_bound_sent` -- look the corpus up by
+                # the subdomain's OWN host (`localhost`). `_bare_host` strips the
+                # PORT but not this name-vs-resolved-host difference, so the whole
+                # ranked corpus landed under a host that was never battered and
+                # `corpus_bound` stayed 0 despite a healthy ranked corpus (the
+                # 2026-11-20/21 juice-shop `by_bucket{xss:4,sqli:1} ... bound:0`
+                # signature). Map each URL's bare host back to the subdomain host
+                # whose own seed URL resolves to it; fall back to the bare URL
+                # host when nothing matches, so an unrelated/third-party host
+                # stays keyed by itself and multi-host runs are unchanged.
+                _host_alias: dict[str, str] = {}
+                for _s in subs:
+                    _sh = _s["host"]
+                    _host_alias.setdefault(_bare_host(_sh), _sh)
+                    try:
+                        _seed_netloc = urlparse(_host_seed_url(_sh)).netloc
+                    except Exception:  # noqa: BLE001 - never let keying crash the stage
+                        _seed_netloc = ""
+                    if _seed_netloc:
+                        _host_alias.setdefault(_bare_host(_seed_netloc), _sh)
+
                 by_host: dict[str, list[dict]] = {}
                 for row in rows:
                     rec = row.get("record")
                     url = getattr(rec, "url", None) if rec is not None else None
                     if not url:
                         continue
-                    # Key by the BARE host, never the netloc. `_host_of` returns
-                    # the netloc, so a nonstandard-port target keys its rows
-                    # under "localhost:3003" while `_battery_phase` looks them up
-                    # by the subdomain's own host ("localhost") -- the whole
-                    # ranked corpus then silently never reaches a battery
-                    # template. In amaterasu's model a subdomain IS a host and
-                    # the port comes from `--target-base`, so the port is never
-                    # part of a host's identity here. (`_host_of` itself is left
-                    # alone: corpus_probe uses it for per-netloc rate pacing,
-                    # where the port is harmless.) Pinned by
-                    # `test_corpus_reaches_a_nonstandard_port_host_not_just_the_default_port`.
-                    by_host.setdefault(_bare_host(_corpus_host_of(url)), []).append(row)
+                    # Bare host (never the netloc: `_host_of` keeps the port, so a
+                    # nonstandard-port target would key under "localhost:3003").
+                    # In amaterasu's model a subdomain IS a host and the port comes
+                    # from `--target-base`, so the port is never part of a host's
+                    # identity. (`_host_of` itself is left alone: corpus_probe uses
+                    # it for per-netloc rate pacing, where the port is harmless.)
+                    # Then alias the resolved host back to its subdomain host.
+                    # Pinned by `test_corpus_reaches_a_nonstandard_port_host_not_
+                    # just_the_default_port` and `test_corpus_bound_live.py`.
+                    _url_host = _bare_host(_corpus_host_of(url))
+                    by_host.setdefault(_host_alias.get(_url_host, _url_host), []).append(row)
 
                 by_bucket: dict[str, int] = {}
                 generic_tail = 0
