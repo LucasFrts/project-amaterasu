@@ -134,6 +134,113 @@ def test_make_dom_oracle_bad_probe_is_none():
     assert be.nav == []                         # never navigated without a probe
 
 
+# --- FIX #3: JS-dialog auto-dismiss + dialog_fired conversion channel ----------
+
+_DIALOG_TEXT = ("# Open dialog\n"
+                "alert: XSS-fired-here\n"
+                "Call handle_dialog to handle it before continuing.\n")
+
+
+def test_cdpbackend_navigate_auto_dismisses_open_dialog():
+    # A dialog opened during navigation (chrome-devtools-mcp leaves it OPEN) is
+    # detected, recorded, and dismissed via handle_dialog so the next tool call
+    # does not wedge.
+    live = _FakeLive({"navigate_page": _DIALOG_TEXT})
+    b = CDPBackend(live)
+    b.navigate("http://h/x?q=%22%3E%3Cscript%3Ealert(1)%3C/script%3E")
+    assert ("handle_dialog", {"action": "dismiss"}) in live.calls
+    popped = b.pop_dialog()
+    assert popped == {"message": "XSS-fired-here"}
+    assert b.pop_dialog() is None               # consumed exactly once
+
+
+def test_cdpbackend_no_dialog_no_extra_calls():
+    # FP/regression: a plain navigate with no dialog notice never calls
+    # handle_dialog and records nothing.
+    live = _FakeLive({"navigate_page": "navigated to http://h/x"})
+    b = CDPBackend(live)
+    b.navigate("http://h/x")
+    assert live.calls == [("navigate_page", {"url": "http://h/x"})]
+    assert b.pop_dialog() is None
+
+
+def test_cdpbackend_evaluate_still_returns_text_and_guards_dialog():
+    live = _FakeLive({"evaluate_script": _DIALOG_TEXT})
+    b = CDPBackend(live)
+    out = b.evaluate("() => 1")
+    assert out == _DIALOG_TEXT                   # evaluate still returns the raw text
+    assert ("handle_dialog", {"action": "dismiss"}) in live.calls
+    assert b.pop_dialog()["message"] == "XSS-fired-here"
+
+
+class _DialogBackend(_DomBackend):
+    """A backend whose navigate simulates Page.javascriptDialogOpening: it records a
+    fired dialog that pop_dialog() then yields (auto-dismiss modelled — navigate does
+    NOT block)."""
+    def __init__(self, eval_result, *, fires_dialog):
+        super().__init__(eval_result)
+        self._fires = fires_dialog
+        self._dialog = None
+
+    def navigate(self, url):
+        super().navigate(url)
+        if self._fires:
+            self._dialog = {"message": "fired"}
+
+    def pop_dialog(self):
+        d, self._dialog = self._dialog, None
+        return d
+
+
+def test_make_dom_oracle_confirms_via_dialog_fired():
+    # An alert()-style payload fired a real dialog during the probe navigation ->
+    # dialog_fired True (no block), even though the global channel stayed unset.
+    be = _DialogBackend("", fires_dialog=True)
+    snap = make_dom_oracle(be)("http://h/x?q=p", _PROBE)
+    assert snap["global_set"] is False
+    assert snap["dialog_fired"] is True
+    assert be.nav == ["http://h/x?q=p"]          # returned fast, navigated once
+
+
+def test_make_dom_oracle_reflection_only_dialog_fired_false():
+    # FP-safety: a reflection-only page fired NO dialog -> dialog_fired False.
+    be = _DialogBackend("", fires_dialog=False)
+    snap = make_dom_oracle(be)("http://h/x?q=p", _PROBE)
+    assert snap["dialog_fired"] is False
+    assert snap["global_set"] is False
+
+
+def test_make_dom_oracle_clears_stale_dialog_before_probe():
+    # FP-safety: a dialog left over from a prior navigation must not confirm THIS
+    # probe. The oracle clears the slot before navigating; a backend that does not
+    # re-fire reports dialog_fired False.
+    be = _DialogBackend("", fires_dialog=False)
+    be._dialog = {"message": "stale from an earlier page"}
+    snap = make_dom_oracle(be)("http://h/x?q=p", _PROBE)
+    assert snap["dialog_fired"] is False
+
+
+def test_make_dom_oracle_backend_without_pop_dialog_reports_false():
+    # A plain backend (no pop_dialog) keeps the old contract: dialog_fired False.
+    be = _DomBackend("sentineltok99")
+    snap = make_dom_oracle(be)("http://h/x?q=p", _PROBE)
+    assert snap["global_set"] is True and snap["dialog_fired"] is False
+
+
+def test_make_dom_oracle_dialog_fired_confirms_via_oracle():
+    # End-to-end through xss_dom_oracle: a fired dialog == executed.
+    from amaterasu.agent.xss_dom_oracle import xss_dom_check
+
+    class _Allow:
+        def allows(self, url):
+            return True
+
+    be = _DialogBackend("", fires_dialog=True)
+    out = xss_dom_check({"vuln_class": "xss", "url": "http://h/app?q=v", "param": "q"},
+                        scope_gate=_Allow(), dom_oracle_fn=make_dom_oracle(be))
+    assert out is not None and out["executed"] is True
+
+
 def test_open_cdp_backend_owns_live_browser_and_is_body_capable(tmp_path):
     """open_cdp_backend must return a USABLE backend (a live browser behind it --
     get_browser_backend(force='chrome') yields CDPBackend(live=None)) whose close()

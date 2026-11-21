@@ -5,11 +5,42 @@ returned by get_browser_backend(), with CDPBackend as the quota-exhausted/
 connect-failure fallback."""
 from __future__ import annotations
 
+import re
 from typing import Protocol
 
 from amaterasu.agent import browser as B
 
 _NET_PAGE_SIZE = 200
+
+# A chrome-devtools-mcp tool response surfaces an OPEN JavaScript dialog (the MCP
+# server does NOT auto-dismiss alert()/confirm()/prompt()/beforeunload — it leaves
+# it open and tells the caller to use handle_dialog). These two shapes cover the
+# notice: a line typed `alert: <message>` (the dialog-type header), or the prose
+# "open dialog" / "dialog is open" marker. Deliberately specific so ordinary page
+# text mentioning the word "dialog" (e.g. an ARIA role in a snapshot) never trips it.
+_DIALOG_TYPE_RE = re.compile(
+    r"^\s*(?:#+\s*)?(?:alert|confirm|prompt|beforeunload)\b\s*[:\-]\s*(.*)$", re.I)
+_DIALOG_OPEN_RE = re.compile(r"(open dialog|dialog is open|a dialog is open)", re.I)
+
+
+def _parse_dialog_notice(text: str) -> str | None:
+    """Return the message of an open JS dialog reported in a chrome-devtools-mcp
+    tool response, or None if the response reports no open dialog. The message may
+    be the empty string (a bare `alert()` / an unlabelled notice) — that is still a
+    FIRED dialog, distinct from None (no dialog). Never raises."""
+    if not text:
+        return None
+    msg = None
+    saw = bool(_DIALOG_OPEN_RE.search(text))
+    for line in text.splitlines():
+        m = _DIALOG_TYPE_RE.match(line)
+        if m:
+            saw = True
+            msg = (m.group(1) or "").strip().strip('"').strip("'")
+            break
+    if not saw:
+        return None
+    return msg if msg is not None else ""
 
 
 class BrowserBackend(Protocol):
@@ -48,6 +79,12 @@ class CDPBackend:
 
     def __init__(self, live):
         self._live = live
+        # Last auto-dismissed JS dialog, consumed by pop_dialog(): {"message": str}
+        # or None. chrome-devtools-mcp does NOT auto-dismiss dialogs; an open one
+        # blocks every follow-up tool call until the MCP timeout. navigate/evaluate
+        # detect the notice, record it (a fired dialog IS an XSS execution side-
+        # effect — see make_dom_oracle's dialog_fired channel) and dismiss it.
+        self._dialog = None
 
     # ── read-only (exercised in Slice 1) ──────────────────────────────────────
     def observe_network(self, since=None) -> list[dict]:
@@ -69,7 +106,7 @@ class CDPBackend:
 
     # ── driving (defined for Slice 2 — NO Slice-1 caller invokes these) ────────
     def navigate(self, url: str) -> None:
-        self._live.call("navigate_page", {"url": url})
+        self._guard_dialog(self._live.call("navigate_page", {"url": url}))
 
     def click(self, uid: str) -> None:
         self._live.call("click", {"uid": uid})
@@ -78,7 +115,38 @@ class CDPBackend:
         self._live.call("fill", {"uid": uid, "value": value})
 
     def evaluate(self, script: str) -> str:
-        return self._live.call("evaluate_script", {"function": script})
+        txt = self._live.call("evaluate_script", {"function": script})
+        self._guard_dialog(txt)
+        return txt
+
+    def _guard_dialog(self, tool_text) -> None:
+        """If a chrome-devtools-mcp tool response reports an OPEN JS dialog, record
+        it (for the DOM-XSS oracle's dialog_fired channel) and DISMISS it via the
+        handle_dialog tool so it stops blocking the next call. Without this an
+        alert()/confirm() payload wedges the whole chrome MCP session until the
+        per-call timeout (the CDP-level Page.javascriptDialogOpening ->
+        Page.handleJavaScriptDialog dance, driven here through the MCP tool seam
+        because chrome-devtools-mcp owns the browser and exposes no raw CDP port).
+        Best-effort: any parse/dismiss error leaves driving unaffected."""
+        try:
+            msg = _parse_dialog_notice(tool_text if isinstance(tool_text, str) else "")
+        except Exception:
+            return
+        if msg is None:
+            return
+        self._dialog = {"message": msg}
+        try:
+            self._live.call("handle_dialog", {"action": "dismiss"})
+        except Exception:
+            pass
+
+    def pop_dialog(self):
+        """Return and CLEAR the last recorded auto-dismissed dialog
+        ({"message": str}) or None. Consuming semantics: a dialog is reported to a
+        caller exactly once, so a stale dialog from an earlier navigation can never
+        leak into a later probe's verdict."""
+        d, self._dialog = self._dialog, None
+        return d
 
     def set_cookies(self, cookies: dict, domain: str) -> int:
         # chrome-devtools-mcp lazy-launches Chrome with no standalone CDP port here,
@@ -230,19 +298,33 @@ def make_dom_oracle(backend):
     UNKNOWN, never a false confirm. The CALLER (xss_dom_check) scope-gates `url`
     fail-closed before this ever runs, so this adapter never re-checks scope.
 
-    CDP backend note: of the execution side-effect channels, only `Runtime.evaluate`
-    (global read-back) is wired here — it is the most robust and least intrusive
-    (non-blocking, non-destructive). `console_seen`/`dialog_fired` are part of the
-    contract for a backend that captures console messages / `Page.javascriptDialog-
-    Opening`, but the chrome-devtools-mcp CDPBackend exposes neither as a passive
-    channel today (a dialog also BLOCKS the page), so this adapter reports them
-    False and relies on the global channel. A fake backend in tests can script any
+    CDP backend note: two execution side-effect channels are wired here. The primary
+    is `Runtime.evaluate` (global read-back) — the most robust and least intrusive
+    (non-blocking, non-destructive). The second is `dialog_fired`: a backend that
+    records an auto-dismissed JS dialog (CDPBackend.pop_dialog — a dialog that fired
+    while navigating the PAYLOAD-carrying probe URL) reports it here. A `javascript:`-
+    dialog / `alert()` payload that actually fires a dialog thus CONFIRMS via this
+    channel instead of wedging the session. The dialog slot is cleared BEFORE the
+    navigation so only a dialog from THIS probe's payload counts — an incidental,
+    pre-existing dialog can never false-confirm (FP guard; the oracle additionally
+    pairs the fired dialog with the injected payload by only ever navigating the
+    probe URL). `console_seen` stays False (not wired). A backend without pop_dialog
+    simply reports `dialog_fired` False. A fake backend in tests can script any
     channel."""
+    _pop = getattr(backend, "pop_dialog", None)
+
     def _fn(url, probe):
         gname = (probe or {}).get("global") if isinstance(probe, dict) else None
         expect = (probe or {}).get("expect") if isinstance(probe, dict) else None
         if not gname or not expect:
             return None
+        # Clear any stale dialog so only a dialog fired by THIS probe's navigation
+        # counts toward dialog_fired (consume-and-discard).
+        if callable(_pop):
+            try:
+                _pop()
+            except Exception:
+                pass
         try:
             backend.navigate(url)
         except Exception:
@@ -256,8 +338,14 @@ def make_dom_oracle(backend):
         except Exception:
             return None
         global_set = str(expect) in str(raw or "")
+        dialog_fired = False
+        if callable(_pop):
+            try:
+                dialog_fired = bool(_pop())
+            except Exception:
+                dialog_fired = False
         return {"global_set": global_set, "console_seen": False,
-                "dialog_fired": False}
+                "dialog_fired": dialog_fired}
     return _fn
 
 
