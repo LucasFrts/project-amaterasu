@@ -1208,3 +1208,26 @@ def compute_auth_hunt_budget(explicit, live_contexts: int) -> int:
     if n == 0:
         return 0
     return min(HUNT_BUDGET_CAP, max(n, ceil(n * AUTH_HUNT_PER_CONTEXT)))
+
+
+# FIX #1: the RESIDUAL LLM auth_hunt fan-out allotted per live AuthContext. The
+# deterministic cross-account impact_validation replay runs FIRST and is unbounded-
+# cheap; only the leads that fall through to a stateful LLM auth_hunt dispatch are
+# capped. Proportional (not a tiny constant) so genuinely stateful authed flows the
+# single-request replay can't express still get a fair share. Deliberately below
+# AUTH_HUNT_PER_CONTEXT: the deterministic path now absorbs the authz leads that
+# used to each burn an LLM dispatch (the 23->64 cost blowup).
+AUTH_HUNT_LLM_PER_CONTEXT = 2
+
+
+def compute_auth_hunt_llm_cap(live_contexts: int) -> int:
+    """Proportional cap on the RESIDUAL LLM auth_hunt dispatch — the leads whose
+    deterministic cross-account authz replay did NOT resolve them. Mirrors
+    compute_auth_hunt_budget's shape (floor >=1 per live context, HUNT_BUDGET_CAP
+    ceiling) but at a lower per-context rate, because the deterministic replay now
+    handles the authz leads unbounded-cheaply. 0 live contexts -> 0 (phase inert)."""
+    from math import ceil
+    n = max(0, live_contexts)
+    if n == 0:
+        return 0
+    return min(HUNT_BUDGET_CAP, max(n, ceil(n * AUTH_HUNT_LLM_PER_CONTEXT)))

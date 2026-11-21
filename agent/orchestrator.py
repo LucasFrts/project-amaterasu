@@ -62,7 +62,8 @@ from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.blackboard import Apex
 from amaterasu.agent.config import (auth_hunt_turns, AUTH_HUNT_COMPACT,
-                                     compute_auth_hunt_budget, compute_hunt_budget,
+                                     compute_auth_hunt_budget, compute_auth_hunt_llm_cap,
+                                     compute_hunt_budget,
                                      CRAWL_UNAUTH_MAX_PAGES, CVE_PRO_ON_SIGNAL,
                                      cve_analyst_model,
                                      ESCALATION_ENDPOINTS_PER_CLASS,
@@ -2018,6 +2019,23 @@ def _battery_escalation(lead_class: str, capped: set, brief: dict) -> dict | Non
     # proof to the hunter — drop the escalation; the lead is hunted as an
     # ordinary (non-escalation) lead instead, which is strictly safe.
     return None
+
+
+def _build_iv_identities(apex_dir):
+    """Build the (identities, replay send_fn) pair the deterministic impact_validation
+    replay consumes — the SAME shape the hunt phase and the auth_hunt phase both need
+    (factored out of the hunt phase so the two can't drift). `identities` are the
+    registered AuthContexts as name-tagged dicts; `send_fn` is the egress replay
+    transport, or None when no identity exists (impact_check self-skips on None)."""
+    names = session_mod.list_sessions(apex_dir)
+    ids: list[dict] = []
+    for _n in names:
+        _c = session_mod.load(apex_dir, _n)
+        if isinstance(_c, dict):
+            _c.setdefault("name", _n)
+            ids.append(_c)
+    send_fn = replay_mod.build_send_fn() if ids else None
+    return ids, send_fn
 
 
 def _route_authz_leads(cands, *, theory, identities, scope_gate, send_fn,
@@ -4450,6 +4468,65 @@ def _auth_hunt_recover(rs: RunState, ctx_names: list, transport: str, send_fn) -
             if transport == "browser" else _auth_live_contexts(rs.apex.dir, ctx_names))
 
 
+def _auth_hunt_deterministic_route(rs: RunState, host: str, item: dict, sd, *,
+                                   identities, send_fn) -> bool:
+    """FIX #1 — DETERMINISTIC-FIRST authz routing for an auth_hunt lead.
+
+    Runs the EXISTING cross-account impact_validation replay (_route_authz_leads ->
+    impact_check -> the spoof/method_version/mass_assign arms) on an authz-class
+    surface item BEFORE spending an LLM auth_hunt dispatch. A strong own/cross/unauth
+    verdict stages a `battery-authz`-shaped candidate that flows through the EXISTING
+    7-Q gate (_validate_candidate, which still owns promote); this function returns
+    True so the caller marks the item tested and SKIPS the LLM dispatch.
+
+    Returns False when the replay did not run (no transport/identity/url, or the lead
+    isn't an authz class the replay can prove) or produced no STRONG verdict — the
+    caller then falls through to the stateful LLM auth_hunt (deterministic-FIRST, not
+    deterministic-ONLY: the single-request replay can't express genuinely stateful
+    authed flows). No new authz engine — reuses _route_authz_leads / impact_check /
+    _validate_candidate verbatim.
+
+    ROE/FP: every replay leg is read-only (confirm=False) and scope-gated per leg;
+    impact_check is evidence-only, the 7-Q gate owns the final promote, so this adds
+    no false positives."""
+    from amaterasu.agent import impact_validation
+    cand = {
+        "url": item.get("url", ""),
+        "vuln_class": item.get("vuln_class"),
+        "param": item.get("param", ""),
+        "method": item.get("method", "GET"),
+    }
+    # Attributable telemetry (mirror _validate_candidate's impact_validation subsystem
+    # event): record that the authz replay was REACHED for this lead and whether it ran
+    # vs skipped — so a future bypass is visible instead of silent, the exact failure
+    # mode this module suffered before.
+    _skip = impact_validation.skip_reason(cand, identities=identities, send_fn=send_fn)
+    rs.elog.subsystem("impact_validation", host=host, phase="auth_hunt",
+                      vuln_class=str(cand.get("vuln_class") or "")[:80],
+                      ran=_skip is None, skipped=_skip or "")
+    if _skip is not None:
+        return False
+    theory = getattr(rs.strategist, "current_theory", None) if rs.strategist else None
+    try:
+        staged = _route_authz_leads([cand], theory=theory, identities=identities,
+                                    scope_gate=rs.gate, send_fn=send_fn)
+    except Exception as exc:   # fail-open: never let the replay sink the phase
+        print(f"auth_hunt {host}: deterministic authz replay failed ({exc!r}); "
+              "falling through to LLM dispatch")
+        return False
+    if not staged:
+        return False
+    for _staged in staged:
+        _validate_candidate(
+            _staged, sub={"host": host}, parent=None, in_scope=rs.in_scope,
+            gate=rs.gate,
+            provider=_judgment_provider(rs.senior_provider, rs.provider),
+            pick=rs.pick, think=think, elog=rs.elog, sd=sd,
+            strategist=rs.strategist, identities=identities, replay_send_fn=send_fn,
+            battery_evidence=_staged.get("battery_evidence"))
+    return True
+
+
 def _phase_auth_hunt(rs: RunState) -> None:
     """auth_hunt (SP3 §4.8): authenticated, multi-account testing over the authed
     surface. Precondition-gated (no live AuthContext -> logged no-op + auth_untested
@@ -4509,9 +4586,18 @@ def _phase_auth_hunt(rs: RunState) -> None:
                 return replay_mod.sweep(*a, **kw, confirm=True, burst_fn=_burst_fn)
 
             auth_budget = compute_auth_hunt_budget(rs.max_hunts, len(live_ctxs))
-            a_hunts = 0
+            # FIX #1: DETERMINISTIC-FIRST routing. Build the identities + replay
+            # send_fn the cross-account impact_validation replay consumes (same shape
+            # the hunt phase uses), and cap only the RESIDUAL LLM fan-out — the
+            # deterministic authz replay is unbounded-cheap and runs before any LLM
+            # dispatch. The LLM cap is proportional (not a tiny constant) so stateful
+            # authed leads the single-request replay can't express don't starve.
+            _iv_ids, _iv_send_fn = _build_iv_identities(rs.apex.dir)
+            _llm_cap = min(auth_budget, compute_auth_hunt_llm_cap(len(live_ctxs)))
+            a_hunts = 0            # LLM auth_hunt dispatches spent (capped by _llm_cap)
+            a_det = 0             # authz leads resolved deterministically (uncapped)
             for sub in rs.apex.state["subdomains"]:
-                if sub.get("variant_of") or a_hunts >= auth_budget:
+                if sub.get("variant_of") or a_hunts >= _llm_cap:
                     continue
                 sd = rs.apex.subdomain(sub["host"])
                 rs.elog.note_position(host=sub["host"])
@@ -4598,7 +4684,23 @@ def _phase_auth_hunt(rs: RunState) -> None:
                                          "url": _skit.get("url", ""),
                                          "param": _skit.get("param", "")})
                 for item in worklist:
-                    if a_hunts >= auth_budget:
+                    # FIX #1 — DETERMINISTIC-FIRST: an authz-class lead goes to the
+                    # cross-account impact_validation replay BEFORE any LLM dispatch.
+                    # A strong verdict stages a candidate through the 7-Q gate (which
+                    # still owns promote); the item is marked tested and we skip the
+                    # (expensive) LLM auth_hunt dispatch entirely. Only a lead the
+                    # deterministic replay did NOT resolve falls through below.
+                    if auth_hunt_mod.is_authz_class(item) and \
+                            _auth_hunt_deterministic_route(
+                                rs, sub["host"], item, sd,
+                                identities=_iv_ids, send_fn=_iv_send_fn):
+                        sd.mark_tested(_authed_key(item))
+                        a_det += 1
+                        rs.mem_drain.drain()
+                        continue
+                    # Residual LLM fan-out — PROPORTIONALLY capped (the 23->64
+                    # cost-blowup guard). The deterministic path above is uncapped.
+                    if a_hunts >= _llm_cap:
                         break
                     a_hunts += 1
                     # S2 (flagged, default off): a lower per-item turn cap for
@@ -4632,6 +4734,7 @@ def _phase_auth_hunt(rs: RunState) -> None:
                 sd.save()
             rs.elog.emit("auth_hunt_done", phase="auth_hunt",
                          detail={"live_contexts": live_ctxs, "hunts": a_hunts,
+                                 "deterministic": a_det, "llm_cap": _llm_cap,
                                  "budget": auth_budget, "transport": transport})
     finally:
         if hasattr(capture_factory, "close_all"):
@@ -5621,15 +5724,9 @@ def _phase_hunt(rs: RunState) -> None:
         for _pl in pending.drain(sub["host"]):
             worklist.push(_pl)   # scope-gated by push
 
-        # Slice 4: identities + egress replay transport for deterministic impact validation.
-        _iv_names = session_mod.list_sessions(apex.dir)
-        _iv_ids = []
-        for _n in _iv_names:
-            _c = session_mod.load(apex.dir, _n)
-            if isinstance(_c, dict):
-                _c.setdefault("name", _n)
-                _iv_ids.append(_c)
-        _iv_send_fn = replay_mod.build_send_fn() if _iv_ids else None
+        # Slice 4: identities + egress replay transport for deterministic impact
+        # validation. Shared builder (_build_iv_identities) — same shape auth_hunt uses.
+        _iv_ids, _iv_send_fn = _build_iv_identities(apex.dir)
 
         # Hunt-analysis bridge: the hunt reads the battery brief BEFORE it
         # dispatches. Warm signals are already on the surface (seed_leads above);
