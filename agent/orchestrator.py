@@ -5195,17 +5195,23 @@ class _LeadProcessor:
         _real_obs = [o for o in _obs if not evidence_mod.is_waf_block_response(o)]
         _surface_reached_now = (bool((verdict or {}).get("surface_reached", False))
                                  or bool(probed) or bool(_real_obs))
-        # Fix A: a reflective lead reached surface but the hunter returned no
-        # candidate -> deterministically DRIVE the XSS confirmer (dalfox/
-        # xsstrike) rather than relying on the prompt suggestion the LLM
-        # ignores. Evidence becomes a never-auto-confirmed candidate through
-        # the SAME 7-Q gate; scope-gated + lock-reserved.
+        # Fix A+B: a reflective xss lead the hunter closed with no candidate ->
+        # deterministically DRIVE the XSS confirmer (dalfox/xsstrike) rather than
+        # relying on the prompt suggestion the LLM ignores. Evidence becomes a
+        # never-auto-confirmed candidate through the SAME 7-Q gate; scope-gated +
+        # lock-reserved.
+        # Fix B: the drive is DECOUPLED from `_surface_reached_now` (G2). That is
+        # the hunter's self-reported surface, which is False for exactly the
+        # reflective leads scanner_drive exists to confirm WHEN THE HUNTER FAILED
+        # to reach surface — gating on it was the 0-drive bug. Kept: G1
+        # (candidates == cands_before — never drive once the hunter confirmed) and
+        # G3 (should_drive). Reachability is re-established by the scanner's own
+        # HTTP request; safety by the scope gate fail-closed, ROE tool_allowed,
+        # the budget reserver and the param precondition.
         if (scanner_drive_enabled
                 and len(sd.state.get("candidates", [])) == cands_before
-                and _surface_reached_now
                 and scanner_drive_mod.should_drive(
-                    item, {"surface_reached": True,
-                           "candidates": sd.state.get("candidates", [])},
+                    item, {"candidates": sd.state.get("candidates", [])},
                     has_budget=_scanner_has_budget())):
             _sd_rec: dict = {}
             _sd_cand = scanner_drive_mod.drive(
