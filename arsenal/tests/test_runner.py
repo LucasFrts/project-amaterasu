@@ -82,6 +82,34 @@ def test_scope_required_tool_blocks_when_target_missing():
     assert calls == []
 
 
+def test_default_scope_check_allows_loopback_ip_when_localhost_scoped(tmp_path):
+    # The vendored cbb ScopeChecker cannot match a bare IP, so a loopback-IP
+    # target (http://127.0.0.1:3005/x) was DENIED even with `localhost` in scope,
+    # silently refusing every scope-gated tool run (incl. the scanner_drive
+    # dalfox/xsstrike confirmer) against a self-hosted target. Loopback never
+    # leaves the host -> allow IFF localhost is in scope (mirrors agent ScopeGate).
+    from amaterasu.arsenal.runner import _default_scope_check
+    sf = tmp_path / "program.txt"
+    sf.write_text("localhost\n")
+    assert _default_scope_check("http://127.0.0.1:3005/nftMintListen", str(sf)) is True
+    assert _default_scope_check("http://[::1]:3005/x", str(sf)) is True
+
+
+def test_default_scope_check_denies_nonloopback_ip_even_with_localhost(tmp_path):
+    # fail-closed: the loopback equivalence must NOT widen to a routable IP.
+    from amaterasu.arsenal.runner import _default_scope_check
+    sf = tmp_path / "program.txt"
+    sf.write_text("localhost\n")
+    assert _default_scope_check("http://10.1.2.3/x", str(sf)) is False
+
+
+def test_default_scope_check_denies_loopback_when_localhost_not_scoped(tmp_path):
+    from amaterasu.arsenal.runner import _default_scope_check
+    sf = tmp_path / "program.txt"
+    sf.write_text("example.com\n")
+    assert _default_scope_check("http://127.0.0.1:3005/x", str(sf)) is False
+
+
 def test_unknown_tool_raises():
     import pytest
     with pytest.raises(KeyError):

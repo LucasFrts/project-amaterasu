@@ -99,7 +99,22 @@ def _default_scope_check(target: str, scope_file) -> bool:
     domains = _read_scope_domains(scope_file)
     if not domains:
         return False                       # no scope -> deny (fail closed)
-    return _load_scope_checker_cls()(domains).is_in_scope(target)
+    checker = _load_scope_checker_cls()(domains)
+    if checker.is_in_scope(target):
+        return True
+    # Loopback-IP <-> localhost equivalence (mirrors agent/scope_gate.py:ScopeGate.
+    # allows so the orchestrator gate and this runner can never disagree on a
+    # loopback target). The vendored cbb ScopeChecker cannot match a bare IP, so a
+    # loopback target like http://127.0.0.1:3005/x was DENIED even when `localhost`
+    # is in scope — which silently refused EVERY scope-gated tool run (incl. the
+    # scanner_drive dalfox/xsstrike confirmer) against a self-hosted / loopback
+    # target, leaving the scan to emit zero output. Loopback traffic never leaves
+    # the host, so treat it as localhost: allow IFF localhost is itself in scope.
+    # Fail-closed for every NON-loopback IP (no CIDR widening, no new hosts) and
+    # when localhost is not in scope.
+    if _is_loopback_target(target) and checker.is_in_scope("https://localhost"):
+        return True
+    return False
 
 
 def scope_check_from_patterns(patterns: list[str]):
