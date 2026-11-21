@@ -71,6 +71,76 @@ def _is_authz(vuln_class) -> bool:
     return any(p in t for p in _AUTHZ_PHRASES)
 
 
+# --- evidence-text authz intake ---------------------------------------------
+# The hunter routinely labels a real missing-auth BAC / anonymous-access / IDOR
+# candidate with a bare class ("info-disclosure", "security-misconfiguration",
+# "sqlite-error-leak") while the AUTHZ signal lives in the reasoning/evidence
+# TEXT, not the class label. Keying intake off the label alone skipped those as
+# not_authz, so they never reached the own/cross/unauth replay (BAC flat; the
+# spoof/method_version arms starved). We widen intake by reading the candidate's
+# text fields, but ONLY confirm authz-eligibility on BOTH halves of the claim:
+#   (1) an UNAUTHENTICATED-ACCESS token, AND
+#   (2) a PROTECTED-RESOURCE / CROSS-USER token.
+# Requiring both is the FP guard — a lone unauth 500 error-leak on a PUBLIC
+# endpoint, or a csrf "requires no token", carries only half and stays skipped.
+_EVIDENCE_TEXT_FIELDS = (
+    "evidence", "poc", "reasoning", "summary", "impact", "impact_bet", "detail",
+)
+# Half 1: the request reached the resource WITHOUT authenticating.
+_UNAUTH_ACCESS_TOKENS = (
+    "unauthenticated", "anonymous", "without any token", "no auth", "no session",
+)
+# Half 2a: whole-word protected-resource / cross-user vocabulary.
+_PROTECTED_RESOURCE_WORD_TOKENS = (
+    "admin", "protected", "missing authz", "access control",
+    "other user", "another user",
+)
+# Half 2b: path-shaped protected-resource signals (substring, not word-bounded).
+_PROTECTED_RESOURCE_PATH_TOKENS = ("/rest/admin", "/admin/")
+
+
+def _evidence_signals_authz(cand) -> bool:
+    """True ONLY when the candidate's present text fields carry BOTH an
+    unauthenticated-access token AND a protected-resource / cross-user token.
+    Generic authz vocabulary (never target-specific). FP-safe by construction:
+    a half-signal (lone unauth error-leak on a public endpoint, or a lone
+    "no token" csrf note) returns False."""
+    import re
+    if not isinstance(cand, dict):
+        return False
+    parts = []
+    for f in _EVIDENCE_TEXT_FIELDS:
+        v = cand.get(f)
+        if v in (None, ""):
+            continue
+        parts.append(str(v))
+    if not parts:
+        return False
+    text = " ".join(parts).lower()
+
+    def _word(tok):
+        return re.search(r"\b" + re.escape(tok) + r"\b", text) is not None
+
+    if not any(_word(tok) for tok in _UNAUTH_ACCESS_TOKENS):
+        return False
+    protected = (
+        any(_word(tok) for tok in _PROTECTED_RESOURCE_WORD_TOKENS)
+        or any(tok in text for tok in _PROTECTED_RESOURCE_PATH_TOKENS)
+        # an id-in-path pattern (/123, /users/42, /v2/orders/9001) — a per-object
+        # reference is itself a cross-user / protected-object signal.
+        or re.search(r"/\d+(?:[/?#]|$|\b)", text) is not None
+    )
+    return protected
+
+
+def _is_authz_candidate(cand) -> bool:
+    """Candidate-level authz-eligibility: the pure class label OR the evidence
+    text. This is the real intake decision; `_is_authz` stays the pure string
+    helper (still used for the class half)."""
+    vc = cand.get("vuln_class") if isinstance(cand, dict) else None
+    return _is_authz(vc) or _evidence_signals_authz(cand)
+
+
 def skip_reason(cand: dict, *, identities, send_fn) -> str | None:
     """Why impact_check will not run for this candidate, or None if it will.
 
@@ -81,7 +151,7 @@ def skip_reason(cand: dict, *, identities, send_fn) -> str | None:
         return "no_transport"
     if not [c for c in (identities or []) if isinstance(c, dict)]:
         return "no_identities"
-    if not _is_authz(cand.get("vuln_class")):
+    if not _is_authz_candidate(cand):
         return "not_authz"
     if not str(cand.get("url") or cand.get("endpoint") or cand.get("seed_url") or "").strip():
         return "no_url"
@@ -126,7 +196,7 @@ def impact_check(cand: dict, *, theory, identities, scope_gate, send_fn) -> dict
     verdict dict when the check RAN (verdicts may be []), or None to fall back to
     the pure-LLM validate. Never raises."""
     try:
-        if not _is_authz(cand.get("vuln_class")):
+        if not _is_authz_candidate(cand):
             return None
         owner, other = _resolve_identities(cand, identities)
         if owner is None:
