@@ -155,6 +155,151 @@ def _has_request_body(operation: dict) -> bool:
     return False
 
 
+# ── request-body schema -> body_shape (deterministic IIV/mass-assign feed) ────
+# The IIV / mass-assignment battery binds its `improper-input-validation`
+# templates ONLY to an endpoint carrying an observed request `body_shape`
+# (`loader._iv_can_bind`). explore_bot's live browser capture was the only
+# source of one, and it routinely captures zero on a real SPA. A reachable spec
+# is a deterministic, bot-independent map of every write body the app accepts,
+# so we flatten each body-verb operation's JSON schema into the SAME
+# `{dotted.field: pytype}` shape `corpus._flatten_json_shape` produces.
+
+_BODY_VERBS = ("post", "put", "patch")
+# OpenAPI/JSON-Schema `type` -> the Python `type(v).__name__` label corpus uses,
+# so a spec-derived shape is indistinguishable in kind from an observed one.
+_OAS_TYPE_TO_PY = {
+    "string": "str", "integer": "int", "number": "float",
+    "boolean": "bool", "array": "list", "object": "dict",
+}
+_SCHEMA_MAX_DEPTH = 6
+
+
+def _resolve_ref(ref, spec, _seen):
+    """Resolve a local `$ref` (`#/definitions/X`, `#/components/schemas/X`, any
+    `#/a/b/c`) against `spec`. Returns the target mapping, or None on a miss,
+    a non-local ref, or a cycle. Pure, fail-open."""
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    if ref in _seen:
+        return None  # cycle guard
+    node = spec
+    for part in ref[2:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node if isinstance(node, dict) else None
+
+
+def _flatten_schema(schema, spec, *, prefix="", depth=0, _seen=None) -> dict:
+    """Flatten a JSON-Schema object's `properties` into `{dotted.key: pytype}`,
+    mirroring `corpus._flatten_json_shape`. Resolves local `$ref`s, recurses
+    into nested objects (dotted keys), bounded by `_SCHEMA_MAX_DEPTH`. Never
+    raises; an unparseable node is skipped."""
+    out: dict[str, str] = {}
+    if not isinstance(schema, dict) or depth > _SCHEMA_MAX_DEPTH:
+        return out
+    _seen = set(_seen or ())
+    ref = schema.get("$ref")
+    if ref:
+        if ref in _seen:
+            return out  # cycle
+        resolved = _resolve_ref(ref, spec, _seen)
+        return _flatten_schema(resolved, spec, prefix=prefix, depth=depth,
+                               _seen=_seen | {ref}) if resolved else out
+    # Compositional schemas (allOf/oneOf/anyOf): merge each branch's fields.
+    for comb in ("allOf", "oneOf", "anyOf"):
+        for sub in schema.get(comb) or []:
+            out.update(_flatten_schema(sub, spec, prefix=prefix, depth=depth + 1,
+                                       _seen=_seen))
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        for name, sub in props.items():
+            if not isinstance(name, str) or not isinstance(sub, dict):
+                continue
+            key = f"{prefix}.{name}" if prefix else name
+            sub_ref = sub.get("$ref")
+            sub_resolved = (_resolve_ref(sub_ref, spec, _seen)
+                            if sub_ref else sub)
+            stype = (sub_resolved or {}).get("type") if isinstance(sub_resolved, dict) else None
+            if stype == "object" or (isinstance(sub_resolved, dict)
+                                      and sub_resolved.get("properties")):
+                nested = _flatten_schema(sub_resolved, spec, prefix=key,
+                                         depth=depth + 1, _seen=_seen)
+                if nested:
+                    out.update(nested)
+                else:
+                    out[key] = "dict"
+            else:
+                out[key] = _OAS_TYPE_TO_PY.get(stype, "str")
+    return out
+
+
+def _operation_body_schema(op: dict, spec: dict):
+    """The request-body JSON schema for one operation: Swagger 2.0's `in: body`
+    param `schema`, or OpenAPI 3.x's `requestBody.content[json].schema` (any
+    content type when no JSON one is declared). None when there is none."""
+    rb = op.get("requestBody")
+    if isinstance(rb, dict):
+        content = rb.get("content")
+        if isinstance(content, dict):
+            for ct in ("application/json", "application/*+json"):
+                node = content.get(ct)
+                if isinstance(node, dict) and node.get("schema"):
+                    return node["schema"]
+            for node in content.values():
+                if isinstance(node, dict) and node.get("schema"):
+                    return node["schema"]
+    for p in op.get("parameters") or []:
+        if isinstance(p, dict) and p.get("in") == "body" and p.get("schema"):
+            return p["schema"]
+    return None
+
+
+def spec_to_body_shapes(spec) -> list[dict]:
+    """`[{method, path, body_shape}]` for every POST/PUT/PATCH operation that
+    accepts a request body. `path` is prefixed+normalized exactly like
+    `spec_to_catalog`'s. `body_shape` is the flattened schema, or -- when the
+    spec declares a body but no usable schema -- a minimal placeholder shape
+    from the operation's param names (the privileged-field template binds to
+    ANY non-empty body, so a schemaless body verb must not be dropped).
+    Deterministic, sorted, de-duped. Fail-open: a bad op is skipped."""
+    if not isinstance(spec, dict):
+        return []
+    paths = spec.get("paths")
+    if not isinstance(paths, dict):
+        return []
+    prefixes = base_prefixes(spec)
+    seen: set[tuple[str, str]] = set()
+    out: list[dict] = []
+    for raw_path, item in sorted(paths.items()):
+        if not isinstance(raw_path, str) or not isinstance(item, dict):
+            continue
+        path_level_params = item.get("parameters")
+        for method in _BODY_VERBS:
+            op = item.get(method)
+            if not isinstance(op, dict) or not _has_request_body(op):
+                continue
+            schema = _operation_body_schema(op, spec)
+            shape = _flatten_schema(schema, spec) if schema is not None else {}
+            if not shape:
+                # Schemaless body verb: fall back to param names so the endpoint
+                # still carries a non-empty body the IIV templates can bind to.
+                names = _query_param_names(path_level_params, op.get("parameters"))
+                shape = {n: "str" for n in names} or {"body": "str"}
+            for prefix in prefixes:
+                norm = _jm.normalize_path(prefix + raw_path)
+                if not norm or not norm.startswith("/"):
+                    continue
+                key = (method.upper(), norm)
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append({"method": method.upper(), "path": norm,
+                            "body_shape": dict(shape)})
+    return sorted(out, key=lambda e: (e["path"], e["method"]))
+
+
 # ── spec -> catalog (same shape as js_api_miner.build_catalog) ────────────────
 
 def spec_to_catalog(spec) -> list[dict]:
@@ -209,9 +354,11 @@ def mine_spec(text) -> dict:
     spec. Fail-open: never raises."""
     spec = load_spec(text)
     if not is_openapi_spec(spec):
-        return {"catalog": [], "version": None, "parsed": False}
+        return {"catalog": [], "body_shapes": [], "version": None, "parsed": False}
     version = str(spec.get("openapi") or spec.get("swagger") or "")
-    return {"catalog": spec_to_catalog(spec), "version": version, "parsed": True}
+    return {"catalog": spec_to_catalog(spec),
+            "body_shapes": spec_to_body_shapes(spec),
+            "version": version, "parsed": True}
 
 
 # ── catalog -> hunt surface (reuses the js miner's converter) ──────────────────
@@ -263,9 +410,19 @@ def mine_host(base_url: str, *, body_fn: Callable[[str], str],
         scanned += 1
         res = mine_spec(text)
         if res["catalog"]:
+            # Absolute-URL body endpoints: the deterministic IIV/mass-assign
+            # body feed. `base` is the host root the spec was fetched under, so
+            # `base + path` is the live endpoint the battery will mutate.
+            body_endpoints = [
+                {"method": bs["method"], "path": bs["path"],
+                 "url": base + bs["path"], "body_shape": dict(bs["body_shape"])}
+                for bs in res.get("body_shapes") or []
+            ]
             return {"catalog": res["catalog"], "spec_url": url,
+                    "body_endpoints": body_endpoints,
                     "version": res["version"], "scanned": scanned}
-    return {"catalog": [], "spec_url": None, "version": None, "scanned": scanned}
+    return {"catalog": [], "spec_url": None, "body_endpoints": [],
+            "version": None, "scanned": scanned}
 
 
 # ── network seams (mirror js_api_miner) ───────────────────────────────────────

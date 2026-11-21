@@ -161,6 +161,76 @@ def test_phase_runs_iiv_scenarios_when_bodies_were_captured(tmp_path):
     assert detail["battery_iiv_bodies"] == 1
 
 
+def _write_openapi_catalog(apex, *, body_endpoints):
+    """Persist a recon/openapi_catalog.json in the shape `mine_host` writes, so
+    the IIV pass's deterministic spec-body feed has something to read."""
+    d = apex.dir / "recon"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "openapi_catalog.json").write_text(
+        json.dumps({"catalog": [{"method": "POST", "path": "/api/Users"}],
+                    "body_endpoints": body_endpoints, "spec_url": "x"}),
+        encoding="utf-8")
+
+
+def test_phase_runs_iiv_from_openapi_bodies_without_any_explore_capture(tmp_path):
+    """The deterministic lever: a reachable OpenAPI spec supplies the request
+    body the flaky explore_bot never captured. With ZERO explore rows but a
+    persisted openapi_catalog.json carrying a body endpoint, the IIV pass still
+    binds + runs its improper-input-validation scenarios (privileged-field =
+    mass-assignment)."""
+    apex = _apex(tmp_path, host="localhost")
+    _write_openapi_catalog(apex, body_endpoints=[
+        {"method": "POST", "path": "/api/Users",
+         "url": "http://localhost/api/Users",
+         "body_shape": {"email": "str", "password": "str"}}])
+    sent = []
+
+    def send_fn(method, url, headers, body):
+        sent.append((method, url, body))
+        return _accept_no_confirm(method, url, headers, body)
+
+    rs = _FakeRunState(apex, send_fn=send_fn)
+    orch._phase_iiv_explore_battery(rs)
+
+    brief = apex.subdomain("localhost").state.get("battery") or {}
+    assert brief.get("iiv_results"), "no IIV results from the openapi body feed"
+    assert all(r.get("vuln_class") == "improper-input-validation"
+               for r in brief["iiv_results"])
+    detail = _bodies_event(rs.elog)
+    assert detail is not None
+    assert detail["battery_iiv_bodies"] >= 1
+    assert detail["openapi_bodies"] >= 1
+    # The privileged-field (mass-assignment) mutation actually fired against the
+    # spec-derived endpoint: a write to /api/Users whose body injects a
+    # privileged sibling key (role/isAdmin/admin).
+    priv = [b for (m, u, b) in sent
+            if u == "http://localhost/api/Users"
+            and any(k in str(b) for k in ("role", "isAdmin", "admin"))]
+    assert priv, f"privileged-field never hit the spec endpoint; sent={sent}"
+
+
+def test_openapi_iiv_endpoints_scope_filters(tmp_path):
+    apex = _apex(tmp_path, host="localhost")
+    _write_openapi_catalog(apex, body_endpoints=[
+        {"method": "POST", "path": "/api/Users",
+         "url": "http://localhost/api/Users", "body_shape": {"email": "str"}},
+        {"method": "POST", "path": "/api/x",
+         "url": "http://evil.example/api/x", "body_shape": {"a": "str"}}])
+
+    class _OnlyLocal:
+        def allows(self, url):
+            return "localhost" in url
+
+    eps = orch._openapi_iiv_endpoints(apex.dir, "localhost", gate=_OnlyLocal())
+    urls = {e["url"] for e in eps}
+    assert "http://localhost/api/Users" in urls
+    assert "http://evil.example/api/x" not in urls  # out-of-scope dropped
+    for e in eps:
+        assert e["vuln_class"] == "improper-input-validation"
+        assert e["inject_at"] == "body"
+        assert e["body_shape"]
+
+
 def test_phase_merges_additively_never_clobbers_phase4_brief(tmp_path):
     apex = _apex(tmp_path, host="h")
     sd = apex.subdomain("h")

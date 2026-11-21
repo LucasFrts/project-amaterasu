@@ -3748,6 +3748,63 @@ def _iiv_endpoint_from_record(rec, idx: int) -> dict:
     }
 
 
+def _openapi_iiv_endpoints(apex_dir, host: str, *, gate=None,
+                           rank_base: int = 0) -> list[dict]:
+    """Deterministic IIV body feed from the recon OpenAPI/Swagger catalog --
+    independent of explore_bot's flaky live capture. Reads
+    `recon/openapi_catalog.json`'s `body_endpoints` (written by
+    `_openapi_seed_surface` -> `openapi_miner.mine_host`), keeps the ones on
+    THIS host that the scope gate allows, and shapes each into the exact
+    `_iiv_endpoint_from_record` dict the `improper-input-validation` templates
+    bind to. Fail-open: a missing/malformed catalog yields [].
+
+    Why this exists: a reachable spec is a machine-readable list of every write
+    body the app accepts (`POST /api/Users` etc.), so the privileged-field
+    (mass-assignment) / negative-zero / oversize / empty-required templates can
+    bind with no browser and no LLM -- the live 19% eval opened a body-capable
+    CDP backend yet captured 0 bodies because the qwen bot never completed a
+    real form POST (`battery_iiv_bodies=0`)."""
+    try:
+        path = Path(apex_dir) / "recon" / "openapi_catalog.json"
+        if not path.exists():
+            return []
+        import json as _json
+        data = _json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    beps = (data or {}).get("body_endpoints") or []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for bep in beps:
+        if not isinstance(bep, dict):
+            continue
+        url = str(bep.get("url") or "")
+        shape = bep.get("body_shape")
+        if not url or not isinstance(shape, dict) or not shape:
+            continue
+        if _bare_host(urlparse(url).netloc) != host:
+            continue
+        if gate is not None:
+            try:
+                if not gate.allows(url):
+                    continue
+            except Exception:
+                continue
+        if url in seen:
+            continue
+        seen.add(url)
+        out.append({
+            "method": str(bep.get("method") or "POST").upper(),
+            "path": urlparse(url).path or bep.get("path") or "/",
+            "url": url,
+            "inject_at": "body",
+            "vuln_class": "improper-input-validation",
+            "body_shape": dict(shape),
+            "corpus_rank": rank_base + len(out),
+        })
+    return out
+
+
 def _phase_iiv_explore_battery(rs: RunState) -> None:
     """B3b (IIV approach-B, Task 3): the post-explore_bot IIV-only battery
     pass. explore_bot's capture rows (`replay/explore/<host>.jsonl`, B1/B2)
@@ -3825,6 +3882,7 @@ def _phase_iiv_explore_battery(rs: RunState) -> None:
     refresh = getattr(rs, "battery_refresh", False)
     all_rows = _explore_capture_rows(rs.apex.dir)
     total_bodies = 0
+    openapi_bodies = 0
     hosts_with_bodies = 0
     hosts_ran = 0
     scenarios_executed_total = 0
@@ -3846,14 +3904,23 @@ def _phase_iiv_explore_battery(rs: RunState) -> None:
         records, skipped_non_json = _explore_iiv_records(
             host, all_rows, gate=getattr(rs, "gate", None))
         bodies_skipped_non_json += skipped_non_json
-        if not records:
+        # Deterministic spec-derived body feed (bot-independent): a reachable
+        # OpenAPI/Swagger spec supplies the request bodies explore_bot's live
+        # capture routinely misses on a real SPA. Ranked AFTER the explore
+        # records so they never displace a genuinely-observed body.
+        spec_endpoints = _openapi_iiv_endpoints(
+            rs.apex.dir, host, gate=getattr(rs, "gate", None),
+            rank_base=len(records))
+        if not records and not spec_endpoints:
             continue
-        total_bodies += len(records)
+        total_bodies += len(records) + len(spec_endpoints)
+        openapi_bodies += len(spec_endpoints)
         hosts_with_bodies += 1
 
         base_url = _host_seed_url(host)
         iiv_endpoints = [_iiv_endpoint_from_record(rec, idx)
                          for idx, rec in enumerate(records)]
+        iiv_endpoints += spec_endpoints
         fp = sd.state.get("fingerprint", {}) or {}
         stats: dict = {}
         scenarios = assemble(host=base_url, fingerprint=fp, endpoints=iiv_endpoints,
@@ -3901,6 +3968,7 @@ def _phase_iiv_explore_battery(rs: RunState) -> None:
     if rs.elog is not None:
         rs.elog.subsystem("battery_iiv", phase="battery_iiv",
                           battery_iiv_bodies=total_bodies,
+                          openapi_bodies=openapi_bodies,
                           hosts_with_bodies=hosts_with_bodies,
                           hosts_ran=hosts_ran,
                           scenarios_executed=scenarios_executed_total,
