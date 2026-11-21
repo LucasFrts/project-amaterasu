@@ -2,6 +2,8 @@
 surface but produced no candidate, run dalfox/xsstrike via the scope-gated
 runner and synthesize a never-auto-confirmed candidate. Pure, injectable deps.
 """
+import pytest
+
 from amaterasu.agent.scanner_drive import (
     should_drive,
     parse_scanner_output,
@@ -47,8 +49,45 @@ def test_should_drive_false_when_class_not_scanner_backed():
     assert should_drive(_lead(cls="idor"), _verdict(), has_budget=True) is False
 
 
-def test_should_drive_false_when_surface_not_reached():
-    assert should_drive(_lead(), _verdict(reached=False), has_budget=True) is False
+# Fix B — surface decoupling. REPLACES the former
+# test_should_drive_false_when_surface_not_reached: gating on the hunter's
+# self-reported surface_reached meant 0 drives on exactly the reflective leads
+# the scanner exists to confirm (the hunter FAILED to reach surface). The drive
+# must now fire regardless of surface_reached; reachability is re-established by
+# the scanner's own HTTP request.
+@pytest.mark.parametrize("verdict", [
+    {"surface_reached": False},   # hunter reports it never reached surface
+    {},                           # hunter omitted the signal entirely
+])
+def test_should_drive_true_despite_surface_not_reached(verdict):
+    assert should_drive(_lead(), verdict, has_budget=True) is True
+
+
+# Fix A — reflective xss FAMILY folding. Hyphenated reflective subclasses the
+# triage/hunter emit must fold onto the param-required "xss" bucket and qualify;
+# dom-xss qualifies without a param; stored-xss stays excluded.
+@pytest.mark.parametrize("cls", [
+    "reflected-xss", "client-side-xss", "api-xss", "api-only-xss", "xss",
+])
+def test_should_drive_true_for_reflective_family_with_param(cls):
+    assert should_drive(_lead(cls=cls, param="q"), _verdict(), has_budget=True) is True
+
+
+@pytest.mark.parametrize("cls", [
+    "reflected-xss", "client-side-xss", "api-xss", "api-only-xss", "xss",
+])
+def test_should_drive_false_for_reflective_family_without_param(cls):
+    assert should_drive(_lead(cls=cls, param=""), _verdict(), has_budget=True) is False
+
+
+def test_should_drive_false_for_stored_xss():
+    # a reflective scanner can't confirm a stored roundtrip -> not folded, excluded
+    assert should_drive(_lead(cls="stored-xss"), _verdict(), has_budget=True) is False
+
+
+def test_should_drive_true_for_dom_xss_without_param():
+    # dom-xss is route-only -> exempt from the param precondition
+    assert should_drive(_lead(cls="dom-xss", param=""), _verdict(), has_budget=True) is True
 
 
 def test_should_drive_false_when_candidate_already_confirmed():
@@ -198,6 +237,49 @@ def test_drive_records_broke_when_runner_refused_the_run():
     assert cand is None
     assert rec["outcome"] == "error" and rec["ran"] is False
     assert rec.get("error")
+
+
+def test_drive_records_error_when_runner_raises():
+    # a tool that raises is a BREAK, not a clean scan -> outcome "error", no cand
+    rec: dict = {}
+
+    def runner(tool, target, extra=()):
+        raise RuntimeError("tool crashed")
+
+    cand = drive(_lead(), scope_gate=_Gate(True), runner_fn=runner,
+                 try_reserve=lambda: True, record=rec)
+    assert cand is None
+    assert rec["outcome"] == "error" and rec["ran"] is False
+    assert rec.get("error")
+
+
+def test_drive_exercises_real_loopback_scope_fix():
+    # Pins 03d7c6d end-to-end: a runner_fn built from the REAL
+    # scope_check_from_patterns(["localhost"]) must NOT refuse a loopback-IP URL
+    # (127.0.0.1 <-> localhost equivalence). Before the fix the runner returned
+    # ran=False on this exact URL, so scanner_drive read it as a break and never
+    # confirmed. Now the scan RANs (res.ran=True) and evidence flows.
+    from amaterasu.arsenal.runner import scope_check_from_patterns
+    check = scope_check_from_patterns(["localhost"])   # real shipped code path
+
+    class _RunRes:
+        def __init__(self, ran, stdout=""):
+            self.ran = ran
+            self.stdout = stdout
+            self.stderr = "" if ran else "OUT-OF-SCOPE"
+
+    def runner(tool, target, extra=()):
+        if not check(target):                 # mirror the runner's own scope gate
+            return _RunRes(False)
+        return _RunRes(True, stdout="[V] [GET] %s param=x" % target)
+
+    lead = {"vuln_class": "reflected-xss", "param": "x",
+            "url": "http://127.0.0.1:3005/x?x=FUZZ"}
+    rec: dict = {}
+    cand = drive(lead, scope_gate=_Gate(True), runner_fn=runner,
+                 try_reserve=lambda: True, record=rec)
+    assert rec["ran"] is True                  # NOT an OUT-OF-SCOPE refusal
+    assert cand is not None and cand["source"] == "scanner_drive"
 
 
 # ---- make_reserver (concurrency / budget) ------------------------------------

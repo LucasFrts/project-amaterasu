@@ -10,7 +10,7 @@ yet read DEAD on every eval -- "INPUT EXISTED, NO OUTPUT" -- so XSS scored 0/5.
 import json
 
 
-def _run(tmp_path, *, dalfox_poc):
+def _run(tmp_path, *, dalfox_poc, reply=None, seed_cls="xss"):
     from amaterasu.agent import orchestrator as O
     from amaterasu.agent.blackboard import Apex
     from amaterasu.agent.provider import FakeProvider
@@ -43,11 +43,12 @@ def _run(tmp_path, *, dalfox_poc):
 
     # one reflective, reached-surface XSS lead with a concrete param
     seed = [{"url": "https://a.t.com/search", "host": "a.t.com", "param": "q",
-             "vuln_class": "xss", "impact_tier": 1}]
+             "vuln_class": seed_cls, "impact_tier": 1}]
     # the hunter reaches surface but closes the lead with NO candidate
     # (status=continue, no candidate list) -- exactly scanner_drive's precondition.
-    reply = ('```json\n{"status": "continue", "surface_reached": true, '
-             '"note": "reached the endpoint, no payload confirmed"}\n```')
+    if reply is None:
+        reply = ('```json\n{"status": "continue", "surface_reached": true, '
+                 '"note": "reached the endpoint, no payload confirmed"}\n```')
     provider = FakeProvider([reply] * 20)
 
     O.run("t.com", in_scope=["*.t.com"], out_scope=[], base=tmp_path,
@@ -92,5 +93,27 @@ def test_scanner_drive_subsystem_distinguishes_ran_from_broke(tmp_path):
     d = subs[0]["detail"]
     assert d.get("ran") is True and d.get("got_evidence") is False
     assert d.get("outcome") == "scanned_clean"
+    from amaterasu.eval.health_report import grade
+    assert grade(events)["scanner_drive"]["status"] == "FIRED"
+
+
+def test_scanner_drive_fires_when_hunter_never_reached_surface(tmp_path):
+    # Fix B regression guard (the 0-input bug): the hunter CLOSES the lead WITHOUT
+    # claiming surface (no surface_reached key), yet scanner_drive must still fire
+    # -- the drive is now decoupled from the hunter's self-reported surface and
+    # re-establishes reachability via the scanner's own request. Before the fix
+    # the orchestrator's G2 (_surface_reached_now) gate meant 0 drives on exactly
+    # these leads, so the subsystem read DEAD on every eval.
+    no_surface_reply = ('```json\n{"status": "continue", '
+                        '"note": "could not reach the payload sink"}\n```')
+    poc = "[V] [GET] https://a.t.com/search?q=<svg onload=alert(1)> param=q"
+    # a hyphenated reflective subclass (Fix A) that never claims surface (Fix B):
+    # fails on old code for BOTH reasons -> true 0-input regression guard.
+    events = _run(tmp_path, dalfox_poc=poc, reply=no_surface_reply,
+                  seed_cls="reflected-xss")
+    subs = _subsystem_events(events, "scanner_drive")
+    assert subs, "scanner_drive must fire even when the hunter never reached surface"
+    d = subs[0]["detail"]
+    assert d.get("ran") is True and d.get("outcome") == "found"
     from amaterasu.eval.health_report import grade
     assert grade(events)["scanner_drive"]["status"] == "FIRED"

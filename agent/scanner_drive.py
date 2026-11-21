@@ -22,8 +22,19 @@ SCANNER_CONFIRM_CLASSES: dict[str, list[str]] = {
     "dom-xss": ["dalfox"],
 }
 
+# Fix A — reflective-xss FAMILY folding. The hunter/triage emit hyphenated
+# subclasses (`reflected-xss`, `api-xss`, `api-only-xss`, `client-side-xss`) that
+# a read-only reflective scanner CAN confirm: fold them onto the param-required
+# "xss" bucket. `dom-xss` folds onto the route-only bucket. `stored-xss` is
+# DELIBERATELY excluded — a reflective scanner can't confirm a stored roundtrip.
+_XSS_PARAM_FAMILY = frozenset(
+    {"xss", "reflected-xss", "client-side-xss", "api-xss", "api-only-xss"})
+_XSS_ROUTE_FAMILY = frozenset({"dom-xss"})
+
 # A lead whose class needs a concrete param before a scanner can target it. dom-xss
-# can be driven on a route alone, so it is exempt from the param precondition.
+# can be driven on a route alone, so it is exempt from the param precondition. The
+# folded "xss" bucket (above) inherits this precondition, so only param-bearing
+# reflective leads qualify.
 _PARAM_REQUIRED = frozenset({"xss"})
 
 _POC_MARKERS = ("[POC]", "[V]", "[G]")
@@ -40,6 +51,20 @@ def _norm(cls) -> str:
         return str(cls or "").strip().lower()
 
 
+def _xss_family(cls) -> str:
+    """Canonicalize a lead's vuln_class into a scanner bucket. Folds the reflective
+    xss family -> "xss" (param-required) and dom-xss -> "dom-xss" (route-only);
+    `stored-xss` and every non-xss token pass through the plain normalization so
+    they stay OUT of SCANNER_CONFIRM_CLASSES. Used by both should_drive and drive
+    so a hyphenated reflective subclass reaches the same bucket everywhere."""
+    c = _norm(cls)
+    if c in _XSS_PARAM_FAMILY:
+        return "xss"
+    if c in _XSS_ROUTE_FAMILY:
+        return "dom-xss"
+    return c
+
+
 def _has_confirmed_candidate(verdict: dict) -> bool:
     for c in (verdict or {}).get("candidates", []) or []:
         if isinstance(c, dict) and c.get("confirmed"):
@@ -48,14 +73,20 @@ def _has_confirmed_candidate(verdict: dict) -> bool:
 
 
 def should_drive(lead: dict, verdict: dict, *, has_budget: bool) -> bool:
-    """True iff the lead is a scanner-backed class, surface was reached, no
-    candidate was confirmed, the param precondition holds, and budget remains."""
+    """True iff the lead folds into a scanner-backed class, no candidate was
+    confirmed, the param precondition holds, and budget remains.
+
+    Fix B — the drive is DECOUPLED from the hunter's self-reported
+    `surface_reached`. That signal is False for exactly the reflective leads the
+    scanner exists to confirm when the LLM hunter FAILED to reach surface itself;
+    gating on it meant 0 drives. Reachability is now established by the scanner's
+    OWN HTTP request, and safety is preserved deterministically downstream (scope
+    gate fail-closed, ROE `tool_allowed`, per-lead budget reserver, param
+    precondition) — not by the LLM's surface claim."""
     if not has_budget:
         return False
-    cls = _norm((lead or {}).get("vuln_class"))
+    cls = _xss_family((lead or {}).get("vuln_class"))
     if cls not in SCANNER_CONFIRM_CLASSES:
-        return False
-    if (verdict or {}).get("surface_reached") is not True:
         return False
     if _has_confirmed_candidate(verdict):
         return False
@@ -138,7 +169,7 @@ def drive(lead: dict, *, scope_gate, runner_fn, try_reserve,
         if error:
             record["error"] = error
 
-    cls = _norm((lead or {}).get("vuln_class"))
+    cls = _xss_family((lead or {}).get("vuln_class"))
     tools = SCANNER_CONFIRM_CLASSES.get(cls)
     url = (lead or {}).get("url") or ""
     if not tools or not url:
