@@ -5079,16 +5079,28 @@ class _LeadProcessor:
                     item, {"surface_reached": True,
                            "candidates": sd.state.get("candidates", [])},
                     has_budget=_scanner_has_budget())):
+            _sd_rec: dict = {}
             _sd_cand = scanner_drive_mod.drive(
                 item, scope_gate=gate, runner_fn=runner_fn,
                 try_reserve=lambda: _scanner_reserve(lk),
-                tool_allowed=lambda t: rs.policy_gate.allows_tool(t, "scanner"))
-            elog.emit("scanner_drive", host=sub["host"], phase="hunt",
-                      detail={"fired": bool(_sd_cand),
-                              "vuln_class": normalize_vuln_class(
-                                  item.get("vuln_class") or ""),
-                              "param": item.get("param", ""),
-                              "got_evidence": bool(_sd_cand)})
+                tool_allowed=lambda t: rs.policy_gate.allows_tool(t, "scanner"),
+                record=_sd_rec)
+            # Uniform `subsystem` grammar (type=subsystem, detail.name=scanner_drive)
+            # so eval/health_report.py's `_named("scanner_drive")` counter credits
+            # it — a bare type="scanner_drive" event is invisible to the counter and
+            # read DEAD on every eval even though the drive ran. `outcome`/`ran`
+            # carry the ran-vs-broke signal (wiring doctrine) so a clean miss
+            # (scanned_clean) never looks like a break (error/*_denied); `error` is
+            # set ONLY on a genuine break so grade() reads ERROR, not FIRED, then.
+            elog.subsystem("scanner_drive", host=sub["host"], phase="hunt",
+                           fired=bool(_sd_cand),
+                           got_evidence=bool(_sd_cand),
+                           ran=bool(_sd_rec.get("ran")),
+                           outcome=str(_sd_rec.get("outcome") or "unknown"),
+                           error=_sd_rec.get("error"),
+                           vuln_class=normalize_vuln_class(
+                               item.get("vuln_class") or ""),
+                           param=item.get("param", ""))
             if _sd_cand and "validate" in phases:
                 sd.state.setdefault("candidates", []).append(_sd_cand)
                 sd.save()

@@ -141,6 +141,65 @@ def test_xss_class_maps_to_dalfox_first():
     assert SCANNER_CONFIRM_CLASSES["xss"][0] == "dalfox"
 
 
+# ---- drive outcome record (ran-vs-broke telemetry, wiring doctrine) ----------
+
+def test_drive_records_found_outcome():
+    rec: dict = {}
+    def runner(tool, target, extra=()):
+        return _Res(stdout="[V] [GET] http://h/s?q=<svg onload=alert(1)> param=q")
+    cand = drive(_lead(), scope_gate=_Gate(True), runner_fn=runner,
+                 try_reserve=lambda: True, record=rec)
+    assert cand is not None
+    assert rec["outcome"] == "found"
+    assert rec["ran"] is True and rec["got_evidence"] is True
+
+
+def test_drive_records_scanned_clean_when_scanner_ran_but_no_hit():
+    rec: dict = {}
+    def runner(tool, target, extra=()):
+        return _Res(stdout="no xss found\n")
+    cand = drive(_lead(), scope_gate=_Gate(True), runner_fn=runner,
+                 try_reserve=lambda: True, record=rec)
+    assert cand is None
+    assert rec["outcome"] == "scanned_clean"      # distinct from a gate refusal
+    assert rec["ran"] is True and rec["got_evidence"] is False
+
+
+def test_drive_records_scope_denied_without_running():
+    rec: dict = {}
+    cand = drive(_lead(url="http://evil/s?q=1"), scope_gate=_Gate(False),
+                 runner_fn=lambda *a, **k: _Res("[V] x"),
+                 try_reserve=lambda: True, record=rec)
+    assert cand is None
+    assert rec["outcome"] == "scope_denied" and rec["ran"] is False
+
+
+def test_drive_records_budget_denied():
+    rec: dict = {}
+    cand = drive(_lead(), scope_gate=_Gate(True),
+                 runner_fn=lambda *a, **k: _Res("[V] x"),
+                 try_reserve=lambda: False, record=rec)
+    assert cand is None
+    assert rec["outcome"] == "budget_denied" and rec["ran"] is False
+
+
+def test_drive_records_broke_when_runner_refused_the_run():
+    # a ToolResult whose own scope/confirm gate refused (ran=False) is NOT a clean
+    # scan -- it must surface as broke so a runner-side refusal can't masquerade as
+    # "scanned, found nothing". This is the exact juice-shop dead path (the runner
+    # rejected the loopback-IP URL -> ran=False -> zero stdout).
+    rec: dict = {}
+    class _Refused:
+        stdout = ""
+        ran = False
+    cand = drive(_lead(), scope_gate=_Gate(True),
+                 runner_fn=lambda t, u, e=(): _Refused(),
+                 try_reserve=lambda: True, record=rec)
+    assert cand is None
+    assert rec["outcome"] == "error" and rec["ran"] is False
+    assert rec.get("error")
+
+
 # ---- make_reserver (concurrency / budget) ------------------------------------
 
 def test_make_reserver_budget_cap_under_threads():
