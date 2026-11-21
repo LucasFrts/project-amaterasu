@@ -52,6 +52,33 @@ def test_reached_but_silent_subsystem_is_dead():
     assert grade(evs)["payload_forge"]["status"] == "DEAD"
 
 
+def test_wellknown_seed_spec_is_known_to_grade():
+    """Fix #4: the seeder emits a `wellknown_seed` subsystem event, so grade()
+    must carry a Spec for it -- an emit-without-Spec is a silent half-wire that
+    grade() would otherwise ignore entirely."""
+    g = grade([_sub("wellknown_seed", probed=10, seeded=2)])
+    assert "wellknown_seed" in g, "grade() must know the wellknown_seed subsystem"
+    assert g["wellknown_seed"]["status"] == "FIRED"
+    assert g["wellknown_seed"]["count"] == 1
+
+
+def test_wellknown_seed_skipped_when_mock_or_no_egress():
+    # a --mock run (or egress off) never runs the seeder, so its silence is
+    # SKIPPED (expected), not a false DEAD alarm.
+    mock_run = [{"type": "session_start",
+                 "detail": {"wellknown_probe": True, "mock": True, "egress": "proxy"}}]
+    assert grade(mock_run)["wellknown_seed"]["status"] == "SKIPPED"
+    no_egress = [{"type": "session_start",
+                  "detail": {"wellknown_probe": True, "mock": False, "egress": "off"}}]
+    assert grade(no_egress)["wellknown_seed"]["status"] == "SKIPPED"
+
+
+def test_wellknown_seed_error_detail_beats_fired():
+    g = grade([_sub("wellknown_seed", probed=10, seeded=0, error="network down")])
+    assert g["wellknown_seed"]["status"] == "ERROR"
+    assert "network down" in g["wellknown_seed"]["note"]
+
+
 def test_corpus_fired_with_ranked_shows_counts_in_note():
     """Fix-round findings 3/9: Spec("corpus") carried no `summarize=`, unlike
     its siblings (`provider_hybrid`), so a FIRED corpus event's note never
@@ -197,7 +224,7 @@ def test_render_lists_alarms_first():
 
 def test_render_clean_run_says_so():
     evs = [_sub(n) for n in ("fingerprint", "msf_match", "cve_analyst",
-                             "policy_gate", "cve_match")]
+                             "policy_gate", "cve_match", "wellknown_seed")]
     evs += [{"type": "payload_forge", "detail": {}},
             {"type": "recon_dispatch", "detail": {}},
             {"type": "recon_theory", "detail": {}},

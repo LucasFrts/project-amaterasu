@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -2193,6 +2194,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         recon_strategist_enabled: bool = False,
         param_discovery_enabled: bool = True,
         scanner_drive_enabled: bool = True,
+        wellknown_probe: bool = True,
         payload_forge: bool = True,
         auth_hunt_compact: bool = AUTH_HUNT_COMPACT,
         sandbox: bool = False,
@@ -2305,6 +2307,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                        "recon_strategist": bool(recon_strategist_enabled),
                                        "param_discovery": bool(param_discovery_enabled),
                                        "scanner_drive": bool(scanner_drive_enabled),
+                                       "wellknown_probe": bool(wellknown_probe),
+                                       "mock": bool(mock),
                                        "crawl": bool(crawl_anon) or bool(seed_surface),
                                        "egress": egress, "model": model,
                                        "provider": type(provider).__name__})
@@ -6725,6 +6729,7 @@ def main(argv: list[str] | None = None) -> int:
                    recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)),
                    param_discovery_enabled=(getattr(args, "param_discovery", "on") == "on"),
                    scanner_drive_enabled=(getattr(args, "scanner_drive", "on") == "on"),
+                   wellknown_probe=bool(getattr(args, "wellknown_probe", True)),
                    payload_forge=(args.payload_forge == "on"),
                    battery=(getattr(args, "battery", "on") == "on"),
                    battery_refresh=(getattr(args, "battery_refresh", "off") == "on"),
@@ -7331,27 +7336,58 @@ def _nxdomain_seed_surface(apex_host, *, apex_dir, in_scope, out_scope=None,
     return surface or None
 
 
-def _wellknown_http_get(url: str, timeout: int = 20):  # pragma: no cover - network seam
-    """Read-only GET for the well-known seeder -> {"status","body"}. Loopback
-    goes direct (the egress proxy can't see localhost:PORT); everything else
-    over the egress proxy (host has NO VPN). Never raises a non-HTTP status: a
-    4xx/5xx comes back as its status so the seeder can judge liveness."""
-    import urllib.error
-    import urllib.request
-    from amaterasu.agent.js_api_miner import _PROXY, _UA
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect handler that NEVER follows a 3xx. Returning None from
+    `redirect_request` makes urllib return the 3xx response as its own status
+    instead of chasing the `Location`. That is a hard ROE guard for the
+    well-known seeder: the `Location` of a redirect is never fetched (so it can
+    never scope-escape to an out-of-scope host, since the seeder only scope-gates
+    the URLs it constructs itself, never a server-chosen Location), and a
+    `/.env` that 302s to `/login` reads as a 3xx (not an exposed file), never a
+    bogus 'live' 200."""
+
+    def redirect_request(self, *args, **kwargs):  # noqa: D401 - urllib contract
+        return None
+
+
+def _wellknown_opener(url: str):
+    """Build the urllib opener the well-known GET uses: a NO-FOLLOW redirect
+    handler (scope-escape + false-liveness guard, fix #1) plus a ProxyHandler.
+    Loopback goes direct (the egress proxy can't see localhost:PORT); everything
+    else over the egress proxy (host has NO VPN)."""
+    from amaterasu.agent.js_api_miner import _PROXY
     from amaterasu.agent.targeturl import loopback_host_egress
-    if loopback_host_egress(url):
-        opener = urllib.request.build_opener()
-    else:
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": _PROXY, "https": _PROXY}))
+    proxies = {} if loopback_host_egress(url) else {"http": _PROXY, "https": _PROXY}
+    return urllib.request.build_opener(
+        _NoRedirect(), urllib.request.ProxyHandler(proxies))
+
+
+def _wellknown_http_get(url: str, timeout: int = 20):  # pragma: no cover - network seam
+    """Read-only GET for the well-known seeder -> {"status","body","content_type"}.
+    The opener NEVER follows a redirect (see `_wellknown_opener`/`_NoRedirect`),
+    so a 3xx comes back as its own status and its Location is never fetched.
+    Never raises a non-HTTP status: a 4xx/5xx comes back as its status so the
+    seeder can judge liveness + content-sanity."""
+    import urllib.error
+    from amaterasu.agent.js_api_miner import _UA
+    opener = _wellknown_opener(url)
     req = urllib.request.Request(url, headers=_UA, method="GET")
     try:
         resp = opener.open(req, timeout=timeout)
         body = resp.read(65536).decode("utf-8", "replace")
-        return {"status": resp.status, "body": body}
+        ctype = resp.headers.get("Content-Type", "") if resp.headers else ""
+        return {"status": resp.status, "body": body, "content_type": ctype}
     except urllib.error.HTTPError as exc:
-        return {"status": exc.code, "body": ""}
+        ctype = exc.headers.get("Content-Type", "") if getattr(exc, "headers", None) else ""
+        # A 3xx comes back here as a non-raising response via _NoRedirect; an
+        # HTTPError covers 4xx/5xx (and a 3xx only if the handler chain ever
+        # changed). Preserve its status + content-type for liveness judging.
+        body = ""
+        try:
+            body = (exc.read(65536) or b"").decode("utf-8", "replace")
+        except Exception:
+            pass
+        return {"status": exc.code, "body": body, "content_type": ctype}
 
 
 def _wellknown_seed_surface(apex_host, *, apex_dir, in_scope, out_scope=None,
