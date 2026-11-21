@@ -201,19 +201,59 @@ def is_object_scoped_item(item: dict) -> bool:
     return _crawl.is_object_scoped(ep)
 
 
+def _is_payload_fuzz_lead(item: dict) -> bool:
+    """True when the lead's class is a payload-fuzz INJECTION class (sqli/xss/
+    nosqli/ssti/xxe/rce/…) — its proof is a crafted, often encoded payload the HUNT
+    phase sends, not a per-identity authorization diff. Keeping these out of the
+    authed sweep is the whole point of the filter: a measured run spent 68% of its
+    replay traffic re-fuzzing ONE confirmed sqli endpoint under the authed persona.
+    Canonicalizes the (often editorialized) class string via coerce_vuln_class so
+    "sqli (union-based, read impact)" resolves to 'sqli'. Mirrors config.PAYLOAD_CLASSES."""
+    from amaterasu.agent.config import PAYLOAD_CLASSES
+    from amaterasu.agent.vuln_catalog import coerce_vuln_class
+    return coerce_vuln_class(item.get("vuln_class")) in PAYLOAD_CLASSES
+
+
+def _is_static_asset_lead(item: dict) -> bool:
+    """True when the lead's URL is a static asset (.js/.css/.png/.woff/.map/…) —
+    bytes with no per-user authorization, so a cross-account replay proves nothing.
+    Reuses endpoint_matrix's static-extension list (generic, never target-specific)."""
+    from amaterasu.agent.endpoint_matrix import _STATIC_EXT
+    from urllib.parse import urlsplit
+    path = (urlsplit(str(item.get("url", "") or "")).path or "").lower()
+    return path.endswith(_STATIC_EXT)
+
+
 def authz_eligible(item: dict) -> bool:
     """Should this lead be worked by auth_hunt at all? Eligible when it is an
     authz-class lead, OR object-scoped (an id/ref to test cross-account), OR a
-    replay-sweep case (source='replay' — cross-account surface by construction).
-    A non-authz, non-object-scoped lead (sqli/xss payload fuzz on a search box)
-    is NOT eligible — that is the hunt phase's work."""
+    replay-sweep case (source='replay' — cross-account surface by construction), OR
+    a NON-STATIC server-data endpoint on a coarse class (regression fix below).
+
+    NOT eligible: a payload-fuzz injection lead (sqli/xss on a search box) — that is
+    the hunt phase's work — and static assets."""
     # 'replay' = cross-account replay surface; 'revocation' = a deterministically
     # confirmed broken-session-revocation case; 'session-fixation' = a deterministically
     # confirmed session-fixation case — all are session/authz surface by construction,
     # so keep them even though their vuln_class/url isn't object-scoped.
     if str(item.get("source", "")) in ("replay", "revocation", "session-fixation"):
         return True
-    return is_authz_class(item) or is_object_scoped_item(item)
+    if is_authz_class(item) or is_object_scoped_item(item):
+        return True
+    # Regression fix (19% eval, 64f95da): the original filter dropped 163 leads, ALL
+    # not_authz_surface — and among them were genuine BAC/IDOR surface hard-dropped
+    # only because the LEAD'S coarse class (generic/business-logic/csrf/
+    # info-disclosure) isn't in the strict authz token set and the URL carries no
+    # numeric object id: REST collections (/api/Users), admin/internal endpoints
+    # (/rest/admin/..., /internal), account/data actions (/data-export,
+    # /rest/wallet/balance). A cross-account/unauth authz replay IS the right test for
+    # those. So keep any NON-STATIC endpoint whose class is not payload-fuzz. The
+    # original 68%-on-one-sqli-endpoint drain stays filtered (payload-fuzz below), and
+    # the authed budget still caps how many are worked — this only changes WHICH leads
+    # compete for the slots, steering them to real authz surface instead of fuzz.
+    if _is_payload_fuzz_lead(item) or _is_static_asset_lead(item):
+        return False
+    return bool(str(item.get("url", "") or "").strip())
 
 
 def select_authz_worklist(items: list[dict], confirmed: list[dict]):
