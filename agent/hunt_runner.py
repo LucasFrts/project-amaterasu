@@ -14,6 +14,13 @@ FIX 6 (early cut): when `early_cut_after` is set, compaction is on and the lead'
 exceeds it, the first lap is capped at `early_cut_after` turns. If that checkpoint's reply asks to
 continue but shows no reachable surface (`reply_surface_reached` is False), the lead is
 cut deterministically with `kill_reason="surface_unreached_early_cut"`.
+Impact-class-aware (conversion-ceiling fix, 2026-11-21): the first-lap checkpoint is
+`config.early_cut_after_for(vuln_class, early_cut_after)` — a high-value/impact class
+(idor / business-logic / deserialization / the IMPACT_CLASSES) gets the larger
+`HUNT_EARLY_CUT_AFTER_TURNS_IMPACT` checkpoint so a momentum lead is not force-concluded
+before it can turn surface into a candidate. Every other class keeps the tight cut, and a
+no-surface lead is still cut (just at the larger checkpoint for an impact class), so cost
+stays bounded.
 FIX 7 (wall cap): both chain shapes stop once their cumulative lap wall-clock reaches
 `HUNT_LEAD_WALL_CAP_S`, however many turns the laps counted.
 """
@@ -95,7 +102,15 @@ def _run_early_cut(body_fn, in_scope, *, provider, model, max_turns, lap_turns,
     turns_total = 0
     seen_turns = False
     wall_spent = 0.0
-    first_cap = min(early_cut_after, max_turns)
+    # Impact-class-aware first checkpoint (conversion-ceiling fix): a high-value class
+    # (idor / business-logic / deserialization / the IMPACT_CLASSES) gets a larger first
+    # lap so a momentum lead is not force-concluded at the tight no-signal threshold
+    # before it can turn surface into a candidate (confirmations land inside the first
+    # lap, so a couple more turns is the whole difference). Every other class keeps the
+    # aggressive `early_cut_after` cut, so cost stays bounded — this is NOT a global
+    # budget raise, and a no-surface lead is still cut here (just at the larger
+    # checkpoint for an impact class).
+    first_cap = min(_cfg.early_cut_after_for(vuln_class, early_cut_after), max_turns)
     while True:
         this_cap = first_cap if lap == 0 else min(lap_turns, max_turns - turns_total)
         lap_start = time.monotonic()

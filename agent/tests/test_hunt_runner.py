@@ -267,3 +267,82 @@ def test_raw_shows_response_requires_outcome_not_bare_number():
     # Incidental digits (turn counts, ports) with no status line or outcome word: no signal.
     assert _raw_shows_response("turn 3 of 5, trying port 8080 next") is False
     assert _raw_shows_response("") is False
+
+
+# ── Conversion-ceiling fix: impact-class-aware early cut (2026-11-21) ─────────
+# Evidence (19% eval, sha 64f95da): the flat 5-turn first checkpoint force-concluded
+# 36 `no_candidate` leads (all at turns_used==6) before they reached their 18/20/26
+# budget; 10 had already REACHED surface (momentum). High-value classes now get a
+# larger first checkpoint + a one-shot extension; low-value classes keep the cut.
+
+from amaterasu.agent import config as _cfg
+from amaterasu.agent.config import (early_cut_after_for, is_early_cut_impact_class,
+                                    HUNT_EARLY_CUT_AFTER_TURNS_IMPACT)
+
+
+def test_early_cut_after_for_impact_vs_lowvalue():
+    base = 5
+    # high-value / impact classes earn the larger checkpoint (normalized names too)
+    for vc in ("idor", "business-logic", "deserialization", "ssrf", "rce",
+               "nosqli", "IDOR", "NoSQLi", "ato"):
+        assert early_cut_after_for(vc, base) == HUNT_EARLY_CUT_AFTER_TURNS_IMPACT, vc
+        assert is_early_cut_impact_class(vc) is True, vc
+    # low-value / unknown classes keep the aggressive base cut
+    for vc in ("open-redirect", "host-header", "clickjacking", "csrf", None, ""):
+        assert early_cut_after_for(vc, base) == base, vc
+        assert is_early_cut_impact_class(vc) is False, vc
+    # cut disabled (base None) always passes through
+    assert early_cut_after_for("idor", None) is None
+
+
+def test_impact_class_first_lap_uses_larger_checkpoint():
+    # An impact-class momentum lead (surface reached) must NOT be capped at 5 turns:
+    # its first lap runs to the larger impact checkpoint, so it has room to convert.
+    ra = _TimedRecorder([{"status": "continue", "surface_reached": True, "carry_forward": "found /api/users/1"},
+                         [{"vuln_class": "idor", "url": "https://h/api/users/2"}]])
+    out = run_hunt(lambda c: "body", ["h"], provider=None, model="m", max_turns=26,
+                   lap_turns=10, compaction=True, early_cut_after=5, vuln_class="idor",
+                   run_agent=ra)
+    assert ra.caps[0] == HUNT_EARLY_CUT_AFTER_TURNS_IMPACT   # first lap NOT 5
+    assert ra.calls == 2
+    assert out["data"] == [{"vuln_class": "idor", "url": "https://h/api/users/2"}]
+
+
+def test_lowvalue_class_keeps_tight_first_lap_and_is_cut():
+    # A low-value lead with no surface is still cut at the tight 5-turn checkpoint.
+    ra = _TimedRecorder([{"status": "continue", "carry_forward": "guessed a 404 route"}])
+    out = run_hunt(lambda c: "body", ["h"], provider=None, model="m", max_turns=20,
+                   lap_turns=10, compaction=True, early_cut_after=5,
+                   vuln_class="open-redirect", run_agent=ra)
+    assert ra.caps == [5]                                    # tight first lap, unchanged
+    assert ra.calls == 1
+    assert out["data"]["kill_reason"] == "surface_unreached_early_cut"
+
+
+def test_impact_class_momentum_lead_not_forced_to_conclude_at_turn5():
+    # THE conversion-ceiling bug: a momentum impact lead (reached surface) must get its
+    # larger first lap, not a 5-turn force-conclude. Here the lead reaches surface at the
+    # checkpoint and keeps developing across the larger lap; the first-lap cap proves the
+    # agent was NOT truncated to the tight 5-turn threshold.
+    ra = _TimedRecorder([{"status": "continue", "surface_reached": True,
+                          "carry_forward": "reached /api/baskets/1, testing cross-account access"},
+                         [{"vuln_class": "idor", "url": "https://h/api/baskets/2"}]])
+    out = run_hunt(lambda c: "body", ["h"], provider=None, model="m", max_turns=26,
+                   lap_turns=10, compaction=True, early_cut_after=5, vuln_class="business-logic",
+                   run_agent=ra)
+    assert ra.caps[0] == HUNT_EARLY_CUT_AFTER_TURNS_IMPACT   # first lap = larger checkpoint
+    assert ra.caps[0] > 5                                     # NOT the tight force-conclude cap
+    assert ra.calls == 2
+    assert out["data"] == [{"vuln_class": "idor", "url": "https://h/api/baskets/2"}]
+
+
+def test_impact_class_no_surface_still_cut_cost_guard_holds():
+    # Cost guard: an impact class that reaches NO surface is still cut at its (larger)
+    # checkpoint — the fix buys more room, it does not disable the cut for impact leads.
+    ra = _TimedRecorder([{"status": "continue", "carry_forward": "guessed /api/foo, 404"}])
+    out = run_hunt(lambda c: "body", ["h"], provider=None, model="m", max_turns=26,
+                   lap_turns=10, compaction=True, early_cut_after=5, vuln_class="idor",
+                   run_agent=ra)
+    assert ra.calls == 1                                     # cut after the first checkpoint
+    assert ra.caps == [HUNT_EARLY_CUT_AFTER_TURNS_IMPACT]    # at the larger impact checkpoint
+    assert out["data"]["kill_reason"] == "surface_unreached_early_cut"

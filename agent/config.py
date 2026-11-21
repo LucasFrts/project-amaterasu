@@ -615,6 +615,49 @@ HUNT_EARLY_CUT_AFTER_TURNS = 5     # deep-dive recommends ~4-5; 5 chosen (odd
                                     # middle of the range, matches the one
                                     # surf=True capped example's t=10/2 laps)
 HUNT_EARLY_CUT_ENABLED = True       # kill switch
+# Impact-class-aware early cut (conversion-ceiling fix, 2026-11-21). The flat
+# 5-turn first checkpoint above is the TRUE binding budget: on the 19% eval
+# (sha 64f95da) ALL 36 capped `no_candidate` leads died at the first lap
+# (turns_used==6), never reaching the configured 18/20/26 per-lead budget — and
+# 11/12 CONFIRMED findings also closed inside that first lap. So a lead that needs
+# >5 turns to turn surface into a candidate (idor cross-account replay, a deser
+# chain, a business-logic flow) is force-concluded with a bare "no_candidate"
+# before it can — 10 of those 36 had already REACHED surface when cut (momentum,
+# not a dead lead; the 14 genuinely-dead leads land in the separate `killed`
+# bucket with a rich drop rationale). Fix: give the high-value/impact classes a
+# larger first checkpoint so a momentum lead gets room to convert, while every
+# other class keeps the aggressive 5-turn cut so cost stays bounded (NOT a global
+# budget raise). Names are by security value, target-agnostic; normalized before
+# membership so "IDOR"/"NoSQLi"/"ato" match.
+HUNT_EARLY_CUT_AFTER_TURNS_IMPACT = 10   # == HUNT_LAP_MAX_TURNS: one full lap
+EARLY_CUT_IMPACT_CLASSES = frozenset({
+    # IMPACT_CLASSES (forced-consult tier)
+    "rce", "ssrf", "auth-bypass", "mfa-bypass", "account-takeover",
+    # CONVERTER_CLASSES extras (depth-starved high-ROI converters)
+    "idor", "sqli", "info-disclosure",
+    # high-value conversion classes observed force-concluded at the checkpoint
+    "business-logic", "deserialization", "nosqli", "ssti", "xxe", "xss",
+})
+
+
+def is_early_cut_impact_class(vuln_class) -> bool:
+    """True iff a lead's class earns the larger first-lap early-cut checkpoint."""
+    if not vuln_class:
+        return False
+    from amaterasu.agent.vuln_catalog import normalize_vuln_class  # lazy: avoid cycle
+    return normalize_vuln_class(str(vuln_class)) in EARLY_CUT_IMPACT_CLASSES
+
+
+def early_cut_after_for(vuln_class, base):
+    """First-lap early-cut checkpoint for a lead. High-value/impact classes earn the
+    larger `HUNT_EARLY_CUT_AFTER_TURNS_IMPACT` checkpoint (so a momentum lead is not
+    force-concluded at the tight no-signal threshold); every other class keeps `base`,
+    the aggressive cut. `base is None` (cut disabled) passes straight through."""
+    if base is None:
+        return base
+    if is_early_cut_impact_class(vuln_class):
+        return max(base, HUNT_EARLY_CUT_AFTER_TURNS_IMPACT)
+    return base
 # A hunt whose verdict reports surface_reached=False tested nothing: a 404 guess, a
 # WAF-blocked payload, a dead host. On the 2026-09-01 stripchat run 32 of 40 verdicts
 # looked like that and the run still spent its whole budget, ending with 1330 leads
