@@ -110,6 +110,36 @@ def test_default_scope_check_denies_loopback_when_localhost_not_scoped(tmp_path)
     assert _default_scope_check("http://127.0.0.1:3005/x", str(sf)) is False
 
 
+def test_scope_check_from_patterns_allows_loopback_ip_when_localhost_scoped():
+    # The orchestrator builds the hunt/recon runner_fn with
+    # scope_check_from_patterns(enum_allow) (enum_allow == the in-scope
+    # patterns, e.g. ["localhost"]) -- NOT _default_scope_check. So the
+    # loopback-IP<->localhost equivalence must live here too, or every
+    # scope-gated tool (scanner_drive dalfox/xsstrike, active-recon
+    # ffuf/katana/nuclei) is DENIED against a 127.0.0.1 eval target even
+    # though the ScopeGate allows it. Regression: scanner_drive emitted
+    # OUT-OF-SCOPE on http://127.0.0.1:3005/* in a live eval because this
+    # path lacked the equivalence that _default_scope_check already had.
+    from amaterasu.arsenal.runner import scope_check_from_patterns
+    chk = scope_check_from_patterns(["localhost"])
+    assert chk("http://127.0.0.1:3005/nftMintListen") is True
+    assert chk("http://[::1]:3005/x") is True
+    assert chk("http://localhost:3005/x") is True
+
+
+def test_scope_check_from_patterns_denies_nonloopback_ip_even_with_localhost():
+    # fail-closed: the loopback equivalence must NOT widen to a routable IP.
+    from amaterasu.arsenal.runner import scope_check_from_patterns
+    chk = scope_check_from_patterns(["localhost"])
+    assert chk("http://10.1.2.3/x") is False
+
+
+def test_scope_check_from_patterns_denies_loopback_when_localhost_not_scoped():
+    from amaterasu.arsenal.runner import scope_check_from_patterns
+    chk = scope_check_from_patterns(["example.com"])
+    assert chk("http://127.0.0.1:3005/x") is False
+
+
 def test_unknown_tool_raises():
     import pytest
     with pytest.raises(KeyError):

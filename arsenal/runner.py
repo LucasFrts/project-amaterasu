@@ -118,9 +118,29 @@ def _default_scope_check(target: str, scope_file) -> bool:
 
 
 def scope_check_from_patterns(patterns: list[str]):
-    """Build an ad-hoc 2-arg scope_check from explicit --allow patterns."""
+    """Build an ad-hoc 2-arg scope_check from explicit --allow patterns.
+
+    Mirrors ``_default_scope_check``'s loopback-IP <-> localhost equivalence so
+    this runner never disagrees with the orchestrator ScopeGate on a loopback
+    target. The orchestrator builds the hunt/recon ``runner_fn`` with THIS
+    check (``enum_check = scope_check_from_patterns(enum_allow)``), so without
+    the equivalence a loopback target like ``http://127.0.0.1:3005/x`` was
+    DENIED even when ``localhost`` is in scope -- silently refusing EVERY
+    scope-gated tool (scanner_drive dalfox/xsstrike, active-recon
+    ffuf/katana/nuclei) against a self-hosted / loopback target. The earlier
+    fix only reached ``_default_scope_check``, which this path never uses.
+    Fail-closed for every NON-loopback IP and when localhost is not in scope.
+    """
     checker = _load_scope_checker_cls()([p.strip() for p in patterns if p.strip()])
-    return lambda target, _scope_file=None: checker.is_in_scope(target)
+
+    def _check(target, _scope_file=None):
+        if checker.is_in_scope(target):
+            return True
+        if _is_loopback_target(target) and checker.is_in_scope("https://localhost"):
+            return True
+        return False
+
+    return _check
 
 
 HOST_EXEC = "__host__"   # sentinel: run the tool directly on the host, not docker exec
