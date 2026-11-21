@@ -453,6 +453,15 @@ ARSENAL_MCP_CALL_TIMEOUT = 420  # arsenal's own per-tool exec cap already reache
                                 # guaranteed-identical timeout (observed live: 273s
                                 # wasted per call, exactly 90*3 + backoff). 420s clears
                                 # the largest configured per-tool timeout with margin.
+CHROME_MCP_CALL_TIMEOUT = 30    # per chrome-devtools-mcp tool call (s). Chrome tools are
+                                # interactive and near-instant (navigate, evaluate_script,
+                                # take_snapshot); the only way one blocks for the full 90s
+                                # MCP_CALL_TIMEOUT is a self-wedge — an open JS dialog
+                                # (alert/confirm/prompt) that chrome-devtools-mcp does NOT
+                                # auto-dismiss, stalling the follow-up evaluate_script until
+                                # the pipe is severed. Capping at 30s (vs 90) cuts each such
+                                # wedge ~3x. The dialog auto-dismiss in browser_backend makes
+                                # the wedge rare, but this bounds the residual waste.
 ARSENAL_TOOL_DEFAULT_TIMEOUT_S = 120   # hard per-tool-subprocess wall cap when
                                         # tools.yaml sets none — replaces today's
                                         # implicit "no timeout at all" default.

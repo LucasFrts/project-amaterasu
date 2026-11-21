@@ -15,7 +15,8 @@ from typing import Callable
 
 import queue
 
-from amaterasu.agent.config import (ARSENAL_MCP_CALL_TIMEOUT, MCP_CALL_BUDGET,
+from amaterasu.agent.config import (ARSENAL_MCP_CALL_TIMEOUT, CHROME_MCP_CALL_TIMEOUT,
+                                     MCP_CALL_BUDGET,
                                      MCP_CALL_TIMEOUT, MCP_LOCK_WAIT,
                                      MCP_RETRY_BACKOFF, ARSENAL_SESSION_POOL_SIZE)
 from amaterasu.agent.mcp.rooting import ensure_import_root_env, import_root
@@ -37,6 +38,24 @@ class McpBusy(Exception):
 _log = logging.getLogger(__name__)
 
 _UNRESOLVED = re.compile(r"\$\{[^}]+\}")
+
+
+def _call_timeout_for(name: str) -> float:
+    """Per-MCP-server tool-call timeout ceiling.
+
+    Arsenal runs slow external scanners (nuclei/sqlmap reach 360s) so it keeps the
+    long 420s exec cap. Chrome's tools are interactive and near-instant (navigate,
+    evaluate_script, take_snapshot); the ONLY way a chrome call stalls for the full
+    90s MCP_CALL_TIMEOUT is a self-wedge — an open JS dialog (alert/confirm/prompt)
+    that chrome-devtools-mcp does not auto-dismiss, blocking the follow-up tool call
+    until the JSON-RPC pipe is severed. Capping chrome at 30s bounds that residual
+    waste (the dialog auto-dismiss in browser_backend.CDPBackend makes it rare).
+    Every other server uses the generic 90s ceiling."""
+    if name == "arsenal":
+        return ARSENAL_MCP_CALL_TIMEOUT
+    if name == "chrome":
+        return CHROME_MCP_CALL_TIMEOUT
+    return MCP_CALL_TIMEOUT
 
 
 def _merge_env(base: dict, overlay: dict) -> dict:
@@ -631,7 +650,7 @@ class McpBridge:
 
                 def _env_fn(_frozen=_frozen):
                     return _frozen
-            timeout = ARSENAL_MCP_CALL_TIMEOUT if name == "arsenal" else MCP_CALL_TIMEOUT
+            timeout = _call_timeout_for(name)
             # Arsenal is hit concurrently by a width>1 wave and holds the lock for a
             # whole slow tool call; give it a pool of independent sessions. Every
             # other server stays a pool of 1 (behavior identical to a bare session).
