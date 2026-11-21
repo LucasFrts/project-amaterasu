@@ -6351,6 +6351,17 @@ def _build_parser() -> argparse.ArgumentParser:
                         "+ repeatably different response from the edge default is a "
                         "reachable internal vhost, seeded into the hunt surface. Needs the "
                         "egress proxy up (reaches the edge IP over it).")
+    p.add_argument("--no-wellknown-probe", dest="wellknown_probe", action="store_false",
+                   default=True,
+                   help="skip the well-known-route / redirect-param recon seeder. By "
+                        "default recon probes a GENERIC list of well-known paths "
+                        "(security.txt, robots.txt, exposed VCS/config/backup files) and "
+                        "conventional redirect-style endpoints (param in a generic "
+                        "redirect-param allowlist); each live in-scope hit is seeded as a "
+                        "surface item (exposed file -> info-disclosure, redirect endpoint "
+                        "-> open-redirect) so whole vuln classes aren't 'not-seen'. "
+                        "Read-only GET, bounded, scope-gated. Same egress gate as JS "
+                        "mining (loopback allowed).")
     p.add_argument("--browser-driver", choices=["agent-browser", "chrome-devtools"],
                    default="agent-browser",
                    help="browser driver (default agent-browser; chrome-devtools = fallback)")
@@ -6675,6 +6686,15 @@ def main(argv: list[str] | None = None) -> int:
                                          in_scope=in_scope, out_scope=out_scope)
         if nx_seed:
             crawl_seed = (crawl_seed or []) + nx_seed
+    # Well-known-route / redirect-param recon seeder (default-on, same egress gate
+    # as js/openapi mining -- loopback allowed, since a local eval target also
+    # serves /ftp, /.well-known, etc.). Off with --no-wellknown-probe or under
+    # --mock. Scope-gated + read-only GET + bounded.
+    if getattr(args, "wellknown_probe", True) and not args.mock and (eff_egress != "off" or _loopback()):
+        wk_seed = _wellknown_seed_surface(args.apex, apex_dir=apex_dir_resolved,
+                                          in_scope=in_scope, out_scope=out_scope)
+        if wk_seed:
+            crawl_seed = (crawl_seed or []) + wk_seed
     # Grey-box Capability A (always-on when --source-dir given; skipped by --sandbox).
     # Emits the source_read provenance event for the eval invariant either way.
     from amaterasu.agent.telemetry import EventLog as _EventLog
@@ -7308,6 +7328,68 @@ def _nxdomain_seed_surface(apex_host, *, apex_dir, in_scope, out_scope=None,
         except Exception:
             pass
     print(f"nxdomain-probe: edge {eip} -> {len(surface or [])} internal-vhost surface item(s)")
+    return surface or None
+
+
+def _wellknown_http_get(url: str, timeout: int = 20):  # pragma: no cover - network seam
+    """Read-only GET for the well-known seeder -> {"status","body"}. Loopback
+    goes direct (the egress proxy can't see localhost:PORT); everything else
+    over the egress proxy (host has NO VPN). Never raises a non-HTTP status: a
+    4xx/5xx comes back as its status so the seeder can judge liveness."""
+    import urllib.error
+    import urllib.request
+    from amaterasu.agent.js_api_miner import _PROXY, _UA
+    from amaterasu.agent.targeturl import loopback_host_egress
+    if loopback_host_egress(url):
+        opener = urllib.request.build_opener()
+    else:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": _PROXY, "https": _PROXY}))
+    req = urllib.request.Request(url, headers=_UA, method="GET")
+    try:
+        resp = opener.open(req, timeout=timeout)
+        body = resp.read(65536).decode("utf-8", "replace")
+        return {"status": resp.status, "body": body}
+    except urllib.error.HTTPError as exc:
+        return {"status": exc.code, "body": ""}
+
+
+def _wellknown_seed_surface(apex_host, *, apex_dir, in_scope, out_scope=None,
+                            http_fn=None, base_url=None) -> list[dict] | None:
+    """Recon surface-expansion: probe a GENERIC list of well-known paths
+    (security.txt, robots.txt, exposed VCS/config/backup files) + conventional
+    redirect-style endpoints (param in a generic redirect-param allowlist) and
+    seed a normally-shaped `surface` item for every live in-scope hit -- an
+    exposed file -> info-disclosure, a redirect endpoint -> open-redirect (so
+    the battery's open-redirect template binds to it). Deterministic + read-only
+    GET, bounded, scope-gated fail-closed. Fail-open: no hit / any error ->
+    None, so the hunt still runs on the fingerprint surface."""
+    import json as _json
+
+    from amaterasu.agent import wellknown_seed as ws
+    from amaterasu.agent.scope_gate import ScopeGate
+    from amaterasu.agent.targeturl import target_url
+    from amaterasu.agent.telemetry import EventLog
+    base = (base_url or target_url(apex_host)).rstrip("/")
+    gate = ScopeGate(in_scope, out_scope or [])
+    elog = EventLog(apex_dir)
+    try:
+        surface = ws.probe_and_seed(
+            base, apex_host, allow_fn=gate.allows,
+            http_fn=http_fn or _wellknown_http_get, elog=elog)
+    except Exception as exc:
+        print(f"wellknown-probe: probing {apex_host} failed ({exc!r}); fingerprint surface only")
+        return None
+    if surface:
+        try:
+            recon_dir = Path(apex_dir) / "recon"
+            recon_dir.mkdir(parents=True, exist_ok=True)
+            (recon_dir / "wellknown_surface.json").write_text(
+                _json.dumps({"base": base, "surface": surface}, indent=1),
+                encoding="utf-8")
+        except Exception:
+            pass
+    print(f"wellknown-probe: {apex_host} -> {len(surface or [])} well-known/redirect surface item(s)")
     return surface or None
 
 
