@@ -140,8 +140,13 @@ def url_to_endpoint(url: str, method: str = "GET") -> dict:
     """Full/relative URL string -> normalized endpoint {method, path, params, url}.
     Query keys become params so the matrix can attack them (recon/gau/katana URLs)."""
     pr = urlparse(url or "")
+    # keep_blank_values: a param present with an empty value (`?q=`, the common
+    # recon/gau/katana shape for a reflective sink whose value is unknown) is still
+    # an injectable param. Dropping it collapsed the endpoint to param-less and
+    # starved the matrix (and scanner_drive) of its xss/sqli lead.
     return {"method": (method or "GET").upper(), "path": pr.path or "/",
-            "params": sorted(parse_qs(pr.query).keys()), "url": url}
+            "params": sorted(parse_qs(pr.query, keep_blank_values=True).keys()),
+            "url": url}
 
 
 def _is_bulk_path(lpath: str) -> bool:

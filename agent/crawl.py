@@ -248,7 +248,11 @@ def to_endpoint(rec: dict) -> dict | None:
     if not url:
         return None
     parsed = urlparse(url)
-    query_keys = list(parse_qs(parsed.query).keys())
+    # keep_blank_values: a captured request to a reflective sink with an empty
+    # value (GET /rest/products/search?q=) still exposes `q` as an injectable
+    # param -- dropping it (parse_qs default) silently starved the matrix of the
+    # xss lead on that param.
+    query_keys = list(parse_qs(parsed.query, keep_blank_values=True).keys())
     body_keys = [str(k) for k in (rec.get("body_keys") or [])]
     params = sorted(set(query_keys) | set(body_keys))
     return {"method": str(rec.get("method", "GET")), "url": url,

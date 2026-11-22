@@ -31,6 +31,17 @@ def test_to_endpoint_merges_query_and_body_keys():
     assert "x" not in ep["params"]                        # values never stored
 
 
+def test_to_endpoint_keeps_blank_valued_query_param():
+    # A captured request to a reflective sink with an empty value (GET
+    # /rest/products/search?q=) must keep `q` -- a present-but-empty query param
+    # is still an injectable param. Dropping it (parse_qs default) silently starved
+    # the matrix (and scanner_drive) of the xss lead on that param.
+    rec = {"method": "get", "url": "https://app.t.com/rest/products/search?q=",
+           "resource": "xhr", "status": 200}
+    ep = C.to_endpoint(rec)
+    assert ep["params"] == ["q"]
+
+
 def test_to_endpoint_none_without_url():
     assert C.to_endpoint({"method": "get", "url": ""}) is None
 
