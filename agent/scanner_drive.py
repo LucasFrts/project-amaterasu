@@ -56,12 +56,34 @@ def _xss_family(cls) -> str:
     xss family -> "xss" (param-required) and dom-xss -> "dom-xss" (route-only);
     `stored-xss` and every non-xss token pass through the plain normalization so
     they stay OUT of SCANNER_CONFIRM_CLASSES. Used by both should_drive and drive
-    so a hyphenated reflective subclass reaches the same bucket everywhere."""
+    so a hyphenated reflective subclass reaches the same bucket everywhere.
+
+    Fix A (keyword-robust fold): the hunter does NOT write canonical tokens — it
+    writes editorialized free text like "DOM XSS (client-side sink into jQuery
+    html ...)" or "stored XSS (product description rendered as raw HTML)".
+    `normalize_vuln_class` deliberately passes an unrecognized token through
+    verbatim (its no-silent-merge dedup contract), so an exact-set membership test
+    never matched those strings and the real DOM-XSS search sink never drove. This
+    fold is for scanner ROUTING only (never dedup/identity, exactly like
+    `coerce_vuln_class`): once a class is recognized as the xss family, a "stored"
+    phrasing -> stored-xss (stays excluded from reflective confirm), a "dom"
+    phrasing -> dom-xss (route-only), any other -> the param-required reflective
+    "xss" bucket. "stored" is checked first so a "stored dom xss" conservatively
+    stays unconfirmable by a reflective scanner."""
     c = _norm(cls)
     if c in _XSS_PARAM_FAMILY:
         return "xss"
     if c in _XSS_ROUTE_FAMILY:
         return "dom-xss"
+    # Verbose / free-text phrasing the normalizer left intact: keyword-fold the
+    # xss family here rather than in normalize_vuln_class (which must not merge
+    # distinct findings for dedup/identity).
+    if "xss" in c or "cross-site scripting" in c or "cross site scripting" in c:
+        if "stored" in c:
+            return "stored-xss"
+        if "dom" in c:
+            return "dom-xss"
+        return "xss"
     return c
 
 

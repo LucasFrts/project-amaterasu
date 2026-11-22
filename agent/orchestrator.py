@@ -5058,6 +5058,71 @@ class _LeadProcessor:
             apply_theory_effects(theory, worklist=self.worklist, pending=self.pending,
                                  current_host=self.sub["host"])
 
+    def _maybe_scanner_drive(self, item, lk, cands_before):
+        """Deterministic XSS-confirmer (dalfox/xsstrike) drive for a reflective
+        lead the hunt closed with NO candidate. Shared by BOTH the normal
+        lead-close path AND the agent-killed early-return path.
+
+        Fix B: a reflective xss lead the LLM hunter KILLS ("kill weak findings
+        fast") is precisely the case scanner_drive exists to back up. Leaving the
+        hook only after the killed `return` starved it of every killed lead — on
+        the 2026-11-22 juice-shop xss-run the hunter killed the reflective leads,
+        so scanner_drive fired 0/run and XSS scored 0/5 even though a canonical,
+        param-bearing lead (`xss`+`transport`) would have passed `should_drive`.
+
+        No-op unless scanner_drive is enabled, this lead added no candidate (G1 —
+        never drive once the hunter confirmed), and `should_drive` passes (the
+        class folds into a scanner-backed bucket, param precondition holds, budget
+        remains). Scope-gated + lock-reserved inside `drive`; never auto-confirms —
+        the 7-Q gate (`_validate_candidate`) still owns promote."""
+        rs = self.rs
+        sd = self.sd
+        sub = self.sub
+        elog = rs.elog
+        phases = rs.phases
+        if not rs.scanner_drive_enabled:
+            return
+        if len(sd.state.get("candidates", [])) != cands_before:
+            return
+        if not scanner_drive_mod.should_drive(
+                item, {"candidates": sd.state.get("candidates", [])},
+                has_budget=self.scanner_has_budget()):
+            return
+        _sd_rec: dict = {}
+        _sd_cand = scanner_drive_mod.drive(
+            item, scope_gate=rs.gate, runner_fn=rs.runner_fn,
+            try_reserve=lambda: self.scanner_reserve(lk),
+            tool_allowed=lambda t: rs.policy_gate.allows_tool(t, "scanner"),
+            record=_sd_rec)
+        # Uniform `subsystem` grammar (type=subsystem, detail.name=scanner_drive)
+        # so eval/health_report.py's `_named("scanner_drive")` counter credits it —
+        # a bare type="scanner_drive" event is invisible to the counter and read
+        # DEAD on every eval even though the drive ran. `outcome`/`ran` carry the
+        # ran-vs-broke signal (wiring doctrine) so a clean miss (scanned_clean)
+        # never looks like a break (error/*_denied); `error` is set ONLY on a
+        # genuine break so grade() reads ERROR, not FIRED, then.
+        elog.subsystem("scanner_drive", host=sub["host"], phase="hunt",
+                       fired=bool(_sd_cand),
+                       got_evidence=bool(_sd_cand),
+                       ran=bool(_sd_rec.get("ran")),
+                       outcome=str(_sd_rec.get("outcome") or "unknown"),
+                       error=_sd_rec.get("error"),
+                       vuln_class=normalize_vuln_class(item.get("vuln_class") or ""),
+                       param=item.get("param", ""))
+        if _sd_cand and "validate" in phases:
+            sd.state.setdefault("candidates", []).append(_sd_cand)
+            sd.save()
+            rs.set_phase("validate")
+            _validate_candidate(
+                _sd_cand, sub=sub, parent=None, in_scope=rs.in_scope,
+                gate=rs.gate,
+                provider=_judgment_provider(rs.senior_provider, rs.provider),
+                pick=rs.pick, think=think, elog=elog, sd=sd,
+                strategist=rs.strategist, identities=self.iv_ids,
+                replay_send_fn=self.iv_send_fn,
+                battery_evidence=item.get("battery_evidence"),
+                dom_oracle_fn=self.iv_dom_oracle_fn)
+
     def process(self, hres, item, key, lk, cands_before, probes_before,
                 fresh_intel, no_progress, lead, *,
                 agent_id: str | None = None, dispatch_id: str | None = None):
@@ -5077,7 +5142,6 @@ class _LeadProcessor:
         pick = rs.pick
         runner_fn = rs.runner_fn
         verify_fn = rs.verify_fn
-        scanner_drive_enabled = rs.scanner_drive_enabled
         sub = self.sub
         sd = self.sd
         worklist = self.worklist
@@ -5085,8 +5149,8 @@ class _LeadProcessor:
         _iv_ids = self.iv_ids
         _iv_send_fn = self.iv_send_fn
         _iv_dom_oracle_fn = self.iv_dom_oracle_fn
-        _scanner_has_budget = self.scanner_has_budget
-        _scanner_reserve = self.scanner_reserve
+        # scanner-drive deps (enabled flag, budget reserver) now live in
+        # `_maybe_scanner_drive`, which both the normal and killed paths call.
         data = hres["data"]
         if consult_mod.is_consult(data):
             # Hunter hit a key moment and asked the senior for help. The
@@ -5111,6 +5175,12 @@ class _LeadProcessor:
                               "lead_key": lk,
                               "vuln_class": normalize_vuln_class(item.get("vuln_class") or ""),
                               **_killed_reasoning})
+            # Fix B: the hunter KILLED this lead -- but a reflective xss lead it
+            # gave up on is exactly what the deterministic XSS confirmer exists to
+            # back up. Give scanner_drive its shot BEFORE the lead is abandoned (and
+            # before mem_drain, so a synthesized+validated candidate is written
+            # back). No-op for a non-reflective / confirmed / budget-less lead.
+            self._maybe_scanner_drive(item, lk, cands_before)
             _persist_inflight(sd, lead_key=None, carry=None, lap=None)
             mem_drain.drain()   # write-back: this lead's probes/candidates/kills → RunMemory
             self.reflect("impact_killed" if _is_impact(item.get("vuln_class")) else "probe_interval", lk)
@@ -5283,49 +5353,12 @@ class _LeadProcessor:
         # reflective leads scanner_drive exists to confirm WHEN THE HUNTER FAILED
         # to reach surface — gating on it was the 0-drive bug. Kept: G1
         # (candidates == cands_before — never drive once the hunter confirmed) and
-        # G3 (should_drive). Reachability is re-established by the scanner's own
-        # HTTP request; safety by the scope gate fail-closed, ROE tool_allowed,
-        # the budget reserver and the param precondition.
-        if (scanner_drive_enabled
-                and len(sd.state.get("candidates", [])) == cands_before
-                and scanner_drive_mod.should_drive(
-                    item, {"candidates": sd.state.get("candidates", [])},
-                    has_budget=_scanner_has_budget())):
-            _sd_rec: dict = {}
-            _sd_cand = scanner_drive_mod.drive(
-                item, scope_gate=gate, runner_fn=runner_fn,
-                try_reserve=lambda: _scanner_reserve(lk),
-                tool_allowed=lambda t: rs.policy_gate.allows_tool(t, "scanner"),
-                record=_sd_rec)
-            # Uniform `subsystem` grammar (type=subsystem, detail.name=scanner_drive)
-            # so eval/health_report.py's `_named("scanner_drive")` counter credits
-            # it — a bare type="scanner_drive" event is invisible to the counter and
-            # read DEAD on every eval even though the drive ran. `outcome`/`ran`
-            # carry the ran-vs-broke signal (wiring doctrine) so a clean miss
-            # (scanned_clean) never looks like a break (error/*_denied); `error` is
-            # set ONLY on a genuine break so grade() reads ERROR, not FIRED, then.
-            elog.subsystem("scanner_drive", host=sub["host"], phase="hunt",
-                           fired=bool(_sd_cand),
-                           got_evidence=bool(_sd_cand),
-                           ran=bool(_sd_rec.get("ran")),
-                           outcome=str(_sd_rec.get("outcome") or "unknown"),
-                           error=_sd_rec.get("error"),
-                           vuln_class=normalize_vuln_class(
-                               item.get("vuln_class") or ""),
-                           param=item.get("param", ""))
-            if _sd_cand and "validate" in phases:
-                sd.state.setdefault("candidates", []).append(_sd_cand)
-                sd.save()
-                rs.set_phase("validate")
-                _validate_candidate(
-                    _sd_cand, sub=sub, parent=None, in_scope=in_scope,
-                    gate=gate,
-                    provider=_judgment_provider(senior_provider, provider),
-                    pick=pick, think=think, elog=elog, sd=sd,
-                    strategist=strategist, identities=_iv_ids,
-                    replay_send_fn=_iv_send_fn,
-                    battery_evidence=item.get("battery_evidence"),
-                    dom_oracle_fn=_iv_dom_oracle_fn)
+        # G3 (should_drive), both now inside `_maybe_scanner_drive` so the SAME
+        # hook also fires on the agent-killed early-return path (a killed reflective
+        # lead is precisely what scanner_drive backs up). Reachability is
+        # re-established by the scanner's own HTTP request; safety by the scope gate
+        # fail-closed, ROE tool_allowed, the budget reserver and the param precondition.
+        self._maybe_scanner_drive(item, lk, cands_before)
         outcome, cut = _lead_outcome(data, made_progress,
                                      cands_after=len(sd.state.get("candidates", [])),
                                      cands_before=cands_before,

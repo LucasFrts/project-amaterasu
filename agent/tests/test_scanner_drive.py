@@ -9,6 +9,7 @@ from amaterasu.agent.scanner_drive import (
     parse_scanner_output,
     drive,
     make_reserver,
+    _xss_family,
     SCANNER_CONFIRM_CLASSES,
 )
 
@@ -83,6 +84,72 @@ def test_should_drive_false_for_reflective_family_without_param(cls):
 def test_should_drive_false_for_stored_xss():
     # a reflective scanner can't confirm a stored roundtrip -> not folded, excluded
     assert should_drive(_lead(cls="stored-xss"), _verdict(), has_budget=True) is False
+
+
+# ---- Fix A: VERBOSE / free-text xss class folding (the real juice-shop leads) --
+# The hunter writes editorialized vuln_class strings, not canonical tokens.
+# normalize_vuln_class passes unknown tokens through verbatim (its deliberate
+# no-silent-merge dedup contract), so _xss_family must keyword-fold the xss family
+# itself for scanner ROUTING. These five strings are the exact vuln_class values
+# from the 2026-11-22 juice-shop xss-run (scanner_drive fired 0/run).
+_REAL_RUN_XSS_CLASSES = [
+    # (verbose class, expected scanner bucket)
+    ("DOM XSS (client-side sink into jQuery html / product description rendering)",
+     "dom-xss"),
+    ("stored-xss", "stored-xss"),
+    ("stored XSS (product description rendered as raw HTML)", "stored-xss"),
+    ("xss", "xss"),
+]
+
+
+@pytest.mark.parametrize("cls,expected", _REAL_RUN_XSS_CLASSES)
+def test_xss_family_folds_real_run_verbose_classes(cls, expected):
+    assert _xss_family(cls) == expected
+
+
+@pytest.mark.parametrize("cls", [
+    "DOM-based XSS", "DOM XSS via location.hash", "client side DOM xss sink",
+])
+def test_xss_family_dom_phrasings_fold_to_dom_xss(cls):
+    assert _xss_family(cls) == "dom-xss"
+
+
+@pytest.mark.parametrize("cls", [
+    "reflected XSS in q param", "Cross-Site Scripting (reflected)", "XSS",
+])
+def test_xss_family_reflective_phrasings_fold_to_xss(cls):
+    assert _xss_family(cls) == "xss"
+
+
+def test_xss_family_non_xss_passes_through():
+    # a non-xss verbose class is never dragged into the xss family
+    assert _xss_family("idor on /api/users/{id}") == "idor on /api/users/{id}"
+
+
+def test_should_drive_true_for_verbose_dom_xss_with_param():
+    # lead 1 of the real run: the GOOD DOM-XSS search sink, has param `q`.
+    lead = _lead(
+        cls="DOM XSS (client-side sink into jQuery html / product description rendering)",
+        param="q", url="http://h/#/search?q=FUZZ")
+    assert should_drive(lead, _verdict(), has_budget=True) is True
+
+
+def test_should_drive_false_for_verbose_stored_xss():
+    # lead 3: a stored-xss phrasing must fold to stored-xss and stay EXCLUDED from
+    # reflective scanner confirm (a reflective scanner can't prove a stored roundtrip).
+    lead = _lead(cls="stored XSS (product description rendered as raw HTML)",
+                 param="description", url="http://h/api/Products")
+    assert should_drive(lead, _verdict(), has_budget=True) is False
+
+
+def test_should_drive_false_for_empty_param_plain_xss():
+    # lead 5: apex /||xss with an EMPTY param -> param precondition fails.
+    assert should_drive(_lead(cls="xss", param=""), _verdict(), has_budget=True) is False
+
+
+def test_verbose_stored_xss_never_enters_scanner_confirm_classes():
+    # the folded bucket for a stored phrasing is not a scanner-confirm key
+    assert _xss_family("stored XSS (raw HTML)") not in SCANNER_CONFIRM_CLASSES
 
 
 def test_should_drive_true_for_dom_xss_without_param():
