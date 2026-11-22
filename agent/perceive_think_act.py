@@ -37,13 +37,73 @@ class Capture:
     step_index: int
 
 
+def _coerce_dom_text(raw) -> str:
+    """Coerce a backend's `snapshot_dom()` result into text at the SINGLE capture
+    boundary, so every downstream consumer (`_trim_dom`/`_dom_chunks`/
+    `_find_submit_target`/`_dom_has_form`, all of which do `dom.split(...)`) is
+    safe without sprinkling isinstance guards.
+
+    The real backends return the RAW result of an MCP tool call
+    (`self._live.call("take_snapshot", {})` /
+    `self._session.call("agent_browser_snapshot", {})`), which is frequently
+    structured JSON (a dict/list), not a str. A dict/list reaching `.split` is an
+    `AttributeError` that silently kills the explore step.
+
+    Rendering rules (generic — NO framework/juice-shop specifics):
+      * `str`   -> unchanged.
+      * `None`  -> "".
+      * dict/list shaped like an MCP content envelope
+        (`{"content":[{"type":"text","text":...}]}` or a bare list of such text
+        parts) -> join the `text` fields, so the interactive-node markers
+        downstream code scans for (uid/href/<input/<button/ref/role/...) survive.
+      * any other dict/list -> `json.dumps(..., ensure_ascii=False)`.
+      * anything else / any failure -> `str(raw)` last resort.
+    Never raises."""
+    if isinstance(raw, str):
+        return raw
+    if raw is None:
+        return ""
+    try:
+        parts = _mcp_text_parts(raw)
+        if parts is not None:
+            return "\n".join(parts)
+        if isinstance(raw, (dict, list)):
+            return json.dumps(raw, ensure_ascii=False)
+        return str(raw)
+    except Exception:
+        try:
+            return str(raw)
+        except Exception:
+            return ""
+
+
+def _mcp_text_parts(raw):
+    """If `raw` looks like an MCP content envelope, return its ordered list of
+    `text` strings; otherwise None. Accepts `{"content":[{"type":"text",
+    "text":...}, ...]}` and a bare list of `{"type":"text","text":...}` parts.
+    A part missing a string `text` is skipped. Returns None (not []) when the
+    shape does not match, so the caller can fall back to a json dump."""
+    content = raw.get("content") if isinstance(raw, dict) else raw
+    if not isinstance(content, list):
+        return None
+    texts = []
+    matched = False
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "text":
+            matched = True
+            t = part.get("text")
+            if isinstance(t, str):
+                texts.append(t)
+    return texts if matched else None
+
+
 def _capture(backend, *, step_index: int, since=None) -> Capture:
     try:
         url = backend.current_url()
     except Exception:
         url = ""
     try:
-        dom = backend.snapshot_dom()
+        dom = _coerce_dom_text(backend.snapshot_dom())
     except Exception:
         dom = ""
     try:
