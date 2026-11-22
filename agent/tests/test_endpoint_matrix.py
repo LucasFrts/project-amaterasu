@@ -84,6 +84,32 @@ def test_url_to_endpoint_extracts_query_params():
     assert ep["method"] == "GET"
 
 
+def test_url_to_endpoint_keeps_blank_valued_query_param():
+    # recon/gau/katana routinely emit the bare `?q=` form (value unknown). A param
+    # present with an empty value is still an injectable param -- dropping it (the
+    # parse_qs default) collapsed the premier reflective sink to a param-less URL,
+    # so no xss (or sqli) lead was ever generated for it.
+    ep = url_to_endpoint("https://x.test/rest/products/search?q=")
+    assert ep["params"] == ["q"]
+    ep2 = url_to_endpoint("https://x.test/login?next=&utm=")
+    assert set(ep2["params"]) == {"next", "utm"}
+
+
+def test_blank_valued_reflective_param_yields_param_bearing_xss_lead_that_drives_scanner():
+    # End-to-end generation->scanner anti-regression: a recon URL whose reflective
+    # query param carries an empty value must still become a param-BEARING xss lead,
+    # so scanner_drive's param precondition passes and the deterministic XSS
+    # confirmer can run. If a future change re-starves the matrix of blank-valued
+    # params this test goes red before the XSS 0/5 regression reaches an eval.
+    from amaterasu.agent import scanner_drive
+    ep = url_to_endpoint("https://x.test/rest/products/search?q=")
+    xss_leads = [(c, p) for (c, p, _t, _r) in endpoint_vuln_classes(ep) if c == "xss"]
+    assert ("xss", "q") in xss_leads, "blank-valued reflective param produced no xss lead"
+    lead = {"vuln_class": "xss", "param": "q", "url": ep["url"]}
+    assert scanner_drive.should_drive(
+        lead, {"candidates": []}, has_budget=True) is True
+
+
 def test_is_sensitive():
     assert is_sensitive("/api/payout/confirm")
     assert not is_sensitive("/api/ping")
