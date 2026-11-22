@@ -233,6 +233,14 @@ SPECS: tuple[Spec, ...] = (
          "Fix A: deterministic dalfox/xsstrike drive on a reflective reached-surface lead",
          enabled=lambda cfg: cfg.get("scanner_drive", True) is not False,
          requires_event=_scanner_eligible_verdict),
+    Spec("wellknown_seed", _named("wellknown_seed"),
+         "generic well-known-file / redirect-param recon seeder -> seed surface "
+         "(info-disclosure + open-redirect leads). ALWAYS emits one subsystem "
+         "event when it runs, so FIRED-or-SKIPPED by construction; a run that "
+         "turned it off / is --mock / has no egress reads SKIPPED, never DEAD.",
+         enabled=lambda cfg: (cfg.get("wellknown_probe", True) is not False
+                              and not cfg.get("mock", False)
+                              and cfg.get("egress") != "off")),
     Spec("triage", _types("triage_batch"),
          "batched analyst -> suspected vuln classes",
          requires="fingerprint", enabled=_phase("triage")),

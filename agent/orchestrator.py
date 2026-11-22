@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -2211,6 +2212,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         recon_strategist_enabled: bool = False,
         param_discovery_enabled: bool = True,
         scanner_drive_enabled: bool = True,
+        wellknown_probe: bool = True,
         payload_forge: bool = True,
         auth_hunt_compact: bool = AUTH_HUNT_COMPACT,
         sandbox: bool = False,
@@ -2323,6 +2325,8 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
                                        "recon_strategist": bool(recon_strategist_enabled),
                                        "param_discovery": bool(param_discovery_enabled),
                                        "scanner_drive": bool(scanner_drive_enabled),
+                                       "wellknown_probe": bool(wellknown_probe),
+                                       "mock": bool(mock),
                                        "crawl": bool(crawl_anon) or bool(seed_surface),
                                        "egress": egress, "model": model,
                                        "provider": type(provider).__name__})
@@ -6565,6 +6569,17 @@ def _build_parser() -> argparse.ArgumentParser:
                         "+ repeatably different response from the edge default is a "
                         "reachable internal vhost, seeded into the hunt surface. Needs the "
                         "egress proxy up (reaches the edge IP over it).")
+    p.add_argument("--no-wellknown-probe", dest="wellknown_probe", action="store_false",
+                   default=True,
+                   help="skip the well-known-route / redirect-param recon seeder. By "
+                        "default recon probes a GENERIC list of well-known paths "
+                        "(security.txt, robots.txt, exposed VCS/config/backup files) and "
+                        "conventional redirect-style endpoints (param in a generic "
+                        "redirect-param allowlist); each live in-scope hit is seeded as a "
+                        "surface item (exposed file -> info-disclosure, redirect endpoint "
+                        "-> open-redirect) so whole vuln classes aren't 'not-seen'. "
+                        "Read-only GET, bounded, scope-gated. Same egress gate as JS "
+                        "mining (loopback allowed).")
     p.add_argument("--browser-driver", choices=["agent-browser", "chrome-devtools"],
                    default="agent-browser",
                    help="browser driver (default agent-browser; chrome-devtools = fallback)")
@@ -6889,6 +6904,15 @@ def main(argv: list[str] | None = None) -> int:
                                          in_scope=in_scope, out_scope=out_scope)
         if nx_seed:
             crawl_seed = (crawl_seed or []) + nx_seed
+    # Well-known-route / redirect-param recon seeder (default-on, same egress gate
+    # as js/openapi mining -- loopback allowed, since a local eval target also
+    # serves /ftp, /.well-known, etc.). Off with --no-wellknown-probe or under
+    # --mock. Scope-gated + read-only GET + bounded.
+    if getattr(args, "wellknown_probe", True) and not args.mock and (eff_egress != "off" or _loopback()):
+        wk_seed = _wellknown_seed_surface(args.apex, apex_dir=apex_dir_resolved,
+                                          in_scope=in_scope, out_scope=out_scope)
+        if wk_seed:
+            crawl_seed = (crawl_seed or []) + wk_seed
     # Grey-box Capability A (always-on when --source-dir given; skipped by --sandbox).
     # Emits the source_read provenance event for the eval invariant either way.
     from amaterasu.agent.telemetry import EventLog as _EventLog
@@ -6919,6 +6943,7 @@ def main(argv: list[str] | None = None) -> int:
                    recon_strategist_enabled=bool(getattr(args, "recon_strategist", False)),
                    param_discovery_enabled=(getattr(args, "param_discovery", "on") == "on"),
                    scanner_drive_enabled=(getattr(args, "scanner_drive", "on") == "on"),
+                   wellknown_probe=bool(getattr(args, "wellknown_probe", True)),
                    payload_forge=(args.payload_forge == "on"),
                    battery=(getattr(args, "battery", "on") == "on"),
                    battery_refresh=(getattr(args, "battery_refresh", "off") == "on"),
@@ -7522,6 +7547,99 @@ def _nxdomain_seed_surface(apex_host, *, apex_dir, in_scope, out_scope=None,
         except Exception:
             pass
     print(f"nxdomain-probe: edge {eip} -> {len(surface or [])} internal-vhost surface item(s)")
+    return surface or None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect handler that NEVER follows a 3xx. Returning None from
+    `redirect_request` makes urllib return the 3xx response as its own status
+    instead of chasing the `Location`. That is a hard ROE guard for the
+    well-known seeder: the `Location` of a redirect is never fetched (so it can
+    never scope-escape to an out-of-scope host, since the seeder only scope-gates
+    the URLs it constructs itself, never a server-chosen Location), and a
+    `/.env` that 302s to `/login` reads as a 3xx (not an exposed file), never a
+    bogus 'live' 200."""
+
+    def redirect_request(self, *args, **kwargs):  # noqa: D401 - urllib contract
+        return None
+
+
+def _wellknown_opener(url: str):
+    """Build the urllib opener the well-known GET uses: a NO-FOLLOW redirect
+    handler (scope-escape + false-liveness guard, fix #1) plus a ProxyHandler.
+    Loopback goes direct (the egress proxy can't see localhost:PORT); everything
+    else over the egress proxy (host has NO VPN)."""
+    from amaterasu.agent.js_api_miner import _PROXY
+    from amaterasu.agent.targeturl import loopback_host_egress
+    proxies = {} if loopback_host_egress(url) else {"http": _PROXY, "https": _PROXY}
+    return urllib.request.build_opener(
+        _NoRedirect(), urllib.request.ProxyHandler(proxies))
+
+
+def _wellknown_http_get(url: str, timeout: int = 20):  # pragma: no cover - network seam
+    """Read-only GET for the well-known seeder -> {"status","body","content_type"}.
+    The opener NEVER follows a redirect (see `_wellknown_opener`/`_NoRedirect`),
+    so a 3xx comes back as its own status and its Location is never fetched.
+    Never raises a non-HTTP status: a 4xx/5xx comes back as its status so the
+    seeder can judge liveness + content-sanity."""
+    import urllib.error
+    from amaterasu.agent.js_api_miner import _UA
+    opener = _wellknown_opener(url)
+    req = urllib.request.Request(url, headers=_UA, method="GET")
+    try:
+        resp = opener.open(req, timeout=timeout)
+        body = resp.read(65536).decode("utf-8", "replace")
+        ctype = resp.headers.get("Content-Type", "") if resp.headers else ""
+        return {"status": resp.status, "body": body, "content_type": ctype}
+    except urllib.error.HTTPError as exc:
+        ctype = exc.headers.get("Content-Type", "") if getattr(exc, "headers", None) else ""
+        # A 3xx comes back here as a non-raising response via _NoRedirect; an
+        # HTTPError covers 4xx/5xx (and a 3xx only if the handler chain ever
+        # changed). Preserve its status + content-type for liveness judging.
+        body = ""
+        try:
+            body = (exc.read(65536) or b"").decode("utf-8", "replace")
+        except Exception:
+            pass
+        return {"status": exc.code, "body": body, "content_type": ctype}
+
+
+def _wellknown_seed_surface(apex_host, *, apex_dir, in_scope, out_scope=None,
+                            http_fn=None, base_url=None) -> list[dict] | None:
+    """Recon surface-expansion: probe a GENERIC list of well-known paths
+    (security.txt, robots.txt, exposed VCS/config/backup files) + conventional
+    redirect-style endpoints (param in a generic redirect-param allowlist) and
+    seed a normally-shaped `surface` item for every live in-scope hit -- an
+    exposed file -> info-disclosure, a redirect endpoint -> open-redirect (so
+    the battery's open-redirect template binds to it). Deterministic + read-only
+    GET, bounded, scope-gated fail-closed. Fail-open: no hit / any error ->
+    None, so the hunt still runs on the fingerprint surface."""
+    import json as _json
+
+    from amaterasu.agent import wellknown_seed as ws
+    from amaterasu.agent.scope_gate import ScopeGate
+    from amaterasu.agent.targeturl import target_url
+    from amaterasu.agent.telemetry import EventLog
+    base = (base_url or target_url(apex_host)).rstrip("/")
+    gate = ScopeGate(in_scope, out_scope or [])
+    elog = EventLog(apex_dir)
+    try:
+        surface = ws.probe_and_seed(
+            base, apex_host, allow_fn=gate.allows,
+            http_fn=http_fn or _wellknown_http_get, elog=elog)
+    except Exception as exc:
+        print(f"wellknown-probe: probing {apex_host} failed ({exc!r}); fingerprint surface only")
+        return None
+    if surface:
+        try:
+            recon_dir = Path(apex_dir) / "recon"
+            recon_dir.mkdir(parents=True, exist_ok=True)
+            (recon_dir / "wellknown_surface.json").write_text(
+                _json.dumps({"base": base, "surface": surface}, indent=1),
+                encoding="utf-8")
+        except Exception:
+            pass
+    print(f"wellknown-probe: {apex_host} -> {len(surface or [])} well-known/redirect surface item(s)")
     return surface or None
 
 

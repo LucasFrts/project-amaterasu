@@ -92,7 +92,7 @@ def test_default_runner_routes_through_egress_proxy(monkeypatch):
     assert "8888" in str(proxies[0].proxies)
 
 
-def test_default_runner_sends_browser_headers():
+def test_default_runner_sends_browser_headers(monkeypatch):
     """A bare urllib User-Agent is refused (403) by a bot-managed edge, which the
     doctor would then read as STALE. The probe presents as a browser, and the
     caller's own headers still win."""
@@ -110,7 +110,10 @@ def test_default_runner_sends_browser_headers():
             return _Resp()
 
     run = S._default_runner()
-    S.urllib.request.build_opener = (lambda *a: _Opener())  # noqa: E731
+    # monkeypatch (not a bare module reassignment) so the fake build_opener is
+    # RESTORED after this test -- a leaked global previously polluted every later
+    # test that builds a real urllib opener (e.g. the well-known seeder's).
+    monkeypatch.setattr(S.urllib.request, "build_opener", lambda *a: _Opener())
     run("https://t.com/", ["Cookie: a=b", "User-Agent: custom-agent"])
     hdrs = {k.lower(): v for k, v in seen["headers"].items()}
     assert "mozilla" in hdrs.get("user-agent", "").lower() or hdrs["user-agent"] == "custom-agent"
