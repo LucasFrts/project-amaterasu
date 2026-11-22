@@ -1219,10 +1219,14 @@ def compute_auth_hunt_budget(explicit, live_contexts: int) -> int:
     return min(HUNT_BUDGET_CAP, max(n, ceil(n * AUTH_HUNT_PER_CONTEXT)))
 
 
-# NOTE: a context-based sub-cap on the residual LLM auth_hunt dispatch was tried
-# (FIX #1) and REVERTED — it throttled the LLM path to ~4 dispatches while the
-# deterministic replay it was meant to defer to resolved 0 on a real run, starving
-# the productive LLM authed hunts (which confirm via hunt->validate, not impact_check)
-# and regressing impact 23%->13%. The auth_hunt LLM fan-out is now bounded only by
-# the phase's own auth_budget (compute_auth_hunt_budget); the deterministic replay
-# runs FIRST as a free pre-check that merely skips a lead it resolves strongly.
+# Cap on the residual LLM auth_hunt dispatch. auth_hunt is the single biggest WALL
+# sink -- measured at 55% of total run wall (3808s / ~63min) when uncapped at 64 hunts.
+# Its marginal yield is near zero (juice-shop, 2 ctx):
+#   cap=4  -> hunts 4,  $0.64, 65min, 7/52
+#   cap=64 -> hunts 64, $1.32, 116min, 8/52   (60 extra LLM hunts = +1 challenge ~= noise)
+# Impact is variance-dominated, so the extra hunts buy wall/cost, not stable impact.
+# 10 keeps a fair shot for the productive early hunts while cutting the expensive long
+# tail (auth_hunt ~63min -> ~10min, total ~70min). The LLM path is min(auth_budget,
+# this); the deterministic replay still runs FIRST, free, skipping a lead it resolves
+# strongly. Tune UP only if a controlled same-sha A/B shows auth_hunt actually converts.
+AUTH_HUNT_LLM_CAP = 10
