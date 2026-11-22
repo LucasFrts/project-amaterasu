@@ -4597,8 +4597,8 @@ def _phase_auth_hunt(rs: RunState) -> None:
             # strongly (saving that LLM dispatch). The residual LLM path is capped at a
             # MIDDLE value (AUTH_HUNT_LLM_CAP): the full auth_budget (~64) barely moves
             # impact over a smaller cap (variance-dominated) yet doubles cost/wall, while
-            # a tiny context sub-cap (4) starves productive hunts. 16 keeps the early,
-            # productive hunts and trims the expensive long tail.
+            # a tiny context sub-cap (4) starves productive hunts. The cap keeps the
+            # early, productive hunts and trims the expensive long tail (see config).
             _llm_cap = min(auth_budget, AUTH_HUNT_LLM_CAP)
             a_hunts = 0            # LLM auth_hunt dispatches spent (capped by _llm_cap)
             a_det = 0             # authz leads resolved deterministically (uncapped)
