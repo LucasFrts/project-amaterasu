@@ -60,7 +60,7 @@ def _events(apex_dir):
 def test_xss_surface_run_wired_and_dom_candidate_reaches_validate(tmp_path, monkeypatch):
     base, host = _bootstrap_apex(tmp_path)
 
-    monkeypatch.setattr(O, "_xss_surface_body_fn", lambda: (lambda url: _BUNDLE_JS))
+    monkeypatch.setattr(O, "_xss_surface_body_fn", lambda host: (lambda url: _BUNDLE_JS))
     monkeypatch.setattr(
         XDO, "xss_dom_check",
         lambda cand, *, scope_gate, dom_oracle_fn: {"ran": True, "executed": True})
@@ -92,3 +92,7 @@ def test_xss_surface_run_wired_and_dom_candidate_reaches_validate(tmp_path, monk
     dom_validated = [c for c in validated
                       if (c.get("battery_evidence") or {}).get("otype") == "dom-xss"]
     assert dom_validated, "the dom-sink candidate never reached _validate_candidate"
+
+
+def test_production_body_fn_is_a_callable_not_none():
+    assert callable(O._xss_surface_body_fn("h.test"))

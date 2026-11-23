@@ -2069,16 +2069,21 @@ def _route_authz_leads(cands, *, theory, identities, scope_gate, send_fn,
 XSS_SURFACE_BUNDLE_BUDGET = 12
 
 
-def _xss_surface_body_fn():
+def _xss_surface_body_fn(host):
     """Bundle-body fetch seam for the xss_surface lane (`xss_surface.run`'s
-    `body_fn`). Returns None in production today: no live browser handle is
-    cleanly available at the point in the per-host loop where `xss_surface.run`
-    is invoked (the DOM-oracle CDP backend behind `_dom_oracle_fn` opens lazily
-    on the first candidate that reaches validate -- after this point, not
-    before), and opening one here just to fetch bundle bodies would contort the
-    orchestrator. A future wiring that threads an earlier-opened live handle
-    through can override this; tests inject a fake directly."""
-    return None
+    `body_fn`): the SAME scope/egress-aware plain-HTTP fetcher `js_api_miner`
+    uses for bundle text (`_direct_get` for a loopback base, `_proxy_get`
+    over the egress proxy otherwise). JS bundles are static files -- no
+    browser needed. None only if the fetcher can't be built (run() then
+    degrades to reflected-only). `xss_surface.run` scope-gates each URL
+    before calling it. Tests inject a fake directly."""
+    try:
+        from amaterasu.agent import js_api_miner as _jm
+        from amaterasu.agent.targeturl import loopback_host_egress as _lb, target_url as _turl
+        _base = _turl(host).rstrip("/")
+        return _jm._direct_get if _lb(_base) else _jm._proxy_get
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _route_dom_xss_leads(cands, *, scope_gate, dom_oracle_fn, check_fn=None) -> list[dict]:
@@ -5901,19 +5906,16 @@ def _phase_hunt(rs: RunState) -> None:
         #     main()'s one-shot `_crawl_seed_surface` call -- it isn't reachable
         #     here, so routes stays [] (the DOM-sink scanner's inline route-table
         #     token path still works off bundle text alone).
-        #   - body_fn: `_xss_surface_body_fn()` -- None today. No live browser
-        #     handle exists yet at this point in the loop (the DOM-oracle CDP
-        #     backend behind `_dom_oracle_fn` opens LAZILY on the first candidate
-        #     that reaches validate, i.e. after this), and opening one here just to
-        #     fetch bundle bodies would be exactly the orchestrator-contortion the
-        #     task brief says to avoid. Degrades to reflected-only enumeration.
+        #   - body_fn: `_xss_surface_body_fn(host)` -- the js_api_miner plain-HTTP
+        #     bundle fetcher (direct for loopback, egress proxy otherwise); bundles
+        #     are static files, no browser needed. run() scope-gates each URL first.
         try:
             _xss_fp = sd.state.get("fingerprint") or {}
             _xss_bundle_urls = [u for u in (_xss_fp.get("js", {}) or {}).get("endpoints") or []
                                 if isinstance(u, str) and u.lower().endswith((".js", ".map", ".mjs"))]
             xss_surface.run(
                 sd, bundle_urls=_xss_bundle_urls, routes=[], fingerprint=_xss_fp,
-                body_fn=_xss_surface_body_fn(), scope_gate=gate,
+                body_fn=_xss_surface_body_fn(sub["host"]), scope_gate=gate,
                 budget=XSS_SURFACE_BUNDLE_BUDGET, elog=elog,
                 host_tech=_xss_fp.get("server"))
         except Exception as exc:  # noqa: BLE001 - degrade, never break the host loop
