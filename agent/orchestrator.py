@@ -2664,6 +2664,39 @@ def _phase_fingerprint(rs: RunState) -> None:
                                               phase="fingerprint",
                                               sourcemaps=len(maps), leads=0,
                                               error=repr(_jm_exc)[:200])
+                    # Persist the resolved <script src> bundle-URL list (the actual
+                    # .js/.mjs bundle locations, distinct from fp["js"]["endpoints"]
+                    # -- those are API PATHS mined FROM INSIDE a bundle's text, not
+                    # bundle URLs themselves). `js_api_miner.mine_site` already
+                    # computes this list (`extract_script_srcs` + `_resolve`) but
+                    # discards it; stash it on fp["js"]["bundles"] so the xss_surface
+                    # lane (Task 4) has real bundle URLs to fetch+scan, instead of
+                    # starving on the wrong field. Gated on `_fp_eps` (the same
+                    # status-in-DEEP_JS_OK signal fingerprint.py already computed)
+                    # so a dead/non-JS host doesn't pay for an extra fetch.
+                    if _fp_eps:
+                        try:
+                            from amaterasu.agent import js_api_miner as _jm2
+                            from amaterasu.agent.targeturl import (
+                                loopback_host_egress as _lb2, target_url as _turl2)
+                            _bbase = _turl2(host).rstrip("/")
+                            _bfetch = _jm2._direct_get if _lb2(_bbase) else _jm2._proxy_get
+                            _bhtml = _bfetch(_bbase + "/")
+                            _bsrcs = [_jm2._resolve(s, _bbase)
+                                     for s in _jm2.extract_script_srcs(_bhtml)]
+                            _bundle_urls = [u for u in dict.fromkeys(_bsrcs)
+                                           if rs.gate.allows(u)
+                                           and u.lower().endswith((".js", ".mjs"))]
+                            if _bundle_urls:
+                                fp.setdefault("js", {})["bundles"] = _bundle_urls
+                                sd.set_fingerprint(fp)
+                            rs.elog.subsystem("js_bundle_urls", host=host,
+                                              phase="fingerprint",
+                                              bundles=len(_bundle_urls))
+                        except Exception as _bu_exc:
+                            rs.elog.subsystem("js_bundle_urls", host=host,
+                                              phase="fingerprint", bundles=0,
+                                              error=repr(_bu_exc)[:200])
                     tech = fingerprint_mod.flat_tech(fp)
                     sub = next(s for s in rs.apex.state["subdomains"] if s["host"] == host)
                     sub["tech"] = tech
@@ -5900,19 +5933,24 @@ def _phase_hunt(rs: RunState) -> None:
         # candidates are already stashed on sd.state["xss_dom_sink_candidates"]
         # (merged into `dom_cands` inside `_battery_bridge`'s own dom-xss routing).
         # Guarded end-to-end: a failure here must never break the host loop.
-        #   - bundle_urls: the fingerprint's own js-mined endpoint list, filtered to
-        #     bundle-shaped URLs. The live `--crawl` bundle/route list
-        #     (`crawl.crawl_host`'s own "bundles"/"routes") is never persisted past
-        #     main()'s one-shot `_crawl_seed_surface` call -- it isn't reachable
-        #     here, so routes stays [] (the DOM-sink scanner's inline route-table
-        #     token path still works off bundle text alone).
+        #   - bundle_urls: fp["js"]["bundles"] (the resolved <script src> bundle-URL
+        #     list fingerprint persists -- see the js_bundle_urls block above) plus
+        #     fp["js"]["sourcemaps"]. NOT fp["js"]["endpoints"] -- those are API
+        #     PATHS mined FROM INSIDE a bundle's text, not bundle URLs themselves;
+        #     filtering them by suffix starved this lane to ~nothing in production.
+        #     The live `--crawl` bundle/route list (`crawl.crawl_host`'s own
+        #     "bundles"/"routes") is never persisted past main()'s one-shot
+        #     `_crawl_seed_surface` call -- it isn't reachable here, so routes
+        #     stays [] (the DOM-sink scanner's inline route-table token path still
+        #     works off bundle text alone).
         #   - body_fn: `_xss_surface_body_fn(host)` -- the js_api_miner plain-HTTP
         #     bundle fetcher (direct for loopback, egress proxy otherwise); bundles
         #     are static files, no browser needed. run() scope-gates each URL first.
         try:
             _xss_fp = sd.state.get("fingerprint") or {}
-            _xss_bundle_urls = [u for u in (_xss_fp.get("js", {}) or {}).get("endpoints") or []
-                                if isinstance(u, str) and u.lower().endswith((".js", ".map", ".mjs"))]
+            _xss_js = _xss_fp.get("js", {}) or {}
+            _xss_bundle_urls = list(dict.fromkeys(
+                (_xss_js.get("bundles") or []) + (_xss_js.get("sourcemaps") or [])))
             xss_surface.run(
                 sd, bundle_urls=_xss_bundle_urls, routes=[], fingerprint=_xss_fp,
                 body_fn=_xss_surface_body_fn(sub["host"]), scope_gate=gate,

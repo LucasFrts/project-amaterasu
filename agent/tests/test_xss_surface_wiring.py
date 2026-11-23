@@ -38,9 +38,15 @@ def _bootstrap_apex(tmp_path, host="h.test"):
     apex = O.Apex(base / host)
     apex.add_subdomain(host, live=True, tech=["nginx"], tier="core")
     sd = apex.subdomain(host)
+    # fp["js"]["bundles"] -- the real resolved <script src> bundle-URL list the
+    # fingerprint phase now persists (fix follow-up). fp["js"]["endpoints"] is a
+    # DIFFERENT field (API paths mined FROM INSIDE a bundle's text, not bundle
+    # URLs) and is deliberately left pointing at a decoy path below so a
+    # regression back to sourcing from "endpoints" would starve this fixture.
     sd.set_fingerprint({
         "server": {"cve": []},
-        "js": {"endpoints": [f"https://{host}/main.js"], "sourcemaps": [], "secrets": []},
+        "js": {"endpoints": [f"https://{host}/rest/decoy-not-a-bundle-url"],
+               "bundles": [f"https://{host}/main.js"], "sourcemaps": [], "secrets": []},
         "client": {},
     })
     apex.save()
@@ -96,3 +102,35 @@ def test_xss_surface_run_wired_and_dom_candidate_reaches_validate(tmp_path, monk
 
 def test_production_body_fn_is_a_callable_not_none():
     assert callable(O._xss_surface_body_fn("h.test"))
+
+
+def test_bundle_urls_source_reads_bundles_and_sourcemaps_not_endpoints(tmp_path, monkeypatch):
+    """Pins the real field-source fix: bundle_urls must come from
+    fp["js"]["bundles"] + fp["js"]["sourcemaps"] -- never fp["js"]["endpoints"]
+    (API paths mined FROM a bundle, not bundle URLs). A regression back to
+    the "endpoints" field would surface the decoy path here instead."""
+    base, host = _bootstrap_apex(tmp_path)
+    apex = O.Apex(base / host)
+    sd = apex.subdomain(host)
+    fp = sd.state["fingerprint"]
+    fp["js"]["sourcemaps"] = [f"https://{host}/main.js.map"]
+    sd.set_fingerprint(fp)
+    apex.save()
+
+    captured = {}
+
+    def _fake_run(sd, *, bundle_urls, **kw):
+        captured["bundle_urls"] = list(bundle_urls)
+        return {"endpoints_added": 0, "dom_candidates": [], "ran": True}
+
+    monkeypatch.setattr(O.xss_surface, "run", _fake_run)
+
+    O.run(host, in_scope=[host], base=base, provider=FakeProvider([]),
+          runner_fn=lambda *a, **k: {"exit_code": 0, "raw": ""},
+          query_fn=lambda *a, **k: [], phases=["battery", "validate"],
+          battery_send_fn=_reflect)
+
+    assert "bundle_urls" in captured
+    assert set(captured["bundle_urls"]) == {
+        f"https://{host}/main.js", f"https://{host}/main.js.map"}
+    assert f"https://{host}/rest/decoy-not-a-bundle-url" not in captured["bundle_urls"]
