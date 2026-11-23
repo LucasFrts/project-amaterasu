@@ -3352,14 +3352,26 @@ def _run_xss_surface_lane(rs: RunState) -> None:
     - bundle_urls: fp["js"]["bundles"] (resolved <script src> URLs the
       fingerprint phase persists) + fp["js"]["sourcemaps"]; NOT
       fp["js"]["endpoints"] (API paths mined FROM INSIDE a bundle's text).
-    - routes: [] -- the live --crawl route list isn't persisted here; the
-      DOM-sink scanner's inline route-table token path works off bundle text.
+    - routes: this host's slice of `crawl-routes.json` (the live --crawl
+      route list `_crawl_seed_surface` now persists from `crawl_live`'s own
+      `result["routes"]`, when --crawl ran) merged by `xss_surface.run`
+      itself with bundle-text-derived routes (its inline route-table token
+      path). `--crawl` is opt-in, so this file is often absent/empty -- the
+      bundle-text path is what keeps the lane fed on a run without it.
     - body_fn: `_xss_surface_body_fn(host)` (js_api_miner plain-HTTP bundle
       fetcher; direct for loopback, egress proxy otherwise). run() scope-gates
       each URL first. Tests inject a fake body_fn directly.
 
     Guarded per host: a failure never breaks the battery phase.
     """
+    _xss_crawl_routes: list[str] = []
+    try:
+        import json as _xss_json
+        _routes_path = Path(rs.apex.dir) / "crawl-routes.json"
+        if _routes_path.exists():
+            _xss_crawl_routes = _xss_json.loads(_routes_path.read_text(encoding="utf-8")) or []
+    except Exception:
+        _xss_crawl_routes = []
     for sub in rs.apex.state.get("subdomains", []):
         host = sub["host"]
         sd = rs.apex.subdomain(host)
@@ -3368,8 +3380,10 @@ def _run_xss_surface_lane(rs: RunState) -> None:
             _xss_js = _xss_fp.get("js", {}) or {}
             _xss_bundle_urls = list(dict.fromkeys(
                 (_xss_js.get("bundles") or []) + (_xss_js.get("sourcemaps") or [])))
+            _xss_host_routes = [r for r in _xss_crawl_routes
+                                if isinstance(r, str) and host in r]
             xss_surface.run(
-                sd, bundle_urls=_xss_bundle_urls, routes=[], fingerprint=_xss_fp,
+                sd, bundle_urls=_xss_bundle_urls, routes=_xss_host_routes, fingerprint=_xss_fp,
                 body_fn=_xss_surface_body_fn(host), scope_gate=rs.gate,
                 budget=XSS_SURFACE_BUNDLE_BUDGET, elog=rs.elog,
                 host_tech=_xss_fp.get("server"))
@@ -7517,6 +7531,18 @@ def _crawl_seed_surface(apex: str, *, in_scope: list[str], out_scope: list[str] 
         return None
     seed = crawl_mod.endpoints_to_surface(result.get("endpoints", []), apex)
     secrets = result.get("secrets") or []
+    # Persist the live-crawl's own harvested route list (crawl_mod.crawl_live
+    # returns {host, endpoints, routes, bundles, secrets}) so the xss_surface
+    # lane's DOM-route enumerator has a real, non-empty route source instead
+    # of relying solely on bundle-text-derived routes (see
+    # `_run_xss_surface_lane`, which reads this file back per-host).
+    try:
+        routes = result.get("routes") or []
+        if routes:
+            (Path(apex_dir) / "crawl-routes.json").write_text(
+                _json.dumps(routes, indent=2), encoding="utf-8")
+    except Exception:
+        pass
     if secrets:
         # The 403-bundle -> leaklens sweep: browser-captured JS on a bot-blocked
         # host, swept for secrets. Persist for the report (gitignored under targets/).

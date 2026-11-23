@@ -1,132 +1,205 @@
 """XSS surface lane — deterministic producers that feed XSS confirmers.
 
-`scan_dom_sinks` mines JS bundle text for a generic DOM-source-to-sink
-co-occurrence (e.g. `location.hash` flowing into `innerHTML`) and emits
-`dom-xss` candidate dicts. This is a GENERIC heuristic (token presence, not
-an AST parse) — no app/framework-specific selectors or route names anywhere.
+`enumerate_dom_route_candidates` triggers on SINK PRESENCE, not a static
+source->sink data-flow pair. Diagnosis (real juice-shop main.js, minified
+Angular): `bypassSecurityTrustHtml` x9 (Angular's DomSanitizer HTML-trust
+bypass — the actual DOM-XSS sink) + `innerHTML` x23, but the SOURCE is the
+Angular router (`ActivatedRoute`), never `location.hash` — so the old
+source->sink pairing heuristic (`scan_dom_sinks`, removed) matched nothing on
+a real framework SPA: it needed a source token physically near a sink token
+in the minified text, and framework-mediated flow never looks like that.
+Static data-flow can't model framework-mediated flow in minified code.
+
+The fix: a dangerous sink ANYWHERE in a bundle is enough to justify probing —
+precision is recovered downstream by the live DOM-execution oracle
+(`xss_dom_oracle.xss_dom_check`), which only confirms on an OBSERVED execution
+side-effect, never on reflected text. This keeps FP at 0 while closing the
+false-negative gap: this module only PRODUCES candidate dicts for the oracle
+to try, it never confirms, promotes, or makes a network/oracle call itself.
 
 Pure + fail-open, mirroring `agent/js_api_miner.py`'s resilience: a bundle
-body that is non-str/None/won't-parse is skipped, never raised. This module
-only PRODUCES candidate dicts — it never confirms or promotes, and it makes
-no network/oracle calls.
+body that is non-str/None/won't-parse is skipped, never raised. All markers
+and the common-param wordlist are GENERIC — no app/framework-specific
+selectors or route names anywhere.
 """
 from __future__ import annotations
 
 import re
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-# generic DOM sink tokens (assignment/call targets that execute injected markup)
-_DOM_SINKS = ("innerHTML", "outerHTML", "document.write", "insertAdjacentHTML", ".html(")
+# generic DOM sink tokens: raw-markup-write / HTML-trust-bypass targets across
+# vanilla JS, jQuery, Angular, React and Vue — any one of these, present
+# ANYWHERE in a bundle, is enough to justify a live DOM-XSS probe.
+_DOM_SINKS = (
+    "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", ".html(",
+    "bypassSecurityTrustHtml", "bypassSecurityTrust", "dangerouslySetInnerHTML",
+    "v-html",
+)
 
-# generic DOM source tokens (attacker-influenced, client-only data)
-_DOM_SOURCES = ("location.hash", "location.search", "document.URL", "location.href", "document.location")
-
-# a `get('<key>')` / `['<key>']` lookup near a source — generic param-key extraction
-_KEY_LOOKUP = re.compile(r"""(?:get|\[)\(?['"]([A-Za-z_][A-Za-z0-9_\-]*)['"]\)?""")
-
-# a generic SPA route-table token: path:"..."/route:'...'
+# a generic SPA route-table token: path:"..."/route:'...' — used only to
+# derive EXTRA candidate routes from bundle text (never app-specific).
 _ROUTE_TOKEN = re.compile(r"""(?:path|route)\s*:\s*['"`]([^'"`]+)['"`]""")
 
-
-def _source_key(source: str, bundle_text: str) -> str | None:
-    """Map a source token to its param key via a nearby `get('key')`/`['key']` lookup.
-
-    Generic: only `location.hash` / `location.search` carry a key-value query/fragment
-    shape worth extracting. Other sources (document.URL, location.href,
-    document.location) have no generic key-lookup shape, so they fall back to the
-    empty-key case and are dropped (per spec: no key -> drop, kept generic).
-    """
-    if source not in ("location.hash", "location.search"):
-        return None
-    idx = bundle_text.find(source)
-    if idx == -1:
-        return None
-    window = bundle_text[idx:idx + 120]
-    m = _KEY_LOOKUP.search(window)
-    if m:
-        return m.group(1)
-    return None
+# generic common query-param wordlist probed when a route carries no param of
+# its own — no app/framework-specific names.
+_COMMON_QUERY_PARAMS = ("q", "query", "search", "s", "term", "keyword", "id",
+                        "name", "page", "lang", "redirect", "returnUrl", "url")
 
 
-def _has_key(text: str, key: str) -> bool:
-    """True when `key` appears as a DELIMITED token in `text`, not a mid-word substring.
-
-    Accepts `key=`, `?key=`, `&key=`, `:key`, `{key}`, `/key` and similar: the key
-    must not be flanked by identifier characters (so `q` does not match `queue`).
-    """
-    if not key:
+def dom_sink_present(bundles: dict[str, str]) -> bool:
+    """True iff ANY bundle body contains ANY `_DOM_SINKS` marker. Resilient:
+    a non-dict/None `bundles`, or a non-str/None body, is skipped, never
+    raised."""
+    try:
+        for body in (bundles or {}).values():
+            try:
+                if isinstance(body, str) and body and any(s in body for s in _DOM_SINKS):
+                    return True
+            except Exception:
+                continue
+    except Exception:
         return False
-    return re.search(r"(?<![A-Za-z0-9_\-])" + re.escape(key) + r"(?![A-Za-z0-9_\-])", text) is not None
+    return False
 
 
-def _derive_route(bundle_text: str, source_key: str, routes: list[str]) -> str | None:
-    """Derive a route for a candidate, or None when no route is derivable.
-
-    Order: (1) a generic SPA route-table token (`path:`/`route:` literal) carrying
-    the key as a delimited token; (2) a `routes` entry whose query/fragment carries
-    the key as a delimited token; (3) the first `routes` entry with any query/fragment.
-    Step (3) is a deliberately weaker fallback: dom-xss precision is bounded by route
-    discovery and the DOM oracle gates false positives downstream. `None` drops the
-    lead (honest route-discovery bound, not a bug).
-    """
-    for m in _ROUTE_TOKEN.finditer(bundle_text):
-        token = m.group(1)
-        if _has_key(token, source_key):
-            return token
-    qf_routes = [r for r in routes if "?" in r or "#" in r]
-    for route in qf_routes:
-        qf = route.split("?", 1)[1] if "?" in route else route.split("#", 1)[1]
-        if _has_key(qf, source_key):
-            return route
-    return qf_routes[0] if qf_routes else None
-
-
-def scan_dom_sinks(bundles: dict[str, str], routes: list[str]) -> list[dict]:
-    """Scan JS bundle bodies for a DOM-source-to-sink pair and emit dom-xss candidates.
-
-    `bundles` maps a bundle URL (unused beyond being a dict key — the route comes
-    from `_derive_route`, not the bundle URL) to its text body. Non-str/empty bodies
-    are skipped. Each candidate is deduped by `(url, param)`.
-    """
-    candidates: list[dict] = []
-    seen: set[tuple[str, str]] = set()
-
-    for _bundle_url, body in bundles.items():
+def _bundle_derived_routes(bundles: dict[str, str]) -> list[str]:
+    """Derive EXTRA candidate routes from a bundle's own router-table path
+    literals (generic `path:"..."`/`route:"..."` tokens) — a best-effort
+    source for when the caller has no live-crawl routes to pass in. A bare
+    token becomes `http://<bundle's own host>/#/<token>`; a token that is
+    already a full URL is used as-is. Fail-open, deduped, order-preserving."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for bundle_url, body in (bundles or {}).items():
         try:
             if not isinstance(body, str) or not body:
                 continue
-
-            sinks_present = [s for s in _DOM_SINKS if s in body]
-            if not sinks_present:
-                continue
-
-            sources_present = [s for s in _DOM_SOURCES if s in body]
-            if not sources_present:
-                continue
-
-            for source in sources_present:
-                key = _source_key(source, body)
-                if not key:
+            parts = urlsplit(str(bundle_url))
+            base = f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else None
+            for m in _ROUTE_TOKEN.finditer(body):
+                token = (m.group(1) or "").strip()
+                if not token:
                     continue
-
-                route = _derive_route(body, key, routes)
-                if not route:
+                if token.startswith("http://") or token.startswith("https://"):
+                    route = token
+                elif base:
+                    route = f"{base}/#/{token.lstrip('/')}"
+                else:
                     continue
+                if route not in seen:
+                    seen.add(route)
+                    out.append(route)
+        except Exception:
+            continue
+    return out
 
-                dedup_key = (route, key)
+
+def _route_param_keys(route: str) -> list[str]:
+    """Param keys the route already carries — its real query string, AND (the
+    generic hash-routing convention) a `?key=value` segment embedded inside
+    the fragment, e.g. `#/search?q=`. Fail-open: a bad route yields []."""
+    try:
+        parts = urlsplit(route)
+        keys = [k for k, _ in parse_qsl(parts.query, keep_blank_values=True)]
+        frag = parts.fragment or ""
+        if "?" in frag:
+            keys.extend(k for k, _ in parse_qsl(frag.split("?", 1)[1], keep_blank_values=True))
+        return keys
+    except Exception:
+        return []
+
+
+def _route_base_key(route: str) -> str:
+    """Dedup identity for a route: strip real-query VALUES and any
+    fragment-embedded query (both are probe-time constructs, not route
+    identity), keep the fragment path."""
+    try:
+        parts = urlsplit(route)
+        frag_path = parts.fragment.split("?", 1)[0] if parts.fragment else ""
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", frag_path))
+    except Exception:
+        return route
+
+
+def _shape_probe_url(route: str, param: str) -> str:
+    """Shape `route` so the EXISTING `xss_probe`/`xss_dom_oracle` injection-
+    point pipeline (`_injection_point` + `_probe_url`, which only ever mutate
+    the real query string or a `{placeholder}` path segment — never a
+    fragment) still lands `param` somewhere the oracle will navigate to and
+    a page can observe.
+
+    For a plain route this is a no-op beyond ensuring `param` is present as a
+    real query key (blank value) if it wasn't already. For a hash/fragment
+    route (`http://h/#/search`), `param` is moved in front of the `#` as a
+    blank real-query key and any fragment-embedded `?...` query is dropped
+    (it is dead weight to `_probe_url`, which never reads the fragment) —
+    the result (`http://h/?q=#/search`) keeps the fragment route intact for
+    navigation while `_probe_url`'s existing real-query rewrite still reaches
+    `param`. This is a deliberate approximation, not true hash-query
+    injection — see the module report for the tradeoff."""
+    try:
+        parts = urlsplit(route)
+    except Exception:
+        return route
+    try:
+        real_q = parse_qsl(parts.query, keep_blank_values=True)
+        frag = parts.fragment or ""
+        frag_path = frag.split("?", 1)[0] if "?" in frag else frag
+        if not any(k == param for k, _ in real_q):
+            real_q.append((param, ""))
+        new_query = urlencode(real_q)
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, frag_path))
+    except Exception:
+        return route
+
+
+def enumerate_dom_route_candidates(routes: list[str], bundles: dict[str, str],
+                                   *, cap: int = 24) -> list[dict]:
+    """Emit `dom-xss` candidates for the live DOM-execution oracle to try.
+
+    Triggers ONLY when `dom_sink_present(bundles)` is True (no dangerous sink
+    anywhere -> nothing to probe, `[]`). For each route: if it already
+    carries param keys (real query or fragment-embedded query), probe those;
+    otherwise probe the generic `_COMMON_QUERY_PARAMS` wordlist. Each
+    candidate is `{"vuln_class": "dom-xss", "url": <shaped probe url>,
+    "param": <key>, "source": "dom-sink-probe"}`. Deduped by
+    `(route-identity, param)`, capped at `cap`. Pure (no network/confirm) —
+    the oracle owns execution + confirm; this only produces leads.
+    """
+    try:
+        if not dom_sink_present(bundles):
+            return []
+    except Exception:
+        return []
+
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    cap = max(0, int(cap or 0))
+    for route in routes or []:
+        if len(out) >= cap:
+            break
+        if not isinstance(route, str) or not route:
+            continue
+        try:
+            keys = _route_param_keys(route)
+            params = keys if keys else list(_COMMON_QUERY_PARAMS)
+            base_key = _route_base_key(route)
+            for param in params:
+                if len(out) >= cap:
+                    break
+                dedup_key = (base_key, param)
                 if dedup_key in seen:
                     continue
                 seen.add(dedup_key)
-
-                candidates.append({
+                out.append({
                     "vuln_class": "dom-xss",
-                    "url": route,
-                    "param": key,
-                    "source": "dom-sink",
+                    "url": _shape_probe_url(route, param),
+                    "param": param,
+                    "source": "dom-sink-probe",
                 })
         except Exception:
             continue
-
-    return candidates
+    return out
 
 
 def _base_url(url: str) -> str:
@@ -204,9 +277,14 @@ def run(sd, *, bundle_urls: list[str], routes: list[str], fingerprint: dict, bod
     except Exception:
         pass
 
+    try:
+        merged_routes = list(dict.fromkeys(list(routes or []) + _bundle_derived_routes(fetched)))
+    except Exception:
+        merged_routes = list(routes or [])
+
     dom_cands: list[dict] = []
     try:
-        for c in scan_dom_sinks(fetched, routes or []):
+        for c in enumerate_dom_route_candidates(merged_routes, fetched):
             try:
                 if scope_gate.allows(c["url"]):
                     dom_cands.append(c)

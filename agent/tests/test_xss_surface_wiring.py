@@ -18,17 +18,15 @@ from amaterasu.agent import orchestrator as O
 from amaterasu.agent import xss_dom_oracle as XDO
 from amaterasu.agent.provider import FakeProvider
 
-# location.hash source -> innerHTML sink, key "q" extracted via the nearby
-# get("q") lookup, and an inline `path:` route-table token carrying that same
-# key as a delimited token -- so `_derive_route` resolves a route WITHOUT
-# needing a `routes` list (production passes routes=[]; see report). The
-# token must be a FULL URL, not a relative path: with routes=[] the only
-# route source left is this inline token, and a relative path is denied by
-# the fail-closed scope gate before it ever becomes a dom_cand (a real
-# production limitation of the routes=[] choice -- see report).
+# an innerHTML sink (sink-presence trigger, see xss_surface.py module
+# docstring) plus an inline `path:` route-table token carrying a full URL
+# (incl. its own "q" param) -- `_bundle_derived_routes` resolves a route from
+# this WITHOUT needing a persisted crawl-routes.json. A relative path token
+# would instead be built as a same-host `#/<path>` route by
+# `_bundle_derived_routes`, which is also in-scope -- a full URL is used here
+# only to pin the "already-a-URL" branch of that helper.
 _BUNDLE_JS = (
-    'var q=new URLSearchParams(location.hash.slice(1)).get("q");'
-    'el.innerHTML=q;'
+    'el.innerHTML=x;'
     'var routes=[{path:"https://h.test/search?q=1"}];'
 )
 
@@ -195,3 +193,33 @@ def test_bundle_urls_source_reads_bundles_and_sourcemaps_not_endpoints(tmp_path,
     assert set(captured["bundle_urls"]) == {
         f"https://{host}/main.js", f"https://{host}/main.js.map"}
     assert f"https://{host}/rest/decoy-not-a-bundle-url" not in captured["bundle_urls"]
+
+
+def test_crawl_routes_json_is_read_and_filtered_to_host(tmp_path, monkeypatch):
+    """`_crawl_seed_surface` persists crawl_live's own `routes` list to
+    `crawl-routes.json` (see the orchestrator edit); `_run_xss_surface_lane`
+    must read it back and pass this host's slice into `xss_surface.run`,
+    proving the --crawl route source (part (a) of the fix) is actually wired,
+    not just the bundle-text-derived fallback (part (b))."""
+    base, host = _bootstrap_apex(tmp_path)
+    apex = O.Apex(base / host)
+    (apex.dir / "crawl-routes.json").write_text(
+        json.dumps([f"https://{host}/#/search", "https://other-host.test/#/decoy"]),
+        encoding="utf-8")
+
+    monkeypatch.setattr(O, "_xss_surface_body_fn", lambda h: (lambda url: "x"))
+
+    captured = {}
+
+    def _fake_run(sd, *, routes, **kw):
+        captured["routes"] = list(routes)
+        return {"endpoints_added": 0, "dom_candidates": [], "ran": True}
+
+    monkeypatch.setattr(O.xss_surface, "run", _fake_run)
+
+    O.run(host, in_scope=[host], base=base, provider=FakeProvider([]),
+          runner_fn=lambda *a, **k: {"exit_code": 0, "raw": ""},
+          query_fn=lambda *a, **k: [], phases=["battery", "validate"],
+          battery_send_fn=_reflect)
+
+    assert captured["routes"] == [f"https://{host}/#/search"]
