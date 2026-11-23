@@ -1,0 +1,114 @@
+"""XSS surface lane — deterministic producers that feed XSS confirmers.
+
+`scan_dom_sinks` mines JS bundle text for a generic DOM-source-to-sink
+co-occurrence (e.g. `location.hash` flowing into `innerHTML`) and emits
+`dom-xss` candidate dicts. This is a GENERIC heuristic (token presence, not
+an AST parse) — no app/framework-specific selectors or route names anywhere.
+
+Pure + fail-open, mirroring `agent/js_api_miner.py`'s resilience: a bundle
+body that is non-str/None/won't-parse is skipped, never raised. This module
+only PRODUCES candidate dicts — it never confirms or promotes, and it makes
+no network/oracle calls.
+"""
+from __future__ import annotations
+
+import re
+
+# generic DOM sink tokens (assignment/call targets that execute injected markup)
+_DOM_SINKS = ("innerHTML", "outerHTML", "document.write", "insertAdjacentHTML", ".html(")
+
+# generic DOM source tokens (attacker-influenced, client-only data)
+_DOM_SOURCES = ("location.hash", "location.search", "document.URL", "location.href", "document.location")
+
+# a `get('<key>')` / `['<key>']` lookup near a source — generic param-key extraction
+_KEY_LOOKUP = re.compile(r"""(?:get|\[)\(?['"]([A-Za-z_][A-Za-z0-9_\-]*)['"]\)?""")
+
+# a generic SPA route-table token: path:"..."/route:'...'
+_ROUTE_TOKEN = re.compile(r"""(?:path|route)\s*:\s*['"`]([^'"`]+)['"`]""")
+
+
+def _source_key(source: str, bundle_text: str) -> str | None:
+    """Map a source token to its param key via a nearby `get('key')`/`['key']` lookup.
+
+    Generic: only `location.hash` / `location.search` carry a key-value query/fragment
+    shape worth extracting. Other sources (document.URL, location.href,
+    document.location) have no generic key-lookup shape, so they fall back to the
+    empty-key case and are dropped (per spec: no key -> drop, kept generic).
+    """
+    if source not in ("location.hash", "location.search"):
+        return None
+    idx = bundle_text.find(source)
+    if idx == -1:
+        return None
+    window = bundle_text[idx:idx + 120]
+    m = _KEY_LOOKUP.search(window)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _derive_route(bundle_text: str, source_key: str, routes: list[str]) -> str | None:
+    """Derive a route for a candidate, or None when no route is derivable.
+
+    Prefers a generic SPA route-table token (`path:`/`route:` string literal) that
+    carries the source key, then any route-table token at all, then falls back to
+    the first `routes` entry carrying a query/fragment. `None` drops the lead
+    (honest route-discovery bound, not a bug).
+    """
+    for m in _ROUTE_TOKEN.finditer(bundle_text):
+        token = m.group(1)
+        if source_key and source_key in token:
+            return token
+    for route in routes:
+        if "?" in route or "#" in route:
+            return route
+    return None
+
+
+def scan_dom_sinks(bundles: dict[str, str], routes: list[str]) -> list[dict]:
+    """Scan JS bundle bodies for a DOM-source-to-sink pair and emit dom-xss candidates.
+
+    `bundles` maps a bundle URL (unused beyond being a dict key — the route comes
+    from `_derive_route`, not the bundle URL) to its text body. Non-str/empty bodies
+    are skipped. Each candidate is deduped by `(url, param)`.
+    """
+    candidates: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    for _bundle_url, body in bundles.items():
+        try:
+            if not isinstance(body, str) or not body:
+                continue
+
+            sinks_present = [s for s in _DOM_SINKS if s in body]
+            if not sinks_present:
+                continue
+
+            sources_present = [s for s in _DOM_SOURCES if s in body]
+            if not sources_present:
+                continue
+
+            for source in sources_present:
+                key = _source_key(source, body)
+                if not key:
+                    continue
+
+                route = _derive_route(body, key, routes)
+                if not route:
+                    continue
+
+                dedup_key = (route, key)
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+
+                candidates.append({
+                    "vuln_class": "dom-xss",
+                    "url": route,
+                    "param": key,
+                    "source": "dom-sink",
+                })
+        except Exception:
+            continue
+
+    return candidates
