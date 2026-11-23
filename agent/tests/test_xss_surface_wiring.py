@@ -1,0 +1,94 @@
+"""Task 4: `xss_surface.run()` wired into the orchestrator's per-host hunt loop.
+
+Integration via `O.run(...)` (mirrors `test_phase_auth_hunt_routing.py`'s
+Apex-bootstrap / FakeProvider / `_events` harness): a seeded fingerprint
+carries one JS bundle URL; a fake `body_fn` (injected through the
+`_xss_surface_body_fn` seam) serves bundle text carrying a generic DOM
+source->sink pair plus an inline route-table token for the same param key, so
+`xss_surface.run` stashes exactly one dom-xss candidate on
+`sd.state["xss_dom_sink_candidates"]`. `xss_dom_oracle.xss_dom_check` is
+monkeypatched to a fixed `executed=True` verdict (so the test never drives a
+real browser), proving that the merged `dom_cands` path through
+`_battery_bridge` -> `_route_dom_xss_leads` reaches `_validate_candidate` --
+the 7-Q gate seam.
+"""
+import json
+
+from amaterasu.agent import orchestrator as O
+from amaterasu.agent import xss_dom_oracle as XDO
+from amaterasu.agent.provider import FakeProvider
+
+# location.hash source -> innerHTML sink, key "q" extracted via the nearby
+# get("q") lookup, and an inline `path:` route-table token carrying that same
+# key as a delimited token -- so `_derive_route` resolves a route WITHOUT
+# needing a `routes` list (production passes routes=[]; see report). The
+# token must be a FULL URL, not a relative path: with routes=[] the only
+# route source left is this inline token, and a relative path is denied by
+# the fail-closed scope gate before it ever becomes a dom_cand (a real
+# production limitation of the routes=[] choice -- see report).
+_BUNDLE_JS = (
+    'var q=new URLSearchParams(location.hash.slice(1)).get("q");'
+    'el.innerHTML=q;'
+    'var routes=[{path:"https://h.test/search?q=1"}];'
+)
+
+
+def _bootstrap_apex(tmp_path, host="h.test"):
+    base = tmp_path / "targets"
+    apex = O.Apex(base / host)
+    apex.add_subdomain(host, live=True, tech=["nginx"], tier="core")
+    sd = apex.subdomain(host)
+    sd.set_fingerprint({
+        "server": {"cve": []},
+        "js": {"endpoints": [f"https://{host}/main.js"], "sourcemaps": [], "secrets": []},
+        "client": {},
+    })
+    apex.save()
+    return base, host
+
+
+def _reflect(method, url, headers, body):
+    return {"status": 200, "headers": {}, "body": ""}
+
+
+def _events(apex_dir):
+    return [json.loads(l) for l in
+            (apex_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+            if l.strip()]
+
+
+def test_xss_surface_run_wired_and_dom_candidate_reaches_validate(tmp_path, monkeypatch):
+    base, host = _bootstrap_apex(tmp_path)
+
+    monkeypatch.setattr(O, "_xss_surface_body_fn", lambda: (lambda url: _BUNDLE_JS))
+    monkeypatch.setattr(
+        XDO, "xss_dom_check",
+        lambda cand, *, scope_gate, dom_oracle_fn: {"ran": True, "executed": True})
+
+    validated = []
+
+    def _rec_validate(cand, **kw):
+        validated.append(cand)
+        return True
+
+    monkeypatch.setattr(O, "_validate_candidate", _rec_validate)
+
+    prov = FakeProvider([])
+    apex = O.run(host, in_scope=[host], base=base, provider=prov,
+                 runner_fn=lambda *a, **k: {"exit_code": 0, "raw": ""},
+                 query_fn=lambda *a, **k: [], phases=["battery", "validate"],
+                 battery_send_fn=_reflect)
+
+    sd = apex.subdomain(host)
+    assert sd.state.get("xss_dom_sink_candidates"), \
+        "xss_surface.run never stashed a dom-sink candidate"
+
+    ev = _events(apex.dir)
+    xss_events = [e for e in ev if e["type"] == "subsystem"
+                  and e["detail"].get("name") == "xss_surface"]
+    assert xss_events, "xss_surface subsystem event was never emitted"
+    assert xss_events[0]["detail"].get("ran") is True
+
+    dom_validated = [c for c in validated
+                      if (c.get("battery_evidence") or {}).get("otype") == "dom-xss"]
+    assert dom_validated, "the dom-sink candidate never reached _validate_candidate"

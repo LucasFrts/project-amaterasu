@@ -47,6 +47,7 @@ from amaterasu.agent import targeturl as targeturl_mod
 from amaterasu.agent import impact_validation
 from amaterasu.agent import xss_probe
 from amaterasu.agent import xss_dom_oracle
+from amaterasu.agent import xss_surface
 from amaterasu.agent import validate_drain
 from amaterasu.agent import race_validation
 from amaterasu.agent import triage as triage_mod
@@ -2063,6 +2064,23 @@ def _route_authz_leads(cands, *, theory, identities, scope_gate, send_fn,
     return staged
 
 
+# Scanner-scale bundle-fetch cap for the xss_surface lane (mirrors
+# `scanner_drive_budget`'s small per-run XSS-tool cap, not a bulk-scan budget).
+XSS_SURFACE_BUNDLE_BUDGET = 12
+
+
+def _xss_surface_body_fn():
+    """Bundle-body fetch seam for the xss_surface lane (`xss_surface.run`'s
+    `body_fn`). Returns None in production today: no live browser handle is
+    cleanly available at the point in the per-host loop where `xss_surface.run`
+    is invoked (the DOM-oracle CDP backend behind `_dom_oracle_fn` opens lazily
+    on the first candidate that reaches validate -- after this point, not
+    before), and opening one here just to fetch bundle bodies would contort the
+    orchestrator. A future wiring that threads an earlier-opened live handle
+    through can override this; tests inject a fake directly."""
+    return None
+
+
 def _route_dom_xss_leads(cands, *, scope_gate, dom_oracle_fn, check_fn=None) -> list[dict]:
     """Route SPA/DOM-XSS leads (server-body-blind reflections) through the live
     DOM-render oracle and stage ONLY the ones whose benign marker actually
@@ -2171,7 +2189,7 @@ def _battery_bridge(sd, *, validate_fn, identities=None, **vkw) -> dict:
     # deterministic path that gets a client-rendered XSS candidate to the 7-Q
     # gate — the server-body probe is blind to it, so without this every SPA XSS
     # stalled at `detect`.
-    dom_cands = brief.get("dom_candidates") or []
+    dom_cands = (brief.get("dom_candidates") or []) + (sd.state.get("xss_dom_sink_candidates") or [])
     _dom_oracle_fn = vkw.get("dom_oracle_fn")
     if dom_cands and _dom_oracle_fn is not None:
         for staged_dom in _route_dom_xss_leads(
@@ -5870,6 +5888,36 @@ def _phase_hunt(rs: RunState) -> None:
         # whether a second one may. Each still carries the escalation brief, so
         # F5's own concern (leads 2..N falling into an UNBRIEFED hunt) holds.
         _escalated_endpoints: dict[str, set[str]] = {}
+        # XSS-surface lane (Task 4 wiring): deterministic injection-point
+        # enumeration + DOM-sink bundle scan, BEFORE `_battery_bridge` below so
+        # its param-bearing `xss` leads are already on sd.state["surface"] (feeds
+        # `_battery_endpoints`, which reads that same list) and its dom-sink
+        # candidates are already stashed on sd.state["xss_dom_sink_candidates"]
+        # (merged into `dom_cands` inside `_battery_bridge`'s own dom-xss routing).
+        # Guarded end-to-end: a failure here must never break the host loop.
+        #   - bundle_urls: the fingerprint's own js-mined endpoint list, filtered to
+        #     bundle-shaped URLs. The live `--crawl` bundle/route list
+        #     (`crawl.crawl_host`'s own "bundles"/"routes") is never persisted past
+        #     main()'s one-shot `_crawl_seed_surface` call -- it isn't reachable
+        #     here, so routes stays [] (the DOM-sink scanner's inline route-table
+        #     token path still works off bundle text alone).
+        #   - body_fn: `_xss_surface_body_fn()` -- None today. No live browser
+        #     handle exists yet at this point in the loop (the DOM-oracle CDP
+        #     backend behind `_dom_oracle_fn` opens LAZILY on the first candidate
+        #     that reaches validate, i.e. after this), and opening one here just to
+        #     fetch bundle bodies would be exactly the orchestrator-contortion the
+        #     task brief says to avoid. Degrades to reflected-only enumeration.
+        try:
+            _xss_fp = sd.state.get("fingerprint") or {}
+            _xss_bundle_urls = [u for u in (_xss_fp.get("js", {}) or {}).get("endpoints") or []
+                                if isinstance(u, str) and u.lower().endswith((".js", ".map", ".mjs"))]
+            xss_surface.run(
+                sd, bundle_urls=_xss_bundle_urls, routes=[], fingerprint=_xss_fp,
+                body_fn=_xss_surface_body_fn(), scope_gate=gate,
+                budget=XSS_SURFACE_BUNDLE_BUDGET, elog=elog,
+                host_tech=_xss_fp.get("server"))
+        except Exception as exc:  # noqa: BLE001 - degrade, never break the host loop
+            elog.subsystem("xss_surface", ran=False, fired=False, error=repr(exc)[:160])
         if rs.battery_enabled and sd.state.get("battery"):
             _bridge = _battery_bridge(
                 sd, validate_fn=_validate_candidate, identities=_iv_ids,
