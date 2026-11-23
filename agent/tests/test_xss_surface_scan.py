@@ -18,10 +18,13 @@ def test_scan_dom_sinks_skips_unparseable_bundle():
 
 
 def test_scan_dom_sinks_dedups():
-    js = 'x=location.hash;a.innerHTML=x;b.innerHTML=x;'  # same source+sink twice
-    out = scan_dom_sinks({"u1": js, "u2": js}, routes=["https://x/#/s?q="])
+    # same resolvable source->sink in two bundles => same (url,param) => one candidate
+    js = 'var q=new URLSearchParams(location.hash.slice(1)).get("q");a.innerHTML=q;b.innerHTML=q;'
+    out = scan_dom_sinks({"u1": js, "u2": js}, routes=["https://x/#/search?q="])
+    assert len(out) >= 1
     keys = {(c["url"], c["param"]) for c in out}
-    assert len(out) == len(keys)
+    assert len(out) == len(keys)   # no duplicate (url,param)
+    assert keys == {("https://x/#/search?q=", "q")}
 
 
 def test_scan_drops_candidate_when_no_route_derivable():
