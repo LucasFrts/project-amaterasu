@@ -100,6 +100,67 @@ def test_xss_surface_run_wired_and_dom_candidate_reaches_validate(tmp_path, monk
     assert dom_validated, "the dom-sink candidate never reached _validate_candidate"
 
 
+def _bootstrap_apex_reflective(tmp_path, host="h.test"):
+    """A host with a reflective-param surface endpoint already seeded (no JS
+    bundles). This is the REFLECTED arm of the lane:
+    `enumerate_injection_points` turns the seeded `.../search?q=` endpoint into
+    a param-bearing `xss` lead -- no bundle fetch needed."""
+    base = tmp_path / "targets"
+    apex = O.Apex(base / host)
+    apex.add_subdomain(host, live=True, tech=["nginx"], tier="core")
+    sd = apex.subdomain(host)
+    sd.set_fingerprint({
+        "server": {"cve": []},
+        "js": {"endpoints": [], "bundles": [], "sourcemaps": [], "secrets": []},
+        "client": {},
+    })
+    sd.add_surface([{"url": f"https://{host}/rest/products/search?q=", "method": "GET"}])
+    apex.save()
+    return base, host
+
+
+def test_reflected_xss_lead_reaches_battery_endpoints(tmp_path, monkeypatch):
+    """I1 regression: the lane's REFLECTED `source="xss-surface"` output must be
+    present in sd.state["surface"] BEFORE the battery assembles its endpoints
+    (`_battery_endpoints` reads that same list). Pre-fix the lane ran inside the
+    HUNT phase, AFTER `_battery_endpoints` had already been called during the
+    battery phase, so this capture was empty and the reflected enumerator output
+    reached no consumer in-run. This test FAILS against that ordering and PASSES
+    once the lane runs at the START of the battery phase.
+
+    Captures what `_battery_endpoints` sees by wrapping it (the sanctioned proof
+    per the fix brief); the key assertion is that a `source="xss-surface"` lead
+    is already in the surface the battery reads."""
+    base, host = _bootstrap_apex_reflective(tmp_path)
+    # the reflected arm needs no bundle fetch -- keep it fully offline.
+    monkeypatch.setattr(O, "_xss_surface_body_fn", lambda host: None)
+
+    seen = {"surface": [], "eps": []}
+    _real_be = O._battery_endpoints
+
+    def _capturing_be(sd, base_url):
+        # snapshot the surface the battery reads AT THE MOMENT it assembles
+        seen["surface"].extend(sd.state.get("surface", []) or [])
+        eps = _real_be(sd, base_url)
+        seen["eps"].extend(eps)
+        return eps
+
+    monkeypatch.setattr(O, "_battery_endpoints", _capturing_be)
+
+    O.run(host, in_scope=[host], base=base, provider=FakeProvider([]),
+          runner_fn=lambda *a, **k: {"exit_code": 0, "raw": ""},
+          query_fn=lambda *a, **k: [], phases=["battery", "validate"],
+          battery_send_fn=_reflect)
+
+    reflected = [s for s in seen["surface"]
+                 if s.get("source") == "xss-surface" and s.get("vuln_class") == "xss"]
+    assert reflected, \
+        "reflected xss-surface lead never reached _battery_endpoints (phase misordering)"
+    assert any("q" in (s.get("params") or []) for s in reflected)
+    # the battery actually assembled an endpoint carrying that reflective param
+    assert any("q" in (e.get("params") or []) for e in seen["eps"])
+
+
 def test_production_body_fn_is_a_callable_not_none():
     assert callable(O._xss_surface_body_fn("h.test"))
 

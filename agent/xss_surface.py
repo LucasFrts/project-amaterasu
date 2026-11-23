@@ -234,7 +234,7 @@ def run(sd, *, bundle_urls: list[str], routes: list[str], fingerprint: dict, bod
         outcome = "no_leads"
     try:
         elog.subsystem("xss_surface", ran=True, fired=bool(adds or dom_cands),
-                       endpoints_added=len(adds), dom_sinks_found=len(fetched),
+                       endpoints_added=len(adds), bundles_fetched=len(fetched),
                        dom_candidates_added=len(dom_cands), outcome=outcome)
     except Exception:
         pass

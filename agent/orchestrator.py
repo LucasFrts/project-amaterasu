@@ -2671,15 +2671,25 @@ def _phase_fingerprint(rs: RunState) -> None:
                     # computes this list (`extract_script_srcs` + `_resolve`) but
                     # discards it; stash it on fp["js"]["bundles"] so the xss_surface
                     # lane (Task 4) has real bundle URLs to fetch+scan, instead of
-                    # starving on the wrong field. Gated on `_fp_eps` (the same
-                    # status-in-DEEP_JS_OK signal fingerprint.py already computed)
-                    # so a dead/non-JS host doesn't pay for an extra fetch.
-                    if _fp_eps:
-                        try:
-                            from amaterasu.agent import js_api_miner as _jm2
-                            from amaterasu.agent.targeturl import (
-                                loopback_host_egress as _lb2, target_url as _turl2)
-                            _bbase = _turl2(host).rstrip("/")
+                    # starving on the wrong field.
+                    #
+                    # I2 fix: gate on the presence of resolved in-scope <script src>
+                    # bundle URLs THEMSELVES, NOT on mined-API-endpoint count
+                    # (`_fp_eps`). A pure client-side SPA (DOM sinks, in-bundle
+                    # routing, NO API calls) has `_fp_eps == []` yet is exactly the
+                    # DOM-XSS target this lane exists for -- the old `if _fp_eps:`
+                    # guard starved the DOM-sink scan on precisely those hosts. We
+                    # always do the <script src> fetch+resolve and persist whenever
+                    # it yields any in-scope .js/.mjs URL, independent of `_fp_eps`.
+                    # Still best-effort/guarded, and egress/scope-safe (M2: the root
+                    # GET is scope-gated too, defense-in-depth).
+                    try:
+                        from amaterasu.agent import js_api_miner as _jm2
+                        from amaterasu.agent.targeturl import (
+                            loopback_host_egress as _lb2, target_url as _turl2)
+                        _bbase = _turl2(host).rstrip("/")
+                        _bundle_urls: list[str] = []
+                        if rs.gate.allows(_bbase):  # M2: scope-gate the root GET
                             _bfetch = _jm2._direct_get if _lb2(_bbase) else _jm2._proxy_get
                             _bhtml = _bfetch(_bbase + "/")
                             _bsrcs = [_jm2._resolve(s, _bbase)
@@ -2687,16 +2697,16 @@ def _phase_fingerprint(rs: RunState) -> None:
                             _bundle_urls = [u for u in dict.fromkeys(_bsrcs)
                                            if rs.gate.allows(u)
                                            and u.lower().endswith((".js", ".mjs"))]
-                            if _bundle_urls:
-                                fp.setdefault("js", {})["bundles"] = _bundle_urls
-                                sd.set_fingerprint(fp)
-                            rs.elog.subsystem("js_bundle_urls", host=host,
-                                              phase="fingerprint",
-                                              bundles=len(_bundle_urls))
-                        except Exception as _bu_exc:
-                            rs.elog.subsystem("js_bundle_urls", host=host,
-                                              phase="fingerprint", bundles=0,
-                                              error=repr(_bu_exc)[:200])
+                        if _bundle_urls:
+                            fp.setdefault("js", {})["bundles"] = _bundle_urls
+                            sd.set_fingerprint(fp)
+                        rs.elog.subsystem("js_bundle_urls", host=host,
+                                          phase="fingerprint",
+                                          bundles=len(_bundle_urls))
+                    except Exception as _bu_exc:
+                        rs.elog.subsystem("js_bundle_urls", host=host,
+                                          phase="fingerprint", bundles=0,
+                                          error=repr(_bu_exc)[:200])
                     tech = fingerprint_mod.flat_tech(fp)
                     sub = next(s for s in rs.apex.state["subdomains"] if s["host"] == host)
                     sub["tech"] = tech
@@ -3323,6 +3333,54 @@ def _build_oob_collaborator(rs: RunState):
         return NullCollaborator()
 
 
+def _run_xss_surface_lane(rs: RunState) -> None:
+    """XSS-surface lane (Task 4): deterministic injection-point enumeration +
+    DOM-sink bundle scan. Run at the START of the battery phase -- BEFORE each
+    host's `_battery_endpoints` reads `sd.state["surface"]` (`_run_battery` ->
+    `_battery_endpoints`), so the enumerated param-bearing `xss` leads are
+    already present for the reflected-XSS battery templates to bind (zero-LLM
+    reflected confirmation).
+
+    This is the I1 relocation fix: the lane used to run inside `_phase_hunt`,
+    AFTER the battery had already assembled its endpoints (battery runs before
+    hunt and re-assembly is guarded off), so its appended `source="xss-surface"`
+    reflected items reached NO consumer in-run. The dom-sink candidates it
+    stashes on `sd.state["xss_dom_sink_candidates"]` are saved to state and
+    consumed LATER by `_battery_bridge`'s dom-xss routing during the (always-run)
+    hunt phase -- a single callsite feeds BOTH consumers.
+
+    - bundle_urls: fp["js"]["bundles"] (resolved <script src> URLs the
+      fingerprint phase persists) + fp["js"]["sourcemaps"]; NOT
+      fp["js"]["endpoints"] (API paths mined FROM INSIDE a bundle's text).
+    - routes: [] -- the live --crawl route list isn't persisted here; the
+      DOM-sink scanner's inline route-table token path works off bundle text.
+    - body_fn: `_xss_surface_body_fn(host)` (js_api_miner plain-HTTP bundle
+      fetcher; direct for loopback, egress proxy otherwise). run() scope-gates
+      each URL first. Tests inject a fake body_fn directly.
+
+    Guarded per host: a failure never breaks the battery phase.
+    """
+    for sub in rs.apex.state.get("subdomains", []):
+        host = sub["host"]
+        sd = rs.apex.subdomain(host)
+        try:
+            _xss_fp = sd.state.get("fingerprint") or {}
+            _xss_js = _xss_fp.get("js", {}) or {}
+            _xss_bundle_urls = list(dict.fromkeys(
+                (_xss_js.get("bundles") or []) + (_xss_js.get("sourcemaps") or [])))
+            xss_surface.run(
+                sd, bundle_urls=_xss_bundle_urls, routes=[], fingerprint=_xss_fp,
+                body_fn=_xss_surface_body_fn(host), scope_gate=rs.gate,
+                budget=XSS_SURFACE_BUNDLE_BUDGET, elog=rs.elog,
+                host_tech=_xss_fp.get("server"))
+        except Exception as exc:  # noqa: BLE001 - degrade, never break the battery phase
+            try:
+                rs.elog.subsystem("xss_surface", ran=False, fired=False,
+                                  error=repr(exc)[:160])
+            except Exception:
+                pass
+
+
 def _phase_battery(rs: RunState) -> None:
     """battery: the deterministic pre-hunt exploit battery (seed-only, zero-LLM).
 
@@ -3335,6 +3393,11 @@ def _phase_battery(rs: RunState) -> None:
     function's docstring for the per-host endpoint shape it produces.
     """
     rs.set_phase("battery")
+    # XSS-surface lane (I1): enumerate reflected injection points + scan DOM
+    # sinks BEFORE any host's `_battery_endpoints` reads sd.state["surface"],
+    # so the appended param-bearing `xss` leads are templated by the battery
+    # (the dom stash it also sets is consumed later by `_battery_bridge`).
+    _run_xss_surface_lane(rs)
     bsend = rs.battery_send_fn or replay_mod.build_send_fn()
     from amaterasu.agent import config as config_mod
     from amaterasu.agent.pacer import Pacer
@@ -5926,38 +5989,14 @@ def _phase_hunt(rs: RunState) -> None:
         # whether a second one may. Each still carries the escalation brief, so
         # F5's own concern (leads 2..N falling into an UNBRIEFED hunt) holds.
         _escalated_endpoints: dict[str, set[str]] = {}
-        # XSS-surface lane (Task 4 wiring): deterministic injection-point
-        # enumeration + DOM-sink bundle scan, BEFORE `_battery_bridge` below so
-        # its param-bearing `xss` leads are already on sd.state["surface"] (feeds
-        # `_battery_endpoints`, which reads that same list) and its dom-sink
-        # candidates are already stashed on sd.state["xss_dom_sink_candidates"]
-        # (merged into `dom_cands` inside `_battery_bridge`'s own dom-xss routing).
-        # Guarded end-to-end: a failure here must never break the host loop.
-        #   - bundle_urls: fp["js"]["bundles"] (the resolved <script src> bundle-URL
-        #     list fingerprint persists -- see the js_bundle_urls block above) plus
-        #     fp["js"]["sourcemaps"]. NOT fp["js"]["endpoints"] -- those are API
-        #     PATHS mined FROM INSIDE a bundle's text, not bundle URLs themselves;
-        #     filtering them by suffix starved this lane to ~nothing in production.
-        #     The live `--crawl` bundle/route list (`crawl.crawl_host`'s own
-        #     "bundles"/"routes") is never persisted past main()'s one-shot
-        #     `_crawl_seed_surface` call -- it isn't reachable here, so routes
-        #     stays [] (the DOM-sink scanner's inline route-table token path still
-        #     works off bundle text alone).
-        #   - body_fn: `_xss_surface_body_fn(host)` -- the js_api_miner plain-HTTP
-        #     bundle fetcher (direct for loopback, egress proxy otherwise); bundles
-        #     are static files, no browser needed. run() scope-gates each URL first.
-        try:
-            _xss_fp = sd.state.get("fingerprint") or {}
-            _xss_js = _xss_fp.get("js", {}) or {}
-            _xss_bundle_urls = list(dict.fromkeys(
-                (_xss_js.get("bundles") or []) + (_xss_js.get("sourcemaps") or [])))
-            xss_surface.run(
-                sd, bundle_urls=_xss_bundle_urls, routes=[], fingerprint=_xss_fp,
-                body_fn=_xss_surface_body_fn(sub["host"]), scope_gate=gate,
-                budget=XSS_SURFACE_BUNDLE_BUDGET, elog=elog,
-                host_tech=_xss_fp.get("server"))
-        except Exception as exc:  # noqa: BLE001 - degrade, never break the host loop
-            elog.subsystem("xss_surface", ran=False, fired=False, error=repr(exc)[:160])
+        # XSS-surface lane: moved OUT of this hunt loop to the START of the
+        # battery phase (`_run_xss_surface_lane`, I1 fix). It must run BEFORE
+        # `_battery_endpoints` reads sd.state["surface"] so its reflected
+        # `source="xss-surface"` leads are actually templated; running it here
+        # (after battery assembled its endpoints) left that reflected output
+        # dead in-run. Its dom-sink stash on sd.state["xss_dom_sink_candidates"]
+        # is persisted in state, so `_battery_bridge` below still merges it into
+        # `dom_cands` -- both consumers fed from the single battery-phase call.
         if rs.battery_enabled and sd.state.get("battery"):
             _bridge = _battery_bridge(
                 sd, validate_fn=_validate_candidate, identities=_iv_ids,

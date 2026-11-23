@@ -464,7 +464,7 @@ def test_render_health_md_without_events_is_unchanged():
 
 def test_xss_surface_fired_when_emitted():
     g = grade([_sub("xss_surface", ran=True, fired=True, endpoints_added=3,
-                    dom_sinks_found=1, dom_candidates_added=1, outcome="ok")])
+                    bundles_fetched=1, dom_candidates_added=1, outcome="ok")])
     assert g["xss_surface"]["status"] == "FIRED"
     assert g["xss_surface"]["count"] == 1
     md = render_health_md(g)
