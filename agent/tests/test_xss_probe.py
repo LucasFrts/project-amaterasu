@@ -59,6 +59,51 @@ def test_probe_url_appends_missing_param():
     assert "q=MARK" in url
 
 
+# --- fragment-query (hash-routed SPA) injection -----------------------------
+# A hash-router SPA (the dominant SPA routing style) only ever reads
+# `location.hash`, never `location.search` -- a candidate whose param gets
+# injected into the REAL query (before `#`) builds a URL the router never
+# parses, so the DOM oracle never observes execution: a guaranteed false
+# negative. `_injection_point`/`_probe_url` must be fragment-aware so the
+# marker lands INSIDE the fragment for a route-shaped fragment.
+
+def test_injection_point_picks_fragment_query_for_hash_route():
+    assert xp._injection_point("http://h.test/#/search", "q") == ("fragment_query", "q")
+
+
+def test_injection_point_still_prefers_real_query_when_param_already_there():
+    # unchanged behavior: a param that's already a REAL query key stays on
+    # the "query" kind even if the url also carries an unrelated fragment.
+    assert xp._injection_point("http://h.test/x?q=1#/search", "q") == ("query", "q")
+
+
+def test_probe_url_injects_into_fragment_for_fragment_query_kind():
+    url = xp._probe_url("http://h.test/#/search", "fragment_query", "q", "MARKER")
+    assert url == "http://h.test/#/search?q=MARKER"
+
+
+def test_probe_url_fragment_query_replaces_existing_fragment_value():
+    url = xp._probe_url("http://h.test/#/search?q=1", "fragment_query", "q", "MARKER")
+    assert url == "http://h.test/#/search?q=MARKER"
+
+
+def test_probe_url_fragment_query_leaves_real_query_untouched():
+    url = xp._probe_url("http://h.test/x?a=1#/search", "fragment_query", "q", "MARKER")
+    assert "a=1" in url and "q=MARKER" in url
+    from urllib.parse import urlsplit
+    parts = urlsplit(url)
+    assert parts.query == "a=1"
+    assert parts.fragment == "/search?q=MARKER"
+
+
+def test_plain_query_route_unaffected_by_fragment_awareness():
+    # byte-identical pre-existing behavior for a non-fragment candidate
+    # (the server-body xss_check relies on this).
+    assert xp._injection_point("http://h.test/path?q=", "q") == ("query", "q")
+    url = xp._probe_url("http://h.test/path?q=", "query", "q", "MARKER")
+    assert url == "http://h.test/path?q=MARKER"
+
+
 def test_probe_url_substitutes_path_placeholder_percent_encoded():
     url = xp._probe_url("https://h.t/products/{id}/reviews", "path", "id", '"><xss-MARK>')
     assert "{id}" not in url

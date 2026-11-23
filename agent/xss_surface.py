@@ -25,7 +25,7 @@ selectors or route names anywhere.
 from __future__ import annotations
 
 import re
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 # generic DOM sink tokens: raw-markup-write / HTML-trust-bypass targets across
 # vanilla JS, jQuery, Angular, React and Vue — any one of these, present
@@ -122,35 +122,25 @@ def _route_base_key(route: str) -> str:
 
 
 def _shape_probe_url(route: str, param: str) -> str:
-    """Shape `route` so the EXISTING `xss_probe`/`xss_dom_oracle` injection-
-    point pipeline (`_injection_point` + `_probe_url`, which only ever mutate
-    the real query string or a `{placeholder}` path segment — never a
-    fragment) still lands `param` somewhere the oracle will navigate to and
-    a page can observe.
+    """Return `route` unchanged as the candidate's probe URL.
 
-    For a plain route this is a no-op beyond ensuring `param` is present as a
-    real query key (blank value) if it wasn't already. For a hash/fragment
-    route (`http://h/#/search`), `param` is moved in front of the `#` as a
-    blank real-query key and any fragment-embedded `?...` query is dropped
-    (it is dead weight to `_probe_url`, which never reads the fragment) —
-    the result (`http://h/?q=#/search`) keeps the fragment route intact for
-    navigation while `_probe_url`'s existing real-query rewrite still reaches
-    `param`. This is a deliberate approximation, not true hash-query
-    injection — see the module report for the tradeoff."""
-    try:
-        parts = urlsplit(route)
-    except Exception:
-        return route
-    try:
-        real_q = parse_qsl(parts.query, keep_blank_values=True)
-        frag = parts.fragment or ""
-        frag_path = frag.split("?", 1)[0] if "?" in frag else frag
-        if not any(k == param for k, _ in real_q):
-            real_q.append((param, ""))
-        new_query = urlencode(real_q)
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, frag_path))
-    except Exception:
-        return route
+    `xss_probe._injection_point`/`_probe_url` are now fragment-aware (see
+    their own docstrings): a param not already a REAL query key on a URL
+    that carries a non-empty fragment is correctly treated as a
+    `fragment_query` injection point and landed INSIDE the fragment
+    (`http://h/#/search` + param `q` -> probe url
+    `http://h/#/search?q=<marker>`), which is exactly where a hash-router SPA
+    (the dominant SPA routing style — it reads ONLY `location.hash`, never
+    `location.search`) actually looks. An earlier version of this function
+    pre-stuffed `param` into the REAL query as a workaround for
+    `_injection_point` not understanding fragments — that workaround is now
+    counter-productive: pre-adding `param` to the real query makes
+    `_injection_point` see it as an already-real-query key and pick
+    `"query"` instead of `"fragment_query"`, which is exactly the false
+    negative this function used to paper over with an "approximation". No
+    shaping is needed anymore; kept as a named seam (not inlined) so a
+    future caller-side normalization has one obvious place to add it."""
+    return route
 
 
 def enumerate_dom_route_candidates(routes: list[str], bundles: dict[str, str],

@@ -66,25 +66,49 @@ def skip_reason(cand: dict, *, send_fn) -> str | None:
 
 def _injection_point(url: str, param) -> tuple[str, str] | None:
     """Where to inject the marker: ("path", name) for an unresolved
-    `{name}` template segment still in the URL's path, else ("query", key)
-    for a query param. A hunt lead's URL is often still templated (e.g. a
-    listed route `/products/{id}/reviews` the hunter never substituted a
-    real id into) — that is a real, reachable injection point, not a dead
-    end, so it is tried before falling back to query. Preference order:
-    declared `param` matching a path placeholder > declared `param` as a
-    query key > the sole path placeholder (unambiguous) > the URL's first
-    query param. None when nothing above applies — a bare path with no
-    param and no template segment, nothing to probe without guessing."""
-    path_placeholders = _PATH_PLACEHOLDER.findall(urlsplit(url).path)
+    `{name}` template segment still in the URL's path; ("query", key) for a
+    REAL query param; ("fragment_query", key) for a param that lives inside
+    a hash-router's fragment (`#/search?q=...`) instead.
+
+    A hunt lead's URL is often still templated (e.g. a listed route
+    `/products/{id}/reviews` the hunter never substituted a real id into) —
+    that is a real, reachable injection point, not a dead end, so it is
+    tried before falling back to query. Preference order: declared `param`
+    matching a path placeholder > declared `param` already a REAL query key
+    > declared `param` only reachable via a route-shaped fragment (a
+    hash-router SPA reads ONLY `location.hash`, never `location.search`, so
+    a param not present in the real query but on a URL carrying a non-empty
+    fragment is a fragment-query candidate, not a dead query guess) >
+    declared `param` as a plain query key (no fragment at all, or a fragment
+    that isn't route-shaped) > the sole path placeholder (unambiguous) > the
+    URL's first real query param > the URL's first fragment-embedded query
+    param. None when nothing above applies — a bare path with no param and
+    no template segment, nothing to probe without guessing.
+
+    Non-fragment candidates are byte-identical to the pre-fragment-aware
+    behavior (the server-body `xss_check` relies on this — servers never see
+    a fragment, so this path never fires for it in practice)."""
+    parts = urlsplit(url)
+    path_placeholders = _PATH_PLACEHOLDER.findall(parts.path)
     p = str(param or "").strip()
+    frag = parts.fragment or ""
     if p and p in path_placeholders:
         return ("path", p)
     if p:
+        real_keys = {k for k, _ in parse_qsl(parts.query, keep_blank_values=True)}
+        if p not in real_keys and frag:
+            return ("fragment_query", p)
         return ("query", p)
     if len(path_placeholders) == 1:
         return ("path", path_placeholders[0])
-    q = parse_qsl(urlsplit(url).query, keep_blank_values=True)
-    return ("query", q[0][0]) if q else None
+    q = parse_qsl(parts.query, keep_blank_values=True)
+    if q:
+        return ("query", q[0][0])
+    if frag:
+        fq = parse_qsl(frag.split("?", 1)[1] if "?" in frag else "", keep_blank_values=True)
+        if fq:
+            return ("fragment_query", fq[0][0])
+    return None
 
 
 def _probe_url(url: str, kind: str, key: str, marker: str) -> str:
@@ -92,6 +116,25 @@ def _probe_url(url: str, kind: str, key: str, marker: str) -> str:
     if kind == "path":
         new_path = parts.path.replace("{" + key + "}", quote(marker, safe=""))
         return urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+    if kind == "fragment_query":
+        # A hash-router SPA reads ONLY the fragment, never the real query —
+        # inject `key=marker` into the FRAGMENT's own query component and
+        # leave the real query (`parts.query`) untouched.
+        frag = parts.fragment or ""
+        frag_path, _, frag_q = frag.partition("?")
+        fq = parse_qsl(frag_q, keep_blank_values=True)
+        replaced = False
+        new_fq = []
+        for k, v in fq:
+            if k == key and not replaced:
+                new_fq.append((k, marker))
+                replaced = True
+            else:
+                new_fq.append((k, v))
+        if not replaced:
+            new_fq.append((key, marker))
+        new_fragment = frag_path + ("?" + urlencode(new_fq) if new_fq else "")
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, new_fragment))
     q = parse_qsl(parts.query, keep_blank_values=True)
     replaced = False
     new_q = []
