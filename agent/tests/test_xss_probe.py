@@ -104,6 +104,50 @@ def test_plain_query_route_unaffected_by_fragment_awareness():
     assert url == "http://h.test/path?q=MARKER"
 
 
+# --- server-body probe is fenced off the fragment_query kind ---------------
+# `_injection_point`/`_probe_url` are shared by `xss_check` (server-body) and
+# `xss_dom_oracle.xss_dom_check` (live browser). A server NEVER sees a URL
+# fragment, so `fragment_query` must be reachable ONLY via the DOM oracle;
+# `xss_check`/`skip_reason` fence it by probing the fragment-less URL.
+
+def test_server_body_probe_ignores_fragment_injects_into_real_query():
+    captured = {}
+
+    def send_fn(method, url, headers, body):
+        captured["url"] = url
+        return {"status": 200, "headers": {"content-type": "text/html"}, "body": ""}
+
+    class Gate:
+        def allows(self, url):
+            return True
+
+    cand = {"vuln_class": "xss", "url": "http://h.test/page?q=1#frag", "param": "q"}
+    res = xp.xss_check(cand, scope_gate=Gate(), send_fn=send_fn)
+    assert res is not None
+    probe_url = captured["url"]
+    from urllib.parse import urlsplit
+    parts = urlsplit(probe_url)
+    assert "q=" in parts.query and parts.query != "q=1"  # marker replaced the real query
+    assert parts.fragment == ""  # never touched/re-added
+
+
+def test_server_body_probe_fragment_only_param_is_a_clean_skip():
+    # no declared param, and the ONLY key anywhere on this URL lives inside
+    # the fragment's own query -- a server never sees it, so this must read
+    # as a clean skip, not a silent "will run" that then quietly misses.
+    cand = {"vuln_class": "xss", "url": "http://h.test/page#/search?q=1"}
+    assert xp.skip_reason(cand, send_fn=lambda *a: None) == "no_injection_point"
+
+    def _unused(*a):
+        raise AssertionError("send_fn called despite no_injection_point")
+
+    class Gate:
+        def allows(self, url):
+            return True
+
+    assert xp.xss_check(cand, scope_gate=Gate(), send_fn=_unused) is None
+
+
 def test_probe_url_substitutes_path_placeholder_percent_encoded():
     url = xp._probe_url("https://h.t/products/{id}/reviews", "path", "id", '"><xss-MARK>')
     assert "{id}" not in url

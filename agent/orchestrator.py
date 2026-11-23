@@ -3380,8 +3380,12 @@ def _run_xss_surface_lane(rs: RunState) -> None:
             _xss_js = _xss_fp.get("js", {}) or {}
             _xss_bundle_urls = list(dict.fromkeys(
                 (_xss_js.get("bundles") or []) + (_xss_js.get("sourcemaps") or [])))
+            # Parsed-netloc match, not a substring test -- `host in r` would
+            # also match an unrelated route on "xh.test" for host "h.test".
+            # scope_gate re-filters downstream too, so this was never a
+            # safety issue, just a correctness one worth tightening.
             _xss_host_routes = [r for r in _xss_crawl_routes
-                                if isinstance(r, str) and host in r]
+                                if isinstance(r, str) and urlparse(r).netloc == host]
             xss_surface.run(
                 sd, bundle_urls=_xss_bundle_urls, routes=_xss_host_routes, fingerprint=_xss_fp,
                 body_fn=_xss_surface_body_fn(host), scope_gate=rs.gate,

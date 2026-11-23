@@ -51,7 +51,13 @@ def skip_reason(cand: dict, *, send_fn) -> str | None:
     """Why xss_check will not run for this candidate, or None if it will.
     Attributable, same reasoning as impact_validation.skip_reason — a silent
     skip reads the same whether no XSS candidate ever arrived or injection-point
-    extraction is broken, which is exactly how that module stayed dark before."""
+    extraction is broken, which is exactly how that module stayed dark before.
+
+    Checks the SAME fragment-less URL `xss_check` actually probes (a server
+    never sees a fragment, so a candidate whose only injection point lives in
+    the fragment must read as `no_injection_point` here too — otherwise this
+    would claim "will run" for a candidate `xss_check` then silently skips,
+    which is exactly the attribution gap this function exists to avoid)."""
     if send_fn is None:
         return "no_transport"
     if not _is_xss(cand.get("vuln_class")):
@@ -59,7 +65,9 @@ def skip_reason(cand: dict, *, send_fn) -> str | None:
     url = str(cand.get("url") or cand.get("endpoint") or "").strip()
     if not url:
         return "no_url"
-    if _injection_point(url, cand.get("param")) is None:
+    parts = urlsplit(url)
+    server_url = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+    if _injection_point(server_url, cand.get("param")) is None:
         return "no_injection_point"
     return None
 
@@ -163,13 +171,27 @@ def xss_check(cand: dict, *, scope_gate, send_fn) -> dict | None:
         if not _is_xss(cand.get("vuln_class")):
             return None
         url = str(cand.get("url") or cand.get("endpoint") or "").strip()
-        point = _injection_point(url, cand.get("param"))
-        if not url or point is None:
+        if not url:
+            return None
+        # A server NEVER sees a URL fragment (the browser strips it before
+        # the request leaves) — operate on the fragment-less URL so
+        # `_injection_point` can never pick the "fragment_query" kind here.
+        # That kind only makes sense for `xss_dom_oracle.xss_dom_check`,
+        # which drives a real browser (the browser DOES see the fragment)
+        # and passes the full URL. Without this fence, a candidate URL that
+        # happens to carry a `#fragment` (e.g. a route reused from the
+        # xss_surface DOM lane) would inject the marker into a fragment the
+        # server never receives — a silent false negative here, never a
+        # scope/FP issue, but worth fencing structurally rather than by luck.
+        _parts = urlsplit(url)
+        server_url = urlunsplit((_parts.scheme, _parts.netloc, _parts.path, _parts.query, ""))
+        point = _injection_point(server_url, cand.get("param"))
+        if point is None:
             return None
         kind, key = point
         marker = "ama" + secrets.token_hex(4)
         payload = f'"><xss-{marker}>'
-        probe_url = _probe_url(url, kind, key, payload)
+        probe_url = _probe_url(server_url, kind, key, payload)
         instance = {"method": "GET", "url": probe_url, "headers": {}, "body": None}
         rec = replay_mod.replay(instance, identity=None, scope_gate=scope_gate,
                                 send_fn=send_fn)
