@@ -47,22 +47,37 @@ def _source_key(source: str, bundle_text: str) -> str | None:
     return None
 
 
+def _has_key(text: str, key: str) -> bool:
+    """True when `key` appears as a DELIMITED token in `text`, not a mid-word substring.
+
+    Accepts `key=`, `?key=`, `&key=`, `:key`, `{key}`, `/key` and similar: the key
+    must not be flanked by identifier characters (so `q` does not match `queue`).
+    """
+    if not key:
+        return False
+    return re.search(r"(?<![A-Za-z0-9_\-])" + re.escape(key) + r"(?![A-Za-z0-9_\-])", text) is not None
+
+
 def _derive_route(bundle_text: str, source_key: str, routes: list[str]) -> str | None:
     """Derive a route for a candidate, or None when no route is derivable.
 
-    Prefers a generic SPA route-table token (`path:`/`route:` string literal) that
-    carries the source key, then any route-table token at all, then falls back to
-    the first `routes` entry carrying a query/fragment. `None` drops the lead
-    (honest route-discovery bound, not a bug).
+    Order: (1) a generic SPA route-table token (`path:`/`route:` literal) carrying
+    the key as a delimited token; (2) a `routes` entry whose query/fragment carries
+    the key as a delimited token; (3) the first `routes` entry with any query/fragment.
+    Step (3) is a deliberately weaker fallback: dom-xss precision is bounded by route
+    discovery and the DOM oracle gates false positives downstream. `None` drops the
+    lead (honest route-discovery bound, not a bug).
     """
     for m in _ROUTE_TOKEN.finditer(bundle_text):
         token = m.group(1)
-        if source_key and source_key in token:
+        if _has_key(token, source_key):
             return token
-    for route in routes:
-        if "?" in route or "#" in route:
+    qf_routes = [r for r in routes if "?" in r or "#" in r]
+    for route in qf_routes:
+        qf = route.split("?", 1)[1] if "?" in route else route.split("#", 1)[1]
+        if _has_key(qf, source_key):
             return route
-    return None
+    return qf_routes[0] if qf_routes else None
 
 
 def scan_dom_sinks(bundles: dict[str, str], routes: list[str]) -> list[dict]:

@@ -30,3 +30,18 @@ def test_scan_dom_sinks_dedups():
 def test_scan_drops_candidate_when_no_route_derivable():
     js = 'a.innerHTML=location.hash;'
     assert scan_dom_sinks({"u": js}, routes=[]) == []   # no route -> no lead (honest bound)
+
+
+def test_derive_route_key_does_not_bind_to_midword_token():
+    from amaterasu.agent.xss_surface import _derive_route
+    js = 'routes=[{path:"queue"}];'
+    assert _derive_route(js, "q", ["https://x/#/s?q="]) == "https://x/#/s?q="
+    assert _derive_route(js, "q", []) is None
+
+
+def test_derive_route_fallback_prefers_key_carrying_route():
+    from amaterasu.agent.xss_surface import _derive_route
+    routes = ["https://x/#/a?z=1", "https://x/#/s?q="]
+    assert _derive_route("", "q", routes) == "https://x/#/s?q="
+    # weaker fallback: no route carries the key -> first query/fragment route
+    assert _derive_route("", "k", routes) == "https://x/#/a?z=1"
