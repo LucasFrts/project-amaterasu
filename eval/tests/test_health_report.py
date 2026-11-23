@@ -460,3 +460,32 @@ def test_render_health_md_without_events_is_unchanged():
     from amaterasu.eval.health_report import render_health_md
 
     assert render_health_md({}) == render_health_md({}, events=None)
+
+
+def test_xss_surface_fired_when_emitted():
+    g = grade([_sub("xss_surface", ran=True, fired=True, endpoints_added=3,
+                    dom_sinks_found=1, dom_candidates_added=1, outcome="ok")])
+    assert g["xss_surface"]["status"] == "FIRED"
+    assert g["xss_surface"]["count"] == 1
+    md = render_health_md(g)
+    assert any(ln.startswith("| xss_surface | FIRED") for ln in md.splitlines())
+
+
+def test_xss_surface_not_run_event_is_still_evidence_not_dead():
+    # ran=False/fired=False (no input) is an emitted event: the lane was reached.
+    g = grade([_sub("xss_surface", ran=False, fired=False, outcome="no_input")])
+    assert g["xss_surface"]["status"] == "FIRED"
+
+
+def test_xss_surface_error_beats_fired():
+    g = grade([_sub("xss_surface", ran=False, fired=False, error="boom")])
+    assert g["xss_surface"]["status"] == "ERROR"
+
+
+def test_xss_surface_dead_when_hunt_reached_but_silent():
+    evs = [{"type": "phase_change", "detail": {"new": "hunt"}}]
+    assert grade(evs)["xss_surface"]["status"] == "DEAD"
+
+
+def test_xss_surface_skipped_when_run_never_reached_hunt():
+    assert grade([])["xss_surface"]["status"] == "SKIPPED"

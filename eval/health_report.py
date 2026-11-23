@@ -233,6 +233,11 @@ SPECS: tuple[Spec, ...] = (
          "Fix A: deterministic dalfox/xsstrike drive on a reflective reached-surface lead",
          enabled=lambda cfg: cfg.get("scanner_drive", True) is not False,
          requires_event=_scanner_eligible_verdict),
+    Spec("xss_surface", _named("xss_surface"),
+         "XSS surface lane: reflective injection-point completeness + DOM-sink "
+         "scan of JS bundles -> hunt surface/dom_candidates. Emits one subsystem "
+         "event per host (ran/fired/outcome) once the hunt phase is reached.",
+         requires_event=_entered_phase("hunt")),
     Spec("wellknown_seed", _named("wellknown_seed"),
          "generic well-known-file / redirect-param recon seeder -> seed surface "
          "(info-disclosure + open-redirect leads). ALWAYS emits one subsystem "
