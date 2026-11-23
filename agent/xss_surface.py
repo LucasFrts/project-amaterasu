@@ -127,3 +127,45 @@ def scan_dom_sinks(bundles: dict[str, str], routes: list[str]) -> list[dict]:
             continue
 
     return candidates
+
+
+def _base_url(url: str) -> str:
+    return url.split("#", 1)[0].split("?", 1)[0]
+
+
+def enumerate_injection_points(surface: list[dict], host_tech: dict | None = None) -> list[dict]:
+    """Turn harvested surface endpoints into param-bearing `xss` leads.
+
+    Uses `endpoint_matrix`'s own classifier (no app-specific rules). A
+    `(url, param)` already carried in some surface item's explicit `params`
+    is not re-emitted. Pure + fail-open: a bad item is skipped. Deduped by
+    `(url, param)`.
+    """
+    from amaterasu.agent import endpoint_matrix
+
+    represented: set[tuple[str, str]] = set()
+    for it in surface or []:
+        try:
+            for p in it.get("params") or []:
+                represented.add((_base_url(it["url"]), str(p)))
+        except Exception:
+            continue
+
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for it in surface or []:
+        try:
+            url = it["url"]
+            method = it.get("method") or "GET"
+            ep = endpoint_matrix.url_to_endpoint(url, method)
+            for cls, param, _tier, _rank in endpoint_matrix.endpoint_vuln_classes(ep, host_tech):
+                if cls != "xss" or not param:
+                    continue
+                if (_base_url(url), param) in represented or (url, param) in seen:
+                    continue
+                seen.add((url, param))
+                out.append({"url": url, "params": [param], "method": method,
+                            "vuln_class": "xss", "source": "xss-surface"})
+        except Exception:
+            continue
+    return out
