@@ -169,3 +169,73 @@ def enumerate_injection_points(surface: list[dict], host_tech: dict | None = Non
         except Exception:
             continue
     return out
+
+
+def run(sd, *, bundle_urls: list[str], routes: list[str], fingerprint: dict, body_fn,
+        scope_gate, budget: int, elog, host_tech: dict | None = None) -> dict:
+    """Fetch in-scope bundles, scan DOM sinks, enumerate injection points, stash, emit.
+
+    Appends enumerated `xss` items to `sd.state["surface"]` and stashes dom-xss
+    candidates on `sd.state["xss_dom_sink_candidates"]`. Produces leads only —
+    never confirms/promotes. Never raises. Emits exactly one `xss_surface`
+    subsystem event.
+    """
+    fetched: dict[str, str] = {}
+    errors = 0
+    try:
+        if body_fn is not None and bundle_urls:
+            n = 0
+            for url in bundle_urls:
+                if n >= max(0, int(budget or 0)):
+                    break
+                try:
+                    if not scope_gate.allows(url):
+                        continue
+                except Exception:
+                    continue  # fail-closed
+                n += 1
+                try:
+                    txt = body_fn(url)
+                except Exception:
+                    errors += 1
+                    continue
+                if isinstance(txt, str) and txt:
+                    fetched[url] = txt
+    except Exception:
+        pass
+
+    dom_cands: list[dict] = []
+    try:
+        for c in scan_dom_sinks(fetched, routes or []):
+            try:
+                if scope_gate.allows(c["url"]):
+                    dom_cands.append(c)
+            except Exception:
+                continue  # fail-closed
+    except Exception:
+        dom_cands = []
+
+    adds: list[dict] = []
+    try:
+        adds = enumerate_injection_points(sd.state.get("surface", []), host_tech)
+        sd.state.setdefault("surface", []).extend(adds)
+        sd.state["xss_dom_sink_candidates"] = dom_cands
+        sd.save()
+    except Exception:
+        pass
+
+    if errors and not (adds or dom_cands):
+        outcome = "fetch_errors"
+    elif adds or dom_cands:
+        outcome = "leads_added"
+    elif not fetched:
+        outcome = "no_bundles"
+    else:
+        outcome = "no_leads"
+    try:
+        elog.subsystem("xss_surface", ran=True, fired=bool(adds or dom_cands),
+                       endpoints_added=len(adds), dom_sinks_found=len(fetched),
+                       dom_candidates_added=len(dom_cands), outcome=outcome)
+    except Exception:
+        pass
+    return {"endpoints_added": len(adds), "dom_candidates": dom_cands, "ran": True}
