@@ -6685,6 +6685,23 @@ def enable_stall_dump() -> bool:
         return False
 
 
+def _select_notifier(mock: bool, target_base: str | None):
+    """Pick the desktop notifier backend for a run.
+
+    Returns a NullNotifier (no `notify-send`) for a --mock run OR for any
+    loopback --target-base (e.g. the Juice Shop eval on http://127.0.0.1:3005
+    or http://localhost:3000): a test-environment loopback run must not spam the
+    operator's desktop with alerts. A real external target still gets the live
+    LinuxNotifier. Detection is generic — the shared `_is_loopback_target`
+    helper, not any target-specific string — and null-safe (`target_base` may be
+    None/absent, which `_is_loopback_target` treats as not-loopback)."""
+    from amaterasu.agent.notify import LinuxNotifier, NullNotifier
+    from amaterasu.arsenal.runner import _is_loopback_target
+    if mock or _is_loopback_target(target_base):
+        return NullNotifier()
+    return LinuxNotifier()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     enable_stall_dump()
@@ -6957,8 +6974,10 @@ def main(argv: list[str] | None = None) -> int:
     if source_seed:
         crawl_seed = (crawl_seed or []) + source_seed
     try:
-        from amaterasu.agent.notify import LinuxNotifier, NullNotifier
-        notifier = NullNotifier() if args.mock else LinuxNotifier()
+        # Loopback target == test environment (e.g. the eval on 127.0.0.1:PORT):
+        # suppress desktop notifications so a local run doesn't spam the operator;
+        # real external-target hunts still get the live notifier. See _select_notifier.
+        notifier = _select_notifier(args.mock, getattr(args, "target_base", None))
         apex = run(args.apex, in_scope=in_scope, out_scope=out_scope, base=out_base, provider=provider,
                    notifier=notifier,
                    # --mock stays offline: no live probe / headless refresh of the session.
