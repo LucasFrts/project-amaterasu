@@ -3827,6 +3827,83 @@ def _openapi_iiv_endpoints(apex_dir, host: str, *, gate=None,
     return out
 
 
+def _js_mined_iiv_endpoints(apex_dir, host: str, *, base_url: str,
+                            gate=None, rank_base: int = 0) -> list[dict]:
+    """Deterministic IIV body feed from the JS-bundle API catalog --
+    independent of BOTH explore_bot's flaky live capture AND an OpenAPI spec
+    the target may not publish. Reads `recon/api_catalog.json`'s `catalog`
+    (written by `_js_catalog_seed_surface` -> `js_api_miner.mine_site` at recon
+    time, so it is already on disk by the time this post-explore_bot pass runs),
+    keeps the state-changing endpoints whose request-body FIELD NAMES the bundle
+    actually revealed (`js_api_miner.mine_body_shapes` -> `body_shape`), and
+    shapes each into the exact `_iiv_endpoint_from_record` dict the four
+    improper-input-validation templates bind to.
+
+    Why this exists: a real SPA defines the body it POSTs in its own client JS
+    (`http.post('/api/Feedbacks', {comment, rating, UserId})`), so the IIV
+    templates (privileged-field mass-assignment / negative-zero / oversize /
+    empty-required) can bind with NO browser, NO LLM, and NO OpenAPI spec -- the
+    common case the 21% eval left on the table (broken-access-control 1/9 +
+    improper-input-validation 1/10 both stalled at `detect`, hunted-but-no-
+    oracle, largely because this class had no observed body to run on).
+
+    Paths carrying an unresolved `{id}` placeholder are skipped: a body-POST
+    needs a concrete target and this feed deliberately does NOT invent an id
+    (that is lead_concretize's job, out of scope here). The mined catalog's
+    paths are relative to the APEX origin it was mined from, so the CALLER only
+    invokes this for the apex host (never replaying an apex path at a sibling
+    subdomain). Scope-gated + deduped; fail-open on a missing/malformed catalog.
+
+    FP-safety: emits LEADS only -- each flows through the unchanged
+    `assemble()`/`executor.run()`/`invalid-accepted` oracle + shared
+    WriteLedger, which still own confirmation. A wrong/incomplete mined shape
+    merely fails to confirm, never promotes."""
+    try:
+        path = Path(apex_dir) / "recon" / "api_catalog.json"
+        if not path.exists():
+            return []
+        import json as _json
+        data = _json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    catalog = (data or {}).get("catalog") or []
+    base = str(base_url or "").rstrip("/")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for e in catalog:
+        if not isinstance(e, dict):
+            continue
+        method = str(e.get("method") or "").upper()
+        if method not in ("POST", "PUT", "PATCH"):
+            continue
+        shape = e.get("body_shape")
+        if not isinstance(shape, dict) or not shape:
+            continue
+        p = str(e.get("path") or "")
+        if not p or "{" in p:  # unresolved path placeholder -> no concrete body target
+            continue
+        url = base + "/" + p.lstrip("/")
+        if gate is not None:
+            try:
+                if not gate.allows(url):
+                    continue
+            except Exception:
+                continue
+        if url in seen:
+            continue
+        seen.add(url)
+        out.append({
+            "method": method,
+            "path": p,
+            "url": url,
+            "inject_at": "body",
+            "vuln_class": "improper-input-validation",
+            "body_shape": dict(shape),
+            "corpus_rank": rank_base + len(out),
+        })
+    return out
+
+
 def _phase_iiv_explore_battery(rs: RunState) -> None:
     """B3b (IIV approach-B, Task 3): the post-explore_bot IIV-only battery
     pass. explore_bot's capture rows (`replay/explore/<host>.jsonl`, B1/B2)
@@ -3905,6 +3982,7 @@ def _phase_iiv_explore_battery(rs: RunState) -> None:
     all_rows = _explore_capture_rows(rs.apex.dir)
     total_bodies = 0
     openapi_bodies = 0
+    js_mined_bodies = 0
     hosts_with_bodies = 0
     hosts_ran = 0
     scenarios_executed_total = 0
@@ -3933,16 +4011,29 @@ def _phase_iiv_explore_battery(rs: RunState) -> None:
         spec_endpoints = _openapi_iiv_endpoints(
             rs.apex.dir, host, gate=getattr(rs, "gate", None),
             rank_base=len(records))
-        if not records and not spec_endpoints:
+        base_url = _host_seed_url(host)
+        # Third deterministic body feed (bot- AND spec-independent): request-body
+        # FIELD NAMES mined straight from the SPA's JS bundles
+        # (`_js_mined_iiv_endpoints` -> `recon/api_catalog.json`). Gated to the
+        # apex host the catalog was mined from -- its paths are relative to that
+        # origin, so replaying them at a sibling subdomain would be wrong.
+        # Ranked AFTER the explore + OpenAPI feeds so a genuinely-observed body
+        # always sorts first. Scope-gated + deduped inside the reader itself.
+        js_endpoints = (_js_mined_iiv_endpoints(
+            rs.apex.dir, host, base_url=base_url, gate=getattr(rs, "gate", None),
+            rank_base=len(records) + len(spec_endpoints))
+            if host == getattr(rs, "apex_host", None) else [])
+        if not records and not spec_endpoints and not js_endpoints:
             continue
-        total_bodies += len(records) + len(spec_endpoints)
+        total_bodies += len(records) + len(spec_endpoints) + len(js_endpoints)
         openapi_bodies += len(spec_endpoints)
+        js_mined_bodies += len(js_endpoints)
         hosts_with_bodies += 1
 
-        base_url = _host_seed_url(host)
         iiv_endpoints = [_iiv_endpoint_from_record(rec, idx)
                          for idx, rec in enumerate(records)]
         iiv_endpoints += spec_endpoints
+        iiv_endpoints += js_endpoints
         fp = sd.state.get("fingerprint", {}) or {}
         stats: dict = {}
         scenarios = assemble(host=base_url, fingerprint=fp, endpoints=iiv_endpoints,
@@ -3991,6 +4082,7 @@ def _phase_iiv_explore_battery(rs: RunState) -> None:
         rs.elog.subsystem("battery_iiv", phase="battery_iiv",
                           battery_iiv_bodies=total_bodies,
                           openapi_bodies=openapi_bodies,
+                          js_mined_bodies=js_mined_bodies,
                           hosts_with_bodies=hosts_with_bodies,
                           hosts_ran=hosts_ran,
                           scenarios_executed=scenarios_executed_total,
