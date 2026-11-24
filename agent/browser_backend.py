@@ -24,6 +24,14 @@ _NET_PAGE_SIZE = 200
 # never executes simply polls out and returns False after the budget.
 DOM_ORACLE_SETTLE_S = 6.0
 DOM_ORACLE_STEP_S = 0.5
+# One-time per-origin SPA bootstrap before the FIRST probe on that origin: load
+# the app root so its JS (and any client transport it opens, e.g. a websocket /
+# socket.io channel a client-side XSS solve or a victim path rides on) is live by
+# the time the payload-carrying URL renders. A cold single-nav straight to the
+# payload URL loses an emit that fires before the transport connects (measured
+# live against a hash-router SPA: cold nav never solved; bootstrap-first solved).
+# Generic — just warms the app; no target-specific knowledge.
+DOM_ORACLE_BOOTSTRAP_S = 4.0
 
 # A chrome-devtools-mcp tool response surfaces an OPEN JavaScript dialog (the MCP
 # server does NOT auto-dismiss alert()/confirm()/prompt()/beforeunload — it leaves
@@ -288,7 +296,8 @@ class LightpandaBackend:
 
 
 def make_dom_oracle(backend, *, settle_s: float = DOM_ORACLE_SETTLE_S,
-                    step_s: float = DOM_ORACLE_STEP_S):
+                    step_s: float = DOM_ORACLE_STEP_S,
+                    bootstrap_s: float = DOM_ORACLE_BOOTSTRAP_S):
     """Adapt a BrowserBackend into xss_dom_oracle's `dom_oracle_fn(url, probe)`
     seam: navigate to `url` (the benign execution-proof payload is already encoded
     in it) and report whether the payload actually EXECUTED in the page's JS
@@ -326,12 +335,33 @@ def make_dom_oracle(backend, *, settle_s: float = DOM_ORACLE_SETTLE_S,
     simply reports `dialog_fired` False. A fake backend in tests can script any
     channel."""
     _pop = getattr(backend, "pop_dialog", None)
+    _booted: set[str] = set()
+
+    def _origin(u: str) -> str:
+        try:
+            from urllib.parse import urlsplit, urlunsplit
+            p = urlsplit(u)
+            return urlunsplit((p.scheme, p.netloc, "", "", "")) if p.netloc else ""
+        except Exception:
+            return ""
 
     def _fn(url, probe):
         gname = (probe or {}).get("global") if isinstance(probe, dict) else None
         expect = (probe or {}).get("expect") if isinstance(probe, dict) else None
         if not gname or not expect:
             return None
+        # One-time per-origin bootstrap: warm the SPA (and any client transport a
+        # solve/victim path rides on) BEFORE the first payload nav on this origin,
+        # so an emit that fires during render actually lands (see the constant's
+        # note). Best-effort: a bootstrap failure never fails the probe.
+        orig = _origin(url)
+        if orig and orig not in _booted and bootstrap_s > 0:
+            try:
+                backend.navigate(orig + "/")
+                time.sleep(bootstrap_s)
+            except Exception:
+                pass
+            _booted.add(orig)   # don't retry a flaky bootstrap every probe
         # Clear any stale dialog so only a dialog fired by THIS probe's navigation
         # counts toward dialog_fired (consume-and-discard).
         if callable(_pop):

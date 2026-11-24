@@ -90,7 +90,7 @@ def test_make_dom_oracle_confirms_on_executed_global():
     # The handler executed: window[global] === expect, so the evaluate read-back
     # returns the expect token -> global_set True.
     be = _DomBackend("sentineltok99")
-    snap = make_dom_oracle(be)("http://h/x?q=p", _PROBE)
+    snap = make_dom_oracle(be, bootstrap_s=0.0)("http://h/x?q=p", _PROBE)
     assert snap["global_set"] is True
     assert be.nav == ["http://h/x?q=p"]        # navigated exactly once
 
@@ -100,7 +100,7 @@ def test_make_dom_oracle_reflection_without_execution_is_false():
     # so the global is unset and the read-back is empty -> global_set False, even
     # though the raw page body contained the marker text.
     be = _DomBackend("")
-    snap = make_dom_oracle(be, settle_s=0.0)("http://h/x?q=p", _PROBE)
+    snap = make_dom_oracle(be, settle_s=0.0, bootstrap_s=0.0)("http://h/x?q=p", _PROBE)
     assert snap["global_set"] is False
 
 
@@ -109,7 +109,7 @@ def test_make_dom_oracle_immune_to_source_echo():
     # that source carries the global NAME but never the `expect` sentinel, so a
     # source-echoing backend can never false-confirm.
     be = _DomBackend("() => (window['__amat_xss_abcd__'] || '')")
-    snap = make_dom_oracle(be, settle_s=0.0)("http://h/x?q=p", _PROBE)
+    snap = make_dom_oracle(be, settle_s=0.0, bootstrap_s=0.0)("http://h/x?q=p", _PROBE)
     assert snap["global_set"] is False
 
 
@@ -117,20 +117,20 @@ def test_make_dom_oracle_navigate_error_is_none():
     class _Boom(_DomBackend):
         def navigate(self, url):
             raise RuntimeError("no browser")
-    assert make_dom_oracle(_Boom(""))("http://h/x?q=p", _PROBE) is None
+    assert make_dom_oracle(_Boom(""), bootstrap_s=0.0)("http://h/x?q=p", _PROBE) is None
 
 
 def test_make_dom_oracle_evaluate_error_is_none():
     class _Boom(_DomBackend):
         def evaluate(self, script):
             raise RuntimeError("eval failed")
-    assert make_dom_oracle(_Boom(""), settle_s=0.0)("http://h/x?q=p", _PROBE) is None
+    assert make_dom_oracle(_Boom(""), settle_s=0.0, bootstrap_s=0.0)("http://h/x?q=p", _PROBE) is None
 
 
 def test_make_dom_oracle_bad_probe_is_none():
     be = _DomBackend("sentineltok99")
-    assert make_dom_oracle(be)("http://h/x?q=p", {"global": "", "expect": ""}) is None
-    assert make_dom_oracle(be)("http://h/x?q=p", None) is None
+    assert make_dom_oracle(be, bootstrap_s=0.0)("http://h/x?q=p", {"global": "", "expect": ""}) is None
+    assert make_dom_oracle(be, bootstrap_s=0.0)("http://h/x?q=p", None) is None
     assert be.nav == []                         # never navigated without a probe
 
 
@@ -196,7 +196,7 @@ def test_make_dom_oracle_confirms_via_dialog_fired():
     # An alert()-style payload fired a real dialog during the probe navigation ->
     # dialog_fired True (no block), even though the global channel stayed unset.
     be = _DialogBackend("", fires_dialog=True)
-    snap = make_dom_oracle(be)("http://h/x?q=p", _PROBE)
+    snap = make_dom_oracle(be, bootstrap_s=0.0)("http://h/x?q=p", _PROBE)
     assert snap["global_set"] is False
     assert snap["dialog_fired"] is True
     assert be.nav == ["http://h/x?q=p"]          # returned fast, navigated once
@@ -205,7 +205,7 @@ def test_make_dom_oracle_confirms_via_dialog_fired():
 def test_make_dom_oracle_reflection_only_dialog_fired_false():
     # FP-safety: a reflection-only page fired NO dialog -> dialog_fired False.
     be = _DialogBackend("", fires_dialog=False)
-    snap = make_dom_oracle(be, settle_s=0.0)("http://h/x?q=p", _PROBE)
+    snap = make_dom_oracle(be, settle_s=0.0, bootstrap_s=0.0)("http://h/x?q=p", _PROBE)
     assert snap["dialog_fired"] is False
     assert snap["global_set"] is False
 
@@ -216,14 +216,14 @@ def test_make_dom_oracle_clears_stale_dialog_before_probe():
     # re-fire reports dialog_fired False.
     be = _DialogBackend("", fires_dialog=False)
     be._dialog = {"message": "stale from an earlier page"}
-    snap = make_dom_oracle(be, settle_s=0.0)("http://h/x?q=p", _PROBE)
+    snap = make_dom_oracle(be, settle_s=0.0, bootstrap_s=0.0)("http://h/x?q=p", _PROBE)
     assert snap["dialog_fired"] is False
 
 
 def test_make_dom_oracle_backend_without_pop_dialog_reports_false():
     # A plain backend (no pop_dialog) keeps the old contract: dialog_fired False.
     be = _DomBackend("sentineltok99")
-    snap = make_dom_oracle(be)("http://h/x?q=p", _PROBE)
+    snap = make_dom_oracle(be, bootstrap_s=0.0)("http://h/x?q=p", _PROBE)
     assert snap["global_set"] is True and snap["dialog_fired"] is False
 
 
@@ -245,7 +245,7 @@ def test_make_dom_oracle_polls_until_async_render_fires():
     # The handler executes a couple of render ticks after navigate; a single read
     # would miss it. The settle poll catches it and confirms.
     be = _AsyncRenderBackend("sentineltok99", fire_after=2)
-    snap = make_dom_oracle(be, settle_s=5.0, step_s=0.01)("http://h/x?q=p", _PROBE)
+    snap = make_dom_oracle(be, settle_s=5.0, step_s=0.01, bootstrap_s=0.0)("http://h/x?q=p", _PROBE)
     assert snap["global_set"] is True
     assert be.nav == ["http://h/x?q=p"]          # navigated exactly once
     assert len(be.evals) >= 3                     # polled past the empty reads
@@ -255,14 +255,14 @@ def test_make_dom_oracle_never_executes_returns_false_dict_not_none():
     # A payload that never executes polls out and reports a (False) side-effect dict
     # — the page WAS read, so this is a definite negative, not UNKNOWN(None).
     be = _DomBackend("")
-    snap = make_dom_oracle(be, settle_s=0.0)("http://h/x?q=p", _PROBE)
+    snap = make_dom_oracle(be, settle_s=0.0, bootstrap_s=0.0)("http://h/x?q=p", _PROBE)
     assert snap is not None and snap["global_set"] is False
 
 
 def test_make_dom_oracle_confirms_on_first_read_without_waiting():
     # When the global is already set, the poll breaks immediately (no extra reads).
     be = _DomBackend("sentineltok99")
-    snap = make_dom_oracle(be, settle_s=5.0, step_s=5.0)("http://h/x?q=p", _PROBE)
+    snap = make_dom_oracle(be, settle_s=5.0, step_s=5.0, bootstrap_s=0.0)("http://h/x?q=p", _PROBE)
     assert snap["global_set"] is True
     assert len(be.evals) == 1                     # returned on the first read
 
@@ -277,7 +277,7 @@ def test_make_dom_oracle_dialog_fired_confirms_via_oracle():
 
     be = _DialogBackend("", fires_dialog=True)
     out = xss_dom_check({"vuln_class": "xss", "url": "http://h/app?q=v", "param": "q"},
-                        scope_gate=_Allow(), dom_oracle_fn=make_dom_oracle(be))
+                        scope_gate=_Allow(), dom_oracle_fn=make_dom_oracle(be, bootstrap_s=0.0))
     assert out is not None and out["executed"] is True
 
 
