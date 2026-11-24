@@ -79,6 +79,176 @@ def mine_endpoints(js_text: str) -> set[tuple[str, str]]:
     return out
 
 
+# ── request-body field-name mining (IIV body_shape feed) ──────────────────────
+# SPAs construct the request body they POST/PUT/PATCH directly in client JS
+# (`http.post(url, {comment, rating, UserId})`). `build_catalog` historically
+# emitted only a `body` sentinel param for a state-changing endpoint — never the
+# field NAMES. The improper-input-validation battery templates
+# (agent/battery/templates/improper-input-validation/*.yaml) can only bind to an
+# endpoint with an observed `body_shape` (loader._iv_can_bind); on a real SPA
+# that neither explore_bot captured a form POST for nor exposes an OpenAPI spec,
+# that body_shape never exists and the whole IIV class is inert. These functions
+# recover the top-level field NAMES straight from the bundle (never a value —
+# the keys only) so the IIV templates bind at recon time, deterministically.
+#
+# FP-safety: this produces LEADS, never findings. A mined body_shape feeds the
+# unchanged `invalid-accepted` oracle + shared WriteLedger; a wrong/incomplete
+# shape merely fails to confirm (its baseline/invalid write is rejected or the
+# structural confirm misses), never mints a false positive. Writes stay bounded
+# by BATTERY_MAX_WRITES_PER_RUN.
+
+# a `.post(` / `.put(` / `.patch(` call site (the http verbs that carry a body)
+_BODY_VERB_CALL = re.compile(r"\.(?P<method>post|put|patch)\s*\(", re.I)
+# a plain quoted API path inside a call-arg (not a backtick-only template URL)
+_QUOTED_PATH = re.compile(r"""['"`](?P<path>/[^'"`]+?)['"`]""")
+# a plausible JSON body field-name token (never a computed/`[x]` or method key)
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Generic numeric field-name leaves — the SAME money/quantity/rating vocabulary
+# the negative-zero template name-hints on, plus a few universal numerics. A
+# body field whose name is one of these is typed `int` so the negative-zero IIV
+# template (which binds ONLY to an int/float field) can fire on it; every other
+# field defaults to `str` (empty-required / privileged-field bind on those).
+# Deliberately generic REST vocabulary — no target-specific names.
+_NUMERIC_LEAF_HINTS = frozenset({
+    "rating", "amount", "quantity", "qty", "price", "total", "score", "count",
+    "balance", "value", "number", "num", "age", "stars", "stock", "points",
+    "level", "limit", "offset",
+})
+
+
+def _infer_body_field_type(field: str) -> str:
+    """Best-effort type NAME for a mined body field (values are unknown at a JS
+    call-site). Numeric-named leaves -> `int` (unlocks the negative-zero
+    template); everything else -> `str` (empty-required / privileged-field)."""
+    return "int" if field.lower() in _NUMERIC_LEAF_HINTS else "str"
+
+
+def _split_top_level(s: str, sep: str) -> list[str]:
+    """Split `s` on `sep` chars at bracket-depth 0 and outside any string
+    literal (`'..'`, `".."`, `` `..` ``). Escapes are honored; a backtick
+    template literal (incl. its `${…}`) is treated as one opaque string, which
+    is safe here because the keys we extract are always OUTSIDE string quotes
+    (a quoted key `"UserId":` splits at the top-level `:`, the quotes stripped
+    after)."""
+    out: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    quote: str | None = None
+    i, n = 0, len(s or "")
+    while i < n:
+        c = s[i]
+        if quote is not None:
+            buf.append(c)
+            if c == "\\" and i + 1 < n:
+                buf.append(s[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            i += 1
+            continue
+        if c in "'\"`":
+            quote = c
+            buf.append(c)
+        elif c in "([{":
+            depth += 1
+            buf.append(c)
+        elif c in ")]}":
+            depth -= 1
+            buf.append(c)
+        elif c == sep and depth == 0:
+            out.append("".join(buf))
+            buf = []
+        else:
+            buf.append(c)
+        i += 1
+    out.append("".join(buf))
+    return out
+
+
+def _bracket_body(s: str, open_idx: int, *, cap: int = 20000) -> str | None:
+    """Substring strictly inside the bracket at `s[open_idx]` (one of `([{`)
+    and its string-aware matching close. None if unbalanced within `cap`
+    chars (a pathological/minified-blob guard)."""
+    if open_idx < 0 or open_idx >= len(s) or s[open_idx] not in "([{":
+        return None
+    depth = 0
+    quote: str | None = None
+    start = open_idx + 1
+    i, n = open_idx, min(len(s), open_idx + cap)
+    while i < n:
+        c = s[i]
+        if quote is not None:
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            i += 1
+            continue
+        if c in "'\"`":
+            quote = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                return s[start:i]
+        i += 1
+    return None
+
+
+def _object_top_keys(obj_inner: str) -> list[str]:
+    """Ordered, unique top-level keys of an object literal's INNER text (no
+    outer braces). Handles `k:v`, quoted `"k":v`, and ES6 shorthand `{k}`;
+    skips spreads (`...x`), computed keys (`[x]:`) and methods."""
+    keys: list[str] = []
+    for piece in _split_top_level(obj_inner, ","):
+        p = piece.strip()
+        if not p or p.startswith("..."):
+            continue
+        head = _split_top_level(p, ":")[0].strip().strip("'\"`").strip()
+        if _IDENT.match(head) and head not in keys:
+            keys.append(head)
+    return keys
+
+
+def mine_body_shapes(js_text: str) -> dict[tuple[str, str], dict[str, str]]:
+    """`(METHOD, normalized-path) -> {field_name: type_name}` for every
+    state-changing call site in one bundle whose request body is an inline
+    object literal with a resolvable quoted path. Pure; no I/O. Field VALUES
+    are never read — only the key names (and a name-hinted type)."""
+    out: dict[tuple[str, str], dict[str, str]] = {}
+    text = js_text or ""
+    for m in _BODY_VERB_CALL.finditer(text):
+        method = m.group("method").upper()
+        args = _bracket_body(text, m.end() - 1)
+        if not args:
+            continue
+        path: str | None = None
+        keys: list[str] | None = None
+        for piece in _split_top_level(args, ","):
+            if path is None:
+                pm = _QUOTED_PATH.search(piece)
+                # a backtick-only template URL has no plain `/path` literal
+                if pm and ("'" in piece or '"' in piece):
+                    path = pm.group("path")
+            if keys is None:
+                ps = piece.strip()
+                if ps.startswith("{"):
+                    inner = _bracket_body(piece, piece.index("{"))
+                    if inner is not None:
+                        k = _object_top_keys(inner)
+                        if k:
+                            keys = k
+        if path is None or not keys:
+            continue
+        bucket = out.setdefault((method, normalize_path(path)), {})
+        for f in keys:
+            bucket.setdefault(f, _infer_body_field_type(f))
+    return out
+
+
 def _param_names(qs: str) -> list[str]:
     """Static param keys from a query string, dropping `${…}`/`{…}` template noise."""
     names: list[str] = []
@@ -174,6 +344,7 @@ def build_catalog(js_texts: Iterable[str]) -> list[dict]:
     texts = list(js_texts)
     eps: set[tuple[str, str]] = set()
     qparams: dict[str, list[str]] = {}
+    body_shapes: dict[tuple[str, str], dict[str, str]] = {}
     for txt in texts:
         eps |= mine_endpoints(txt)
         for path, ps in extract_query_params(txt).items():
@@ -181,11 +352,24 @@ def build_catalog(js_texts: Iterable[str]) -> list[dict]:
             for p in ps:
                 if p not in bucket:
                     bucket.append(p)
+        # union the mined request-body field names across every bundle
+        for key, shape in mine_body_shapes(txt).items():
+            dest = body_shapes.setdefault(key, {})
+            for f, t in shape.items():
+                dest.setdefault(f, t)
     out = []
     for path, meth in sorted((p, m) for (m, p) in eps):
         params = qparams.get(path) or infer_params(meth, path)
-        out.append({"method": meth, "path": path,
-                    "sensitive": is_sensitive(path), "params": params})
+        entry = {"method": meth, "path": path,
+                 "sensitive": is_sensitive(path), "params": params}
+        # Attach the mined request-body field names (feeds the IIV battery's
+        # deterministic body source) ONLY when JS actually revealed them — a
+        # state-changing endpoint with no inline object-literal body carries no
+        # `body_shape` key at all, preserving the pre-existing catalog contract.
+        bs = body_shapes.get((meth, path))
+        if bs:
+            entry["body_shape"] = dict(bs)
+        out.append(entry)
     return out
 
 

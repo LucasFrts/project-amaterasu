@@ -346,3 +346,78 @@ def test_mine_library_versions_no_signature_returns_empty():
 def test_mine_library_versions_empty_text():
     assert M.mine_library_versions("") == {}
     assert M.mine_library_versions(None) == {}
+
+
+# ── mine_body_shapes ────────────────────────────────────────────────────────
+# SPAs define the request body they POST directly in client JS. These fields
+# are exactly what the improper-input-validation battery templates need a
+# `body_shape` for, but js_api_miner historically emitted only a `body`
+# sentinel param. mine_body_shapes recovers the field NAMES (never values) so
+# the IIV templates can bind on a real SPA with no live capture / OpenAPI spec.
+
+def test_mine_body_shapes_basic_post_object_literal():
+    js = 'n.post(this.hostServer+"/api/Feedbacks",{comment:e,rating:t,captcha:a})'
+    shapes = M.mine_body_shapes(js)
+    assert ("POST", "/api/Feedbacks") in shapes
+    fields = shapes[("POST", "/api/Feedbacks")]
+    # a generic numeric field name (rating) is typed int so the negative-zero
+    # template can bind; the rest default to str.
+    assert fields == {"comment": "str", "rating": "int", "captcha": "str"}
+
+
+def test_mine_body_shapes_quoted_and_shorthand_keys():
+    # quoted key ("UserId") and ES6 shorthand ({email, password}) both yield keys
+    js = 'http.post("/api/Users",{email,password,"UserId":u})'
+    fields = M.mine_body_shapes(js)[("POST", "/api/Users")]
+    assert set(fields) == {"email", "password", "UserId"}
+
+
+def test_mine_body_shapes_nested_object_only_top_level_keys():
+    js = '.put("/rest/products/{id}",{name:n,meta:{inner:x,price:9},qty:q})'
+    fields = M.mine_body_shapes(js)[("PUT", "/rest/products/{id}")]
+    # nested keys (inner/price) never leak; qty (numeric) -> int
+    assert fields == {"name": "str", "meta": "str", "qty": "int"}
+
+
+def test_mine_body_shapes_skips_call_with_no_object_literal():
+    js = 'http.post("/api/x", this.buildBody())'
+    assert M.mine_body_shapes(js) == {}
+
+
+def test_mine_body_shapes_skips_call_with_no_quoted_path():
+    # a fully template-literal URL yields no plain quoted path -> no target -> skip
+    js = 'http.post(`${base}/api/x`,{a:1})'
+    assert M.mine_body_shapes(js) == {}
+
+
+def test_mine_body_shapes_get_is_never_a_body_verb():
+    js = 'http.get("/api/x",{params:{a:1}})'
+    assert M.mine_body_shapes(js) == {}
+
+
+def test_mine_body_shapes_unions_fields_across_duplicate_calls():
+    js = ('http.post("/api/Feedbacks",{comment:a});'
+          'http.post("/api/Feedbacks",{rating:b})')
+    fields = M.mine_body_shapes(js)[("POST", "/api/Feedbacks")]
+    assert fields == {"comment": "str", "rating": "int"}
+
+
+def test_mine_body_shapes_empty_and_none():
+    assert M.mine_body_shapes("") == {}
+    assert M.mine_body_shapes(None) == {}
+
+
+def test_build_catalog_attaches_mined_body_shape_to_state_endpoint():
+    js = 'n.post(base+"/api/Feedbacks",{comment:e,rating:t})'
+    cat = M.build_catalog([js])
+    fb = [e for e in cat if e["path"] == "/api/Feedbacks" and e["method"] == "POST"]
+    assert fb, cat
+    assert fb[0].get("body_shape") == {"comment": "str", "rating": "int"}
+
+
+def test_build_catalog_no_body_shape_key_when_none_mined():
+    # a bare GET literal carries no body_shape key at all (back-compat contract)
+    js = 'fetch("/api/products")'
+    cat = M.build_catalog([js])
+    for e in cat:
+        assert "body_shape" not in e

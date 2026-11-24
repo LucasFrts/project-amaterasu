@@ -231,6 +231,117 @@ def test_openapi_iiv_endpoints_scope_filters(tmp_path):
         assert e["body_shape"]
 
 
+def _write_js_catalog(apex, *, catalog):
+    """Persist a recon/api_catalog.json in the shape `js_api_miner.mine_site`
+    writes (its `catalog` list), so the IIV pass's JS-mined body feed has
+    something to read."""
+    d = apex.dir / "recon"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "api_catalog.json").write_text(
+        json.dumps({"catalog": catalog, "hosts": [], "scanned": 1,
+                    "failed": 0, "js_libs": {}}),
+        encoding="utf-8")
+
+
+def test_js_mined_iiv_endpoints_filters_and_shapes(tmp_path):
+    apex = _apex(tmp_path, host="localhost")
+    _write_js_catalog(apex, catalog=[
+        # a state-changing endpoint WITH a mined body_shape -> bindable
+        {"method": "POST", "path": "/api/Feedbacks",
+         "sensitive": False, "params": ["body"],
+         "body_shape": {"comment": "str", "rating": "int"}},
+        # a GET -> never an IIV body target
+        {"method": "GET", "path": "/api/Products", "params": []},
+        # a POST with no mined body_shape -> skipped (no observed body)
+        {"method": "POST", "path": "/api/NoBody", "params": ["body"]},
+        # a templated {id} path -> no concrete body target -> skipped
+        {"method": "PUT", "path": "/api/Products/{id}",
+         "body_shape": {"name": "str"}},
+    ])
+    eps = orch._js_mined_iiv_endpoints(
+        apex.dir, "localhost", base_url="http://localhost:3005",
+        gate=_AllowAllGate())
+    urls = {e["url"] for e in eps}
+    assert urls == {"http://localhost:3005/api/Feedbacks"}
+    e = eps[0]
+    assert e["vuln_class"] == "improper-input-validation"
+    assert e["inject_at"] == "body"
+    assert e["method"] == "POST"
+    assert e["body_shape"] == {"comment": "str", "rating": "int"}
+
+
+def test_js_mined_iiv_endpoints_scope_filters(tmp_path):
+    apex = _apex(tmp_path, host="localhost")
+    _write_js_catalog(apex, catalog=[
+        {"method": "POST", "path": "/api/Feedbacks",
+         "body_shape": {"comment": "str"}}])
+
+    class _OnlyEvil:
+        def allows(self, url):
+            return "evil" in url
+
+    eps = orch._js_mined_iiv_endpoints(
+        apex.dir, "localhost", base_url="http://localhost:3005", gate=_OnlyEvil())
+    assert eps == []  # scope gate dropped the only endpoint
+
+
+def test_js_mined_iiv_endpoints_missing_catalog_is_fail_open(tmp_path):
+    apex = _apex(tmp_path, host="localhost")
+    assert orch._js_mined_iiv_endpoints(
+        apex.dir, "localhost", base_url="http://localhost", gate=_AllowAllGate()) == []
+
+
+def test_phase_runs_iiv_from_js_mined_bodies_without_capture_or_openapi(tmp_path):
+    """The generic SPA lever: with ZERO explore captures and NO OpenAPI spec,
+    body field names mined straight from the JS bundle (recon/api_catalog.json)
+    still let the IIV pass bind + fire its improper-input-validation scenarios
+    (privileged-field = mass-assignment, negative-zero on the numeric field)."""
+    apex = _apex(tmp_path, host="localhost")
+    _write_js_catalog(apex, catalog=[
+        {"method": "POST", "path": "/api/Feedbacks",
+         "body_shape": {"comment": "str", "rating": "int"}}])
+    sent = []
+
+    def send_fn(method, url, headers, body):
+        sent.append((method, url, body))
+        return _accept_no_confirm(method, url, headers, body)
+
+    rs = _FakeRunState(apex, send_fn=send_fn)
+    rs.apex_host = "localhost"  # the host the JS catalog was mined from
+    orch._phase_iiv_explore_battery(rs)
+
+    brief = apex.subdomain("localhost").state.get("battery") or {}
+    assert brief.get("iiv_results"), "no IIV results from the JS-mined body feed"
+    assert all(r.get("vuln_class") == "improper-input-validation"
+               for r in brief["iiv_results"])
+    detail = _bodies_event(rs.elog)
+    assert detail is not None
+    assert detail["battery_iiv_bodies"] >= 1
+    assert detail["js_mined_bodies"] >= 1
+    # the mass-assignment probe actually hit the JS-mined endpoint (scheme is
+    # whatever _host_seed_url yields for a bare host -> https:// default)
+    priv = [b for (m, u, b) in sent
+            if u.endswith("/api/Feedbacks")
+            and any(k in str(b) for k in ("role", "isAdmin", "admin"))]
+    assert priv, f"privileged-field never hit the js-mined endpoint; sent={sent}"
+
+
+def test_phase_skips_js_feed_for_non_apex_host(tmp_path):
+    """The JS catalog's paths are relative to the APEX origin it was mined
+    from, so they must never be replayed against a different subdomain. A host
+    that is not rs.apex_host gets no JS-mined IIV endpoints."""
+    apex = _apex(tmp_path, host="other")
+    _write_js_catalog(apex, catalog=[
+        {"method": "POST", "path": "/api/Feedbacks",
+         "body_shape": {"comment": "str"}}])
+    rs = _FakeRunState(apex, send_fn=_accept_no_confirm)
+    rs.apex_host = "apex.example"  # different from the only scaffolded host
+    orch._phase_iiv_explore_battery(rs)
+    detail = _bodies_event(rs.elog)
+    assert detail is not None
+    assert detail.get("js_mined_bodies", 0) == 0
+
+
 def test_phase_merges_additively_never_clobbers_phase4_brief(tmp_path):
     apex = _apex(tmp_path, host="h")
     sd = apex.subdomain("h")
