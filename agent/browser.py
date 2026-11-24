@@ -88,7 +88,7 @@ def launch_argv(apex: str, apex_dir: Path, in_patterns: list[str], *,
     --allowedUrlPattern per in-scope pattern. NOTE: --allowedUrlPattern needs
     Chrome 149+; on older Chrome it is inert and the post-nav scope audit remains
     the active gate."""
-    from amaterasu.agent.targeturl import chrome_should_egress_proxy
+    from amaterasu.agent.targeturl import chrome_should_egress_proxy, loopback_host_egress
     argv = ["npx", CDP_MCP_PIN]
     # Real target: proxy ALWAYS (host has no VPN — bare chrome leaks the real IP).
     # Loopback --target-base + egress off (eval): the proxy fronts a VPN exit whose
@@ -97,7 +97,13 @@ def launch_argv(apex: str, apex_dir: Path, in_patterns: list[str], *,
         argv.append(f"--proxyServer={BROWSER_PROXY_URL}")
     argv += [f"--userDataDir={_profile_dir(apex_dir, context)}",
              "--no-usage-statistics"]
-    if scope_gate:
+    # SAME loopback exemption as the proxy above. allowed_url_patterns only emits
+    # https://<host>/* forms; a loopback eval target is http://127.0.0.1:PORT, which
+    # mismatches on scheme/host/port, so Chrome 149+ would block EVERY navigation and
+    # the page never loads (measured: about:blank). A loopback nav never leaves the
+    # host, so the post-nav scope audit remains the active gate here — identical to
+    # Chrome <149, where --allowedUrlPattern is inert anyway.
+    if scope_gate and not loopback_host_egress():
         for pat in allowed_url_patterns(in_patterns):
             argv.append(f"--allowedUrlPattern={pat}")
     argv.extend(_WEBRTC_ARGS)

@@ -58,3 +58,23 @@ def test_loopback_base_without_egress_off_still_proxies(monkeypatch, tmp_path):
 def test_webrtc_hardening_survives_the_exemption(loopback_run, tmp_path):
     argv = _chrome(tmp_path)
     assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in argv
+
+
+def test_loopback_drops_allowed_url_pattern(loopback_run, tmp_path):
+    # Chrome 149+ ENFORCES --allowedUrlPattern, but allowed_url_patterns only ever
+    # emits https://<host>/* forms from the scope patterns ("localhost"). The eval
+    # target is http://127.0.0.1:PORT, so every pattern mismatches on scheme (http
+    # vs https), host (127.0.0.1 vs localhost) AND port — Chrome then blocks EVERY
+    # navigation and the SPA never loads (measured live: about:blank, body len 47,
+    # so the DOM-XSS oracle saw an empty page and confirmed 0). A loopback nav never
+    # leaves the host, so the browser-level allowlist adds nothing over the post-nav
+    # scope audit that already gates it (same stance as Chrome <149, where the flag
+    # is inert). Mirror the proxy exemption directly above it.
+    assert not [a for a in _mcp(tmp_path) if a.startswith("--allowedUrlPattern=")]
+
+
+def test_real_target_keeps_allowed_url_pattern(real_run, tmp_path):
+    # The exemption is loopback-only: a real target still gets the browser-level
+    # scope allowlist (defense in depth alongside the post-nav audit).
+    argv = B.launch_argv("t.com", Path(tmp_path), ["t.com"], headless=True)
+    assert [a for a in argv if a.startswith("--allowedUrlPattern=")]

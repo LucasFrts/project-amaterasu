@@ -132,6 +132,12 @@ def test_reflected_xss_lead_reaches_battery_endpoints(tmp_path, monkeypatch):
     base, host = _bootstrap_apex_reflective(tmp_path)
     # the reflected arm needs no bundle fetch -- keep it fully offline.
     monkeypatch.setattr(O, "_xss_surface_body_fn", lambda host: None)
+    # ...and genuinely offline through validate: the DOM oracle is irrelevant to
+    # the reflected-surface ordering this test proves, so keep it inert instead of
+    # letting validate lazily spawn a REAL chrome-devtools-mcp (a latent fragility
+    # that only passed pre-render-settle-poll because its single read returned fast).
+    monkeypatch.setattr(XDO, "xss_dom_check",
+                        lambda cand, *, scope_gate, dom_oracle_fn: None)
 
     seen = {"surface": [], "eps": []}
     _real_be = O._battery_endpoints

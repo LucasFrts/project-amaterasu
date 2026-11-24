@@ -6,11 +6,24 @@ connect-failure fallback."""
 from __future__ import annotations
 
 import re
+import time
 from typing import Protocol
 
 from amaterasu.agent import browser as B
 
 _NET_PAGE_SIZE = 200
+
+# DOM-XSS oracle render-settle: a client-rendered SPA inserts the payload into the
+# DOM *asynchronously* after the navigation resolves, so a single read-back right
+# after navigate() races the framework's render and misses an onerror/onload that
+# fires a moment later (measured live on juice-shop: a cold full-load confirmed, but
+# every subsequent warm hash-route nav read the global BEFORE Angular re-rendered ->
+# false 0). The oracle therefore polls the execution side-effect for a short bounded
+# window instead of reading once. This NEVER weakens the FP guard: it only ever
+# confirms on a real side-effect (global token / fired dialog), and a payload that
+# never executes simply polls out and returns False after the budget.
+DOM_ORACLE_SETTLE_S = 6.0
+DOM_ORACLE_STEP_S = 0.5
 
 # A chrome-devtools-mcp tool response surfaces an OPEN JavaScript dialog (the MCP
 # server does NOT auto-dismiss alert()/confirm()/prompt()/beforeunload — it leaves
@@ -274,7 +287,8 @@ class LightpandaBackend:
             quota.record_seconds(elapsed)
 
 
-def make_dom_oracle(backend):
+def make_dom_oracle(backend, *, settle_s: float = DOM_ORACLE_SETTLE_S,
+                    step_s: float = DOM_ORACLE_STEP_S):
     """Adapt a BrowserBackend into xss_dom_oracle's `dom_oracle_fn(url, probe)`
     seam: navigate to `url` (the benign execution-proof payload is already encoded
     in it) and report whether the payload actually EXECUTED in the page's JS
@@ -329,21 +343,38 @@ def make_dom_oracle(backend):
             backend.navigate(url)
         except Exception:
             return None
-        try:
-            # Read the global's value back as the return value of a JS expression.
-            # Only a real execution of the injected handler can have set it to
-            # `expect`; the expression's own source contains `gname` but NOT
-            # `expect`, so a source-echoing evaluate can never false-confirm.
-            raw = backend.evaluate("() => (window[%r] || '')" % gname)
-        except Exception:
-            return None
-        global_set = str(expect) in str(raw or "")
+        # Poll the execution side-effect for a bounded settle window: a client-
+        # rendered SPA inserts the payload asynchronously, so a single read right
+        # after navigate races the render. Each iteration reads the global AND
+        # drains any fired dialog; the first real side-effect wins and returns fast.
+        global_set = False
         dialog_fired = False
-        if callable(_pop):
+        got_read = False
+        deadline = time.monotonic() + max(0.0, settle_s)
+        while True:
             try:
-                dialog_fired = bool(_pop())
+                # Read the global's value back as the return value of a JS
+                # expression. Only a real execution of the injected handler can
+                # have set it to `expect`; the expression's own source contains
+                # `gname` but NOT `expect`, so a source-echoing evaluate can never
+                # false-confirm.
+                raw = backend.evaluate("() => (window[%r] || '')" % gname)
+                got_read = True
+                if str(expect) in str(raw or ""):
+                    global_set = True
             except Exception:
-                dialog_fired = False
+                pass  # transient read during nav/render — keep polling until budget
+            if callable(_pop):
+                try:
+                    if _pop():
+                        dialog_fired = True
+                except Exception:
+                    pass
+            if global_set or dialog_fired or time.monotonic() >= deadline:
+                break
+            time.sleep(max(0.0, step_s))
+        if not got_read and not dialog_fired:
+            return None   # never read the page and nothing fired -> UNKNOWN
         return {"global_set": global_set, "console_seen": False,
                 "dialog_fired": dialog_fired}
     return _fn
