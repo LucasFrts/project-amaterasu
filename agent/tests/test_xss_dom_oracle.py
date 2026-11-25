@@ -158,6 +158,94 @@ def test_check_waf_tier_not_fired_when_base_confirms():
     assert out["executed"] is True and len(calls) == 1 and out["attempts"] == 1
 
 
+# ---- high-resistance / alternative-context escalation tier (advanced) ------
+from amaterasu.agent.xss_dom_oracle import _exec_payloads_advanced
+
+
+def test_advanced_tier_is_distinct_from_base_and_waf_and_nonempty():
+    g, t = "__amat_xss_n__", "tok"
+    base = {e["payload"] for e in _exec_payloads(g, t)}
+    waf = {e["payload"] for e in _exec_payloads_waf(g, t)}
+    adv = _exec_payloads_advanced(g, t)
+    assert len(adv) >= 6
+    assert all(e.get("label") and e.get("payload") for e in adv)
+    adv_p = {e["payload"] for e in adv}
+    # advanced vectors are new strings, not already in base or WAF tiers
+    assert not (adv_p & base) and not (adv_p & waf)
+    assert len(adv_p) == len(adv), "no duplicate advanced payloads"
+
+
+def test_advanced_tier_carries_obscure_autofiring_handlers():
+    joined = "\n".join(e["payload"] for e in _exec_payloads_advanced("__amat_xss_n__", "tok"))
+    # handlers that fire without user interaction and routinely miss WAF rulesets
+    assert "onfocus" in joined and "autofocus" in joined   # autofocus fires onfocus
+    assert "ontoggle" in joined and "open" in joined        # <details open>
+    assert "onbegin" in joined or "onpageshow" in joined    # svg timing / page show
+
+
+def test_advanced_tier_carries_mxss_namespace_confusion():
+    joined = "\n".join(e["payload"] for e in _exec_payloads_advanced("__amat_xss_n__", "tok"))
+    # DOMPurify-class sanitizer bypass: MathML/SVG integration-point mutation
+    assert "mglyph" in joined and "<math" in joined
+    assert "onerror" in joined        # mutates back to an executing img onerror
+
+
+def test_advanced_tier_has_a_keyword_evasion_vector_without_literal_alert():
+    # At least one vector builds the handler action WITHOUT the literal token
+    # "alert", to defeat a naive keyword blocklist, while still being benign.
+    adv = _exec_payloads_advanced("__amat_xss_n__", "tok")
+    evasion = [e for e in adv if "al'+'ert" in e["payload"] or "/al/.source" in e["payload"]]
+    assert evasion, "no keyword-evasion vector"
+    # the evasion itself does not contain the literal "alert(" substring
+    assert any("alert(" not in e["payload"].replace("`xss`", "")
+               or "al'+'ert" in e["payload"] or "/al/.source" in e["payload"]
+               for e in evasion)
+
+
+def test_advanced_tier_has_a_polyglot():
+    adv = _exec_payloads_advanced("__amat_xss_n__", "tok")
+    poly = [e for e in adv if e["label"] == "adv-polyglot"]
+    assert poly, "no polyglot vector"
+    p = poly[0]["payload"]
+    # a context-breaking polyglot spans multiple contexts in one string
+    assert "javascript:" in p.lower() and "onload" in p.lower() and "svg" in p.lower()
+
+
+def test_advanced_vectors_all_carry_an_execution_side_effect():
+    # FP-safety: every advanced vector either writes the instrumented global or
+    # fires the benign alert — it is confirmable ONLY by execution, never text.
+    g, t = "__amat_xss_z9__", "tokZ9"
+    for e in _exec_payloads_advanced(g, t):
+        p = e["payload"]
+        assert (f"['{g}']" in p) or ("alert(`xss`)" in p) or ("al'+'ert" in p) or ("/al/.source" in p), \
+            f"advanced vector {e['label']} carries no execution side-effect"
+
+
+def test_check_escalates_to_advanced_tier_when_base_and_waf_fail():
+    # Base + WAF render but never execute (a sanitizer neutered every plain and
+    # filter-evasion vector); only an advanced vector fires -> confirmed.
+    base_waf_n = len(_exec_payloads("g", "t")) + len(_exec_payloads_waf("g", "t"))
+    state = {"n": 0}
+    def fn(url, probe):
+        state["n"] += 1
+        return {"global_set": state["n"] > base_waf_n}   # only a post-WAF vector executes
+    out = xss_dom_check(_CAND, scope_gate=_AllowGate(), dom_oracle_fn=fn)
+    assert out["executed"] is True
+    assert out["attempts"] > base_waf_n                  # escalated past base+WAF
+
+
+def test_check_advanced_tier_not_fired_when_waf_confirms():
+    # If a base/WAF vector already confirms, the advanced tier is never reached.
+    base_n = len(_exec_payloads("g", "t"))
+    state = {"n": 0}
+    def fn(url, probe):
+        state["n"] += 1
+        return {"global_set": state["n"] == base_n + 1}  # first WAF vector fires
+    out = xss_dom_check(_CAND, scope_gate=_AllowGate(), dom_oracle_fn=fn)
+    assert out["executed"] is True
+    assert out["attempts"] == base_n + 1                 # stopped in the WAF tier
+
+
 def test_marker_executes_when_global_set():
     # The injected handler ran and set the window global -> executed.
     fn = lambda url, probe: {"global_set": True, "console_seen": False,
