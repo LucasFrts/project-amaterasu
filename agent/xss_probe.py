@@ -32,7 +32,10 @@ def _executable_context(body: str, idx: int) -> bool:
     that point (textarea/title/script/style/xmp/noscript) — the marker round-trips
     unescaped but is not executable, so the gate must not claim a PoC."""
     pre = body[:idx]
-    if pre.rfind("<!--") > pre.rfind("-->"):
+    # An HTML comment is closed by either `-->` or `--!>` (both are valid per the
+    # HTML5 parser) — treat the nearest of the two as the close, so a `--!>`
+    # breakout that closes the comment is correctly read as executable.
+    if pre.rfind("<!--") > max(pre.rfind("-->"), pre.rfind("--!>")):
         return False
     for m in _RAWTEXT_OPEN.finditer(pre):
         tag = m.group(1).lower()
@@ -157,16 +160,51 @@ def _probe_url(url: str, kind: str, key: str, marker: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(new_q), parts.fragment))
 
 
+def _marker_battery(marker: str) -> list[dict]:
+    """Ordered, benign reflection markers (filter-bypass escalation).
+
+    One fixed `"><xss-..>` only confirms the ONE context it breaks out of and
+    dies to any filter that touches the double-quote or the `<xss-` token. This
+    battery varies the BREAKOUT PREFIX across the common reflection contexts so
+    a reflection a basic filter mangles in one shape still round-trips in
+    another — every entry still ends in the same inert custom-element marker
+    `<xss-{marker}>` (NON-executing; this oracle demonstrates an injection
+    POINT via unescaped reflection-in-executable-context, never real script
+    execution — the DOM oracle owns execution). All are non-destructive
+    string-presence probes. The caller fires them in order and stops at the
+    first that reflects unescaped in an executable context."""
+    tag = f"<xss-{marker}>"
+    return [
+        # double-quote attribute break (baseline — byte-identical to the old probe)
+        {"label": "attr-dq", "payload": f'">{tag}'},
+        # single-quote attribute break (attr value delimited by ')
+        {"label": "attr-sq", "payload": f"'>{tag}"},
+        # bare text/html context (reflection sits between tags, no attr to escape)
+        {"label": "text", "payload": tag},
+        # break OUT of a rawtext element that would otherwise make the marker inert
+        {"label": "rawtext-textarea", "payload": f"</textarea>{tag}"},
+        {"label": "rawtext-title", "payload": f"</title>{tag}"},
+        # break out of an HTML comment the reflection lands inside
+        {"label": "comment", "payload": f"--!>{tag}"},
+    ]
+
+
 def xss_check(cand: dict, *, scope_gate, send_fn) -> dict | None:
-    """Fire one benign marker probe and report whether it reflects unescaped.
+    """Fire a benign marker BATTERY and report whether any reflects unescaped.
 
     Returns None when the check could not run (skip, out-of-scope, refused,
     any error) — fall back to pure-LLM validate rather than injecting a
     misleading signal. Otherwise a compact verdict dict: {"ran": True,
-    "reflected": bool, "escaped": bool, "marker": str, "probe_url": str}.
+    "reflected": bool, "escaped": bool, "marker": str, "probe_url": str, ...}.
     `reflected=True` is strong evidence (the exact unescaped marker round-
     tripped); `escaped=True` means the app HTML-encoded it (not vulnerable to
-    this simple case); neither means the marker never came back at all."""
+    this simple case); neither means the marker never came back at all.
+
+    Fires an ordered battery of context-varied breakout markers (filter-bypass
+    escalation) and stops at the first that reflects unescaped in an executable
+    context; `payload_label`/`attempts` name the winner and how many it took.
+    If none reaches an executable context, reports the LAST attempt's verdict
+    (reflected/escaped) so the escaped/non-reflected signal is still surfaced."""
     try:
         if not _is_xss(cand.get("vuln_class")):
             return None
@@ -190,31 +228,50 @@ def xss_check(cand: dict, *, scope_gate, send_fn) -> dict | None:
             return None
         kind, key = point
         marker = "ama" + secrets.token_hex(4)
-        payload = f'"><xss-{marker}>'
-        probe_url = _probe_url(server_url, kind, key, payload)
-        instance = {"method": "GET", "url": probe_url, "headers": {}, "body": None}
-        rec = replay_mod.replay(instance, identity=None, scope_gate=scope_gate,
-                                send_fn=send_fn)
-        if rec.get("refused") or "body" not in rec:
-            return None
-        body = str(rec.get("body", ""))
-        reflected = payload in body
-        escaped = (not reflected) and (marker in body)
-        # Context matters: a `"><xss-..>` that round-trips into a text/html body is a
-        # demonstrable injection point; the same string echoed into a JSON/text API
-        # response is inert (no browser parses it as markup), so html_context guards
-        # the validate gate against over-claiming reflected XSS on a non-HTML sink.
-        ctype = ""
-        for k, v in (rec.get("headers") or {}).items():
-            if str(k).lower() == "content-type":
-                ctype = str(v or "")
-                break
-        html_context = "text/html" in ctype.lower()
-        executable_context = bool(
-            reflected and html_context and _executable_context(body, body.find(payload)))
-        return {"ran": True, "reflected": reflected, "escaped": escaped,
-                "marker": marker, "probe_url": probe_url,
-                "content_type": ctype, "html_context": html_context,
-                "executable_context": executable_context}
+        marker_tag = f"<xss-{marker}>"   # the inert element whose context we judge
+        last: dict | None = None
+        attempts = 0
+        for entry in _marker_battery(marker):
+            payload = entry["payload"]
+            probe_url = _probe_url(server_url, kind, key, payload)
+            instance = {"method": "GET", "url": probe_url, "headers": {}, "body": None}
+            rec = replay_mod.replay(instance, identity=None, scope_gate=scope_gate,
+                                    send_fn=send_fn)
+            if rec.get("refused") or "body" not in rec:
+                # transport refused/dead — never a confirmation; if the very first
+                # marker can't even be sent, there is nothing to report.
+                return last if attempts else None
+            attempts += 1
+            body = str(rec.get("body", ""))
+            reflected = payload in body
+            escaped = (not reflected) and (marker in body)
+            # Context matters: a `"><xss-..>` that round-trips into a text/html body is a
+            # demonstrable injection point; the same string echoed into a JSON/text API
+            # response is inert (no browser parses it as markup), so html_context guards
+            # the validate gate against over-claiming reflected XSS on a non-HTML sink.
+            ctype = ""
+            for k, v in (rec.get("headers") or {}).items():
+                if str(k).lower() == "content-type":
+                    ctype = str(v or "")
+                    break
+            html_context = "text/html" in ctype.lower()
+            # Judge executability at the INERT MARKER TAG, not the whole payload:
+            # a breakout prefix (e.g. `</textarea>`) exists precisely to close the
+            # enclosing context, so what matters is where the `<xss-..>` that
+            # follows it lands. Indexing the payload start would wrongly read the
+            # marker as still inside the context the prefix just closed.
+            executable_context = bool(
+                reflected and html_context and _executable_context(body, body.find(marker_tag)))
+            verdict = {"ran": True, "reflected": reflected, "escaped": escaped,
+                       "marker": marker, "probe_url": probe_url,
+                       "content_type": ctype, "html_context": html_context,
+                       "executable_context": executable_context,
+                       "payload_label": entry["label"], "attempts": attempts}
+            last = verdict
+            # Stop at the first marker that reaches an executable context — the
+            # strongest confirmation. Otherwise keep escalating breakout shapes.
+            if executable_context:
+                return verdict
+        return last
     except Exception:
         return None

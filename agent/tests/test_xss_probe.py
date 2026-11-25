@@ -275,7 +275,9 @@ def test_xss_check_uses_declared_param_not_first_query_param():
     from urllib.parse import parse_qsl, urlsplit
     q = dict(parse_qsl(urlsplit(seen["url"]).query))
     assert q["a"] == "1"           # untouched
-    assert q["b"].startswith('"><xss-')   # the declared param got the payload
+    # the declared param got the marker payload (battery shape may vary — the
+    # empty body reflects nothing, so the loop exhausts to the last breakout)
+    assert "xss-" in q["b"]
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +318,61 @@ def test_xss_check_content_type_absent():
     assert v["html_context"] is False
 
 
+# ---------------------------------------------------------------------------
+# filter-bypass marker battery (context-varied breakout escalation)
+# ---------------------------------------------------------------------------
+def test_marker_battery_ordered_nonempty_unique_inert():
+    b = xp._marker_battery("amaXYZ")
+    assert len(b) >= 4
+    payloads = [e["payload"] for e in b]
+    assert len(payloads) == len(set(payloads)), "no duplicate markers"
+    assert all(e.get("label") and e.get("payload") for e in b)
+    # every entry ends in the SAME inert, non-executing custom-element marker
+    assert all(e["payload"].endswith("<xss-amaXYZ>") for e in b)
+
+
+def test_marker_battery_carries_context_varied_breakouts():
+    joined = "\n".join(e["payload"] for e in xp._marker_battery("m"))
+    assert '">' in joined                 # double-quote attribute break
+    assert "'>" in joined                 # single-quote attribute break
+    assert "</textarea>" in joined        # rawtext breakout
+    assert "</title>" in joined or "--!>" in joined   # rawtext / comment breakout
+
+
+def test_xss_check_stops_at_first_executable_baseline():
+    # plain html reflection: the baseline (attr-dq) already reaches an executable
+    # context, so the battery stops at attempt 1.
+    v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=_wrap_send("text/html"))
+    assert v["executable_context"] is True
+    assert v["attempts"] == 1
+    assert v["payload_label"] == "attr-dq"
+
+
+def test_xss_check_escalates_breakout_out_of_textarea():
+    # The reflection lands INSIDE a <textarea>: the baseline marker is inert, but
+    # the </textarea>-prefixed breakout closes it and becomes executable. The
+    # battery must escalate and confirm via that vector.
+    send = _wrap_send("text/html", pre="<textarea>", post="</textarea>")
+    v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=send)
+    assert v["executable_context"] is True
+    assert v["payload_label"] == "rawtext-textarea"
+    assert v["attempts"] >= 2              # baseline(s) were inert first
+
+
+def test_xss_check_battery_exhausts_when_escaped():
+    # An app that HTML-encodes < and > escapes every breakout: nothing reflects
+    # unescaped, the battery exhausts, and the LAST verdict is surfaced (escaped).
+    def esc_send(method, url, headers, body):
+        decoded = unquote(url)
+        enc = decoded.replace("<", "&lt;").replace(">", "&gt;")
+        return {"status": 200, "headers": {"Content-Type": "text/html"}, "body": enc}
+    v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=esc_send)
+    assert v is not None and v["ran"] is True
+    assert v["reflected"] is False and v["escaped"] is True
+    assert v["executable_context"] is False
+    assert v["attempts"] == len(xp._marker_battery("x"))   # tried the whole battery
+
+
 def _wrap_send(ctype, pre="", post=""):
     """Reflect the decoded request URL into a body wrapped by pre/post (to place the
     marker inside an inert container like <textarea> or an HTML comment)."""
@@ -331,14 +388,36 @@ def test_xss_check_executable_context_plain_html():
     assert v["executable_context"] is True
 
 
-def test_xss_check_inert_textarea_context():
-    send = _wrap_send("text/html", pre="<textarea>", post="</textarea>")
+def test_xss_check_textarea_escaping_breakout_stays_inert():
+    # FP GUARD: reflection sits in a <textarea> AND the app escapes any
+    # `</textarea>` in the input (so the breakout cannot close it). No battery
+    # vector round-trips into an executable context -> never a confirmation.
+    def send(method, url, headers, body):
+        decoded = unquote(url)
+        safe = decoded.replace("</textarea>", "&lt;/textarea&gt;")
+        return {"status": 200, "headers": {"Content-Type": "text/html"},
+                "body": "<textarea>" + safe + "</textarea>"}
     v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=send)
-    assert v["reflected"] is True and v["html_context"] is True
-    assert v["executable_context"] is False   # inside <textarea> -> inert
+    assert v["executable_context"] is False   # breakout escaped -> stays inert
 
 
-def test_xss_check_inert_comment_context():
+def test_xss_check_breaks_out_of_comment():
+    # Reflection lands inside an HTML comment: the baseline marker is inert, but
+    # the `--!>` comment-close breakout escapes it -> executable. The battery
+    # escalates and confirms via the comment vector.
     send = _wrap_send("text/html", pre="<!-- ", post=" -->")
     v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=send)
-    assert v["executable_context"] is False   # inside an HTML comment -> inert
+    assert v["executable_context"] is True
+    assert v["payload_label"] == "comment"
+
+
+def test_xss_check_comment_escaping_breakout_stays_inert():
+    # FP GUARD: reflection in a comment AND the app neutralizes any comment-close
+    # sequence in the input -> no breakout reaches an executable context.
+    def send(method, url, headers, body):
+        decoded = unquote(url)
+        safe = decoded.replace("--!>", "--&gt;").replace("-->", "--&gt;")
+        return {"status": 200, "headers": {"Content-Type": "text/html"},
+                "body": "<!-- " + safe + " -->"}
+    v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=send)
+    assert v["executable_context"] is False   # breakout escaped -> stays inert
