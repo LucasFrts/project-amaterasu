@@ -13,6 +13,7 @@ no event handler, pure string-presence check), egress-only transport via the
 existing replay.replay seam (scope + host-header gates apply as usual)."""
 from __future__ import annotations
 
+import json
 import re
 import secrets
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
@@ -20,6 +21,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from amaterasu.agent import replay as replay_mod
 
 _XSS_PHRASES = ("xss", "cross-site-scripting", "cross site scripting")
+_BODY_METHODS = ("POST", "PUT", "PATCH")
 _PATH_PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
 # HTML elements whose content is raw/escapable text — a `<` inside them does NOT
 # start a tag, so a reflected `"><xss-..>` there is inert, not executable.
@@ -68,6 +70,10 @@ def skip_reason(cand: dict, *, send_fn) -> str | None:
     url = str(cand.get("url") or cand.get("endpoint") or "").strip()
     if not url:
         return "no_url"
+    # A request-body-field lead injects into the body, not the URL — it needs no
+    # URL injection point, so it is runnable as long as it has a target field.
+    if _body_lead(cand) is not None:
+        return None
     parts = urlsplit(url)
     server_url = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
     if _injection_point(server_url, cand.get("param")) is None:
@@ -189,7 +195,60 @@ def _marker_battery(marker: str) -> list[dict]:
     ]
 
 
-def xss_check(cand: dict, *, scope_gate, send_fn) -> dict | None:
+def _body_lead(cand: dict) -> tuple[str, str] | None:
+    """(method, field) when this candidate injects into a REQUEST-BODY field
+    (a mutating method + a declared `body_field`), else None. A body lead needs
+    no URL injection point — the marker goes in the body, not the URL."""
+    field = str(cand.get("body_field") or "").strip()
+    if not field:
+        return None
+    method = str(cand.get("method") or "POST").upper()
+    if method not in _BODY_METHODS:
+        return None
+    return (method, field)
+
+
+def _body_probe(server_url: str, method: str, field: str, payload: str,
+                content_type: str) -> dict:
+    """Build the HTTP instance that injects `payload` into `field` of the request
+    body, encoded per `content_type` (JSON by default; form-encoded when the
+    content type says so). Only the target field is sent — a reflected-XSS check
+    needs the app to echo it, not a fully-valid payload."""
+    ct = (content_type or "application/json").lower()
+    if "x-www-form-urlencoded" in ct:
+        body = urlencode({field: payload})
+        ctype = "application/x-www-form-urlencoded"
+    else:
+        body = json.dumps({field: payload})
+        ctype = "application/json"
+    return {"method": method, "url": server_url,
+            "headers": {"Content-Type": ctype}, "body": body}
+
+
+def _verdict(rec: dict, payload: str, marker: str, marker_tag: str,
+             label: str, attempts: int) -> dict:
+    """Shared reflection verdict for one probe response (URL- or body-injection).
+    Judged the same FP-safe way: unescaped round-trip of the inert marker, HTML
+    content type, and the marker tag landing in an executable context."""
+    body = str(rec.get("body", ""))
+    reflected = payload in body
+    escaped = (not reflected) and (marker in body)
+    ctype = ""
+    for k, v in (rec.get("headers") or {}).items():
+        if str(k).lower() == "content-type":
+            ctype = str(v or "")
+            break
+    html_context = "text/html" in ctype.lower()
+    executable_context = bool(
+        reflected and html_context and _executable_context(body, body.find(marker_tag)))
+    return {"ran": True, "reflected": reflected, "escaped": escaped,
+            "marker": marker, "probe_url": rec.get("url") or "",
+            "content_type": ctype, "html_context": html_context,
+            "executable_context": executable_context,
+            "payload_label": label, "attempts": attempts}
+
+
+def xss_check(cand: dict, *, scope_gate, send_fn, confirm: bool = False) -> dict | None:
     """Fire a benign marker BATTERY and report whether any reflects unescaped.
 
     Returns None when the check could not run (skip, out-of-scope, refused,
@@ -223,54 +282,50 @@ def xss_check(cand: dict, *, scope_gate, send_fn) -> dict | None:
         # scope/FP issue, but worth fencing structurally rather than by luck.
         _parts = urlsplit(url)
         server_url = urlunsplit((_parts.scheme, _parts.netloc, _parts.path, _parts.query, ""))
-        point = _injection_point(server_url, cand.get("param"))
-        if point is None:
-            return None
-        kind, key = point
+        # Two injection modes: into a REQUEST-BODY field (api-only / stored XSS),
+        # or the classic URL param/path. A body lead needs no URL injection point.
+        # A body probe is a MUTATING request (POST/PUT/PATCH = a write), so it is
+        # gated behind `confirm` and refused by default — the autonomous validate
+        # path never passes confirm, so this never auto-writes to a real target
+        # (ROE: no writes). The body LEAD is still surfaced (safe, pure lead-gen);
+        # only the write-bearing confirmation is confirm-gated, like the race
+        # primitive and the arsenal's aggressive tools.
+        body_lead = _body_lead(cand)
+        kind = key = None
+        if body_lead is None:
+            point = _injection_point(server_url, cand.get("param"))
+            if point is None:
+                return None
+            kind, key = point
         marker = "ama" + secrets.token_hex(4)
         marker_tag = f"<xss-{marker}>"   # the inert element whose context we judge
         last: dict | None = None
         attempts = 0
         for entry in _marker_battery(marker):
             payload = entry["payload"]
-            probe_url = _probe_url(server_url, kind, key, payload)
-            instance = {"method": "GET", "url": probe_url, "headers": {}, "body": None}
+            if body_lead is not None:
+                method, field = body_lead
+                instance = _body_probe(server_url, method, field, payload,
+                                       cand.get("content_type") or "")
+                probe_ref = server_url
+                probe_confirm = confirm   # mutating method -> needs confirm
+            else:
+                probe_ref = _probe_url(server_url, kind, key, payload)
+                instance = {"method": "GET", "url": probe_ref, "headers": {}, "body": None}
+                probe_confirm = False     # idempotent GET, no confirm needed
             rec = replay_mod.replay(instance, identity=None, scope_gate=scope_gate,
-                                    send_fn=send_fn)
+                                    send_fn=send_fn, confirm=probe_confirm)
             if rec.get("refused") or "body" not in rec:
                 # transport refused/dead — never a confirmation; if the very first
                 # marker can't even be sent, there is nothing to report.
                 return last if attempts else None
             attempts += 1
-            body = str(rec.get("body", ""))
-            reflected = payload in body
-            escaped = (not reflected) and (marker in body)
-            # Context matters: a `"><xss-..>` that round-trips into a text/html body is a
-            # demonstrable injection point; the same string echoed into a JSON/text API
-            # response is inert (no browser parses it as markup), so html_context guards
-            # the validate gate against over-claiming reflected XSS on a non-HTML sink.
-            ctype = ""
-            for k, v in (rec.get("headers") or {}).items():
-                if str(k).lower() == "content-type":
-                    ctype = str(v or "")
-                    break
-            html_context = "text/html" in ctype.lower()
-            # Judge executability at the INERT MARKER TAG, not the whole payload:
-            # a breakout prefix (e.g. `</textarea>`) exists precisely to close the
-            # enclosing context, so what matters is where the `<xss-..>` that
-            # follows it lands. Indexing the payload start would wrongly read the
-            # marker as still inside the context the prefix just closed.
-            executable_context = bool(
-                reflected and html_context and _executable_context(body, body.find(marker_tag)))
-            verdict = {"ran": True, "reflected": reflected, "escaped": escaped,
-                       "marker": marker, "probe_url": probe_url,
-                       "content_type": ctype, "html_context": html_context,
-                       "executable_context": executable_context,
-                       "payload_label": entry["label"], "attempts": attempts}
+            rec["url"] = probe_ref   # report the probe target in the verdict
+            verdict = _verdict(rec, payload, marker, marker_tag, entry["label"], attempts)
             last = verdict
             # Stop at the first marker that reaches an executable context — the
             # strongest confirmation. Otherwise keep escalating breakout shapes.
-            if executable_context:
+            if verdict["executable_context"]:
                 return verdict
         return last
     except Exception:

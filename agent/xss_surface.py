@@ -234,6 +234,59 @@ def enumerate_injection_points(surface: list[dict], host_tech: dict | None = Non
     return out
 
 
+# body-field types that can carry a reflected-XSS string. An int/number/bool
+# field is IIV's domain (negative-zero etc.), never a markup sink, so XSS leads
+# are emitted ONLY for string-ish fields — generic, no app-specific names.
+_XSS_BODY_TYPES = ("str", "string", "text", "", None)
+_BODY_METHODS = ("POST", "PUT", "PATCH")
+
+
+def enumerate_body_injection_points(surface: list[dict],
+                                    host_tech: dict | None = None) -> list[dict]:
+    """Turn harvested surface endpoints' REQUEST-BODY field names into `xss`
+    leads — the body-injection analog of `enumerate_injection_points` (which
+    only ever emits URL-param leads, so a stored/reflected XSS that lands in a
+    JSON/form body field — the whole api-only / stored-XSS class — was never
+    surfaced at all: `not-seen`).
+
+    A surface item already carries its mined `body_shape` ({field: type_name})
+    + `method` + `content_type` (openapi / crawl / js-catalog items do). For a
+    mutating method (POST/PUT/PATCH) and each STRING-ish field (int/number/bool
+    fields are IIV's domain, never a markup sink), emit
+    `{"url", "method", "vuln_class": "xss", "body_field", "content_type",
+    "source": "xss-surface-body"}`. Pure + fail-open; a bad item is skipped.
+    Deduped by `(url, method, field)`. Produces leads only — never confirms."""
+    out: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for it in surface or []:
+        try:
+            shape = it.get("body_shape")
+            if not isinstance(shape, dict) or not shape:
+                continue
+            method = str(it.get("method") or "POST").upper()
+            if method not in _BODY_METHODS:
+                continue
+            url = it["url"]
+            ctype = str(it.get("content_type") or "application/json")
+            for field, tname in shape.items():
+                field = str(field or "").strip()
+                if not field:
+                    continue
+                t = str(tname or "").strip().lower()
+                if t not in _XSS_BODY_TYPES:
+                    continue   # typed numeric/bool -> not a string XSS sink
+                dk = (_base_url(url), method, field)
+                if dk in seen:
+                    continue
+                seen.add(dk)
+                out.append({"url": url, "method": method, "vuln_class": "xss",
+                            "body_field": field, "content_type": ctype,
+                            "source": "xss-surface-body"})
+        except Exception:
+            continue
+    return out
+
+
 def run(sd, *, bundle_urls: list[str], routes: list[str], fingerprint: dict, body_fn,
         scope_gate, budget: int, elog, host_tech: dict | None = None) -> dict:
     """Fetch in-scope bundles, scan DOM sinks, enumerate injection points, stash, emit.
@@ -285,7 +338,12 @@ def run(sd, *, bundle_urls: list[str], routes: list[str], fingerprint: dict, bod
 
     adds: list[dict] = []
     try:
-        adds = enumerate_injection_points(sd.state.get("surface", []), host_tech)
+        base_surface = sd.state.get("surface", [])
+        adds = enumerate_injection_points(base_surface, host_tech)
+        # body-field XSS leads (api-only / stored XSS in a JSON/form body) —
+        # read from the SAME surface items' mined body_shape, so a body-injection
+        # point is surfaced as a lead instead of staying `not-seen`.
+        adds = adds + enumerate_body_injection_points(base_surface, host_tech)
         sd.state.setdefault("surface", []).extend(adds)
         sd.state["xss_dom_sink_candidates"] = dom_cands
         sd.save()

@@ -421,3 +421,96 @@ def test_xss_check_comment_escaping_breakout_stays_inert():
                 "body": "<!-- " + safe + " -->"}
     v = xp.xss_check(_xss_cand(), scope_gate=_Gate(), send_fn=send)
     assert v["executable_context"] is False   # breakout escaped -> stays inert
+
+
+# ---------------------------------------------------------------------------
+# request-body-field injection (api-only / stored XSS)
+# ---------------------------------------------------------------------------
+import json as _json
+
+
+def _body_cand(method="POST", field="comment", ctype=None):
+    c = {"vuln_class": "xss", "url": "https://h.t/api/reviews",
+         "method": method, "body_field": field}
+    if ctype:
+        c["content_type"] = ctype
+    return c
+
+
+def _echo_body_send(ctype="text/html"):
+    """Reflect the REQUEST BODY's target field value into an HTML response."""
+    def fn(method, url, headers, body):
+        try:
+            val = "".join(str(v) for v in _json.loads(body).values())
+        except Exception:
+            val = str(body or "")
+        return {"status": 200, "headers": {"Content-Type": ctype},
+                "body": "<div>" + val + "</div>"}
+    return fn
+
+
+def test_body_lead_detected():
+    assert xp._body_lead(_body_cand()) == ("POST", "comment")
+    assert xp._body_lead(_body_cand(method="GET")) is None   # not mutating
+    assert xp._body_lead({"vuln_class": "xss", "url": "x"}) is None  # no field
+
+
+def test_skip_reason_allows_body_lead_without_url_param():
+    # bare path, no query param — a URL lead would be no_injection_point, but a
+    # body lead injects into the body, so it is runnable.
+    assert xp.skip_reason(_body_cand(), send_fn=lambda *a: None) is None
+
+
+def test_xss_check_body_injection_confirms_reflection():
+    v = xp.xss_check(_body_cand(), scope_gate=_Gate(), send_fn=_echo_body_send(), confirm=True)
+    assert v is not None and v["ran"] is True
+    assert v["reflected"] is True and v["html_context"] is True
+    assert v["executable_context"] is True
+
+
+def test_xss_check_body_injection_uses_json_by_default():
+    seen = {}
+    def fn(method, url, headers, body):
+        seen["method"] = method
+        seen["ctype"] = {k.lower(): v for k, v in (headers or {}).items()}.get("content-type")
+        seen["body"] = body
+        return {"status": 200, "headers": {"Content-Type": "text/html"},
+                "body": "<div>" + str(body) + "</div>"}
+    xp.xss_check(_body_cand(field="title"), scope_gate=_Gate(), send_fn=fn, confirm=True)
+    assert seen["method"] == "POST"
+    assert "application/json" in (seen["ctype"] or "")
+    assert "title" in seen["body"] and "xss-" in seen["body"]
+
+
+def test_xss_check_body_injection_form_encoded():
+    seen = {}
+    def fn(method, url, headers, body):
+        seen["ctype"] = {k.lower(): v for k, v in (headers or {}).items()}.get("content-type")
+        seen["body"] = body
+        return {"status": 200, "headers": {"Content-Type": "text/html"}, "body": str(body)}
+    xp.xss_check(_body_cand(ctype="application/x-www-form-urlencoded"),
+                 scope_gate=_Gate(), send_fn=fn, confirm=True)
+    assert "x-www-form-urlencoded" in (seen["ctype"] or "")
+    assert "comment=" in seen["body"]
+
+
+def test_xss_check_body_injection_json_response_not_executable():
+    # body echoed into a JSON (non-HTML) response is inert -> not executable.
+    v = xp.xss_check(_body_cand(), scope_gate=_Gate(),
+                     send_fn=_echo_body_send(ctype="application/json"), confirm=True)
+    assert v["reflected"] is True and v["html_context"] is False
+    assert v["executable_context"] is False
+
+
+def test_xss_check_body_injection_refused_without_confirm_roe():
+    # ROE GUARD: a body probe is a mutating POST (a write) — without confirm it
+    # must NOT be sent (replay refuses it), so the autonomous validate path never
+    # auto-writes to a real target. Returns None (nothing confirmed), no send.
+    sent = {"n": 0}
+    def fn(method, url, headers, body):
+        sent["n"] += 1
+        return {"status": 200, "headers": {"Content-Type": "text/html"},
+                "body": "<div>" + str(body) + "</div>"}
+    v = xp.xss_check(_body_cand(), scope_gate=_Gate(), send_fn=fn)   # confirm=False
+    assert v is None
+    assert sent["n"] == 0            # nothing was ever sent
