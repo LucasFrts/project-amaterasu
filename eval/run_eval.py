@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 
 from amaterasu.agent import config
+from amaterasu.agent.class_focus import parse_focus as _parse_focus
 from amaterasu.eval.manifest import load_manifest
 from amaterasu.eval.blackbox import assert_blackbox
 from amaterasu.eval.oracle_juiceshop import score_run
@@ -160,7 +161,7 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
                   up_fn, wait_healthy_fn, reset_fn, run_pipeline_fn, fetch_challenges_fn,
                   read_state_fn, read_events_fn, read_report_fn, pipeline_sha,
                   greybox: bool = False, clock=time.monotonic,
-                  sampler_fn=None) -> dict:
+                  sampler_fn=None, class_focus=None) -> dict:
     # assert_blackbox stays as a secondary (filesystem) guard; the real
     # black-box/grey-box honesty invariant is the source_read provenance asserted
     # after the run (see assert_source_provenance). Grey-box deliberately reads the
@@ -168,6 +169,16 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
     if not greybox:
         assert_blackbox(agent_workdir=agent_workdir, scope_dir=scope_dir, source_clone=source_clone)
     manifest = load_manifest(spec_path)
+    # Context eval: score ONLY the focused vuln classes. Filtering the manifest
+    # scopes everything downstream (score_run, the per-class table, the miss
+    # report) to those classes — same family fold the hunt focus uses, so the
+    # scored categories line up with what was actually hunted.
+    if class_focus:
+        from amaterasu.agent.class_focus import in_focus
+        manifest = [e for e in manifest if in_focus(e.get("vuln_class"), class_focus)]
+        if not manifest:
+            raise RuntimeError(f"--only matched no manifest entries (focus={sorted(class_focus)}) "
+                               "— check the class slug against eval/specs/juice-shop/*.yaml")
     up_fn()
     wait_healthy_fn()
     reset_fn()
@@ -438,7 +449,8 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
                          senior_provider: str = "none", thin_skills: str = "off",
                          sandbox: bool = True, source_dir: str | None = None,
                          target_base: str = DEFAULT_TARGET_BASE,
-                         browser_driver: str = "agent-browser"):
+                         browser_driver: str = "agent-browser",
+                         classes: str | None = None):
     def _run():
         # Start each run from a clean agent workdir. The orchestrator resumes
         # state.json and appends events.jsonl; without this, re-runs stack into one
@@ -461,6 +473,10 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
                 "--unattended",   # no operator present -- auth_hunt must never block
                 "--target-base", target_base,
                 "--out-dir", str(workdir)]
+        # Context eval: focus the HUNT on only the target vuln classes, so the
+        # run spends DeepSeek only on them (recon/fingerprint/triage still run).
+        if classes:
+            argv += ["--classes", classes]
         if provider:
             argv += ["--provider", provider]
         # Grey-box vs black-box: --sandbox forbids any source read (honest
@@ -513,6 +529,12 @@ def _build_argparser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("target", choices=["juice-shop"])
     ap.add_argument("--sha", default="unknown")
+    ap.add_argument("--only", default=None,
+                    help="context eval: comma list of vuln-class slugs to focus on, e.g. "
+                         "'xss' or 'broken-access-control,injection'. Focuses the HUNT on "
+                         "only those classes (saves DeepSeek on the rest) AND scores only "
+                         "their challenges. Slugs are the eval/specs/juice-shop/*.yaml "
+                         "category names; matched family-folded. Absent -> full eval.")
     # The orchestrator's global --provider default is `hybrid`; the benchmark pins
     # `deepseek` so the impact-rate stays comparable across SHAs. An arm opts into
     # hybrid explicitly with --provider hybrid.
@@ -617,10 +639,12 @@ def main(argv=None) -> int:
                                              sandbox=not args.greybox,
                                              source_dir=(str(source_clone)
                                                          if args.greybox else None),
-                                             target_base=base),
+                                             target_base=base,
+                                             classes=args.only),
         fetch_challenges_fn=fetch_challenges_fn, read_state_fn=read_state_fn,
         read_events_fn=read_events_fn, read_report_fn=read_report_fn, pipeline_sha=args.sha,
         greybox=args.greybox, sampler_fn=thread_sampler(),
+        class_focus=_parse_focus(args.only),
     )
     print(f"impact-rate: {sc['impact_rate'] * 100:.0f}%  cost=${sc['cost_usd']:.4f}"
           + (f"  source-leads={sc.get('source_leads', 0)}" if args.greybox else ""))

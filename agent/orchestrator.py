@@ -60,6 +60,7 @@ from amaterasu.agent.finding_gate import (canonical_finding_class, finding_endpo
                                           probe_alive)
 from amaterasu.agent.vuln_catalog import (always_on_leads, coerce_vuln_class,
                                           normalize_vuln_class)
+from amaterasu.agent import class_focus as class_focus_mod
 from amaterasu.agent import pivots as pivots_mod
 from amaterasu.agent import wave as wave_mod
 from amaterasu.agent.blackboard import Apex
@@ -133,6 +134,7 @@ class RunState:
     auth_transport: str
     auth_hunt_compact: bool
     always_on: bool
+    class_focus: object          # frozenset of focus-family tokens (empty == hunt all)
     recon_strategist_enabled: bool
     param_discovery_enabled: bool
     scanner_drive_enabled: bool
@@ -2222,6 +2224,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         seed_surface: list[dict] | None = None, model: str | None = None,
         max_hunts: int | None = None, phases: list[str] | None = None,
         tier: str = "core", fingerprint_workers: int = 8,
+        class_focus=None,
         event_log: EventLog | None = None,
         egress: str = "off",
         context_text: str = "",
@@ -2398,6 +2401,7 @@ def run(apex_host: str, *, in_scope: list[str], out_scope: list[str] | None = No
         fingerprint_workers=fingerprint_workers, browser_driver=browser_driver,
         crawl_anon=crawl_anon, auth_transport=auth_transport,
         auth_hunt_compact=auth_hunt_compact, always_on=always_on,
+        class_focus=class_focus or frozenset(),
         recon_strategist_enabled=recon_strategist_enabled,
         param_discovery_enabled=param_discovery_enabled,
         scanner_drive_enabled=scanner_drive_enabled, payload_forge=payload_forge,
@@ -6048,6 +6052,21 @@ def _phase_hunt(rs: RunState) -> None:
                 url=_it.get("url", ""), host=_it.get("host", sub["host"]),
                 param=_param, vuln_class=_it.get("vuln_class", ""),
                 seed=_it.get("seed"), case=_it.get("case", "ranked")))
+        # Vuln-class focus (generic hunt narrowing — `--classes xss,injection`):
+        # keep only leads whose class family is in focus, so hunt budget is spent
+        # ONLY on the chosen classes (recon/fingerprint/triage already ran). No
+        # focus set -> unchanged (hunt everything). A classless broad seed is
+        # dropped under any focus (the operator opted into narrowing).
+        if rs.class_focus:
+            _before = len(seed_leads)
+            seed_leads = class_focus_mod.filter_leads(seed_leads, rs.class_focus)
+            if _before and rs.elog is not None:
+                try:
+                    rs.elog.subsystem("class_focus", host=sub["host"],
+                                      kept=len(seed_leads), dropped=_before - len(seed_leads),
+                                      focus=",".join(sorted(rs.class_focus)))
+                except Exception:
+                    pass
         # Deterministic API-version correction (agent/api_version.py). The mined
         # catalog is the authority on which version of a route the target actually
         # serves; without this the hunter's invented `/api/front/v1/...` leads 404
@@ -6745,6 +6764,13 @@ def _build_parser() -> argparse.ArgumentParser:
                         "depth on demand). Default off until eval-validated.")
     p.add_argument("--phases", default=None,
                     help="comma list, e.g. recon,fingerprint,triage,hunt,validate,report")
+    p.add_argument("--classes", default=None,
+                    help="comma list of vuln-class slugs to FOCUS the hunt on, e.g. "
+                         "'xss' or 'broken-access-control,injection'. Recon/fingerprint/"
+                         "triage still run; only leads whose class family is in this set "
+                         "are hunted (budget saved on the rest). Matched family-folded, so "
+                         "a category name covers its members (broken-access-control -> idor/"
+                         "auth-bypass). Empty/absent -> hunt every class (default).")
     p.add_argument("--burp", default="auto", choices=["auto", "require", "off"])
     p.add_argument("--allow-degraded", action="store_true",
                    help="start the run even when a tool the requested phases need "
@@ -7221,6 +7247,7 @@ def main(argv: list[str] | None = None) -> int:
                    session_refresh_probe_fn=(lambda ctx: True) if args.mock else None,
                    runner_fn=runner_fn, query_fn=query_fn, max_hunts=args.max_hunts,
                    model=args.model, phases=phases, tier=args.tier,
+                   class_focus=class_focus_mod.parse_focus(getattr(args, "classes", None)),
                    fingerprint_workers=args.fingerprint_workers,
                    egress=eff_egress, auth_transport=_resolve_auth_transport(args),
                    context_text=context_text, roe_text=roe_text,
