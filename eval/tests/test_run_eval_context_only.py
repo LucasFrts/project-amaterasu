@@ -83,3 +83,28 @@ def test_manifest_filter_category_covers_members(monkeypatch):
 def test_no_focus_scores_full_manifest(monkeypatch):
     m = _run_benchmark_capturing_manifest(monkeypatch, None)
     assert len(m) == 3                        # unfiltered
+
+
+def test_pipeline_argv_prunes_phases_under_focus(monkeypatch, tmp_path):
+    # under --only xss, the orchestrator argv must drop the class-irrelevant LLM
+    # phases (auth_hunt/cve_analyst/explore_bot) — the real budget saving.
+    argv = _capture_argv(monkeypatch, tmp_path, classes="xss")
+    phases = argv[argv.index("--phases") + 1].split(",")
+    assert "hunt" in phases and "validate" in phases and "battery" in phases
+    assert "auth_hunt" not in phases
+    assert "cve_analyst" not in phases
+    assert "explore_bot" not in phases
+
+
+def test_pipeline_argv_keeps_authhunt_for_access_focus(monkeypatch, tmp_path):
+    argv = _capture_argv(monkeypatch, tmp_path, classes="broken-access-control")
+    phases = argv[argv.index("--phases") + 1].split(",")
+    assert "auth_hunt" in phases          # access family warrants the authz phase
+    assert "cve_analyst" not in phases
+
+
+def test_pipeline_argv_full_phases_without_focus(monkeypatch, tmp_path):
+    from amaterasu.agent import config
+    argv = _capture_argv(monkeypatch, tmp_path)
+    phases = argv[argv.index("--phases") + 1].split(",")
+    assert phases == list(config.PHASES)   # unfocused -> canonical full list

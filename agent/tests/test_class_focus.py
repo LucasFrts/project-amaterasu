@@ -75,3 +75,43 @@ def test_filter_leads_survives_garbage():
     leads = [None, 42, {"vuln_class": "xss"}]
     out = filter_leads(leads, parse_focus("xss"))
     assert {id(x) for x in out} <= {id(l) for l in leads}   # no raise; subset
+
+
+# ---- phase pruning under focus ---------------------------------------------
+from amaterasu.agent.class_focus import phases_for_focus
+
+_ALL = ["recon", "fingerprint", "triage", "battery", "explore_bot",
+        "cve_analyst", "hunt", "auth_hunt", "strix_exploit", "validate", "report"]
+
+
+def test_phases_no_focus_unchanged():
+    assert phases_for_focus(frozenset(), _ALL) == _ALL
+    assert phases_for_focus(None, _ALL) == _ALL
+
+
+def test_phases_xss_drops_authhunt_cve_explore():
+    out = phases_for_focus(parse_focus("xss"), _ALL)
+    assert "hunt" in out and "validate" in out and "battery" in out
+    assert "auth_hunt" not in out      # xss is not the access family
+    assert "cve_analyst" not in out    # dropped under any focus
+    assert "explore_bot" not in out    # business-logic, not xss
+    assert "strix_exploit" in out      # candidate-gated, kept
+
+
+def test_phases_access_focus_keeps_authhunt_and_explore():
+    out = phases_for_focus(parse_focus("broken-access-control"), _ALL)
+    assert "auth_hunt" in out          # access family -> authz phase warranted
+    assert "explore_bot" in out        # access family -> business-logic warranted
+    assert "cve_analyst" not in out    # still dropped under focus
+
+
+def test_phases_injection_drops_the_three():
+    out = phases_for_focus(parse_focus("injection"), _ALL)
+    assert "hunt" in out and "battery" in out
+    assert "auth_hunt" not in out and "cve_analyst" not in out and "explore_bot" not in out
+
+
+def test_phases_preserve_order_and_unknown_kept():
+    weird = ["recon", "hunt", "a_new_phase", "report"]
+    out = phases_for_focus(parse_focus("xss"), weird)
+    assert out == weird                # nothing conditional here -> all kept, in order

@@ -64,6 +64,42 @@ def in_focus(vuln_class, focus) -> bool:
         return vc.lower() in focus
 
 
+# --- phase pruning under focus -------------------------------------------------
+# A focused run that still ran EVERY phase would spend almost the same: the hunt
+# narrowing alone leaves cve_analyst / auth_hunt / explore_bot (all LLM, all
+# class-agnostic) running full. So under a focus we also DROP the phases that
+# cannot produce or confirm the focused class. Core phases always stay (they
+# produce/confirm any class). Conditional phases stay only when the focus
+# includes a family they serve:
+#   - auth_hunt    -> authenticated authz/idor/auth-bypass  -> the `access` family
+#   - explore_bot  -> business-logic abuse                  -> `access`/`business-logic`
+#   - cve_analyst  -> known-CVE lead source (class-agnostic) -> dropped under ANY focus
+# Anything not named here is treated as core and kept, so a newly added phase is
+# never silently dropped.
+_FOCUS_CONDITIONAL_PHASES = {
+    "auth_hunt": frozenset({"access"}),
+    "explore_bot": frozenset({"access", "business-logic"}),
+    "cve_analyst": frozenset(),      # empty -> never warranted by a focus -> dropped
+}
+
+
+def phases_for_focus(focus, all_phases):
+    """The phase list to run under `focus`, dropping the LLM phases that cannot
+    serve the focused classes (the real budget saving — hunt narrowing alone is
+    not enough). No focus -> `all_phases` unchanged. A conditional phase is kept
+    only when the focus intersects the families it serves; every other phase is
+    kept. Order is preserved."""
+    if not focus:
+        return list(all_phases)
+    focus = frozenset(focus)
+    out = []
+    for p in all_phases:
+        warrant = _FOCUS_CONDITIONAL_PHASES.get(p)
+        if warrant is None or (warrant & focus):
+            out.append(p)
+    return out
+
+
 def filter_leads(leads, focus, *, key="vuln_class"):
     """Keep only the leads whose class is in focus (order-preserving). No focus
     -> the list is returned unchanged. Each lead is a dict or an object with a

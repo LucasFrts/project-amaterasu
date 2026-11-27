@@ -16,7 +16,8 @@ import json
 from pathlib import Path
 
 from amaterasu.agent import config
-from amaterasu.agent.class_focus import parse_focus as _parse_focus
+from amaterasu.agent.class_focus import (parse_focus as _parse_focus,
+                                         phases_for_focus as _phases_for_focus)
 from amaterasu.eval.manifest import load_manifest
 from amaterasu.eval.blackbox import assert_blackbox
 from amaterasu.eval.oracle_juiceshop import score_run
@@ -461,13 +462,16 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
         # Provision live AuthContexts AFTER the wipe, BEFORE the run, so auth_hunt has
         # cross-account sessions to test authenticated surface.
         _seed_auth_contexts(workdir, base=target_base)
+        # Context eval: under a class focus, run ONLY the phases that can produce
+        # or confirm the focused class — the hunt narrowing alone still pays for
+        # cve_analyst / auth_hunt / explore_bot (all LLM, all class-agnostic), so
+        # the real budget saving is dropping them. No focus -> full canonical list.
+        # Derived from config.PHASES (never a hand-maintained literal) so this
+        # harness can't silently drift (see test_phase_wiring_consistency.py).
+        _phase_list = _phases_for_focus(_parse_focus(classes), list(config.PHASES))
         argv = [sys.executable, "-m", "amaterasu.agent.orchestrator", "localhost",
                 "--scope", str(scope_file), "--egress", "off",
-                # Derived from config.PHASES (not a hand-maintained literal) so this
-                # harness can never again silently drift from the canonical phase
-                # list the way it did for `battery` (fixed 2026-10-20, da7d3f4) —
-                # see agent/tests/test_phase_wiring_consistency.py.
-                "--phases", ",".join(config.PHASES),
+                "--phases", ",".join(_phase_list),
                 "--auth-transport", "raw",
                 "--burp", "off",
                 "--unattended",   # no operator present -- auth_hunt must never block
