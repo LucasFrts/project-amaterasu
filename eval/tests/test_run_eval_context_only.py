@@ -108,3 +108,18 @@ def test_pipeline_argv_full_phases_without_focus(monkeypatch, tmp_path):
     argv = _capture_argv(monkeypatch, tmp_path)
     phases = argv[argv.index("--phases") + 1].split(",")
     assert phases == list(config.PHASES)   # unfocused -> canonical full list
+
+
+def test_pipeline_argv_carries_max_hunts(monkeypatch, tmp_path):
+    argv = _capture_argv(monkeypatch, tmp_path, classes="injection", max_hunts=12)
+    assert argv[argv.index("--max-hunts") + 1] == "12"
+
+
+def test_pipeline_argv_omits_max_hunts_by_default(monkeypatch, tmp_path):
+    argv = _capture_argv(monkeypatch, tmp_path)
+    assert "--max-hunts" not in argv
+
+
+def test_max_hunts_arg_parses():
+    args = run_eval._build_argparser().parse_args(["juice-shop", "--max-hunts", "15"])
+    assert args.max_hunts == 15

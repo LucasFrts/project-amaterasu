@@ -243,3 +243,50 @@ def test_score_run_real_ftp_disclosures_are_not_false_positives():
     state = {"suspected": [], "candidates": [], "confirmed": confirmed}
     res = score_run(manifest, state, [], [], "")
     assert res["false_positives"] == 1   # only the genuine off-family xss remains
+
+
+# ---- false-positive accounting under a class focus -------------------------
+from amaterasu.agent.class_focus import parse_focus
+
+
+def _state_with(confirmed):
+    return {"confirmed": confirmed, "candidates": [], "surface": []}
+
+
+_INJ_MANIFEST = [{"id": "sqli", "vuln_class": "injection", "expected_phase": "hunt",
+                  "challenge_key": "SQLi"}]
+
+
+def test_fp_counts_out_of_focus_findings_without_focus():
+    # No focus: a confirmed finding matching no manifest entry IS a false positive
+    # (unchanged behavior) — here an xss finding against an injection-only manifest.
+    state = _state_with([{"vuln_class": "xss", "poc": "x"}])
+    sc = score_run(_INJ_MANIFEST, state, [], [], "")
+    assert sc["false_positives"] == 1
+
+
+def test_fp_excludes_out_of_focus_findings_under_focus():
+    # Under --only injection, a legit xss/info-disclosure confirmed finding (from
+    # battery/always-on, not class-filtered) is OUT of scope — neither credited nor
+    # a false positive. Only an in-focus unexpected finding counts as FP.
+    state = _state_with([
+        {"vuln_class": "xss", "poc": "x"},              # out of focus -> not FP
+        {"vuln_class": "info-disclosure", "poc": "y"},  # out of focus -> not FP
+        {"vuln_class": "idor", "poc": "z"},             # out of focus -> not FP
+    ])
+    sc = score_run(_INJ_MANIFEST, state, [], [], "", class_focus=parse_focus("injection"))
+    assert sc["false_positives"] == 0
+
+
+def test_fp_still_counts_in_focus_unexpected_finding():
+    # An in-focus finding that matches no expected entry (not even by family) is a
+    # REAL false positive and must still count — the focus guard must not hide it.
+    # Manifest here carries only xss; an in-focus injection finding family-matches
+    # nothing in it, so it stays a true FP.
+    state = _state_with([{"vuln_class": "sqli", "poc": "bogus",
+                          "endpoint": "/nowhere/unmatched"}])
+    sc = score_run([{"id": "dom-xss", "vuln_class": "xss", "expected_phase": "hunt",
+                     "challenge_key": "DOM XSS"}],
+                   state, [], [], "", class_focus=parse_focus("injection"))
+    # sqli is in the injection focus but family-matches no manifest entry (xss) -> FP
+    assert sc["false_positives"] == 1

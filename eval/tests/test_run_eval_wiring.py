@@ -429,7 +429,7 @@ def _crash_run(tmp_path, *, sampled, final, clean=None):
 
     import amaterasu.eval.run_eval as re_mod
     orig = re_mod.score_run
-    def fake_score(manifest, st, ev, challenges, report):
+    def fake_score(manifest, st, ev, challenges, report, class_focus=None):
         seen["challenges"] = challenges
         return orig(manifest, st, ev, challenges, report)
     re_mod.score_run = fake_score

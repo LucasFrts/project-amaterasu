@@ -216,7 +216,8 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
     # A fatally-exhausted provider (402/auth) means no real judgment ran — abort
     # before scoring rather than write a misleading confirmed=0 scorecard.
     assert_llm_engaged(events)
-    score = score_run(manifest, state, events, challenges, report_text)
+    score = score_run(manifest, state, events, challenges, report_text,
+                      class_focus=class_focus)
     sc = build_scorecard(score=score, events=events, target="juice-shop",
                          pipeline_sha=pipeline_sha, wall_seconds=wall)
     sc["source_leads"] = source_lead_count(state)
@@ -451,7 +452,8 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
                          sandbox: bool = True, source_dir: str | None = None,
                          target_base: str = DEFAULT_TARGET_BASE,
                          browser_driver: str = "agent-browser",
-                         classes: str | None = None):
+                         classes: str | None = None,
+                         max_hunts: int | None = None):
     def _run():
         # Start each run from a clean agent workdir. The orchestrator resumes
         # state.json and appends events.jsonl; without this, re-runs stack into one
@@ -481,6 +483,13 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
         # run spends DeepSeek only on them (recon/fingerprint/triage still run).
         if classes:
             argv += ["--classes", classes]
+        # Hunt-budget cap — the real cost knob for a focused run. Focusing narrows
+        # WHAT is hunted (only the focused class's leads) but a class like injection
+        # can still yield dozens of leads, all hunted (the hunt rarely hits the
+        # default budget), so the per-lead spend dominates. A small --max-hunts
+        # bounds HOW MANY, making a focused run genuinely cheap.
+        if max_hunts is not None:
+            argv += ["--max-hunts", str(max_hunts)]
         if provider:
             argv += ["--provider", provider]
         # Grey-box vs black-box: --sandbox forbids any source read (honest
@@ -539,6 +548,11 @@ def _build_argparser() -> argparse.ArgumentParser:
                          "only those classes (saves DeepSeek on the rest) AND scores only "
                          "their challenges. Slugs are the eval/specs/juice-shop/*.yaml "
                          "category names; matched family-folded. Absent -> full eval.")
+    ap.add_argument("--max-hunts", type=int, default=None,
+                    help="cap the hunt budget (passed to the orchestrator). The cost knob "
+                         "for a focused run: with --only, a small cap (e.g. 12) bounds how "
+                         "many leads are hunted so the run is genuinely cheap. Absent -> the "
+                         "orchestrator's own host-scaled budget.")
     # The orchestrator's global --provider default is `hybrid`; the benchmark pins
     # `deepseek` so the impact-rate stays comparable across SHAs. An arm opts into
     # hybrid explicitly with --provider hybrid.
@@ -644,7 +658,8 @@ def main(argv=None) -> int:
                                              source_dir=(str(source_clone)
                                                          if args.greybox else None),
                                              target_base=base,
-                                             classes=args.only),
+                                             classes=args.only,
+                                             max_hunts=args.max_hunts),
         fetch_challenges_fn=fetch_challenges_fn, read_state_fn=read_state_fn,
         read_events_fn=read_events_fn, read_report_fn=read_report_fn, pipeline_sha=args.sha,
         greybox=args.greybox, sampler_fn=thread_sampler(),

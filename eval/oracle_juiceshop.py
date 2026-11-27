@@ -156,7 +156,7 @@ def is_expected(finding: dict, manifest: list[dict], report_text: str = "") -> b
     return False
 
 
-def score_run(manifest, state, events, challenges, report_text) -> dict:
+def score_run(manifest, state, events, challenges, report_text, class_focus=None) -> dict:
     signals = extract_signals(state, events)
     entries = []
     for entry in manifest:
@@ -176,8 +176,19 @@ def score_run(manifest, state, events, challenges, report_text) -> dict:
                  else "detect" if reached_detect else "none")
         entries.append({"id": entry["id"], "vuln_class": entry.get("vuln_class"),
                         "stage": stage, "points": pts, "impact": exp})
+    # False positives = confirmed records that match no expected manifest entry.
+    # Under a class focus the manifest is narrowed to the focused categories, so a
+    # LEGIT confirmed finding of ANOTHER class (produced by battery/always-on,
+    # which are not class-filtered) would wrongly read as a false positive. Count
+    # an FP only when the finding's class is IN focus but still unexpected — an
+    # out-of-focus finding is simply out of scope for this focused eval, neither
+    # credited nor penalized. No focus -> in_focus() is always True -> unchanged.
+    from amaterasu.agent.class_focus import in_focus as _in_focus
+    def _fclass(f):
+        return str(f.get("vuln_class") or f.get("class") or "")
     fps = sum(1 for f in state.get("confirmed", []) or []
-              if not is_expected(f, manifest, report_text))
+              if _in_focus(_fclass(f), class_focus)
+              and not is_expected(f, manifest, report_text))
     total = sum(e["points"] for e in entries)
     max_points = 6 * len(manifest)
     impact_rate = (sum(1 for e in entries if e["impact"]) / len(entries)) if entries else 0.0
