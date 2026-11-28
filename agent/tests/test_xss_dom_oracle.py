@@ -42,6 +42,22 @@ def test_battery_has_canonical_alert_vectors_across_contexts():
     assert "alert(`xss`)" in joined             # the canonical benign PoC action
 
 
+def test_battery_has_an_instrumented_iframe_javascript_vector():
+    # The canonical SPA-innerHTML sink (Angular/trustAsHtml, the Juice Shop DOM-XSS
+    # search sink) reliably executes the `<iframe src="javascript:...">` vector, but
+    # that vector's only side-effect is an alert — confirmable ONLY via the FRAGILE
+    # dialog_fired channel. The instrumented global-set channel was carried ONLY by
+    # img/svg handlers, which that sink may strip — so the vector that EXECUTES was
+    # not the vector INSTRUMENTED on the robust channel. At least one base vector
+    # must now be an iframe `javascript:` URI that itself sets the window global, so
+    # the canonical executor confirms via global_set independent of dialog capture.
+    g, t = "__amat_xss_n__", "tok123"
+    b = _exec_payloads(g, t)
+    assert any("javascript:" in e["payload"] and f"['{g}']" in e["payload"]
+               and t in e["payload"] for e in b), \
+        "no instrumented iframe-javascript (global-set) vector in the base battery"
+
+
 def test_battery_includes_the_bare_canonical_iframe_string():
     # The exact standard DOM-XSS vector must appear UNCONTAMINATED so a target
     # whose detector substring-matches it (victim-grade PoC) still trips. An
@@ -134,6 +150,20 @@ def test_waf_tier_carries_standard_evasions():
     assert any(c.isupper() for c in joined)          # case-mix evasion present
     assert "/" in joined                             # tag/attr slash separator
     assert "alert" in joined.lower()                 # still the benign PoC action
+
+
+def test_waf_tier_has_instrumented_entity_encoded_iframe():
+    # Encoding fallback for the canonical sink: when a filter blocks the literal
+    # `javascript:` scheme, the entity-encoded colon (`javascript&colon;`) still
+    # reaches an Angular/trustAsHtml iframe sink — but the encoded variant must ALSO
+    # carry the robust global-set side-effect, not only an alert, so it confirms on
+    # the reliable channel when dialogs are suppressed. (Mirrors the base tier's
+    # instrumented iframe-javascript vector, for the encoded-scheme case.)
+    g, t = "__amat_xss_n__", "tok123"
+    waf = _exec_payloads_waf(g, t)
+    assert any("&colon;" in e["payload"] and f"['{g}']" in e["payload"]
+               and t in e["payload"] for e in waf), \
+        "no instrumented entity-encoded iframe (global-set) vector in the WAF tier"
 
 
 def test_check_escalates_to_waf_tier_when_base_all_fail():
