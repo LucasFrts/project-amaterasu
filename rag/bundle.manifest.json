@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "embed_model": "BAAI/bge-small-en-v1.5",
+  "created": null,
+  "corpus_commit": null,
+  "include_index": false,
+  "members": [
+    "knowledge-base/bugbountydaily",
+    "knowledge-base/watchstack-cve"
+  ],
+  "sha256": null,
+  "bytes": null,
+  "asset_url": null
+}

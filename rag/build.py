@@ -26,6 +26,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--severity", default=None)
     p_q.add_argument("--min-year", dest="min_year", type=int, default=None)
     p_q.add_argument("--source", default=None)
+
+    p_b = sub.add_parser("bundle",
+                         help="Package the scraped corpora (+optional index) into a versioned bundle.")
+    p_b.add_argument("--out", default=None)
+    p_b.add_argument("--with-index", action="store_true",
+                     help="also include the prebuilt chroma index (fast path; version-fragile).")
+
+    p_f = sub.add_parser("fetch",
+                         help="Download+verify the corpora bundle from the manifest, then (optionally) ingest.")
+    p_f.add_argument("--manifest", default=None)
+    p_f.add_argument("--ingest", action="store_true", help="run ingest after extract.")
     return parser
 
 
@@ -37,6 +48,31 @@ def main(argv: list[str] | None = None) -> None:
         from amaterasu.rag.ingest import tag_only
         n = tag_only(limit=args.limit)
         print(f"Re-tagged {n} docs (frontmatter tags: updated).")
+        return
+
+    if args.command == "bundle":
+        from amaterasu.rag import bundle as _b
+        out = args.out or str(_b.MANIFEST_PATH.parent / "corpus-bundle.tar.gz")
+        m = _b.build_bundle(out, include_index=args.with_index)
+        _b.write_manifest(m)
+        print(f"bundle: {out}\nsha256: {m['sha256']}  bytes: {m['bytes']}")
+        print("next: upload as a GitHub Release asset, set `asset_url` in "
+              "rag/bundle.manifest.json, commit.")
+        return
+
+    if args.command == "fetch":
+        from amaterasu.rag import bundle as _b
+        mani = _b.load_manifest(args.manifest) if args.manifest else _b.load_manifest()
+        root = _b.fetch_bundle(mani)
+        print(f"corpora extracted under {root}")
+        if args.ingest:
+            from amaterasu.rag.embed import Embedder
+            from amaterasu.rag.ingest import ingest_corpus
+            from amaterasu.rag.store import Store
+            n = ingest_corpus(Embedder(), Store())
+            print(f"ingested {n} chunks.")
+        else:
+            print("next: python3 -m amaterasu.rag.build ingest")
         return
 
     from amaterasu.rag.embed import Embedder
