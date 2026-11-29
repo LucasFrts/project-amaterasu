@@ -96,3 +96,15 @@ subsystem in the health report.
 (a) needs root + `systemctl restart docker`, (b) the 17GB "cache" was only 126MB of
 real reclaimable disk (it overlaps live image layers), so capping it buys little and
 could slow rebuilds by evicting reusable layers.
+
+## Phase 1 slim rebuild — RESULTS (2026-11-29)
+
+| image | before | after | delta |
+|---|---|---|---|
+| base (`amaterasu-base`) | 15GB | **5.51GB** | −63% |
+| arsenal (`amaterasu-arsenal`) | 16.5GB | **6.43GB** | −61% |
+
+- **Tool presence verified** — base: all 18 Go tools (subfinder…amass) + `naabu -version` OK (libpcap linked); SecLists sparse paths present (subdomains-top1million-5000, quickhits, common). arsenal layer: leaklens, byp4xx, gowitness, jwt_tool, dnsreaper, linkfinder, fuxploider, cloud_enum, xsstrike, arjun, chrome wrapper, msfconsole, nuclei — none MISSING.
+- **byp4xx upstream drift fixed** — lobuhi/byp4xx PR #33 (2026-11-20) broke the single-file `go build .` (net/http unused + wg/verbose redeclared); any rebuild after that date failed. Pinned to parent commit `b337580` (commit 5ff26c1). This was pre-existing fragility, unrelated to the slim work — it would have broken any arsenal rebuild today.
+- **Regression net:** operator runs a full eval next day; a dropped tool surfaces as DEAD in the eval health report.
+- Non-fatal build warning seen and ignored: `error: uninstall-no-record-file` from a `pip install --ignore-installed` (does not fail the build; image is complete).
