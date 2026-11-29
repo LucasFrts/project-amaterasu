@@ -117,6 +117,7 @@ def make_adapter(*, cve_id: str, compose_dir: Path, health_path: str,
         default_base="http://localhost:8080",
         up=_up, wait_healthy=_wait, reset=_reset, seed_auth=_seed,
         make_fetch_challenges=_make_fetch,
+        samples_during_run=False,
     )
 
 

@@ -124,4 +124,5 @@ ADAPTER = BenchmarkAdapter(
     reset=_reset,
     seed_auth=_seed,
     make_fetch_challenges=_make_fetch_challenges,
+    samples_during_run=False,
 )

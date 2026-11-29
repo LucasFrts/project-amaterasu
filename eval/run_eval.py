@@ -575,7 +575,7 @@ def _build_argparser() -> argparse.ArgumentParser:
                     help="S4 lever1 route the senior consult to Opus (ablation arm)")
     ap.add_argument("--thin-skills", default="off", choices=["off", "on"],
                     help="S2 inject thin agent-cards + RAG instead of full skills (ablation arm)")
-    ap.add_argument("--target-base", default=DEFAULT_TARGET_BASE,
+    ap.add_argument("--target-base", default=None,
                     help="loopback origin Juice Shop is published on (default "
                          "http://localhost:3000). Feeds the compose port publish, "
                          "the orchestrator's --target-base and the auth seeding, so "
@@ -596,7 +596,7 @@ def main(argv=None) -> int:
     scope_file = adapter.scope_file
     source_clone = adapter.source_clone
     workdir = Path(__file__).resolve().parents[1] / "targets" / "localhost"
-    base = _validated_base(args.target_base)
+    base = _validated_base(args.target_base or adapter.default_base)
 
     def up_fn():
         adapter.up(base)
@@ -653,7 +653,8 @@ def main(argv=None) -> int:
                                              seed_fn=adapter.seed_auth),
         fetch_challenges_fn=fetch_challenges_fn, read_state_fn=read_state_fn,
         read_events_fn=read_events_fn, read_report_fn=read_report_fn, pipeline_sha=args.sha,
-        greybox=args.greybox, sampler_fn=thread_sampler(),
+        greybox=args.greybox,
+        sampler_fn=thread_sampler() if adapter.samples_during_run else None,
         class_focus=_parse_focus(args.only),
     )
     print(f"impact-rate: {sc['impact_rate'] * 100:.0f}%  cost=${sc['cost_usd']:.4f}"

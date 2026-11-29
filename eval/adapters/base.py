@@ -47,3 +47,8 @@ class BenchmarkAdapter:
     #: make_fetch_challenges(base, workdir) -> (() -> list[dict])  — the solved-map
     #: source: an API call (juice-shop) or a behavioral-oracle closure (others)
     make_fetch_challenges: Callable[[str, Path], Callable[[], list]]
+    #: may the harness SAMPLE fetch_challenges every 30s during the run? True only
+    #: when the fetch is cheap+read-only (juice-shop's API). A behavioral oracle that
+    #: MUTATES the target must stay False — it scores from the final fetch only, so
+    #: it never injects exploit traffic into the hunt it is measuring.
+    samples_during_run: bool = True

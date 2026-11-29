@@ -170,7 +170,9 @@ def _claimed(confirmed, classes, hint) -> bool:
         if any(c in vc for c in classes):
             if not hint:
                 return True
-            text = (str(f.get("poc", "")) + " " + str(f.get("evidence", ""))).lower()
+            # the real pipeline leaves evidence="" and may carry the endpoint in any
+            # field, so (like oracle_juiceshop.is_expected) scan ALL values, not poc alone
+            text = " ".join(str(v) for v in f.values()).lower()
             if hint in text:
                 return True
     return False

@@ -107,3 +107,13 @@ def test_vampi_manifest_covers_every_probe():
     names_probe = {r["name"] for r in probe_solved({}, base="http://x", http=FakeVampi())}
     assert names_probe == names_manifest
     assert names_probe == set(BEHAVIORAL) | set(DETECTION)
+
+
+def test_claimed_scans_all_finding_values_not_just_poc():
+    # Review finding 2: the real pipeline leaves evidence="" and the endpoint can be
+    # in another field; the sibling scorer joins ALL values. A confirmed finding whose
+    # hint lives outside poc/evidence must still count as claimed.
+    from amaterasu.eval.oracle_vampi import _claimed
+    f = {"vuln_class": "idor", "poc": "IDOR confirmed", "evidence": "",
+         "url": "http://t/books/v1/secretbook"}            # hint 'book' only in url
+    assert _claimed([f], ("idor",), "book") is True
