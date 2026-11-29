@@ -5823,23 +5823,35 @@ def _phase_hunt(rs: RunState) -> None:
     def _dom_oracle_fn(url, marker):
         if rs.mock or _dom_box.get("failed"):
             return None
+        from amaterasu.agent import browser_backend as _bb
         be = _dom_box.get("backend")
         if be is None:
-            from amaterasu.agent import browser_backend as _bb
             try:
                 # open_cdp_backend raises when chrome-devtools-mcp is unreachable
                 # (tests / no-browser hosts) -> latch failed, stay inert. Deliberately
                 # NOT get_browser_backend(): that could dial Lightpanda Cloud, a
-                # network side effect we never want implicit in validate.
-                be = _bb.open_cdp_backend(rs.apex_host, apex.dir, in_scope)
+                # network side effect we never want implicit in validate. A SHORT
+                # per-call timeout (not the crawl's 180s) caps each DOM nav/evaluate so
+                # a wedged chrome fails fast instead of grinding the candidate battery.
+                be = _bb.open_cdp_backend(rs.apex_host, apex.dir, in_scope,
+                                          call_timeout=_bb.DOM_ORACLE_CALL_TIMEOUT_S)
             except Exception as exc:  # noqa: BLE001 - degrade, but attributably
                 elog.subsystem("xss_dom_backend", phase="validate",
                                status="unavailable", error=repr(exc)[:160])
                 _dom_box["failed"] = True
                 return None
             _dom_box["backend"] = be
-        from amaterasu.agent import browser_backend as _bb
-        return _bb.make_dom_oracle(be)(url, marker)
+            _dom_box["guard"] = _bb.DomOracleGuard()
+        res = _dom_box["guard"].record(_bb.make_dom_oracle(be)(url, marker))
+        # Fail-fast: a wedged/slow backend returns None per call; the guard latches
+        # dead after N consecutive Nones so the oracle stops driving the remaining
+        # candidates (the 2026-11-29 slow-grind). A real non-executing candidate
+        # returns a dict, so this never latches on a merely clean payload.
+        if _dom_box["guard"].dead and not _dom_box.get("failed"):
+            _dom_box["failed"] = True
+            elog.subsystem("xss_dom_backend", phase="validate", status="latched_dead",
+                           error=f"{_dom_box['guard'].dead_streak} consecutive backend errors")
+        return res
 
     _hi = 0
     while _hi < len(remaining):

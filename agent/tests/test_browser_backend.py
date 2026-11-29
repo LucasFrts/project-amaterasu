@@ -399,3 +399,55 @@ def test_open_cdp_backend_raises_and_closes_when_probe_hangs(tmp_path):
     with pytest.raises(RuntimeError):
         bb.open_cdp_backend("h.test", tmp_path, ["h.test"], live_factory=lambda a: live)
     assert live.exited   # the dead backend is torn down, never returned/leaked
+
+
+# --- B fix part 2 (2026-11-29 slow-grind): a wedged/slow chrome returns None per
+# oracle call (navigate/evaluate timed out); without a latch the oracle grinds every
+# candidate x the payload battery at the per-call timeout (~2.4h for 24 dom-sinks).
+# DomOracleGuard latches dead after N consecutive Nones, and the oracle backend uses
+# a SHORT per-call timeout (not CRAWL_TIMEOUT_S=180) so each wedged call fails fast. ---
+
+
+def test_dom_oracle_guard_latches_after_consecutive_backend_errors():
+    from amaterasu.agent.browser_backend import DomOracleGuard
+    g = DomOracleGuard(dead_streak=3)
+    assert g.record(None) is None and not g.dead
+    assert not g.dead                                  # 1 None
+    g.record(None)
+    assert not g.dead                                  # 2 Nones
+    g.record(None)
+    assert g.dead                                      # 3 Nones -> latched
+
+
+def test_dom_oracle_guard_non_none_result_resets_streak():
+    from amaterasu.agent.browser_backend import DomOracleGuard
+    g = DomOracleGuard(dead_streak=3)
+    g.record(None); g.record(None)
+    g.record({"global_set": False})                    # a real non-executing verdict
+    assert not g.dead
+    g.record(None); g.record(None)
+    assert not g.dead                                  # streak reset; only 2 since
+    g.record(None)
+    assert g.dead
+
+
+def test_dom_oracle_guard_passes_result_through():
+    from amaterasu.agent.browser_backend import DomOracleGuard
+    g = DomOracleGuard(dead_streak=3)
+    r = {"global_set": True}
+    assert g.record(r) is r                            # record returns its input
+
+
+def test_open_cdp_backend_threads_call_timeout_to_default_live(monkeypatch, tmp_path):
+    from amaterasu.agent import browser_backend as bb
+    captured = {}
+
+    class _SpyLive(_OwnableLive):
+        def __init__(self, argv, *, call_timeout=None):
+            super().__init__(argv, mode="ok")
+            captured["call_timeout"] = call_timeout
+
+    monkeypatch.setattr("amaterasu.agent.crawl.LiveBrowser", _SpyLive, raising=False)
+    be = bb.open_cdp_backend("h.test", tmp_path, ["h.test"], call_timeout=25.0)
+    assert captured["call_timeout"] == 25.0            # short cap, not CRAWL_TIMEOUT_S
+    be.close()
