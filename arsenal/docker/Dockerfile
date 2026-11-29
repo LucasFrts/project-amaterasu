@@ -18,13 +18,17 @@ RUN go install github.com/dinosn/leaklens/cmd/leaklens@main
 # (the Kali stage has no Go toolchain).
 FROM golang:1.25-bookworm AS byp4xx-build
 ENV CGO_ENABLED=0
-RUN git clone --depth 1 https://github.com/lobuhi/byp4xx /src \
- && cd /src && go mod init byp4xx && go build -o /byp4xx .
+# Pinned to the last commit before upstream PR #33 (2026-11-20), which broke
+# the single-file build (net/http unused + wg/verbose redeclared). Full clone
+# (not --depth 1) so the pinned SHA is reachable. Pin = reproducible rebuilds.
+RUN git clone https://github.com/lobuhi/byp4xx /src \
+ && cd /src && git checkout b337580a3a62f9af604ad29e12161573bf3c36ed \
+ && go mod init byp4xx && go build -o /byp4xx .
 
-# amaterasu A3 — extends the base bugbounty-toolkit Kali image with the
+# amaterasu A3 — extends the base amaterasu-base Kali image with the
 # non-Kali extras + Metasploit (default ON). Build the base first from
-# tooling/bugbounty-docker (image: bugbounty-toolkit:latest).
-FROM bugbounty-toolkit:latest
+# arsenal/docker/base (image: amaterasu-base:latest).
+FROM amaterasu-base:latest
 
 # leaklens binary from the build stage (no Go toolchain in the final image)
 COPY --from=leaklens-build /go/bin/leaklens /usr/local/bin/leaklens
