@@ -37,6 +37,7 @@ def test_run_benchmark_wires_pipeline_oracle_scorecard(tmp_path):
 
     ticks = iter([0.0, 5.0])
     sc = run_benchmark(
+        target="juice-shop",
         spec_path=SPEC, scope_dir=tmp_path / "scope", source_clone=tmp_path / "clone",
         agent_workdir=tmp_path / "wd", out_dir=tmp_path / "results", date="2026-07-13",
         up_fn=up_fn, wait_healthy_fn=wait_healthy_fn, reset_fn=reset_fn,
@@ -66,6 +67,7 @@ def test_run_benchmark_writes_subsystem_health_report(tmp_path):
                "detail": {"phases": ["recon", "fingerprint", "triage"]}},
               {"type": "subsystem", "detail": {"name": "fingerprint", "products": 2}}]
     run_benchmark(
+        target="juice-shop",
         spec_path=SPEC, scope_dir=tmp_path / "scope", source_clone=tmp_path / "clone",
         agent_workdir=tmp_path / "wd", out_dir=tmp_path / "results", date="2026-08-30",
         up_fn=lambda: None, wait_healthy_fn=lambda: None, reset_fn=lambda: None,
@@ -85,6 +87,7 @@ def test_health_report_failure_never_fails_a_measured_run(tmp_path, monkeypatch)
                   [{"name": "Login Admin", "solved": True}]])
     ticks = iter([0.0, 1.0])
     sc = run_benchmark(
+        target="juice-shop",
         spec_path=SPEC, scope_dir=tmp_path / "scope", source_clone=tmp_path / "clone",
         agent_workdir=tmp_path / "wd", out_dir=tmp_path / "results", date="2026-08-30",
         up_fn=lambda: None, wait_healthy_fn=lambda: None, reset_fn=lambda: None,
@@ -274,6 +277,7 @@ def test_run_benchmark_fails_on_unclean_reset(tmp_path):
     ticks = iter([0.0, 1.0])
     with pytest.raises(RuntimeError, match="reset unclean"):
         run_benchmark(
+            target="juice-shop",
             spec_path=SPEC, scope_dir=tmp_path/"s", source_clone=tmp_path/"c",
             agent_workdir=tmp_path/"w", out_dir=tmp_path/"r", date="2026-07-13",
             up_fn=noop, wait_healthy_fn=noop, reset_fn=noop, run_pipeline_fn=noop,
@@ -436,6 +440,7 @@ def _crash_run(tmp_path, *, sampled, final, clean=None):
     try:
         ticks = iter([0.0, 1.0])
         sc = run_benchmark(
+            target="juice-shop",
             spec_path=SPEC, scope_dir=tmp_path / "scope", source_clone=tmp_path / "clone",
             agent_workdir=tmp_path / "wd", out_dir=tmp_path / "results", date="2026-11-17",
             up_fn=lambda: None, wait_healthy_fn=lambda: None, reset_fn=lambda: None,

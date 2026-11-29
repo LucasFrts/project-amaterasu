@@ -1,0 +1,6 @@
+# Vulhub context-CVE -> RCE lane. challenge_key == the CVE id (oracle_vulhub marker).
+- id: vulhub-cve-2021-41773
+  vuln_class: rce
+  expected_phase: cve_analyst
+  challenge_key: CVE-2021-41773
+  difficulty: 3

@@ -16,9 +16,15 @@ import pytest
 from amaterasu.eval import run_eval
 
 
-def test_target_base_defaults_to_3000():
+def test_target_base_defaults_to_adapter_base():
+    # The raw CLI default is now None (sentinel for "use the chosen adapter's base");
+    # main() resolves `args.target_base or adapter.default_base`. For juice-shop that
+    # keeps the effective default at :3000 — but VAmPI/Vulhub no longer silently run
+    # against :3000 (review finding 3).
+    from amaterasu.eval import adapters
     args = run_eval._build_argparser().parse_args(["juice-shop"])
-    assert args.target_base == "http://localhost:3000"
+    assert args.target_base is None
+    assert adapters.get("juice-shop").default_base == "http://localhost:3000"
 
 
 def test_target_base_is_overridable():
