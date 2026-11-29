@@ -21,10 +21,10 @@ ENV CGO_ENABLED=0
 RUN git clone --depth 1 https://github.com/lobuhi/byp4xx /src \
  && cd /src && go mod init byp4xx && go build -o /byp4xx .
 
-# amaterasu A3 — extends the base bugbounty-toolkit Kali image with the
+# amaterasu A3 — extends the base amaterasu-base Kali image with the
 # non-Kali extras + Metasploit (default ON). Build the base first from
-# tooling/bugbounty-docker (image: bugbounty-toolkit:latest).
-FROM bugbounty-toolkit:latest
+# arsenal/docker/base (image: amaterasu-base:latest).
+FROM amaterasu-base:latest
 
 # leaklens binary from the build stage (no Go toolchain in the final image)
 COPY --from=leaklens-build /go/bin/leaklens /usr/local/bin/leaklens

@@ -77,7 +77,8 @@ is the ONLY thing hiding your real IP). See docs/egress-bringup.md.
          --egress direct tier + raw-SYN scanner. Optional: omit and only the
          proxy tier works, fail-closed — never a bare-IP leak.)
        DEEPSEEK_API_KEY                 (or your provider — needed to hunt)
-  2. Build the arsenal image (needs base bugbounty-toolkit:latest):
+  2. Build the base + arsenal images (base: pull from GHCR, or build the recipe):
+       docker build -t amaterasu-base:latest ${PLUGIN_DIR}/arsenal/docker/base/
        docker compose -f ${PLUGIN_DIR}/arsenal/docker/docker-compose.yml build
   3. Bring it up + refresh the VPNGate pool:
        ${PLUGIN_DIR}/arsenal/docker/egress-up.sh
