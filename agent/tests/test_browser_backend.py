@@ -1,3 +1,5 @@
+import pytest
+
 from amaterasu.agent.browser_backend import CDPBackend, make_dom_oracle
 
 
@@ -307,3 +309,93 @@ def test_open_cdp_backend_owns_live_browser_and_is_body_capable(tmp_path):
     b.close()
     b.close()
     assert events.count("exit") == 1
+
+
+# --- B fix (2026-11-29 eval hang): open_cdp_backend profile-lock cleanup + bounded
+# readiness probe. A chrome left over from a crashed prior run holds the persistent
+# per-apex profile's SingletonLock; the next chrome-devtools-mcp chrome child blocked
+# on launch, every navigate timed out at CRAWL_TIMEOUT_S=180s, and the DOM oracle
+# ground through 24 dom candidates x the payload battery for ~3h. Fix: remove the
+# stale lock before launch + probe the backend once and fail fast (raise) so the
+# existing _dom_oracle_fn exception-latch degrades instead of hanging. ---
+
+
+class _OwnableLive:
+    """LiveBrowser-shaped fake: context manager + .call(). `mode='hang'` makes the
+    readiness navigate raise (a locked/unreachable chrome), 'ok' answers normally."""
+    def __init__(self, argv=None, *, mode="ok"):
+        self.argv = argv
+        self.mode = mode
+        self.calls = []
+        self.entered = False
+        self.exited = False
+
+    def __enter__(self):
+        self.entered = True
+        return self
+
+    def __exit__(self, *exc):
+        self.exited = True
+        return False
+
+    def call(self, name, args):
+        self.calls.append((name, args))
+        if self.mode == "hang":
+            raise TimeoutError("navigate_page hung on SingletonLock")
+        if name == "take_snapshot":
+            return 'uid=1_0 RootWebArea "App" url="about:blank"\n'
+        return "navigated"
+
+
+def test_clear_stale_profile_locks_removes_singleton_files(tmp_path):
+    from amaterasu.agent import browser as B
+    prof = tmp_path / "chrome-profile"
+    prof.mkdir()
+    (prof / "SingletonCookie").write_text("x")
+    (prof / "SingletonSocket").write_text("x")
+    (prof / "SingletonLock").symlink_to("host-99999")   # dangling, like real chrome
+    keep = prof / "Cookies"
+    keep.write_text("real")
+    B.clear_stale_profile_locks(tmp_path)
+    assert not (prof / "SingletonLock").is_symlink()
+    assert not (prof / "SingletonCookie").exists()
+    assert not (prof / "SingletonSocket").exists()
+    assert keep.exists()   # only the lock artifacts go, real profile data stays
+
+
+def test_clear_stale_profile_locks_noop_when_absent(tmp_path):
+    from amaterasu.agent import browser as B
+    B.clear_stale_profile_locks(tmp_path)   # no profile dir yet -> silent, never raises
+
+
+def test_open_cdp_backend_clears_locks_before_launch(tmp_path):
+    from amaterasu.agent import browser_backend as bb
+    prof = tmp_path / "chrome-profile"
+    prof.mkdir()
+    (prof / "SingletonLock").symlink_to("host-1")
+    seen = {}
+
+    def factory(argv):
+        seen["lock_gone"] = not (prof / "SingletonLock").is_symlink()
+        return _OwnableLive(argv, mode="ok")
+
+    be = bb.open_cdp_backend("h.test", tmp_path, ["h.test"], live_factory=factory)
+    assert seen["lock_gone"] is True   # cleared BEFORE the browser spawned
+    be.close()
+
+
+def test_open_cdp_backend_returns_backend_when_probe_ok(tmp_path):
+    from amaterasu.agent import browser_backend as bb
+    live = _OwnableLive(mode="ok")
+    be = bb.open_cdp_backend("h.test", tmp_path, ["h.test"], live_factory=lambda a: live)
+    assert isinstance(be, bb._OwnedCDPBackend)
+    assert live.entered
+    assert any(c[0] == "navigate_page" for c in live.calls)   # readiness probe fired
+
+
+def test_open_cdp_backend_raises_and_closes_when_probe_hangs(tmp_path):
+    from amaterasu.agent import browser_backend as bb
+    live = _OwnableLive(mode="hang")
+    with pytest.raises(RuntimeError):
+        bb.open_cdp_backend("h.test", tmp_path, ["h.test"], live_factory=lambda a: live)
+    assert live.exited   # the dead backend is torn down, never returned/leaked

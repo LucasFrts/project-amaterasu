@@ -80,6 +80,35 @@ def _profile_dir(apex_dir: Path, context: str | None = None) -> Path:
     return base / context if context else base
 
 
+# Chrome's single-instance lock artifacts in a user-data-dir. SingletonLock is a
+# symlink to "<host>-<pid>"; the others are a socket/cookie beside it.
+_PROFILE_LOCK_NAMES = ("SingletonLock", "SingletonCookie", "SingletonSocket")
+
+
+def clear_stale_profile_locks(apex_dir: Path, context: str | None = None) -> None:
+    """Remove Chrome's Singleton* lock artifacts from the persistent per-apex
+    profile before a fresh chrome-devtools-mcp launch.
+
+    A chrome killed or crashed in a PRIOR run leaves `SingletonLock` (a symlink to
+    `<host>-<pid>`) behind; the next chrome-devtools-mcp chrome child then BLOCKS on
+    launch waiting for that lock. That was the 2026-11-29 eval hang: a locked
+    profile made every `navigate_page` time out at the LiveBrowser per-call cap
+    (`CRAWL_TIMEOUT_S`=180s), and the DOM oracle ground through 24 dom candidates x
+    the full payload battery for ~3h. `open_cdp_backend` calls this immediately
+    before spawning its OWN chrome against this profile, so no live chrome is using
+    it. Best-effort: a profile that does not exist yet, or a lock file that cannot
+    be removed, is silently skipped (the launch, or the readiness probe, still
+    guards correctness)."""
+    prof = _profile_dir(apex_dir, context)
+    for name in _PROFILE_LOCK_NAMES:
+        p = prof / name
+        try:
+            if p.is_symlink() or p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
+
 def launch_argv(apex: str, apex_dir: Path, in_patterns: list[str], *,
                 headless: bool, remote_debug_port: int | None = None,
                 scope_gate: bool = True, context: str | None = None) -> list[str]:
