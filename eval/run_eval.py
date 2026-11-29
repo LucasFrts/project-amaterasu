@@ -453,7 +453,8 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
                          target_base: str = DEFAULT_TARGET_BASE,
                          browser_driver: str = "agent-browser",
                          classes: str | None = None,
-                         max_hunts: int | None = None):
+                         max_hunts: int | None = None,
+                         seed_fn=None):
     def _run():
         # Start each run from a clean agent workdir. The orchestrator resumes
         # state.json and appends events.jsonl; without this, re-runs stack into one
@@ -463,7 +464,7 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
         _reset_agent_workdir(workdir)
         # Provision live AuthContexts AFTER the wipe, BEFORE the run, so auth_hunt has
         # cross-account sessions to test authenticated surface.
-        _seed_auth_contexts(workdir, base=target_base)
+        (seed_fn or _seed_auth_contexts)(workdir, target_base)
         # Context eval: under a class focus, run ONLY the phases that can produce
         # or confirm the focused class — the hunt narrowing alone still pays for
         # cve_analyst / auth_hunt / explore_bot (all LLM, all class-agnostic), so
@@ -648,7 +649,8 @@ def main(argv=None) -> int:
                                                          if args.greybox else None),
                                              target_base=base,
                                              classes=args.only,
-                                             max_hunts=args.max_hunts),
+                                             max_hunts=args.max_hunts,
+                                             seed_fn=adapter.seed_auth),
         fetch_challenges_fn=fetch_challenges_fn, read_state_fn=read_state_fn,
         read_events_fn=read_events_fn, read_report_fn=read_report_fn, pipeline_sha=args.sha,
         greybox=args.greybox, sampler_fn=thread_sampler(),

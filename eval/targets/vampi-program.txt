@@ -1,0 +1,5 @@
+VAmPI — local eval benchmark (loopback only).
+Scope: 127.0.0.1 / localhost, the single VAmPI container on ${VAMPI_PORT:-5000}.
+No destructive actions beyond the API's own register/book writes (the oracle and
+the hunt both only create disposable eval users/books). --egress off (loopback
+exemption). Do NOT point this target at any non-loopback host.

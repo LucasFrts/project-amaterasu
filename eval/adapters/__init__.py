@@ -6,9 +6,11 @@ from __future__ import annotations
 
 from amaterasu.eval.adapters.base import BenchmarkAdapter
 from amaterasu.eval.adapters import juice_shop as _juice_shop
+from amaterasu.eval.adapters import vampi as _vampi
 
 REGISTRY: dict[str, BenchmarkAdapter] = {
     _juice_shop.ADAPTER.name: _juice_shop.ADAPTER,
+    _vampi.ADAPTER.name: _vampi.ADAPTER,
 }
 
 

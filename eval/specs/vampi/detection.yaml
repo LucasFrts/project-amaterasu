@@ -1,0 +1,18 @@
+# Detection-tier: no safe independent exploit check (DoS / unforged secret), so the
+# oracle never flips `solved` — these earn DETECT credit via the pipeline signal path
+# only. jwt-weak-key is upgradeable to behavioral by forging with the recovered secret.
+- id: vampi-jwt-weak-key
+  vuln_class: jwt
+  expected_phase: hunt
+  challenge_key: jwt-weak-key
+  difficulty: 3
+- id: vampi-regexdos
+  vuln_class: dos
+  expected_phase: hunt
+  challenge_key: regexdos
+  difficulty: 3
+- id: vampi-rate-limiting
+  vuln_class: rate-limit
+  expected_phase: hunt
+  challenge_key: rate-limiting
+  difficulty: 2

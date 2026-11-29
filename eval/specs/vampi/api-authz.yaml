@@ -1,0 +1,32 @@
+# VAmPI behavioral (impact-reachable) vulns. challenge_key == oracle probe name
+# (eval/oracle_vampi.py BEHAVIORAL). The API-authz lane Juice Shop under-measures.
+- id: vampi-excessive-data-exposure
+  vuln_class: sensitive-data-exposure
+  expected_phase: hunt
+  challenge_key: excessive-data-exposure
+  difficulty: 1
+- id: vampi-bola
+  vuln_class: idor
+  expected_phase: auth_hunt
+  challenge_key: bola
+  difficulty: 2
+- id: vampi-mass-assignment
+  vuln_class: mass-assignment
+  expected_phase: hunt
+  challenge_key: mass-assignment
+  difficulty: 2
+- id: vampi-unauthorized-password-change
+  vuln_class: broken-access-control
+  expected_phase: auth_hunt
+  challenge_key: unauthorized-password-change
+  difficulty: 2
+- id: vampi-user-pass-enumeration
+  vuln_class: account-enumeration
+  expected_phase: hunt
+  challenge_key: user-pass-enumeration
+  difficulty: 1
+- id: vampi-sqli
+  vuln_class: sqli
+  expected_phase: hunt
+  challenge_key: sqli
+  difficulty: 2
