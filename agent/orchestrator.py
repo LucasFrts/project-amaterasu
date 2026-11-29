@@ -2088,7 +2088,8 @@ def _xss_surface_body_fn(host):
         return None
 
 
-def _route_dom_xss_leads(cands, *, scope_gate, dom_oracle_fn, check_fn=None) -> list[dict]:
+def _route_dom_xss_leads(cands, *, scope_gate, dom_oracle_fn, check_fn=None,
+                         budget_s=None, max_cands=None) -> list[dict]:
     """Route SPA/DOM-XSS leads (server-body-blind reflections) through the live
     DOM-render oracle and stage ONLY the ones whose benign marker actually
     executed in the rendered DOM. Mirrors `_route_authz_leads`: a real,
@@ -2099,13 +2100,41 @@ def _route_dom_xss_leads(cands, *, scope_gate, dom_oracle_fn, check_fn=None) -> 
     URL before navigating, fires one non-destructive context-breaking marker,
     and returns executed=True only on real in-DOM execution; a non-executing
     marker, an out-of-scope URL, or no backend yields no staged candidate. The
-    gate still owns the final promote."""
+    gate still owns the final promote.
+
+    BOUNDED (2026-11-29): each non-executing candidate runs the full settle-gated
+    payload battery (seconds each), so the surfaced dom-sink list (24+ per route x
+    param) drove a multi-minute grind. Dedupe by (url,param), cap the count
+    (`max_cands`), and stop the whole loop at a wall-clock budget (`budget_s`) — a
+    slow/non-vuln battery can no longer eat the hunt. None of this changes WHAT
+    confirms (the per-candidate oracle verdict is untouched); it bounds HOW MANY and
+    HOW LONG. Backend-dead is handled upstream: `_dom_oracle_fn`'s DomOracleGuard
+    latches after consecutive errors, so `check_fn` then returns fast (no execution)
+    and the budget trims the rest."""
+    import time as _time
     from amaterasu.agent import xss_dom_oracle
+    from amaterasu.agent import config as _cfg
     check_fn = check_fn or xss_dom_oracle.xss_dom_check
+    budget_s = _cfg.DOM_ROUTE_BUDGET_S if budget_s is None else budget_s
+    max_cands = _cfg.DOM_ROUTE_MAX_CANDS if max_cands is None else max_cands
     staged: list[dict] = []
     if dom_oracle_fn is None:
         return staged
-    for cand in cands or []:
+    # Dedupe by (url, param): the surfaced dom-sink list routinely repeats the same
+    # injection point, and the full oracle battery on each dup is pure waste.
+    seen: set = set()
+    uniq: list[dict] = []
+    for c in cands or []:
+        key = (c.get("url"), c.get("param"))
+        if key not in seen:
+            seen.add(key)
+            uniq.append(c)
+    deadline = (_time.monotonic() + budget_s) if budget_s else None
+    for i, cand in enumerate(uniq):
+        if max_cands and i >= max_cands:
+            break
+        if deadline is not None and _time.monotonic() >= deadline:
+            break
         res = check_fn(cand, scope_gate=scope_gate, dom_oracle_fn=dom_oracle_fn)
         if res and res.get("executed"):
             url = cand.get("url")
