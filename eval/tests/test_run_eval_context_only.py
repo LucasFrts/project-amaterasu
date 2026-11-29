@@ -56,6 +56,7 @@ def _run_benchmark_capturing_manifest(monkeypatch, class_focus):
 
     with pytest.raises(_StopAfterScore):
         run_eval.run_benchmark(
+            target="juice-shop",
             spec_path="unused", scope_dir="s", source_clone="sc", agent_workdir="w",
             out_dir="o", date="2026-11-25",
             up_fn=lambda: None, wait_healthy_fn=lambda: None, reset_fn=lambda: None,

@@ -158,7 +158,7 @@ def thread_sampler(interval: float = 30.0):
     return start
 
 
-def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir, date,
+def run_benchmark(*, target, spec_path, scope_dir, source_clone, agent_workdir, out_dir, date,
                   up_fn, wait_healthy_fn, reset_fn, run_pipeline_fn, fetch_challenges_fn,
                   read_state_fn, read_events_fn, read_report_fn, pipeline_sha,
                   greybox: bool = False, clock=time.monotonic,
@@ -218,7 +218,7 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
     assert_llm_engaged(events)
     score = score_run(manifest, state, events, challenges, report_text,
                       class_focus=class_focus)
-    sc = build_scorecard(score=score, events=events, target="juice-shop",
+    sc = build_scorecard(score=score, events=events, target=target,
                          pipeline_sha=pipeline_sha, wall_seconds=wall)
     sc["source_leads"] = source_lead_count(state)
     sc["greybox"] = greybox
@@ -226,12 +226,12 @@ def run_benchmark(*, spec_path, scope_dir, source_clone, agent_workdir, out_dir,
     try:
         _misses = _compute_misses(events=events, state=state, challenges=challenges,
                                   manifest=manifest)
-        _write_misses(_misses, out_dir, date, "juice-shop")
+        _write_misses(_misses, out_dir, date, target)
     except Exception as exc:   # a report bug must NEVER fail a measured run
         print(f"miss report failed ({exc}) — scorecard already written")
     try:
         graded = grade(events)
-        (Path(out_dir) / f"{date}-juice-shop-health.md").write_text(
+        (Path(out_dir) / f"{date}-{target}-health.md").write_text(
             render_health_md(graded, events=events), encoding="utf-8")
         alarms = [n for n, g in graded.items() if g["status"] in ("DEAD", "ERROR")]
         if alarms:
@@ -540,7 +540,8 @@ def _http_json(url: str):
 
 def _build_argparser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
-    ap.add_argument("target", choices=["juice-shop"])
+    from amaterasu.eval import adapters
+    ap.add_argument("target", choices=adapters.names())
     ap.add_argument("--sha", default="unknown")
     ap.add_argument("--only", default=None,
                     help="context eval: comma list of vuln-class slugs to focus on, e.g. "
@@ -588,44 +589,31 @@ def _build_argparser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = _build_argparser().parse_args(argv)
 
-    scope_file = _HERE / "scope" / "juice-shop"
-    source_clone = _HERE / "targets" / "juice-shop"
+    from amaterasu.eval import adapters
+    adapter = adapters.get(args.target)
+
+    scope_file = adapter.scope_file
+    source_clone = adapter.source_clone
     workdir = Path(__file__).resolve().parents[1] / "targets" / "localhost"
-    compose = _HERE / "targets" / "docker-compose.yml"
     base = _validated_base(args.target_base)
 
     def up_fn():
-        subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d"],
-                       check=True, env=_compose_env(base))
+        adapter.up(base)
 
     def wait_healthy_fn():
-        for _ in range(60):
-            try:
-                _http_json(f"{base}/rest/admin/application-version")
-                return
-            except Exception:
-                time.sleep(2)
-        raise RuntimeError("Juice Shop did not become healthy")
+        adapter.wait_healthy(base)
 
-    def _compose(*args):
-        subprocess.run(["docker", "compose", "-f", str(compose), *args],
-                       check=True, env=_compose_env(base))
+    # The solved-map source: a self-scoring API (juice-shop) or a behavioral oracle
+    # closure (new targets) — the adapter decides, the harness samples it the same way.
+    fetch_challenges_fn = adapter.make_fetch_challenges(base, workdir)
 
     def reset_fn():
-        # GUARANTEE a zeroed target before the run (not just abort if dirty): reap
-        # orphaned agents, soft-reset, and if anything is still solved (an orphan
-        # re-solved, or state persisted) escalate to a hard `down -v` recreate. Raises
-        # if it still won't zero — a run must never start on a pre-solved target.
-        _reset_until_zero(
-            reap=_kill_orphan_agents,
-            soft=lambda: (_compose("down"), _compose("up", "-d")),
-            hard=lambda: (_compose("down", "-v"), _compose("up", "-d")),
-            wait=wait_healthy_fn,
+        # PROVE 0 solved before the run; the adapter owns the soft/hard mechanism
+        # (compose down/up, or VAmPI's /createdb). Raises if it will not zero.
+        adapter.reset(
+            base, reap=_kill_orphan_agents,
             fetch_solved=lambda: [c.get("name") for c in fetch_challenges_fn()
                                   if c.get("solved")])
-
-    def fetch_challenges_fn():
-        return _http_json(f"{base}/api/Challenges")["data"]
 
     def read_state_fn():
         p = workdir / "localhost" / "state.json"
@@ -642,7 +630,8 @@ def main(argv=None) -> int:
         return reps[-1].read_text() if reps else ""
 
     sc = run_benchmark(
-        spec_path=_HERE / "specs" / "juice-shop", scope_dir=scope_file.parent,
+        target=adapter.name,
+        spec_path=adapter.spec_path, scope_dir=scope_file.parent,
         source_clone=source_clone, agent_workdir=workdir, out_dir=_HERE / "results",
         date=time.strftime("%Y-%m-%d"), up_fn=up_fn, wait_healthy_fn=wait_healthy_fn,
         reset_fn=reset_fn,
