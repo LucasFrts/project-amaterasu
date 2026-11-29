@@ -364,6 +364,32 @@ def _reset_agent_workdir(workdir: Path, *, reap=None):
             f"and retry.")
 
 
+def _reset_for_resume(workdir: Path, *, reap=None):
+    """Localized resume: KEEP the mapped attack surface (every state.json under the
+    apex dir — surface, fingerprint, suspected, the battery brief and its dom-sink
+    candidates, param_discovered) so a re-eval reuses the recon/crawl/battery output
+    and spends DeepSeek only on the chosen phases. Clear ONLY what would contaminate a
+    fresh SCORING pass: events.jsonl (scored per run) and both memory tiers (a prior
+    run's solved-challenge memory would read as a false positive). Fail loud if there
+    is no mapped surface to resume from — resuming onto nothing would silently run a
+    degraded, surface-less hunt and score it as if complete.
+
+    `reap` is resolved at CALL time (like `_reset_agent_workdir`) so a test can inject
+    it; it also frees chroma's sqlite before the memory dirs are removed."""
+    reap = reap or _kill_orphan_agents
+    reap()
+    target = Path(workdir) / "localhost"
+    if not list(target.rglob("state.json")):
+        raise RuntimeError(
+            f"--resume: no state.json under {target} to resume from. Run a full eval "
+            f"first (without --resume) so the attack surface is mapped and persisted.")
+    for ev in target.rglob("events.jsonl"):
+        ev.unlink()
+    for mem in target.rglob("memory"):
+        if mem.is_dir():
+            shutil.rmtree(mem, ignore_errors=True)
+
+
 _EVAL_USERS = [
     ("eval-user-a", "eval-user-a@juice.sh", "evalPassw0rd!A"),
     ("eval-user-b", "eval-user-b@juice.sh", "evalPassw0rd!B"),
@@ -453,14 +479,21 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
                          target_base: str = DEFAULT_TARGET_BASE,
                          browser_driver: str = "agent-browser",
                          classes: str | None = None,
-                         max_hunts: int | None = None):
+                         max_hunts: int | None = None,
+                         resume: bool = False,
+                         from_phase: str | None = None):
     def _run():
         # Start each run from a clean agent workdir. The orchestrator resumes
         # state.json and appends events.jsonl; without this, re-runs stack into one
         # trace and the scorecard (scored over accumulated events) is contaminated.
         # This ALSO wipes both memory tiers (they live under workdir/localhost) so a
         # prior run's already-solved-challenge memory can't produce false positives.
-        _reset_agent_workdir(workdir)
+        # --resume instead PRESERVES the mapped surface (state.json) and clears only
+        # the scoring trace, so a localized re-eval reuses recon/crawl/battery output.
+        if resume:
+            _reset_for_resume(workdir)
+        else:
+            _reset_agent_workdir(workdir)
         # Provision live AuthContexts AFTER the wipe, BEFORE the run, so auth_hunt has
         # cross-account sessions to test authenticated surface.
         _seed_auth_contexts(workdir, base=target_base)
@@ -471,6 +504,17 @@ def _default_pipeline_fn(scope_file: Path, workdir: Path, provider: str | None =
         # Derived from config.PHASES (never a hand-maintained literal) so this
         # harness can't silently drift (see test_phase_wiring_consistency.py).
         _phase_list = _phases_for_focus(_parse_focus(classes), list(config.PHASES))
+        # --from <phase>: resume the pipeline from that phase onward, reusing the
+        # persisted output of the earlier phases. Validated AFTER focus pruning so a
+        # phase the focus already dropped (e.g. cve_analyst under an xss focus) is a
+        # loud error, not a silent no-op.
+        if from_phase:
+            if from_phase not in _phase_list:
+                raise RuntimeError(
+                    f"--from {from_phase!r}: not among the phases this run would "
+                    f"execute ({_phase_list}; focus={classes or 'none'}). Pick one of "
+                    f"those, or drop --only.")
+            _phase_list = _phase_list[_phase_list.index(from_phase):]
         argv = [sys.executable, "-m", "amaterasu.agent.orchestrator", "localhost",
                 "--scope", str(scope_file), "--egress", "off",
                 "--phases", ",".join(_phase_list),
@@ -582,6 +626,17 @@ def _build_argparser() -> argparse.ArgumentParser:
                     help="grey-box arm: read the Juice Shop source clone (--source-dir) "
                          "instead of running blind. Default (omitted) is the black-box "
                          "baseline, which runs --sandbox and asserts no source was read.")
+    ap.add_argument("--resume", action="store_true",
+                    help="localized re-eval: REUSE the attack surface a prior run mapped "
+                         "(recon/crawl/battery output persisted in state.json) instead of "
+                         "wiping and re-mapping it. Clears only events.jsonl + memory so "
+                         "scoring stays fresh. Juice Shop is still reset to zero solved. "
+                         "Pair with --from to choose where to resume.")
+    ap.add_argument("--from", dest="from_phase", default=None, choices=list(config.PHASES),
+                    help="resume the pipeline from this phase onward; earlier phases reuse "
+                         "persisted state. E.g. --from hunt re-hunts the mapped surface "
+                         "without re-running recon/fingerprint/triage. Honors --only (the "
+                         "chosen phase must survive the focus pruning).")
     return ap
 
 
@@ -659,7 +714,9 @@ def main(argv=None) -> int:
                                                          if args.greybox else None),
                                              target_base=base,
                                              classes=args.only,
-                                             max_hunts=args.max_hunts),
+                                             max_hunts=args.max_hunts,
+                                             resume=args.resume,
+                                             from_phase=args.from_phase),
         fetch_challenges_fn=fetch_challenges_fn, read_state_fn=read_state_fn,
         read_events_fn=read_events_fn, read_report_fn=read_report_fn, pipeline_sha=args.sha,
         greybox=args.greybox, sampler_fn=thread_sampler(),
