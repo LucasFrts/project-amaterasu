@@ -462,6 +462,17 @@ CHROME_MCP_CALL_TIMEOUT = 30    # per chrome-devtools-mcp tool call (s). Chrome 
                                 # the pipe is severed. Capping at 30s (vs 90) cuts each such
                                 # wedge ~3x. The dialog auto-dismiss in browser_backend makes
                                 # the wedge rare, but this bounds the residual waste.
+# DOM-XSS oracle route (_route_dom_xss_leads): drive the live DOM-render oracle over
+# the surfaced dom-sink candidates, but BOUNDED. Each non-executing candidate runs the
+# full settle-gated payload battery (seconds each), so N candidates x the battery is a
+# slow grind — not a hang (the oracle is per-call bounded + dialog-guarded), but it can
+# eat many minutes of a run. A wall-clock budget caps the whole route; a candidate cap
+# + dedupe keep it from even starting a huge list. Generic, FP-neutral (only bounds HOW
+# MANY/LONG, never what confirms).
+DOM_ROUTE_BUDGET_S = 300        # whole-route wall-clock cap (s): confirm what it reaches,
+                                # then stop — a slow/non-vuln battery grind can't eat the hunt.
+DOM_ROUTE_MAX_CANDS = 16        # max distinct dom-sink candidates the oracle drives per call.
+
 ARSENAL_TOOL_DEFAULT_TIMEOUT_S = 120   # hard per-tool-subprocess wall cap when
                                         # tools.yaml sets none — replaces today's
                                         # implicit "no timeout at all" default.

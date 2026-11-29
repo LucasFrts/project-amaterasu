@@ -2088,7 +2088,8 @@ def _xss_surface_body_fn(host):
         return None
 
 
-def _route_dom_xss_leads(cands, *, scope_gate, dom_oracle_fn, check_fn=None) -> list[dict]:
+def _route_dom_xss_leads(cands, *, scope_gate, dom_oracle_fn, check_fn=None,
+                         budget_s=None, max_cands=None) -> list[dict]:
     """Route SPA/DOM-XSS leads (server-body-blind reflections) through the live
     DOM-render oracle and stage ONLY the ones whose benign marker actually
     executed in the rendered DOM. Mirrors `_route_authz_leads`: a real,
@@ -2099,13 +2100,41 @@ def _route_dom_xss_leads(cands, *, scope_gate, dom_oracle_fn, check_fn=None) -> 
     URL before navigating, fires one non-destructive context-breaking marker,
     and returns executed=True only on real in-DOM execution; a non-executing
     marker, an out-of-scope URL, or no backend yields no staged candidate. The
-    gate still owns the final promote."""
+    gate still owns the final promote.
+
+    BOUNDED (2026-11-29): each non-executing candidate runs the full settle-gated
+    payload battery (seconds each), so the surfaced dom-sink list (24+ per route x
+    param) drove a multi-minute grind. Dedupe by (url,param), cap the count
+    (`max_cands`), and stop the whole loop at a wall-clock budget (`budget_s`) — a
+    slow/non-vuln battery can no longer eat the hunt. None of this changes WHAT
+    confirms (the per-candidate oracle verdict is untouched); it bounds HOW MANY and
+    HOW LONG. Backend-dead is handled upstream: `_dom_oracle_fn`'s DomOracleGuard
+    latches after consecutive errors, so `check_fn` then returns fast (no execution)
+    and the budget trims the rest."""
+    import time as _time
     from amaterasu.agent import xss_dom_oracle
+    from amaterasu.agent import config as _cfg
     check_fn = check_fn or xss_dom_oracle.xss_dom_check
+    budget_s = _cfg.DOM_ROUTE_BUDGET_S if budget_s is None else budget_s
+    max_cands = _cfg.DOM_ROUTE_MAX_CANDS if max_cands is None else max_cands
     staged: list[dict] = []
     if dom_oracle_fn is None:
         return staged
-    for cand in cands or []:
+    # Dedupe by (url, param): the surfaced dom-sink list routinely repeats the same
+    # injection point, and the full oracle battery on each dup is pure waste.
+    seen: set = set()
+    uniq: list[dict] = []
+    for c in cands or []:
+        key = (c.get("url"), c.get("param"))
+        if key not in seen:
+            seen.add(key)
+            uniq.append(c)
+    deadline = (_time.monotonic() + budget_s) if budget_s else None
+    for i, cand in enumerate(uniq):
+        if max_cands and i >= max_cands:
+            break
+        if deadline is not None and _time.monotonic() >= deadline:
+            break
         res = check_fn(cand, scope_gate=scope_gate, dom_oracle_fn=dom_oracle_fn)
         if res and res.get("executed"):
             url = cand.get("url")
@@ -5823,23 +5852,35 @@ def _phase_hunt(rs: RunState) -> None:
     def _dom_oracle_fn(url, marker):
         if rs.mock or _dom_box.get("failed"):
             return None
+        from amaterasu.agent import browser_backend as _bb
         be = _dom_box.get("backend")
         if be is None:
-            from amaterasu.agent import browser_backend as _bb
             try:
                 # open_cdp_backend raises when chrome-devtools-mcp is unreachable
                 # (tests / no-browser hosts) -> latch failed, stay inert. Deliberately
                 # NOT get_browser_backend(): that could dial Lightpanda Cloud, a
-                # network side effect we never want implicit in validate.
-                be = _bb.open_cdp_backend(rs.apex_host, apex.dir, in_scope)
+                # network side effect we never want implicit in validate. A SHORT
+                # per-call timeout (not the crawl's 180s) caps each DOM nav/evaluate so
+                # a wedged chrome fails fast instead of grinding the candidate battery.
+                be = _bb.open_cdp_backend(rs.apex_host, apex.dir, in_scope,
+                                          call_timeout=_bb.DOM_ORACLE_CALL_TIMEOUT_S)
             except Exception as exc:  # noqa: BLE001 - degrade, but attributably
                 elog.subsystem("xss_dom_backend", phase="validate",
                                status="unavailable", error=repr(exc)[:160])
                 _dom_box["failed"] = True
                 return None
             _dom_box["backend"] = be
-        from amaterasu.agent import browser_backend as _bb
-        return _bb.make_dom_oracle(be)(url, marker)
+            _dom_box["guard"] = _bb.DomOracleGuard()
+        res = _dom_box["guard"].record(_bb.make_dom_oracle(be)(url, marker))
+        # Fail-fast: a wedged/slow backend returns None per call; the guard latches
+        # dead after N consecutive Nones so the oracle stops driving the remaining
+        # candidates (the 2026-11-29 slow-grind). A real non-executing candidate
+        # returns a dict, so this never latches on a merely clean payload.
+        if _dom_box["guard"].dead and not _dom_box.get("failed"):
+            _dom_box["failed"] = True
+            elog.subsystem("xss_dom_backend", phase="validate", status="latched_dead",
+                           error=f"{_dom_box['guard'].dead_streak} consecutive backend errors")
+        return res
 
     _hi = 0
     while _hi < len(remaining):

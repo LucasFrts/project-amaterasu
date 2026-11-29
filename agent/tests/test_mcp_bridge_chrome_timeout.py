@@ -79,3 +79,55 @@ def test_chrome_wedge_aborts_at_chrome_budget_not_90s(monkeypatch):
     # The whole call finished in well under the generic 90s (and under 3x anything
     # real) — proof the per-attempt ceiling, not MCP_CALL_TIMEOUT, bounded it.
     assert elapsed < 5.0
+
+
+# --- FIX #4 (2026-11-29 overnight wedge): the bridge's chrome path has NO dialog
+# auto-dismiss (only browser_backend.CDPBackend does). An XSS hunt fires alert()
+# payloads nearly every turn; each opens a JS dialog chrome-devtools-mcp leaves open,
+# wedging the NEXT call until CHROME_MCP_CALL_TIMEOUT (30s) -> the hunt grinds at
+# 30s/call across every lead. py-spy showed the hunt loop parked in the bridge read
+# after mcp__chrome__new_page. Mirror CDPBackend._guard_dialog here. ---
+from amaterasu.agent.deepseek.mcp_bridge import _dismiss_chrome_dialog
+
+
+class _DialogSession:
+    """Returns a dialog-notice on a navigate/new_page; records handle_dialog."""
+    def __init__(self, result):
+        self._timeout = 30
+        self._result = result
+        self.calls = []
+
+    def call_tool(self, tool, args):
+        self.calls.append((tool, args))
+        if tool == "handle_dialog":
+            return "dismissed"
+        return self._result
+
+
+def test_dismiss_chrome_dialog_sends_handle_dialog_when_open():
+    s = _DialogSession("## new_page\nalert: xss\na dialog is open")
+    _dismiss_chrome_dialog(s, s.call_tool("new_page", {}))
+    assert ("handle_dialog", {"action": "dismiss"}) in s.calls
+
+
+def test_dismiss_chrome_dialog_noop_without_dialog():
+    s = _DialogSession("Successfully navigated to http://h/#/search")
+    _dismiss_chrome_dialog(s, "Successfully navigated to http://h/#/search")
+    assert all(t != "handle_dialog" for t, _ in s.calls)
+
+
+def test_chrome_call_auto_dismisses_dialog_end_to_end():
+    session = _DialogSession("## new_page\nalert: xss\na dialog is open")
+    log = _RecordingLog()
+    bridge, fq = _bridge_with_session("chrome", session, log)
+    out = bridge.call(fq, {"url": "http://h/#/search?q=<svg onload=alert(1)>"})
+    assert "dialog" in out or "new_page" in out           # agent still gets the result
+    assert ("handle_dialog", {"action": "dismiss"}) in session.calls  # dialog drained
+
+
+def test_non_chrome_server_never_dismisses():
+    session = _DialogSession("alert: xss\na dialog is open")   # dialog-looking text
+    log = _RecordingLog()
+    bridge, fq = _bridge_with_session("rag", session, log)     # NOT chrome
+    bridge.call(fq, {"q": "x"})
+    assert all(t != "handle_dialog" for t, _ in session.calls)

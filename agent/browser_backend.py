@@ -33,6 +33,41 @@ DOM_ORACLE_STEP_S = 0.5
 # Generic — just warms the app; no target-specific knowledge.
 DOM_ORACLE_BOOTSTRAP_S = 4.0
 
+# Per-call timeout for the DOM-oracle's own chrome-devtools-mcp session. A loopback
+# DOM navigate/evaluate answers in <5s; the crawl's 180s cap (CRAWL_TIMEOUT_S) is for
+# a slow real-internet crawl, and on a WEDGED chrome (e.g. a payload dialog that
+# chrome-devtools-mcp does not auto-dismiss blocks the follow-up evaluate) that 180s
+# per call x 24 dom-sink candidates x the payload battery is the 2026-11-29 ~2.4h
+# slow-grind. A short cap makes each wedged call fail fast; DomOracleGuard then latches.
+DOM_ORACLE_CALL_TIMEOUT_S = 25.0
+# Consecutive backend-error (None) results that latch the oracle dead. A real
+# non-executing candidate returns a {global_set:False} dict (not None), so only a run
+# of Nones — navigate/evaluate timeouts from a wedged backend — trips this.
+DOM_ORACLE_DEAD_STREAK = 3
+
+
+class DomOracleGuard:
+    """Latches a DOM oracle 'dead' after `dead_streak` consecutive backend-error
+    (None) results, so a wedged/slow chrome stops the hunt from grinding every
+    candidate x the payload battery at the per-call timeout. `make_dom_oracle`'s
+    `_fn` returns None ONLY on a backend error (navigate/evaluate raised or the page
+    was never read); a real non-executing payload returns a dict, so consecutive
+    Nones specifically mean the backend died — not that a candidate was clean."""
+
+    def __init__(self, dead_streak: int = DOM_ORACLE_DEAD_STREAK):
+        self.dead_streak = dead_streak
+        self._streak = 0
+        self.dead = False
+
+    def record(self, res):
+        if res is None:
+            self._streak += 1
+            if self._streak >= self.dead_streak:
+                self.dead = True
+        else:
+            self._streak = 0
+        return res
+
 # A chrome-devtools-mcp tool response surfaces an OPEN JavaScript dialog (the MCP
 # server does NOT auto-dismiss alert()/confirm()/prompt()/beforeunload — it leaves
 # it open and tells the caller to use handle_dialog). These two shapes cover the
@@ -453,21 +488,47 @@ class _OwnedCDPBackend(CDPBackend):
         return None
 
 
-def open_cdp_backend(apex: str, apex_dir, in_patterns: list[str], *, live_factory=None):
+def open_cdp_backend(apex: str, apex_dir, in_patterns: list[str], *, live_factory=None,
+                     call_timeout=None):
     """Open a USABLE body-capable CDP backend: spawn a chrome-devtools-mcp
     LiveBrowser (egress-proxied, per-apex profile, scope-pattern-gated -- same argv
     the crawl's chrome-devtools driver uses) and wrap it in a CDPBackend that owns
     it. Raises if chrome-devtools-mcp does not start (caller decides the fallback).
     NOTE `get_browser_backend(force="chrome")` is NOT a substitute: it returns
     CDPBackend(live=None), which has no browser behind it and fails on first use.
-    `live_factory(argv)` is the injection seam (tests); default = crawl.LiveBrowser."""
+    `live_factory(argv)` is the injection seam (tests); default = crawl.LiveBrowser.
+
+    Hardened after the 2026-11-29 eval hang (two generic, version-independent guards):
+    1. `clear_stale_profile_locks` removes a prior run's Chrome SingletonLock before
+       launch, so a fresh chrome-devtools-mcp chrome child never blocks on it.
+    2. A bounded readiness probe: one navigate that FORCES Chrome's lazy launch. A
+       healthy (or merely scope-blocked) backend answers and the nav returns; a
+       locked/unreachable backend blocks until the LiveBrowser per-call cap and
+       RAISES. Raising here (instead of returning a wedged backend) lets the caller's
+       existing exception path degrade — e.g. `_dom_oracle_fn` latches the oracle
+       `failed` and skips the remaining candidates, rather than hanging the hunt on
+       every one of N dom candidates x the payload battery."""
     from amaterasu.agent import browser as B
+    B.clear_stale_profile_locks(apex_dir)
     argv = B.launch_argv(apex, apex_dir, in_patterns, headless=True)
     if live_factory is None:
-        from amaterasu.agent.crawl import LiveBrowser as live_factory
+        from amaterasu.agent import crawl as _crawl
+        def live_factory(a):
+            return _crawl.LiveBrowser(a, call_timeout=call_timeout)
     live = live_factory(argv)
     live.__enter__()
-    return _OwnedCDPBackend(live)
+    be = _OwnedCDPBackend(live)
+    try:
+        # about:blank is never scope-blocked into an EXCEPTION — a gated backend
+        # returns a refusal string (nav returns), so only a true hang/transport
+        # death (the per-call timeout) raises here.
+        be.navigate("about:blank")
+    except Exception as exc:  # noqa: BLE001 - a hung/locked chrome must fail fast
+        be.close()
+        raise RuntimeError(
+            f"chrome-devtools-mcp backend failed its readiness probe "
+            f"({exc!r}); treating as unavailable") from exc
+    return be
 
 
 class BurpBackend:

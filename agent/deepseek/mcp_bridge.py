@@ -58,6 +58,29 @@ def _call_timeout_for(name: str) -> float:
     return MCP_CALL_TIMEOUT
 
 
+def _dismiss_chrome_dialog(session, result: str) -> None:
+    """Dismiss an OPEN JavaScript dialog reported in a chrome-devtools-mcp tool
+    response, so the FOLLOW-UP tool call is not wedged.
+
+    chrome-devtools-mcp does NOT auto-dismiss alert()/confirm()/prompt() — it leaves
+    the dialog open and an open dialog blocks the next tool call until the per-call
+    ceiling (CHROME_MCP_CALL_TIMEOUT=30s). The hunt agent drives chrome DIRECTLY over
+    this bridge (mcp__chrome__*) and an XSS hunt fires alert() payloads nearly every
+    turn, so without this the agent's chrome path wedged on almost every call and
+    ground at 30s/call across every lead — the 2026-11-29 overnight/full-eval wedge
+    (py-spy: the hunt loop parked in this bridge's _read_line after
+    mcp__chrome__new_page; a peer full-eval sat 4h48m the same way). The DOM-oracle
+    path already self-guards via browser_backend.CDPBackend._guard_dialog; this brings
+    the agent's bridge path to parity. Best-effort — never raises."""
+    try:
+        from amaterasu.agent.browser_backend import _parse_dialog_notice
+        if _parse_dialog_notice(result) is None:
+            return
+        session.call_tool("handle_dialog", {"action": "dismiss"})
+    except Exception:
+        pass
+
+
 def _merge_env(base: dict, overlay: dict) -> dict:
     """`overlay` (the registry's resolved `env` block) wins over `base` (the
     inherited process/caller env) for every key EXCEPT `PYTHONPATH`, which is
@@ -740,7 +763,13 @@ class McpBridge:
         started = time.monotonic()
         for attempt in range(MCP_CALL_RETRIES + 1):
             try:
-                return self._sessions[server].call_tool(tool, args)
+                result = self._sessions[server].call_tool(tool, args)
+                # Chrome leaves JS dialogs open; drain one before the NEXT call can be
+                # wedged by it (parity with CDPBackend._guard_dialog). handle_dialog
+                # itself is excluded so the drain never recurses.
+                if server == "chrome" and tool != "handle_dialog":
+                    _dismiss_chrome_dialog(self._sessions[server], result)
+                return result
             except McpBusy as exc:
                 # An occupied server is not a flaky one — retrying lengthens the
                 # very queue that caused the wait.
