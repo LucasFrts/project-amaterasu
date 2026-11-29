@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Prepare amaterasu for use as a Claude Code plugin: assemble the layout, then
 # print the `/plugin marketplace add` commands to run inside Claude Code.
-# Usage: ./amaterasu/install.sh [--dry-run] [--with-egress]
+# Usage: ./amaterasu/install.sh [--dry-run] [--with-egress] [--with-images]
 #   --with-egress  also bring up the containerized egress/VPN layer (REQUIRED
 #                  before hunting — the host runs no VPN; see docs/egress-bringup.md)
+#   --with-images  ensure the container images exist: pull amaterasu-base +
+#                  amaterasu-arsenal from GHCR (tag from arsenal/docker/versions.env),
+#                  else build them from the tracked recipe. Makes a clean clone
+#                  self-sufficient in one command.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -11,6 +15,7 @@ PLUGIN_DIR="${REPO_ROOT}/amaterasu"
 cd "$REPO_ROOT"
 
 WITH_EGRESS=0
+WITH_IMAGES=0
 for arg in "$@"; do
     case "$arg" in
         --dry-run)
@@ -18,6 +23,7 @@ for arg in "$@"; do
             echo "[dry-run] then register it via the Claude Code commands below."
             exit 0 ;;
         --with-egress) WITH_EGRESS=1 ;;
+        --with-images) WITH_IMAGES=1 ;;
     esac
 done
 
@@ -32,6 +38,28 @@ python3 -m amaterasu.plugin.assemble
 # round-1 review killed, then an operator-exported-var step that was the
 # only thing proven to work at the time) is kept only as the paper trail
 # for why this installer does neither any more.
+
+if [ "$WITH_IMAGES" = "1" ]; then
+    echo ""
+    echo ">> ensuring container images (pull from GHCR, else build the recipe)"
+    # shellcheck source=/dev/null
+    [ -f "${PLUGIN_DIR}/arsenal/docker/versions.env" ] && source "${PLUGIN_DIR}/arsenal/docker/versions.env"
+    NS="${AMATERASU_GHCR_NAMESPACE:-ghcr.io/lucasfrts}"
+    TAG="${AMATERASU_IMAGE_TAG:-latest}"
+    # base: pull-and-retag, else build from the tracked recipe (only if absent).
+    if docker pull "${NS}/amaterasu-base:${TAG}" 2>/dev/null; then
+        docker tag "${NS}/amaterasu-base:${TAG}" amaterasu-base:latest
+    elif ! docker image inspect amaterasu-base:latest >/dev/null 2>&1; then
+        echo "   base not on GHCR and not local -> building arsenal/docker/base/"
+        docker build -t amaterasu-base:latest "${PLUGIN_DIR}/arsenal/docker/base/"
+    fi
+    # arsenal: pull-and-retag, else build on the base above.
+    if docker pull "${NS}/amaterasu-arsenal:${TAG}" 2>/dev/null; then
+        docker tag "${NS}/amaterasu-arsenal:${TAG}" amaterasu-arsenal:latest
+    else
+        docker compose -f "${PLUGIN_DIR}/arsenal/docker/docker-compose.yml" build
+    fi
+fi
 
 if [ "$WITH_EGRESS" = "1" ]; then
     echo ""

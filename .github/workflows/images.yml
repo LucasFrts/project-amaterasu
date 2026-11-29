@@ -1,0 +1,86 @@
+name: build-and-push-images
+
+# Phase 2 of reproducible-install: build the slim base + arsenal images and push
+# them to GHCR so a clean clone can `install.sh --with-images` and pull instead of
+# building locally. See docs/superpowers/specs/2026-11-29-reproducible-install-design.md.
+#
+# Trigger: a version tag (v*) or a manual dispatch. Images are tagged with the
+# ref name (the tag) and `latest`. Bump arsenal/docker/versions.env to the new tag
+# after a release so installs pull the matching set.
+#
+# NOTE (first run): the arsenal image is large (~10-16GB). GitHub-hosted runners
+# ship ~14GB free, so the "free disk" step below reclaims space first. If arsenal
+# still does not fit, move that build to a larger/self-hosted runner. Verify no
+# secret is baked into either image before the first public push.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'image tag to push (default: run id)'
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space (arsenal image is large)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: Compute lowercase namespace + tag
+        id: meta
+        run: |
+          owner="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          echo "ns=ghcr.io/${owner}" >> "$GITHUB_OUTPUT"
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=run-${{ github.run_id }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build base image
+        run: |
+          docker build \
+            -t "${{ steps.meta.outputs.ns }}/amaterasu-base:${{ steps.meta.outputs.tag }}" \
+            -t "${{ steps.meta.outputs.ns }}/amaterasu-base:latest" \
+            -t amaterasu-base:latest \
+            arsenal/docker/base/
+
+      - name: Build arsenal image (FROM amaterasu-base:latest)
+        run: |
+          docker build \
+            -f arsenal/docker/Dockerfile \
+            -t "${{ steps.meta.outputs.ns }}/amaterasu-arsenal:${{ steps.meta.outputs.tag }}" \
+            -t "${{ steps.meta.outputs.ns }}/amaterasu-arsenal:latest" \
+            arsenal/docker/
+
+      - name: Push base
+        run: |
+          docker push "${{ steps.meta.outputs.ns }}/amaterasu-base:${{ steps.meta.outputs.tag }}"
+          docker push "${{ steps.meta.outputs.ns }}/amaterasu-base:latest"
+
+      - name: Push arsenal
+        run: |
+          docker push "${{ steps.meta.outputs.ns }}/amaterasu-arsenal:${{ steps.meta.outputs.tag }}"
+          docker push "${{ steps.meta.outputs.ns }}/amaterasu-arsenal:latest"
