@@ -7,12 +7,12 @@ the pipeline's confirmed findings — so, unlike juice-shop's target-side `/api/
 the dirty-check must see EMPTY pipeline state. `reset` therefore wipes the agent
 workdir before /createdb (same wipe the pipeline does at run start).
 
-Seeding limitation (first integration): `seed_auth` only registers two users over
-HTTP so the cross-account vulns EXIST; it does not build full AuthContexts (no
-VAMPI_LOGIN login-flow descriptor yet), so auth_hunt runs unauthenticated and
-bola/unauthorized-password-change may not confirm. Unauth vulns (excessive-data,
-mass-assignment, sqli, user-enum) are unaffected. Follow-up: a VAMPI_LOGIN descriptor
-for login_mod.seed_sessions, like juiceshop_auth's, to seed real JWT sessions.
+Auth seeding: `seed_auth` registers two users over HTTP AND builds full JWT-bearer
+AuthContexts (eval/vampi_auth.py's VAMPI_LOGIN descriptor + login_mod.seed_sessions,
+the juiceshop_auth analog), persisted under `<workdir>/localhost/sessions` so auth_hunt
+engages the cross-account authz surface (BOLA on `/books/v1/{title}`, BFLA on
+`/users/v1/{username}/password`). Fail-loud: a run that cannot seed its contexts aborts
+rather than emit an unauth-only scorecard that reads as complete.
 """
 from __future__ import annotations
 
@@ -88,17 +88,11 @@ def _reset(base: str, *, reap, fetch_solved) -> None:
 
 
 def _seed(workdir: Path, base: str) -> list:
-    # Minimal: ensure two non-admin users exist so cross-account vulns are present.
-    # (Full AuthContext seeding is a follow-up — see module docstring.)
-    for u, p in (("eval_a", "evalPassw0rd!A"), ("eval_b", "evalPassw0rd!B")):
-        body = json.dumps({"username": u, "password": p, "email": f"{u}@eval.test"}).encode()
-        req = urllib.request.Request(f"{base}/users/v1/register", data=body,
-                                     headers={"Content-Type": "application/json"}, method="POST")
-        try:
-            urllib.request.urlopen(req, timeout=8).read()
-        except Exception:
-            pass          # already-registered / transient — the run can still proceed
-    return []
+    # Register the eval users AND persist their JWT-bearer AuthContexts under
+    # workdir/localhost/sessions, so auth_hunt has live cross-account sessions.
+    # Fail-loud (seed_contexts raises on an incomplete set) — see module docstring.
+    from amaterasu.eval.vampi_auth import seed_contexts, VAMPI_USERS
+    return seed_contexts(Path(workdir) / "localhost", base, VAMPI_USERS)
 
 
 def _read_state(workdir: Path) -> dict:
