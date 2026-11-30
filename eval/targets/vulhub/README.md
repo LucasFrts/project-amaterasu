@@ -7,20 +7,18 @@ token (proof of code execution). Loopback only, `--egress off`.
 
 ## CVE-2021-41773 (Apache 2.4.49 path-traversal → mod_cgi RCE)
 
-`docker-compose.yml` is vendored; the vulnerable `httpd.conf` is NOT (it is upstream
-Vulhub config). Fetch it once (needs egress to GitHub):
+Self-contained — `Dockerfile` + `docker-compose.yml` are vendored from vulhub
+(`httpd/CVE-2021-41773`). The Dockerfile builds from `vulhub/httpd:2.4.49` and bakes the
+vulnerable config (enables mod_cgi + `Require all granted` on `/`); **no external
+httpd.conf to fetch**. `up()` builds on first use.
 
-```bash
-git clone --filter=blob:none --sparse --depth 1 https://github.com/vulhub/vulhub /tmp/vh
-git -C /tmp/vh sparse-checkout set base/httpd/CVE-2021-41773
-cp /tmp/vh/base/httpd/CVE-2021-41773/httpd.conf eval/targets/vulhub/CVE-2021-41773/
-```
-
-Then run: `python3 -m amaterasu.eval.run_eval vulhub-cve-2021-41773 --sha <sha> \
+Run: `python3 -m amaterasu.eval.run_eval vulhub-cve-2021-41773 --sha <sha> \
   --target-base http://127.0.0.1:8080 --provider deepseek`
 
-Status: oracle + adapter are unit-tested; the live env bring-up + benign-RCE marker
-validation is the remaining step (was blocked on egress when authored 2026-11-29).
+Status: ✅ LIVE-VALIDATED 2026-11-29 — env builds + comes up; the benign-RCE marker
+(`apache_cve_2021_41773_marker`) echoes a unique token via the mod_cgi path-traversal
+(code-exec proven); oracle solves only with pipeline-confirmed RCE + marker, stays
+unsolved on empty state. Oracle + adapter unit-tested (10 tests).
 
 ## Adding another RCE env
 Vendor its compose under `eval/targets/vulhub/<CVE>/`, add a manifest entry
