@@ -76,23 +76,62 @@ def _lead_path_tokens(lead_key: str) -> set[str]:
     return out
 
 
-def _best_verdict_match(verdicts: list[dict], challenge_name: str
-                        ) -> tuple[dict | None, bool]:
-    """Pick the one verdict whose lead_key path best overlaps the challenge name.
-    Returns (verdict, ambiguous). A single verdict is returned unchanged. Ambiguous
-    means no unique top scorer with a positive overlap (zero overlap or a tie)."""
-    if len(verdicts) <= 1:
-        return (verdicts[0] if verdicts else None), False
+def _name_overlap(challenge_name: str, verdict: dict) -> int:
+    """How many load-bearing tokens the challenge name shares with a verdict's
+    lead_key path. The sole name<->lead bridge Juice Shop gives us (its manifest
+    carries no per-challenge endpoint/param hint for the access/disclosure clusters)."""
     want = _challenge_tokens(challenge_name)
-    scored = [(len(want & _lead_path_tokens(v.get("detail", {}).get("lead_key") or "")), v)
-              for v in verdicts]
-    top = max(s for s, _ in scored)
-    if top <= 0:
-        return None, True
-    winners = [v for s, v in scored if s == top]
-    if len(winners) != 1:
-        return None, True
-    return winners[0], False
+    lk = (verdict.get("detail") or {}).get("lead_key") or ""
+    return len(want & _lead_path_tokens(lk))
+
+
+def _rep_verdict(verdicts: list[dict], challenge_name: str) -> dict:
+    """Pick one representative verdict from several attributed to the same challenge,
+    deterministically: the lead that best names the challenge, then one that reached the
+    surface, then more turns, then the lexicographically smallest lead_key. All
+    candidates already belong to this one challenge, so this is a representative choice
+    (surface the most on-target, most-engaged lead's reason), not a disambiguation."""
+    def key(v):
+        d = v.get("detail") or {}
+        return (_name_overlap(challenge_name, v), bool(d.get("surface_reached")),
+                int(d.get("turns_used") or 0),
+                "" if d.get("lead_key") is None else str(d.get("lead_key")))
+    # overlap desc, reached desc, turns desc, lead_key asc
+    return sorted(verdicts,
+                  key=lambda v: (-key(v)[0], not key(v)[1], -key(v)[2], key(v)[3]))[0]
+
+
+def _assign_verdicts(metas: list[dict]) -> dict[int, str]:
+    """Globally assign each hunted verdict to AT MOST ONE challenge.
+
+    Each verdict is eligible for every same-family (+ endpoint-hint-satisfied)
+    challenge. When a verdict is eligible for exactly ONE challenge it is that
+    challenge's (there is nowhere else for it to go). When it is eligible for SEVERAL —
+    the case a coarse manifest class creates, Juice Shop filing ten unrelated bugs under
+    one "auth-bypass"/"sensitive-data-exposure" slug so every lead is a candidate for
+    every challenge — it is credited only to its UNIQUE top name-overlap challenge
+    (``basket`` -> "Manipulate Basket"); a lead contested equally between two
+    differently-named challenges, or matching none by name, is left unassigned rather
+    than wrongly borrowed. This is what stops the whole pool collapsing to one dead-end
+    "none matched uniquely by name" verdict. Returns {id(verdict): challenge_name}."""
+    # verdict identity -> list of (overlap, challenge_name) over its candidate challenges
+    cand: dict[int, list[tuple[int, str]]] = {}
+    for m in metas:
+        name = m["name"]
+        for v in m["verdicts"]:
+            cand.setdefault(id(v), []).append((_name_overlap(name, v), name))
+    assigned: dict[int, str] = {}
+    for vid, scores in cand.items():
+        if len(scores) == 1:        # eligible for a single challenge -> it owns the lead
+            assigned[vid] = scores[0][1]
+            continue
+        top = max(s for s, _ in scores)
+        if top <= 0:                # named no candidate challenge -> unassigned
+            continue
+        winners = {n for s, n in scores if s == top}
+        if len(winners) == 1:       # unique best-named challenge wins the lead
+            assigned[vid] = next(iter(winners))
+    return assigned
 
 
 def _about(ev: dict, vc: str, hint: str, *, lead_key_only: bool = False) -> bool:
@@ -131,21 +170,43 @@ def categorize_misses(*, events: list[dict], state: dict,
     rejects = [e for e in events
                if e.get("type") == "decision" and e.get("phase") == "validate"]
 
-    misses = []
+    # Pass 1 — gather per-challenge context (class/hint-eligible verdicts, findings,
+    # rejects, surface) for every unsolved challenge.
+    metas: list[dict] = []
     for ch in challenges:
         if ch.get("solved"):
             continue
         vc = normalize_vuln_class(
             ch.get("vuln_class") or class_by_key.get(ch.get("name")) or "")
         hint = hints.get(ch.get("name"), "")
-        vc_verdicts = [v for v in verdicts
-                       if _about(v, vc, hint, lead_key_only=True)]
-        vc_findings = [f for f in findings if _about(f, vc, hint)]
-        vc_rejects = [r for r in rejects if _about(r, vc, hint)]
-        surface_hit = any(
-            _fam(_class_of(s)) == _fam(vc)
-            and (not hint or hint in str(s.get("url") or "").lower())
-            for s in surface)
+        metas.append({
+            "ch": ch,
+            "name": ch.get("name"),
+            "vc": vc,
+            "hint": hint,
+            "verdicts": [v for v in verdicts
+                         if _about(v, vc, hint, lead_key_only=True)],
+            "findings": [f for f in findings if _about(f, vc, hint)],
+            "rejects": [r for r in rejects if _about(r, vc, hint)],
+            "surface_hit": any(
+                _fam(_class_of(s)) == _fam(vc)
+                and (not hint or hint in str(s.get("url") or "").lower())
+                for s in surface),
+        })
+
+    # Pass 2 — globally assign each verdict to its unique best-named challenge, so a
+    # coarse-class pool of unrelated challenges no longer collapses to one dead-end
+    # "none matched uniquely by name" verdict (every lead a candidate for every
+    # challenge). Only an uncontested name bridge credits a lead to a challenge.
+    assigned = _assign_verdicts(metas)
+
+    misses = []
+    for m in metas:
+        vc, hint = m["vc"], m["hint"]
+        vc_verdicts = m["verdicts"]
+        vc_findings = m["findings"]
+        vc_rejects = m["rejects"]
+        mine = [v for v in vc_verdicts if assigned.get(id(v)) == m["name"]]
 
         reached: bool | None = None   # surface_reached of the last verdict (hunt branch)
         turns: int | None = None
@@ -153,51 +214,58 @@ def categorize_misses(*, events: list[dict], state: dict,
             reason = (vc_rejects[-1]["detail"].get("reason")
                       if vc_rejects else "candidate raised, not confirmed")
             cat = "candidate-rejected"
-        elif vc_verdicts:
-            matched, ambiguous = _best_verdict_match(vc_verdicts, ch.get("name"))
-            if ambiguous:
-                # Never borrow one verdict's reason text: several same-class leads were
-                # hunted and none uniquely path-matches this challenge by name.
-                turns = None
-                reached = any(bool((v.get("detail") or {}).get("surface_reached"))
-                              for v in vc_verdicts)
-                reason = (f"ambiguous: {len(vc_verdicts)} {vc} leads hunted, "
-                          "none matched uniquely by name")
-                cat = ("dispatched-no-candidate"
-                       if any((v.get("detail") or {}).get("turns_used")
-                              for v in vc_verdicts)
-                       else "hunted-empty")
+        elif mine:
+            # One or more leads uniquely name-match this challenge: report the real
+            # verdict signal from a deterministic representative (a same-challenge tie
+            # is not ambiguity).
+            d = _rep_verdict(mine, m["name"]).get("detail", {})
+            turns = d.get("turns_used")
+            reached = bool(d.get("surface_reached"))
+            why = (d.get("why_no_candidate") or d.get("why_stopped")
+                   or d.get("reason") or "")
+            tried = d.get("payloads_tried") or []
+            if not turns:   # None or 0 — the hunt ran but returned nothing usable
+                # Surface the REAL verdict signal instead of a static guess so the
+                # hunted-empties split into reachability misses (surface_reached=False —
+                # the hunter never got to the target) vs weak-lead misses (reached but
+                # no candidate). That distinction is the whole point of instrumenting it.
+                cat = "hunted-empty"
+                parts = [f"surface_reached={reached}"]
+                if why:
+                    parts.append(f"why={why}")
+                if tried:
+                    parts.append("tried=" + ", ".join(str(t) for t in tried[:4]))
+                reason = "; ".join(parts) or "empty verdict, no signal captured"
             else:
-                d = matched.get("detail", {})
-                turns = d.get("turns_used")
-                reached = bool(d.get("surface_reached"))
-                why = (d.get("why_no_candidate") or d.get("why_stopped")
-                       or d.get("reason") or "")
-                tried = d.get("payloads_tried") or []
-                if not turns:   # None or 0 — the hunt ran but returned nothing usable
-                    # Surface the REAL verdict signal instead of a static guess so the 91
-                    # hunted-empties split into reachability misses (surface_reached=False —
-                    # the hunter never got to the target) vs weak-lead misses (reached but
-                    # no candidate). That distinction is the whole point of instrumenting it.
-                    cat = "hunted-empty"
-                    parts = [f"surface_reached={reached}"]
-                    if why:
-                        parts.append(f"why={why}")
-                    if tried:
-                        parts.append("tried=" + ", ".join(str(t) for t in tried[:4]))
-                    reason = "; ".join(parts) or "empty verdict, no signal captured"
-                else:
-                    reason = why or "—"
-                    if tried:
-                        reason = f"{reason} (tried: {', '.join(str(t) for t in tried[:4])})"
-                    cat = "dispatched-no-candidate"
-        elif surface_hit:
+                reason = why or "—"
+                if tried:
+                    reason = f"{reason} (tried: {', '.join(str(t) for t in tried[:4])})"
+                cat = "dispatched-no-candidate"
+        elif vc_verdicts:
+            # The class WAS hunted but no lead uniquely names this specific challenge
+            # (coarse-class pool shared across several unrelated challenges). Report the
+            # honest aggregate coverage — leads hunted + how many reached surface —
+            # instead of borrowing one lead's reason or hiding the coverage behind a
+            # dead-end string. The class-level effort is real and must stay visible.
+            n = len(vc_verdicts)
+            r = sum(1 for v in vc_verdicts
+                    if (v.get("detail") or {}).get("surface_reached"))
+            reached = r > 0
+            turns = None
+            reason = (f"{vc} class hunted ({n} lead{'s' if n != 1 else ''}, "
+                      f"{r} reached surface); no lead names this challenge "
+                      "(shared coarse-class pool)")
+            cat = ("dispatched-no-candidate"
+                   if any((v.get("detail") or {}).get("turns_used")
+                          for v in vc_verdicts)
+                   else "hunted-empty")
+        elif m["surface_hit"]:
             reason = "lead existed but was never hunted (quota/budget)"
             cat = "seen-not-dispatched"
         else:
             reason = "no surface item / lead covered this class"
             cat = "not-seen"
-        misses.append({"challenge": ch.get("name"), "vuln_class": vc,
+        misses.append({"challenge": m["name"], "vuln_class": vc,
                        "category": cat, "reason": reason,
                        "surface_reached": reached, "turns": turns})
     return misses
