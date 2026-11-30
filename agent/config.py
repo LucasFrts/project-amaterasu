@@ -471,7 +471,14 @@ CHROME_MCP_CALL_TIMEOUT = 30    # per chrome-devtools-mcp tool call (s). Chrome 
 # MANY/LONG, never what confirms).
 DOM_ROUTE_BUDGET_S = 300        # whole-route wall-clock cap (s): confirm what it reaches,
                                 # then stop — a slow/non-vuln battery grind can't eat the hunt.
-DOM_ROUTE_MAX_CANDS = 16        # max distinct dom-sink candidates the oracle drives per call.
+DOM_ROUTE_MAX_CANDS = 24        # max distinct dom-sink candidates the oracle drives per call.
+                                # MUST NOT be tighter than xss_surface.enumerate_dom_route_candidates'
+                                # own surfaced ceiling (cap=24) — a tighter driver cap silently drops
+                                # already-surfaced, prioritized candidates (bit DOM-XSS executed=0
+                                # 2026-11-29: enumerate front-loads the real reflective sink via
+                                # breadth-first ordering, then a 16-cap re-trimmed it back off). The
+                                # 300s DOM_ROUTE_BUDGET_S is the real wall-time guard; this cap only
+                                # stops a pathological list from even starting.
 
 ARSENAL_TOOL_DEFAULT_TIMEOUT_S = 120   # hard per-tool-subprocess wall cap when
                                         # tools.yaml sets none — replaces today's

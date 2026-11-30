@@ -97,3 +97,40 @@ def test_fragment_route_yields_navigable_probe_url_carrying_param():
     probe_url = captured["url"]
     assert "q=" in probe_url
     assert "/search" in probe_url  # the fragment route survived
+
+
+# --- breadth-first priority: a reflective sink on a LATE route must not be
+#     starved by an EARLY param-less route's full-wordlist explosion ----------
+
+def test_enumerate_breadth_first_reaches_late_route_top_param():
+    """Regression (2026-11-29 DOM-XSS executed=0): depth-first per-route param
+    explosion let TWO early param-less routes (13 wordlist params each) eat the
+    whole cap before the real reflective sink route (late in route order) was
+    ever reached. Every route's TOP param (`q`) must get a slot before any
+    route's 2nd-tier param, so a late `#/search` still lands inside the cap."""
+    bundles = {"u": _ANGULAR_SHAPED_BUNDLE}
+    routes = [f"https://h.test/#/{r}" for r in
+              ["", "about", "contact", "login", "register", "basket",
+               "track", "score", "wall", "complain", "chat", "deluxe",
+               "wallet", "address", "payment", "orders", "recycle", "search"]]
+    out = enumerate_dom_route_candidates(routes, bundles, cap=24)
+    # Breadth-first invariant: every route's TOP param (`q`) is emitted in round 1,
+    # before ANY route's 2nd-tier param — so the late `#/search` route's `q`
+    # candidate lands within the first `len(routes)` slots, never starved by an
+    # early route's full-wordlist explosion.
+    round1 = out[:len(routes)]
+    assert any("search" in c["url"] and c["param"] == "q" for c in round1), \
+        "late-route reflective sink (#/search?q=) not front-loaded in round 1"
+    assert all(c["param"] == "q" for c in round1), \
+        "round 1 must be the top param (`q`) across all routes, not one route's wordlist"
+
+
+def test_enumerate_keyed_routes_lead_over_wordlist_guesses():
+    """A route that already CARRIES a param key is an observed sink, stronger
+    than any wordlist guess on a param-less route — it must rank first."""
+    bundles = {"u": _ANGULAR_SHAPED_BUNDLE}
+    routes = ["https://h.test/#/" + ("x" * 3) + f"{i}" for i in range(20)]
+    routes.append("https://h.test/#/results?token=abc")  # keyed, LAST
+    out = enumerate_dom_route_candidates(routes, bundles, cap=24)
+    assert out[0]["param"] == "token" and "results" in out[0]["url"], \
+        "keyed (observed-sink) route must lead the wordlist guesses"
