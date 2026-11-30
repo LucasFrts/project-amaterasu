@@ -140,10 +140,10 @@ def test_rendered_rows_no_longer_identical_across_endpoints():
     assert reasons["a-xss"] != reasons["b-xss"]
 
 
-# --- path-join tiebreak (no manifest endpoint_hint; disambiguate by lead_key) ---
+# --- name-bridge attribution (no manifest endpoint_hint; attribute by lead_key) ---
 
-from amaterasu.eval.miss_report import (_best_verdict_match, _challenge_tokens,  # noqa: E402
-                                        _lead_path_tokens)
+from amaterasu.eval.miss_report import (_assign_verdicts, _name_overlap,  # noqa: E402
+                                        _challenge_tokens, _lead_path_tokens)
 
 
 def test_path_join_resolves_to_the_verdict_whose_endpoint_matches_the_name():
@@ -158,29 +158,36 @@ def test_path_join_resolves_to_the_verdict_whose_endpoint_matches_the_name():
     assert "challenges-reason" not in m["reason"]
 
 
-def test_path_join_ambiguous_emits_honest_reason_not_a_borrowed_verdict():
-    chs = [{"name": "Admin Panel", "solved": False, "vuln_class": "sqli"}]
+def test_unattributable_class_reports_honest_coverage_not_a_borrowed_verdict():
+    # Two sqli challenges contest the same pool and neither is named by either lead:
+    # the class was hunted but no lead is attributable to a SPECIFIC challenge. Report
+    # the honest aggregate coverage (leads + reached) — never borrow a specific lead's
+    # reason, never invent a unique match.
+    chs = [{"name": "Admin Panel", "solved": False, "vuln_class": "sqli"},
+           {"name": "Password Oracle", "solved": False, "vuln_class": "sqli"}]
     evs = [_verdict("https://h/rest/user/login|q|sqli", "sqli", "login-reason"),
            _verdict("https://h/rest/products/search|q|sqli", "sqli", "search-reason")]
     state = {"surface": [{"vuln_class": "sqli", "url": "https://h/rest/user/login"}]}
-    m = categorize_misses(events=evs, state=state, challenges=chs)[0]
-    assert "ambiguous: 2 sqli leads hunted, none matched" in m["reason"]
-    assert "login-reason" not in m["reason"] and "search-reason" not in m["reason"]
-    assert m["turns"] is None
+    for m in categorize_misses(events=evs, state=state, challenges=chs):
+        assert "none matched uniquely by name" not in m["reason"]
+        assert "2 leads" in m["reason"] and "class hunted" in m["reason"]
+        assert "login-reason" not in m["reason"] and "search-reason" not in m["reason"]
+        assert m["turns"] is None
 
 
 def test_generic_rest_api_tokens_do_not_spuriously_match_every_challenge():
-    # "rest" / "api" are stopwords on both sides, so a challenge named only with
-    # them has no tokens and must not latch onto either lead.
+    # "rest" / "api" are stopwords on both sides, so a challenge named only with them
+    # has no tokens; two such challenges contesting one pool must NOT latch a lead.
     assert _challenge_tokens("REST API") == set()
     assert "rest" not in _lead_path_tokens("api/rest|id|xss")
     assert "api" not in _lead_path_tokens("api/rest|id|xss")
-    chs = [{"name": "REST API", "solved": False, "vuln_class": "xss"}]
+    chs = [{"name": "REST API", "solved": False, "vuln_class": "xss"},
+           {"name": "HTTP Endpoint", "solved": False, "vuln_class": "xss"}]
     evs = [_verdict("https://h/api/rest|id|xss", "xss", "a-reason"),
            _verdict("https://h/api/users|q|xss", "xss", "b-reason")]
     state = {"surface": [{"vuln_class": "xss", "url": "https://h/api/rest"}]}
     m = categorize_misses(events=evs, state=state, challenges=chs)[0]
-    assert "ambiguous" in m["reason"]
+    assert "class hunted" in m["reason"]
     assert "a-reason" not in m["reason"] and "b-reason" not in m["reason"]
 
 
@@ -191,15 +198,59 @@ def test_param_segment_keeps_short_tokens_but_url_segment_does_not():
     assert "rest" not in toks     # stopword
 
 
-def test_best_verdict_match_single_verdict_is_returned_unchanged():
-    v = _verdict("https://h/rest/anything|q|xss", "xss", "only")
-    assert _best_verdict_match([v], "Unrelated Name") == (v, False)
+def test_name_overlap_counts_shared_tokens():
+    v = _verdict("https://h/rest/basket/{id}|id|idor", "idor", "r")
+    assert _name_overlap("Manipulate Basket", v) == 1   # shares "basket"
+    assert _name_overlap("GDPR Data Erasure", v) == 0   # shares nothing
 
 
-def test_best_verdict_match_tie_is_ambiguous_not_first_or_last():
-    a = _verdict("https://h/rest/wallet|q|idor", "idor", "a")
-    b = _verdict("https://h/rest/wallet/other|q|idor", "idor", "b")
-    assert _best_verdict_match([a, b], "Wallet Forgery") == (None, True)
+def test_same_challenge_tie_is_not_ambiguous_a_representative_is_credited():
+    # Several leads for the ONE basket challenge (a same-challenge tie) must credit a
+    # deterministic representative, not collapse to "none matched". Regression against
+    # the coarse-class collapse: the whole point is that real coverage stays visible.
+    chs = [{"name": "Manipulate Basket", "solved": False, "vuln_class": "auth-bypass"}]
+    a = _verdict("https://h/rest/basket/1|id|idor", "idor", "basket-one")
+    b = _verdict("https://h/rest/basket/2|id|idor", "idor", "basket-two")
+    m = categorize_misses(events=[a, b],
+                          state={"surface": [{"vuln_class": "idor"}]},
+                          challenges=chs)[0]
+    assert m["category"] == "dispatched-no-candidate"
+    assert "class hunted" not in m["reason"]          # a real lead reason, not aggregate
+    assert ("basket-one" in m["reason"]) or ("basket-two" in m["reason"])
+
+
+def test_coarse_class_pool_credits_the_named_challenge_and_keeps_others_honest():
+    # The full-eval shape: many unrelated challenges share one coarse "auth-bypass"
+    # slug. Only "Manipulate Basket" is named by a lead; the rest get honest aggregate
+    # coverage, and none borrows the basket reason (no false attribution / FP).
+    chs = [{"name": "Manipulate Basket", "solved": False, "vuln_class": "auth-bypass"},
+           {"name": "GDPR Data Erasure", "solved": False, "vuln_class": "auth-bypass"},
+           {"name": "CSRF", "solved": False, "vuln_class": "auth-bypass"}]
+    evs = [_verdict("https://h/rest/basket/1|id|idor", "idor", "basket-reason"),
+           _verdict("https://h/rest/basket/2|id|idor", "idor", "basket-reason2"),
+           _verdict("https://h/rest/user/login|email|auth-bypass", "auth-bypass",
+                    "login-reason")]
+    state = {"surface": [{"vuln_class": "idor"}]}
+    by = {m["challenge"]: m for m in
+          categorize_misses(events=evs, state=state, challenges=chs)}
+    # named challenge gets a real lead reason
+    assert "basket-reason" in by["Manipulate Basket"]["reason"]
+    # unnamed challenges: honest aggregate coverage, NOT a borrowed basket/login reason
+    for name in ("GDPR Data Erasure", "CSRF"):
+        r = by[name]["reason"]
+        assert "none matched uniquely by name" not in r
+        assert "class hunted" in r
+        assert "basket-reason" not in r and "login-reason" not in r
+
+
+def test_assign_verdicts_leaves_contested_lead_unassigned():
+    # A lead whose name bridges two differently-named challenges equally is contested
+    # across challenges — left unassigned (not wrongly borrowed by either).
+    v = _verdict("https://h/rest/user/data|id|idor", "idor", "r")
+    metas = [{"name": "User Export", "verdicts": [v]},
+             {"name": "User Deletion", "verdicts": [v]}]
+    # both share exactly "user" -> tie across two challenges -> unassigned
+    assert _assign_verdicts(metas) == {}
 
 
 def test_vuln_class_resolved_from_manifest_when_challenge_lacks_it():
