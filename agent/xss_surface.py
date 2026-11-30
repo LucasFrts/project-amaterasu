@@ -155,6 +155,20 @@ def enumerate_dom_route_candidates(routes: list[str], bundles: dict[str, str],
     "param": <key>, "source": "dom-sink-probe"}`. Deduped by
     `(route-identity, param)`, capped at `cap`. Pure (no network/confirm) —
     the oracle owns execution + confirm; this only produces leads.
+
+    ORDERING (2026-11-29, fixes DOM-XSS executed=0): emission is **breadth-first**,
+    not depth-first per route. A naive `for route: for param in wordlist` let the
+    first ~2 param-less routes (13 wordlist params each) eat the whole cap, so a
+    real reflective sink on a LATER route (e.g. a hash-router `#/search?q=`) never
+    entered the candidate set and the oracle never drove it. Instead:
+      1. Routes that already CARRY a real param key are observed sinks (stronger
+         than any wordlist guess) and lead, in route order.
+      2. Remaining (param-less) routes are probed column-major over the wordlist:
+         every route's TOP param (`q`) before any route's 2nd param, etc. Because
+         `_COMMON_QUERY_PARAMS` is ordered search-first, this also means the
+         reflective params outrank `id`/`page`/… across all routes.
+    So every route's single most-reflective param gets a cap slot before one
+    greedy route can starve the rest — generic, no per-target knowledge.
     """
     try:
         if not dom_sink_present(bundles):
@@ -165,30 +179,52 @@ def enumerate_dom_route_candidates(routes: list[str], bundles: dict[str, str],
     out: list[dict] = []
     seen: set[tuple[str, str]] = set()
     cap = max(0, int(cap or 0))
+
+    # Split routes into keyed (observed-param sinks) and wordlist (param-less),
+    # preserving route order within each group.
+    keyed: list[tuple[str, str, list[str]]] = []      # (route, base_key, real keys)
+    wordlist: list[tuple[str, str]] = []              # (route, base_key)
     for route in routes or []:
-        if len(out) >= cap:
-            break
         if not isinstance(route, str) or not route:
             continue
         try:
-            keys = _route_param_keys(route)
-            params = keys if keys else list(_COMMON_QUERY_PARAMS)
             base_key = _route_base_key(route)
-            for param in params:
-                if len(out) >= cap:
-                    break
-                dedup_key = (base_key, param)
-                if dedup_key in seen:
-                    continue
-                seen.add(dedup_key)
-                out.append({
-                    "vuln_class": "dom-xss",
-                    "url": _shape_probe_url(route, param),
-                    "param": param,
-                    "source": "dom-sink-probe",
-                })
+            keys = _route_param_keys(route)
         except Exception:
             continue
+        if keys:
+            keyed.append((route, base_key, keys))
+        else:
+            wordlist.append((route, base_key))
+
+    def _emit(route: str, base_key: str, param: str) -> bool:
+        """Append one candidate; return True once the cap is hit."""
+        if len(out) >= cap:
+            return True
+        dedup_key = (base_key, param)
+        if dedup_key in seen:
+            return False
+        seen.add(dedup_key)
+        out.append({
+            "vuln_class": "dom-xss",
+            "url": _shape_probe_url(route, param),
+            "param": param,
+            "source": "dom-sink-probe",
+        })
+        return len(out) >= cap
+
+    # Pass 1 — keyed routes lead (concrete observed sinks).
+    for route, base_key, keys in keyed:
+        for param in keys:
+            if _emit(route, base_key, param):
+                return out
+
+    # Pass 2 — param-less routes, column-major over the wordlist so every route's
+    # top param is tried before any route's lower-priority params.
+    for param in _COMMON_QUERY_PARAMS:
+        for route, base_key in wordlist:
+            if _emit(route, base_key, param):
+                return out
     return out
 
 
