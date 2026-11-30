@@ -29,6 +29,9 @@ from amaterasu.rag.config import (BBD_POSTS, CHROMA_DIR, EMBED_MODEL, WS_POSTS,
 CORPUS_DIRS = (BBD_POSTS.parent, WS_POSTS.parent)
 
 MANIFEST_PATH = _PKG / "rag" / "bundle.manifest.json"
+# The corpora snapshot committed to the (private) repo — a clean clone already has it,
+# so fetch_bundle extracts it locally instead of downloading from a release asset.
+BUNDLE_PATH = _PKG / "rag" / "corpus-bundle.tar.gz"
 
 
 def sha256_file(path: str | Path, _chunk: int = 1 << 20) -> str:
@@ -114,18 +117,37 @@ def verify_file(path: str | Path, manifest: dict) -> bool:
     return bool(expected) and sha256_file(path) == expected
 
 
-def fetch_bundle(manifest: dict, dest_root: str | Path = _PKG, *,
-                 tmp: Path | None = None, opener=urllib.request.urlopen) -> Path:
-    """Download the manifest's asset_url, verify its sha256, extract under dest_root.
+def extract_local(manifest: dict, dest_root: str | Path = _PKG, *,
+                  bundle_path: str | Path = BUNDLE_PATH) -> Path:
+    """Verify the sha256 of a bundle already on disk (the repo-committed snapshot) and
+    safe-extract it under dest_root. No download. Raises on embed-model or sha mismatch."""
+    assert_embed_model_matches(manifest)
+    bundle_path = Path(bundle_path)
+    if not verify_file(bundle_path, manifest):
+        raise RuntimeError(f"bundle sha256 mismatch for {bundle_path} — refusing to extract")
+    dest_root = Path(dest_root)
+    with tarfile.open(bundle_path, "r:gz") as tar:
+        _safe_extractall(tar, dest_root)
+    return dest_root
 
-    Returns the extraction root. Raises on a missing url, a sha mismatch, or an
-    embed-model mismatch (checked first). `opener` is injectable for tests.
+
+def fetch_bundle(manifest: dict, dest_root: str | Path = _PKG, *,
+                 tmp: Path | None = None, opener=urllib.request.urlopen,
+                 bundle_path: str | Path = BUNDLE_PATH) -> Path:
+    """Make the corpora available under dest_root and return the extraction root.
+
+    Local-first: if the repo-committed bundle (`bundle_path`) is present, verify+extract
+    it (no download) — the normal path for a private-repo clean clone. Otherwise fall back
+    to downloading the manifest's `asset_url` (a release asset). Raises on a sha / embed-model
+    mismatch, or when neither a local bundle nor an asset_url is available. `opener` injectable.
     """
     assert_embed_model_matches(manifest)
+    if Path(bundle_path).exists():
+        return extract_local(manifest, dest_root, bundle_path=bundle_path)
     url = manifest.get("asset_url")
     if not url:
-        raise ValueError("manifest has no asset_url — nothing to fetch "
-                         "(build+upload the bundle first, or run `rag build ingest`)")
+        raise ValueError("no local bundle and manifest has no asset_url — nothing to fetch "
+                         "(build the bundle with `rag build bundle`, or run `rag build ingest`)")
     dest_root = Path(dest_root)
     tmp = tmp or (dest_root / "rag" / "_bundle.tar.gz")
     tmp.parent.mkdir(parents=True, exist_ok=True)

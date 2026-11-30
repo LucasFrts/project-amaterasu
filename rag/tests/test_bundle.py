@@ -71,7 +71,8 @@ def test_fetch_bundle_verifies_and_extracts(tmp_path):
     m["asset_url"] = "https://example/bundle.tar.gz"
     dest = tmp_path / "dest"
     dest.mkdir()
-    bundle.fetch_bundle(m, dest_root=dest, opener=lambda url: _FakeResp(payload))
+    bundle.fetch_bundle(m, dest_root=dest, opener=lambda url: _FakeResp(payload),
+                        bundle_path=tmp_path / 'absent.tar.gz')
     assert (dest / "knowledge-base" / "demo" / "post.md").exists()
 
 
@@ -82,9 +83,39 @@ def test_fetch_bundle_sha_mismatch_refuses(tmp_path):
     dest = tmp_path / "dest"
     dest.mkdir()
     with pytest.raises(RuntimeError):
-        bundle.fetch_bundle(m, dest_root=dest, opener=lambda url: _FakeResp(payload))
+        bundle.fetch_bundle(m, dest_root=dest, opener=lambda url: _FakeResp(payload),
+                        bundle_path=tmp_path / 'absent.tar.gz')
 
 
 def test_fetch_bundle_no_url_raises(tmp_path):
     with pytest.raises(ValueError):
-        bundle.fetch_bundle({"embed_model": EMBED_MODEL, "asset_url": None})
+        bundle.fetch_bundle({"embed_model": EMBED_MODEL, "asset_url": None},
+                            bundle_path=tmp_path / 'absent.tar.gz')
+
+
+def test_extract_local_verifies_and_extracts(tmp_path):
+    payload, m = _bundle_bytes(tmp_path)
+    local = tmp_path / "corpus-bundle.tar.gz"
+    local.write_bytes(payload)
+    dest = tmp_path / "dest"; dest.mkdir()
+    bundle.extract_local(m, dest_root=dest, bundle_path=local)
+    assert (dest / "knowledge-base" / "demo" / "post.md").exists()
+
+
+def test_extract_local_sha_mismatch_refuses(tmp_path):
+    payload, m = _bundle_bytes(tmp_path)
+    m["sha256"] = "0" * 64
+    local = tmp_path / "corpus-bundle.tar.gz"; local.write_bytes(payload)
+    with pytest.raises(RuntimeError):
+        bundle.extract_local(m, dest_root=tmp_path / "d", bundle_path=local)
+
+
+def test_fetch_prefers_local_bundle_over_download(tmp_path):
+    # a present local bundle is used; the opener (download) must NOT be called
+    payload, m = _bundle_bytes(tmp_path)
+    m["asset_url"] = "https://example/should-not-be-hit.tar.gz"
+    local = tmp_path / "corpus-bundle.tar.gz"; local.write_bytes(payload)
+    dest = tmp_path / "dest"; dest.mkdir()
+    def _boom(url): raise AssertionError("download attempted despite local bundle")
+    bundle.fetch_bundle(m, dest_root=dest, opener=_boom, bundle_path=local)
+    assert (dest / "knowledge-base" / "demo" / "post.md").exists()
