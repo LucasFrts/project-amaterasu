@@ -83,6 +83,15 @@ servers (rag/hackerone/burp/arsenal/replay/memory/chrome) are wired via
 .mcp.json at the plugin root. 'capabilities' (agent/mcp/capabilities_mcp_server.py)
 is deliberately NOT one of them -- see CLAUDE.md's Layout Notes for why.
 
+Populate the local RAG knowledge base (grounds every hunt decision) once per
+clean install -- extracts the versioned corpus bundle shipped IN this repo
+(offline, no network) and embeds it locally with the pinned model:
+
+    python3 -m amaterasu.rag.build fetch --ingest
+
+(Skip if rag/index is already populated. 'fetch' alone extracts without
+embedding; add --ingest to build the vector index in one step.)
+
 No AMATERASU_IMPORT_ROOT export is needed any more -- .mcp.json's python
 servers (rag/arsenal/replay/memory) route through agent/mcp/launch.py,
 which roots itself from its own file location. Nothing to set, nothing to
