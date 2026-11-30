@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+import gzip
 import urllib.request
 from urllib.parse import urlsplit
 import json
@@ -106,6 +107,36 @@ def _compute_misses(*, events, state, challenges, manifest=None):
 def _write_misses(misses, out_dir, date, target):
     (Path(out_dir) / f"{date}-{target}-misses.md").write_text(
         render_miss_md(misses), encoding="utf-8")
+
+
+def raw_events_archive_path(out_dir, date, target) -> Path:
+    """Where the run's raw events are archived. One place so writer and re-scorer
+    agree on the name."""
+    return Path(out_dir) / f"{date}-{target}-raw-events.jsonl.gz"
+
+
+def _archive_raw_events(events, out_dir, date, target) -> None:
+    """Persist the run's raw events.jsonl (gzipped) beside the scorecard, in the
+    durable results dir the next run's reset does NOT wipe.
+
+    Report-only fixes (the miss report / scorer) are post-processing over these
+    events, but the eval reset deletes targets/<apex>/events.jsonl at the START of
+    every run — so once a run ends there is no raw telemetry left to re-score a fix
+    against at $0 (see memory project_eval_resets_raw_telemetry: we could not re-score
+    the 71e7b17 full-eval). Archiving here makes any later A/B re-score free and
+    deterministic. One event per line, so load_archived_events round-trips it."""
+    path = raw_events_archive_path(out_dir, date, target)
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev, ensure_ascii=False, default=str) + "\n")
+
+
+def load_archived_events(out_dir, date, target) -> list[dict]:
+    """Read back an archive written by _archive_raw_events — for a $0 re-score of a
+    report-only change against a completed run's real telemetry."""
+    path = raw_events_archive_path(out_dir, date, target)
+    with gzip.open(path, "rt", encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
 
 
 class _ChallengeSampler:
@@ -223,6 +254,10 @@ def run_benchmark(*, target, spec_path, scope_dir, source_clone, agent_workdir, 
     sc["source_leads"] = source_lead_count(state)
     sc["greybox"] = greybox
     write_scorecard(sc, out_dir, date)
+    try:   # keep the raw telemetry so any later report-only fix re-scores at $0
+        _archive_raw_events(events, out_dir, date, target)
+    except Exception as exc:   # archiving must NEVER fail a measured run
+        print(f"raw-events archive failed ({exc}) — scorecard already written")
     try:
         _misses = _compute_misses(events=events, state=state, challenges=challenges,
                                   manifest=manifest)

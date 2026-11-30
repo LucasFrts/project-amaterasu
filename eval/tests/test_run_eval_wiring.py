@@ -490,3 +490,50 @@ def test_union_is_noop_when_nothing_crashed(tmp_path):
     assert _solved(chs1) == _solved(chs2) == {"Login Admin"}
     assert len(chs1) == len(chs2) == 1   # no phantom appends from the union
     assert sc1["impact_rate"] == sc2["impact_rate"]
+
+
+# --- raw-events archive (durable $0 re-score of report-only fixes) ---
+
+from amaterasu.eval.run_eval import (_archive_raw_events, load_archived_events,  # noqa: E402
+                                     raw_events_archive_path)
+
+
+def test_archive_raw_events_round_trips(tmp_path):
+    events = [{"type": "hunt_verdict", "detail": {"lead_key": "http://h/x|q|xss",
+                                                  "vuln_class": "xss", "turns_used": 4}},
+              {"type": "finding", "detail": {"vuln_class": "sqli", "confirmed": False}}]
+    _archive_raw_events(events, tmp_path, "2026-11-30", "juice-shop")
+    assert raw_events_archive_path(tmp_path, "2026-11-30", "juice-shop").exists()
+    assert load_archived_events(tmp_path, "2026-11-30", "juice-shop") == events
+
+
+def test_archive_handles_non_json_native_values_without_raising(tmp_path):
+    # default=str keeps a stray non-serializable value from failing a measured run.
+    events = [{"type": "x", "when": Path("/tmp/evt")}]
+    _archive_raw_events(events, tmp_path, "2026-11-30", "t")
+    back = load_archived_events(tmp_path, "2026-11-30", "t")
+    assert back[0]["when"] == "/tmp/evt"   # coerced to str, not lost
+
+
+def test_run_benchmark_archives_raw_events_beside_scorecard(tmp_path):
+    def up_fn(): pass
+    def wait_healthy_fn(): pass
+    def reset_fn(): pass
+    def run_pipeline_fn(): pass
+    fetch = iter([[{"name": "Login Admin", "solved": False}],
+                  [{"name": "Login Admin", "solved": True}]])
+    evs = [{"type": "llm_call", "phase": "hunt",
+            "detail": {"cost_usd": 0.1, "input_tokens": 500, "output_tokens": 100}}]
+    ticks = iter([0.0, 5.0])
+    run_benchmark(
+        target="juice-shop",
+        spec_path=SPEC, scope_dir=tmp_path / "scope", source_clone=tmp_path / "clone",
+        agent_workdir=tmp_path / "wd", out_dir=tmp_path / "results", date="2026-07-13",
+        up_fn=up_fn, wait_healthy_fn=wait_healthy_fn, reset_fn=reset_fn,
+        run_pipeline_fn=run_pipeline_fn, fetch_challenges_fn=lambda: next(fetch),
+        read_state_fn=lambda: {"suspected": [], "candidates": [], "confirmed": []},
+        read_events_fn=lambda: evs, read_report_fn=lambda: "",
+        pipeline_sha="deadbeef", clock=lambda: next(ticks))
+    # the archive is written to the durable results dir, alongside the scorecard
+    assert (tmp_path / "results" / "2026-07-13-juice-shop-raw-events.jsonl.gz").exists()
+    assert load_archived_events(tmp_path / "results", "2026-07-13", "juice-shop") == evs
